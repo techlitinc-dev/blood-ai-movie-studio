@@ -1,0 +1,100 @@
+namespace server
+
+@derive(std.Json)
+pub struct PatchCharacterPathsBody {
+    pub sheet_path: str = "",
+    pub face_path: str = "",
+}
+
+@derive(std.Json)
+pub struct AddPlateUrlBody {
+    pub asset_url: str,
+    pub angle_code: str = "master_clean",
+    pub azimuth: i64 = 0,
+    pub time_of_day: str = "night",
+    pub label: str = "Custom plate",
+}
+
+@derive(std.Json)
+pub struct LocDetailBundle {
+    pub location: LocationRow,
+    pub plates: Vec<PlateRow> = [],
+}
+
+pub fn patch_character_paths_full(id: str, body: PatchCharacterPathsBody) -> CharacterRow needs { sql.Db } fails { ApiError } {
+    let cur = get_character(id)?
+    let sp = if body.sheet_path.is_empty() { cur.sheet_path.clone() } else { body.sheet_path.clone() }
+    let fp = if body.face_path.is_empty() { cur.face_path.clone() } else { body.face_path.clone() }
+    update_character_paths(id, sp, fp)?
+    get_character(id)?
+}
+
+pub fn location_detail_bundle(id: str) -> LocDetailBundle needs { sql.Db } fails { ApiError } {
+    LocDetailBundle { location: get_location(id)?, plates: plates_for_location(id)? }
+}
+
+pub fn add_plate_url_full(location_id: str, body: AddPlateUrlBody) -> PlateRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let id = new_id("pl")
+    let az = body.azimuth
+    let tod = body.time_of_day
+    let code = body.angle_code
+    insert_plate_row(id.clone(), location_id, code, az, tod, body.asset_url, body.label)?
+    q_one<PlateRow>(sql"SELECT id, location_id, angle_code, azimuth, time_of_day, asset_path, label FROM location_plates WHERE id = ${id}")?
+}
+
+pub fn patch_act_full(id: str, body: PatchActBody) -> ActRow needs { sql.Db } fails { ApiError } {
+    let cur = get_act(id)?
+    let title = body.title.clone() ?? cur.title
+    let logline = body.logline.clone() ?? cur.logline
+    let _ = q_exec(sql"UPDATE acts SET title = ${title}, logline = ${logline}, rev = rev + 1 WHERE id = ${id}")?
+    get_act(id)?
+}
+
+pub fn delete_scene_cascade_full(id: str) -> () needs { sql.Db } fails { ApiError } {
+    let s = get_scene(id)?
+    let lines = list_scene_lines(id)?
+    let qs: Vec<sql.Query> = Vec.new()
+    for ln in lines {
+        let lid = ln.id.clone()
+        qs.push(sql"DELETE FROM script_lines WHERE id = ${lid}")
+    }
+    let shots = list_scene_shots(id)?
+    for sh in shots {
+        let shid = sh.id.clone()
+        qs.push(sql"DELETE FROM takes WHERE shot_id = ${shid}")
+        qs.push(sql"DELETE FROM shots WHERE id = ${shid}")
+    }
+    let cv_rows = q_all<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE scene_id = ${id}")?
+    for cv in cv_rows {
+        let cid = cv.id.clone()
+        qs.push(sql"DELETE FROM canvas_edges WHERE canvas_id = ${cid}")
+        qs.push(sql"DELETE FROM canvas_nodes WHERE canvas_id = ${cid}")
+        qs.push(sql"DELETE FROM canvases WHERE id = ${cid}")
+    }
+    let sid = id.clone()
+    qs.push(sql"DELETE FROM scenes WHERE id = ${sid}")
+    run_queries_tx(qs)?
+    run_queries_tx(normalize_story_queries(s.project_id)?)?
+    run_queries_tx(normalize_shot_order_queries(s.project_id)?)?
+}
+
+pub fn reorder_scenes_safe_full(project_id: str, requested_ids: [str]) -> Vec<SceneRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let all = list_all_scenes(project_id)?
+    let all_ids: Vec<str> = Vec.new()
+    for s in all { all_ids.push(s.id.clone()) }
+    let clean_req: Vec<str> = Vec.new()
+    for rid in requested_ids {
+        if contains_str_id(all_ids, rid) && !contains_str_id(clean_req, rid) { clean_req.push(rid.clone()) }
+    }
+    let final_order: Vec<str> = Vec.new()
+    for r in clean_req { final_order.push(r.clone()) }
+    for id in all_ids {
+        if !contains_str_id(final_order, id) { final_order.push(id.clone()) }
+    }
+    reorder_scenes_full(project_id, final_order)?
+}
+
+fn contains_str_id(list: [str], target: str) -> bool {
+    for x in list { if x == target { return true } }
+    false
+}

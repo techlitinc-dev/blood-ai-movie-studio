@@ -1,0 +1,322 @@
+namespace server
+
+layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 1)?
+        b.add(.Get, "/api/v1/poll", 10)?
+        b.add(.Get, "/api/v1/models", 11)?
+        b.add(.Get, "/api/v1/settings", 12)?
+        b.add(.Post, "/api/v1/settings", 13)?
+        b.add(.Post, "/api/v1/runpod/test", 14)?
+        b.add(.Post, "/api/v1/prompt-preview", 15)?
+        b.add(.Post, "/api/v1/image-to-prompt", 16)?
+        b.add(.Post, "/api/v1/uploads", 17)?
+        b.add(.Post, "/mcp", 18)?
+
+        b.add(.Get, "/api/v1/projects", 40)?
+        b.add(.Post, "/api/v1/projects", 41)?
+        b.add(.Get, "/api/v1/projects/{id}", 42)?
+        b.add(.Patch, "/api/v1/projects/{id}", 43)?
+        b.add(.Get, "/api/v1/projects/{id}/acts", 44)?
+        b.add(.Post, "/api/v1/projects/{id}/acts", 45)?
+        b.add(.Patch, "/api/v1/acts/{id}", 46)?
+        b.add(.Post, "/api/v1/projects/{id}/acts/reorder", 47)?
+        b.add(.Post, "/api/v1/projects/{id}/undo", 48)?
+        b.add(.Post, "/api/v1/undo/{gid}", 49)?
+        b.add(.Get, "/api/v1/projects/{id}/assets", 50)?
+
+        b.add(.Get, "/api/v1/projects/{id}/scenes", 70)?
+        b.add(.Post, "/api/v1/projects/{id}/scenes", 71)?
+        b.add(.Get, "/api/v1/scenes/{id}", 72)?
+        b.add(.Patch, "/api/v1/scenes/{id}", 73)?
+        b.add(.Post, "/api/v1/scenes/{id}/move", 74)?
+        b.add(.Delete, "/api/v1/scenes/{id}", 75)?
+        b.add(.Post, "/api/v1/projects/{id}/scenes/reorder", 76)?
+        b.add(.Post, "/api/v1/projects/{id}/lines", 77)?
+        b.add(.Post, "/api/v1/scenes/{id}/lines", 78)?
+        b.add(.Patch, "/api/v1/script-lines/{id}", 79)?
+        b.add(.Delete, "/api/v1/script-lines/{id}", 80)?
+        b.add(.Post, "/api/v1/projects/{id}/import-fountain", 81)?
+        b.add(.Get, "/api/v1/projects/{id}/export-fountain", 82)?
+
+        b.add(.Get, "/api/v1/projects/{id}/shots", 100)?
+        b.add(.Get, "/api/v1/scenes/{id}/shots", 101)?
+        b.add(.Post, "/api/v1/scenes/{id}/shots", 102)?
+        b.add(.Post, "/api/v1/scenes/{id}/plan-shots", 103)?
+        b.add(.Get, "/api/v1/shots/{id}", 104)?
+        b.add(.Patch, "/api/v1/shots/{id}", 105)?
+        b.add(.Post, "/api/v1/shots/batch-status", 106)?
+        b.add(.Post, "/api/v1/shots/delete", 107)?
+        b.add(.Post, "/api/v1/shots/move-to-scene", 108)?
+        b.add(.Get, "/api/v1/shots/{id}/takes", 109)?
+        b.add(.Post, "/api/v1/shots/{id}/select-take", 110)?
+        b.add(.Get, "/api/v1/scenes/{id}/coverage", 111)?
+        b.add(.Delete, "/api/v1/takes/{id}", 112)?
+
+        b.add(.Get, "/api/v1/canvases/by-scene/{sid}", 130)?
+        b.add(.Get, "/api/v1/canvases/{id}", 131)?
+        b.add(.Post, "/api/v1/canvases/{id}/batch", 132)?
+
+        b.add(.Get, "/api/v1/projects/{id}/characters", 150)?
+        b.add(.Post, "/api/v1/projects/{id}/characters", 151)?
+        b.add(.Patch, "/api/v1/characters/{id}", 152)?
+        b.add(.Post, "/api/v1/characters/{id}/costumes", 153)?
+        b.add(.Get, "/api/v1/projects/{id}/wardrobe", 154)?
+        b.add(.Post, "/api/v1/wardrobe", 155)?
+        b.add(.Get, "/api/v1/projects/{id}/locations", 156)?
+        b.add(.Post, "/api/v1/projects/{id}/locations", 157)?
+        b.add(.Patch, "/api/v1/locations/{id}", 158)?
+        b.add(.Get, "/api/v1/locations/{id}/plates", 159)?
+        b.add(.Get, "/api/v1/projects/{id}/props", 160)?
+        b.add(.Post, "/api/v1/projects/{id}/props", 161)?
+        b.add(.Get, "/api/v1/projects/{id}/styles", 162)?
+        b.add(.Post, "/api/v1/projects/{id}/styles", 163)?
+        b.add(.Post, "/api/v1/styles/{id}/apply", 164)?
+        b.add(.Get, "/api/v1/characters/{id}/costumes", 165)?
+        b.add(.Post, "/api/v1/characters/{id}/paths", 166)?
+        b.add(.Post, "/api/v1/locations/{id}/plates", 167)?
+
+        b.add(.Post, "/api/v1/generations/stage", 180)?
+        b.add(.Post, "/api/v1/generations/{id}/run", 181)?
+        b.add(.Post, "/api/v1/generations/{id}/cancel", 182)?
+        b.add(.Get, "/api/v1/projects/{id}/generations", 183)?
+        b.add(.Get, "/api/v1/projects/{id}/approvals", 184)?
+        b.add(.Get, "/api/v1/approvals/{id}", 185)?
+        b.add(.Post, "/api/v1/approvals/{id}/decide", 186)?
+        b.add(.Get, "/api/v1/projects/{id}/continuity", 187)?
+        b.add(.Post, "/api/v1/continuity/fix", 188)?
+
+        b.add(.Post, "/api/v1/audio/upload", 200)?
+        b.add(.Get, "/api/v1/audio/{tid}", 201)?
+        b.add(.Post, "/api/v1/audio/scratch-voices", 202)?
+        b.add(.Get, "/api/v1/timeline", 203)?
+        b.add(.Post, "/api/v1/timeline/auto-edit", 204)?
+        b.add(.Post, "/api/v1/timeline/ops", 205)?
+        b.add(.Post, "/api/v1/exports", 206)?
+        b.add(.Get, "/api/v1/projects/{id}/exports", 207)?
+
+        b.add(.Get, "/api/v1/projects/{id}/chats", 220)?
+        b.add(.Post, "/api/v1/projects/{id}/chats", 221)?
+        b.add(.Get, "/api/v1/chats/{cid}/messages", 222)?
+        b.add(.Post, "/api/v1/projects/{id}/chat", 223)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == http.NO_ROUTE {
+            let path = std.text.from_utf8_slice(req.path()) ?? "/"
+            let range_h = req.header("Range") ?? ""
+            if path.starts_with("/media/") {
+                return serve_media_url(path[7..].clone(), range_h)
+            }
+            return serve_web_asset(path)
+        }
+        if rid == 1 {
+            return http.Response.text(200, "ok")
+        }
+        if rid < 100 { return route_a(mut req) }
+        if rid < 180 { return route_b(mut req) }
+        route_c(mut req)
+    }
+}
+
+fn param_or(req: http.Request, idx: u64) -> str {
+    req.param(idx) ?? ""
+}
+
+fn route_a(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } {
+    route_a_inner(mut req) catch { e => http.Response.json(e.status, e) }
+}
+
+fn route_a_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let rid = req.route_id()
+    if rid == 10 {
+        let pid = query_param(req, "project_id")
+        return ok_json(build_poll_payload(pid, pid)?)
+    }
+    if rid == 11 { return ok_json(models_catalog()?) }
+    if rid == 12 { return json_text_response(200, public_settings_view()?) }
+    if rid == 13 { return json_text_response(200, update_settings_patch(req_json<SettingsPatchBody>(req)?)?) }
+    if rid == 14 {
+        let keys = load_gen_keys()?
+        let ep = query_param(req, "endpoint_id")
+        let use_ep = if ep.is_empty() { keys.runpod_img_ep } else { ep }
+        if use_ep.is_empty() || keys.runpod_key.is_empty() { fail api_err(400, "runpod_cfg", "Save your RunPod API key and image endpoint ID before testing") }
+        return json_text_response(200, runpod_health_json(use_ep, keys.runpod_key)?)
+    }
+    if rid == 15 {
+        let b = req_json<PromptPreviewIn>(req)?
+        return ok_json(compute_prompt_preview(b))
+    }
+    if rid == 16 { return ok_json(analyze_image_to_prompt_full(req_json<ImageToPromptBody>(req)?)?) }
+    if rid == 17 { return created_json(process_upload_full(req_json<UploadBody>(req)?)?) }
+    if rid == 18 { return handle_mcp_jsonrpc(mut req)? }
+
+    if rid == 40 { return ok_json(project_summary_cards()?) }
+    if rid == 41 {
+        let b = req_json<CreateProjectBody>(req)?
+        if b.name.trim().is_empty() { fail api_err(400, "name_required", "Give your film a title") }
+        let p = create_project_with_structure(b)?
+        let scenes = list_all_scenes(p.id)?
+        if scenes.len() == 0 {
+            let acts = list_acts(p.id)?
+            let cb = CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. OPENING SCENE - NIGHT" }
+            let _ = create_scene_full(p.id, cb, Vec.new())?
+        }
+        return created_json(get_project(p.id)?)
+    }
+    if rid == 42 {
+        let id = param_or(req, 0)
+        return ok_json(project_bundle_full(id)?)
+    }
+    if rid == 43 { return ok_json(patch_project_full(param_or(req, 0), req_json<PatchProjectBody>(req)?)?) }
+    if rid == 44 { return ok_json(act_summaries(param_or(req, 0))?) }
+    if rid == 45 {
+        let pid = param_or(req, 0)
+        let b = req_json<CreateActBody>(req)?
+        let count = if b.count < 1 { 1 } else if b.count > 50 { 50 } else { b.count }
+        let out: Vec<ActRow> = Vec.new()
+        for i in 0..count {
+            let title = if count == 1 { b.title.clone() } else { "${b.title} ${i + 1}" }
+            let a = create_act_record(pid.clone(), title, b.logline.clone(), b.after_act_id.clone())?
+            out.push(a)
+        }
+        return created_json(out)
+    }
+    if rid == 46 { return ok_json(patch_act_full(param_or(req, 0), req_json<PatchActBody>(req)?)?) }
+    if rid == 47 {
+        let pid = param_or(req, 0)
+        let b = req_json<ReorderIdsBody>(req)?
+        run_queries_tx(renumber_act_queries(b.ordered_ids))?
+        return ok_json(list_acts(pid)?)
+    }
+    if rid == 48 { return ok_json(undo_latest_group(param_or(req, 0))?) }
+    if rid == 49 { return ok_json(apply_undo_group(param_or(req, 0))?) }
+    if rid == 50 { return ok_json(list_project_media_assets(param_or(req, 0))?) }
+
+    if rid == 70 {
+        let pid = param_or(req, 0)
+        return ok_json(scene_tiles_page(pid, query_param(req, "act_id"), query_param(req, "status"), query_param(req, "location"), query_param(req, "q"), query_i64(req, "after_ord", 0), query_i64(req, "limit", 200))?)
+    }
+    if rid == 71 {
+        let pid = param_or(req, 0)
+        let b = req_json<CreateSceneBody>(req)?
+        let lines = b.lines.clone()
+        return created_json(create_scene_full(pid, b, lines)?)
+    }
+    if rid == 72 { return ok_json(scene_detail_bundle_full(param_or(req, 0))?) }
+    if rid == 73 { return ok_json(patch_scene_full(param_or(req, 0), req_json<PatchSceneBody>(req)?)?) }
+    if rid == 74 { return ok_json(move_scene_full(param_or(req, 0), req_json<MoveSceneBody>(req)?)?) }
+    if rid == 75 {
+        delete_scene_cascade_full(param_or(req, 0))?
+        return ok_json(BoolOk { ok: true })
+    }
+    if rid == 76 {
+        let pid = param_or(req, 0)
+        let b = req_json<ReorderIdsBody>(req)?
+        return ok_json(reorder_scenes_safe_full(pid, b.ordered_ids)?)
+    }
+    if rid == 77 { return ok_json(append_script_lines_full(param_or(req, 0), req_json<AppendLinesBody>(req)?)?) }
+    if rid == 78 {
+        let sid = param_or(req, 0)
+        let mut_b = req_json<AppendLinesBody>(req)?
+        mut_b.scene_id = sid.clone()
+        let sc_tmp = get_scene(sid)?
+        return ok_json(append_script_lines_full(sc_tmp.project_id, mut_b)?)
+    }
+    if rid == 79 { return ok_json(patch_script_line_full(param_or(req, 0), req_json<PatchLineBody>(req)?)?) }
+    if rid == 80 { return ok_json(delete_script_line_full(param_or(req, 0))?) }
+    if rid == 81 {
+        let pid = param_or(req, 0)
+        let b = req_json<ImportTextBody>(req)?
+        return ok_json(import_fountain_full(pid, b.text.clone(), b.target_act_id.clone())?)
+    }
+    if rid == 82 {
+        let txt = export_fountain_full(param_or(req, 0))?
+        return http.Response.text(200, txt).with_content_type("text/plain; charset=utf-8").with_header("Content-Disposition", "attachment; filename=screenplay.fountain")
+    }
+
+    http.Response.text(404, "unknown route in group a")
+}
+
+@derive(std.Json)
+pub struct BoolOk {
+    pub ok: bool,
+}
+
+fn handle_mcp_jsonrpc(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let txt = body_text(req)
+    http.Response.text(200, handle_mcp_body(txt)?).with_content_type("application/json; charset=utf-8")
+}
+
+fn handle_mcp_body(txt: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let req = try { std.json.decode<McpReqIn>(txt)? } catch { _ => fail api_err(400, "mcp_json", "Invalid JSON-RPC request") }
+    if req.method == "initialize" {
+        return jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"flicklong","version":"0.1.0"}}"# })
+    }
+    if req.method == "tools/list" {
+        let tl = r#"{"tools":[{"name":"list_projects","description":"List films in this studio","inputSchema":{"type":"object","properties":{}}},{"name":"plan_scene_shots","description":"Plan shots for a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}}]}"#
+        return jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: tl })
+    }
+    if req.method == "tools/call" {
+        let p = jdec<McpCallParams>(req.params_raw)?
+        if p.name == "list_projects" {
+            let cards = project_summary_cards()?
+            let r = mcp_text_result(jenc(cards))
+            return jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: r })
+        }
+        if p.name == "plan_scene_shots" {
+            let args = jdec<McpPlanArgs>(p.arguments_raw)?
+            let sh = plan_shots_for_scene_full(args.scene_id, "standard")?
+            let r = mcp_text_result(jenc(sh))
+            return jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: r })
+        }
+    }
+    let r = mcp_text_result("Unknown tool or method")
+    jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: r })
+}
+
+@derive(std.Json)
+pub struct McpReqIn {
+    pub method: str = "",
+    pub id: i64 = 0,
+    @std.Json(raw)
+    pub params_raw: str = "{}",
+}
+
+@derive(std.Json)
+pub struct McpCallParams {
+    pub name: str = "",
+    @std.Json(raw)
+    pub arguments_raw: str = "{}",
+}
+
+@derive(std.Json)
+pub struct McpPlanArgs {
+    pub scene_id: str,
+}
+
+@derive(std.Json)
+pub struct McpToolResult {
+    pub content: Vec<McpTextItem> = [],
+}
+
+@derive(std.Json)
+pub struct McpTextItem {
+    pub kind: str = "text",
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct McpReply {
+    pub jsonrpc: str,
+    pub id: i64,
+    @std.Json(raw)
+    pub result_raw: str,
+}
+
+fn mcp_text_result(text: str) -> str {
+    let items: Vec<McpTextItem> = Vec.new()
+    items.push(McpTextItem { text: text.clone() })
+    jenc(McpToolResult { content: items })
+}

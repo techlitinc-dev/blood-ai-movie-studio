@@ -1,0 +1,382 @@
+namespace server
+
+@derive(std.Json)
+pub struct CreateActBody {
+    pub title: str,
+    pub logline: str = "",
+    pub after_act_id: str = "",
+    pub count: i64 = 1,
+}
+
+@derive(std.Json)
+pub struct PatchActBody {
+    pub title: Option<str> = .None,
+    pub logline: Option<str> = .None,
+    pub base_rev: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct ReorderIdsBody {
+    pub ordered_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct CreateSceneBody {
+    pub act_id: str,
+    pub heading: str = "INT. NEW SCENE - DAY",
+    pub after_scene_id: str = "",
+    pub location_name: str = "",
+    pub time_of_day: str = "",
+    pub weather: str = "",
+    pub synopsis: str = "",
+    pub mood: str = "",
+    pub count: i64 = 1,
+    pub lines: Vec<LineInput> = [],
+}
+
+@derive(std.Json)
+pub struct PatchSceneBody {
+    pub heading: Option<str> = .None,
+    pub location_name: Option<str> = .None,
+    pub time_of_day: Option<str> = .None,
+    pub weather: Option<str> = .None,
+    pub synopsis: Option<str> = .None,
+    pub mood: Option<str> = .None,
+    pub status: Option<str> = .None,
+    pub cont_note: Option<str> = .None,
+    pub act_id: Option<str> = .None,
+    pub base_rev: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct MoveSceneBody {
+    pub target_act_id: str,
+    pub after_scene_id: str = "",
+}
+
+@derive(std.Json)
+pub struct LineInput {
+    pub kind: str = "action",
+    pub text: str,
+    pub speaker: str = "",
+    pub delivery: str = "",
+}
+
+@derive(std.Json)
+pub struct AppendLinesBody {
+    pub scene_id: str = "",
+    pub after_line_id: str = "",
+    pub lines: Vec<LineInput> = [],
+}
+
+@derive(std.Json)
+pub struct PatchLineBody {
+    pub kind: Option<str> = .None,
+    pub text: Option<str> = .None,
+    pub speaker: Option<str> = .None,
+    pub delivery: Option<str> = .None,
+    pub base_rev: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct UndoStep {
+    pub kind: str,
+    pub table: str,
+    pub id: str,
+    pub data_json: str = "",
+    pub target_rev: i64 = 0,
+}
+
+pub fn save_undo_group(project_id: str, label: str, steps: Vec<UndoStep>) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if steps.len() == 0 { return "" }
+    let id = new_id("undo")
+    let js = jenc(steps)
+    let now = now_ns()
+    let _ = q_exec(sql"INSERT INTO op_groups(id, project_id, label, steps_json, undone, created_ns) VALUES(${id}, ${project_id}, ${label}, ${js}, 0, ${now})")?
+    id
+}
+
+pub fn append_undo_steps(group_id: str, more: Vec<UndoStep>) -> () needs { sql.Db } fails { ApiError } {
+    if group_id.is_empty() || more.len() == 0 { return }
+    let row = q_opt<OpGroupRow>(sql"SELECT id, project_id, label, steps_json, undone, created_ns FROM op_groups WHERE id = ${group_id}")?
+    match row {
+        .None => (),
+        .Some(r) => {
+            let prior = try { std.json.decode<Vec<UndoStep>>(r.steps_json)? } catch { _ => { fail api_err(500, "json", "bad undo steps") } }
+            let combined = prior.clone()
+            for m in more { combined.push(m.clone()) }
+            let js = jenc(combined)
+            let _ = q_exec(sql"UPDATE op_groups SET steps_json = ${js} WHERE id = ${group_id}")?
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct CreateProjectBody {
+    pub name: str,
+    pub logline: str = "",
+    pub genre: str = "Neo-noir thriller",
+    pub aspect_ratio: str = "2.39:1",
+    pub fps: i64 = 24,
+    pub style_name: str = "1970s Noir",
+    pub style_prompt: str = "",
+    pub act_mode: str = "preset3",
+    pub act_count: i64 = 3,
+    pub act_titles: Vec<str> = [],
+}
+
+pub fn create_project_with_structure(body: CreateProjectBody) -> ProjectRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let name = body.name
+    let logline = body.logline
+    let genre = body.genre
+    let aspect = body.aspect_ratio
+    let fps = body.fps
+    let style_name = body.style_name
+    let style_prompt = body.style_prompt
+    let act_titles = build_act_titles(body.act_mode, body.act_count, body.act_titles)
+    let first_scene_headings: Vec<str> = Vec.new()
+    let id = new_id("prj")
+    let now = now_ns()
+    let palette = "#2c4a52,#c98a3d,#d8e1e8,#18242c,#8c4a3b"
+    let negative = "no text, no watermark, no subtitles, no extra fingers, no plastic skin"
+    let lens_kit = "Vintage Cooke S4 warm halation"
+    let provider = "local"
+    let image_model = "studio_concept"
+    let video_model = "studio_animatic"
+    let approval_mode = "manual"
+    let cap_cents: i64 = 25000
+    let style_p = if style_prompt.is_empty() { "35mm film grain, cinematic color grade, dramatic practical lighting, natural skin texture" } else { style_prompt }
+    let style_n = if style_name.is_empty() { "Custom Noir" } else { style_name }
+    let _ = q_exec(sql"INSERT INTO projects(id, name, logline, genre, aspect_ratio, fps, style_name, style_prompt, style_negative, lens_kit, world_summary, palette, memory_text, approval_mode, daily_cap_cents, spent_cents, active_act_id, active_scene_id, provider, image_model, video_model, rev, created_ns) VALUES(${id}, ${name}, ${logline}, ${genre}, ${aspect}, ${fps}, ${style_n}, ${style_p}, ${negative}, ${lens_kit}, ${logline}, ${palette}, ${mem_default()}, ${approval_mode}, ${cap_cents}, 0, '', '', ${provider}, ${image_model}, ${video_model}, 1, ${now})")?
+    let act_names: Vec<str> = Vec.new()
+    if act_titles.len() == 0 {
+        act_names.push("Act I — Arrival")
+        act_names.push("Act II — The Descent")
+        act_names.push("Act III — The Last Crossing")
+    } else {
+        for t in act_titles {
+            if !t.is_empty() { act_names.push(t.clone()) }
+        }
+    }
+    let created_act_ids: Vec<str> = Vec.new()
+    for i in 0..act_names.len() {
+        let a = create_act_record(id, act_names[i], "", "")?
+        created_act_ids.push(a.id)
+    }
+    if first_scene_headings.len() > 0 {
+        for i in 0..first_scene_headings.len() {
+            let ai = i % created_act_ids.len()
+            let b = CreateSceneBody { act_id: created_act_ids[ai].clone(), heading: first_scene_headings[i].clone(), location_name: "", time_of_day: "", weather: "", synopsis: "", mood: "" }
+            let _ = create_scene_full(id, b, Vec.new())?
+        }
+    }
+    let first_act = created_act_ids[0]
+    let scenes = list_all_scenes(id)?
+    let first_scene: str = if scenes.len() > 0 { scenes[0].id } else { "" }
+    let _ = q_exec(sql"UPDATE projects SET active_act_id = ${first_act}, active_scene_id = ${first_scene}, rev = rev + 1 WHERE id = ${id}")?
+    get_project(id)?
+}
+
+priv fn mem_default() -> str {
+    "Keep character faces and wardrobes consistent with reference sheets. Prefer motivated practical light and one clear camera move per shot. Never add modern objects unless in the script."
+}
+
+
+priv fn act_ids_of(acts: [ActRow]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for a in acts { out.push(a.id.clone()) }
+    out
+}
+
+pub fn move_id_in_list(current: [str], moving_id: str, after_id: str) -> Vec<str> {
+    let others: Vec<str> = Vec.new()
+    for id in current {
+        if id != moving_id { others.push(id.clone()) }
+    }
+    let out: Vec<str> = Vec.new()
+    if after_id.is_empty() {
+        out.push(moving_id.clone())
+        for id in others { out.push(id.clone()) }
+        return out
+    }
+    let done = false
+    for id in others {
+        out.push(id.clone())
+        if id == after_id && !done {
+            out.push(moving_id.clone())
+            done = true
+        }
+    }
+    if !done { out.push(moving_id.clone()) }
+    out
+}
+
+
+pub fn parse_heading_parts(heading: str) -> (str, str, str) {
+    let h = heading.trim().clone()
+    let u = core.up(h)
+    let int_ext = if u.starts_with("EXT") { "EXT" } else { "INT" }
+    let segs = h.split(" - ")
+    let raw_loc: str = if segs.len() > 0 { segs[0].clone() } else { heading.trim() }
+    let loc = raw_loc.replace("INT.", "").replace("EXT.", "").replace("INT", "").replace("EXT", "").trim()
+    let tod = if segs.len() >= 2 { core.low(segs[segs.len() - 1].clone()) } else { "" }
+    (int_ext, loc, tod)
+}
+
+
+
+pub fn normalize_story_queries(project_id: str) -> Vec<sql.Query> needs { sql.Db } fails { ApiError } {
+    let scenes = list_all_scenes(project_id)?
+    let out: Vec<sql.Query> = Vec.new()
+    let act_counter = Map.new<str, i64>()
+    for i in 0..scenes.len() {
+        let sid = scenes[i].id.clone()
+        let act_id = scenes[i].act_id.clone()
+        let prev = act_counter.lookup(act_id) ?? 0
+        let sn = prev + 1
+        act_counter.insert(act_id, sn)
+        let new_ord = (i.to_i64() + 1) * 1000
+        out.push(sql"UPDATE scenes SET ord = ${new_ord}, scene_num = ${sn} WHERE id = ${sid}")
+        let lines = list_scene_lines(sid)?
+        for j in 0..lines.len() {
+            let lid = lines[j].id.clone()
+            let slo = (j.to_i64() + 1) * 1000
+            let glo = i.to_i64() * 1000000 + slo
+            out.push(sql"UPDATE script_lines SET line_ord = ${glo} WHERE id = ${lid}")
+        }
+    }
+    out
+}
+
+fn contains_id(ids: [str], target: str) -> bool {
+    for id in ids {
+        if id == target { return true }
+    }
+    false
+}
+
+pub fn order_ids_with_moves(current: [str], moving: [str], after_id: str, place_at_start_if_no_after: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if after_id.is_empty() {
+        if place_at_start_if_no_after {
+            for m in moving { out.push(m.clone()) }
+        }
+        for id in current {
+            if !contains_id(moving, id) { out.push(id.clone()) }
+        }
+        if !place_at_start_if_no_after {
+            for m in moving { out.push(m.clone()) }
+        }
+        return out
+    }
+    let placed = false
+    for id in current {
+        if !contains_id(moving, id) { out.push(id.clone()) }
+        if id == after_id && !placed {
+            for m in moving { out.push(m.clone()) }
+            placed = true
+        }
+    }
+    if !placed {
+        for m in moving { out.push(m.clone()) }
+    }
+    out
+}
+
+pub fn line_row_insert_q(row: ScriptLineRow) -> sql.Query {
+    sql"INSERT INTO script_lines(id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev) VALUES(${row.id}, ${row.project_id}, ${row.scene_id}, ${row.act_id}, ${row.line_ord}, ${row.scene_line_ord}, ${row.kind}, ${row.speaker}, ${row.text}, ${row.delivery}, ${row.audio_path}, ${row.audio_duration_ms}, ${row.rev})"
+}
+
+pub fn create_scene_full(project_id: str, body: CreateSceneBody, initial_lines: Vec<LineInput>) -> SceneRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let act = get_act(body.act_id)?
+    if act.project_id != project_id { fail api_err(400, "bad_act", "Act does not belong to project") }
+    let count = if body.count < 1 { 1 } else if body.count > 100 { 100 } else { body.count }
+    let current = list_all_scenes(project_id)?
+    let current_ids: Vec<str> = Vec.new()
+    for s in current { current_ids.push(s.id.clone()) }
+
+    let new_ids: Vec<str> = Vec.new()
+    let queries: Vec<sql.Query> = Vec.new()
+        for k in 0..count {
+        let sid = new_id("sc")
+        new_ids.push(sid.clone())
+        let heading_clean = if body.heading.trim().is_empty() { "INT. NEW SCENE - NIGHT" } else { body.heading }
+        let parts = parse_heading_parts(heading_clean)
+        let tod = if body.time_of_day.is_empty() { if parts.2.is_empty() { "night" } else { parts.2 } } else { body.time_of_day }
+        let weather = if body.weather.is_empty() { "clear" } else { body.weather }
+        let loc_name = if body.location_name.is_empty() { parts.1 } else { body.location_name }
+        let synopsis = body.synopsis
+        let mood = body.mood
+        let int_ext = parts.0
+        queries.push(sql"INSERT INTO scenes(id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev) VALUES(${sid}, ${project_id}, ${body.act_id}, 1, 1, ${heading_clean}, ${int_ext}, ${loc_name}, '', ${tod}, ${weather}, ${synopsis}, ${mood}, 'todo', '', 1)")
+        let cid = new_id("cv")
+        queries.push(sql"INSERT INTO canvases(id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom) VALUES(${cid}, ${sid}, ${project_id}, 1, 0.0, 0.0, 0.85)")
+    }
+
+    run_queries_tx(queries)?
+    for nid in new_ids {
+        let cv = ensure_canvas_for_scene(nid, project_id)?
+        run_queries_tx(starter_canvas_queries_for(cv.id, nid)?)?
+    }
+
+    let place_after = body.after_scene_id.clone()
+    let at_start = place_after.is_empty()
+    if place_after.is_empty() {
+        let all_sc = list_all_scenes(project_id)?
+        for i in 0..all_sc.len() {
+            if all_sc[i].act_id == body.act_id { place_after = all_sc[i].id.clone() }
+        }
+        if place_after.is_empty() { at_start = true }
+    }
+    let ordered = order_ids_with_moves(current_ids, new_ids, place_after, at_start)
+    run_queries_tx(scene_ord_queries(ordered))?
+    run_queries_tx(normalize_story_queries(project_id)?)?
+    if initial_lines.len() > 0 && new_ids.len() > 0 {
+        let first_scene = new_ids[0]
+        let _ = append_lines_to_scene_pub(first_scene, initial_lines, "")?
+    }
+    get_scene(new_ids[0])?
+}
+
+fn scene_ord_queries(ordered_ids: [str]) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = Vec.new()
+    for i in 0..ordered_ids.len() {
+        let oid = ordered_ids[i].clone()
+        let o = (i.to_i64() + 1) * 1000
+        out.push(sql"UPDATE scenes SET ord = ${o} WHERE id = ${oid}")
+    }
+    out
+}
+
+
+fn run_line_scene_ord_queries(scene_id: str, final_ids: [str]) -> () needs { sql.Db } fails { ApiError } {
+    let qs: Vec<sql.Query> = Vec.new()
+    for i in 0..final_ids.len() {
+        let lid = final_ids[i].clone()
+        let ord = (i.to_i64() + 1) * 1000
+        qs.push(sql"UPDATE script_lines SET scene_line_ord = ${ord} WHERE id = ${lid}")
+    }
+    run_queries_tx(qs)?
+}
+
+fn build_act_titles(mode: str, count: i64, provided: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if provided.len() > 0 {
+        for t in provided { out.push(t.clone()) }
+        return out
+    }
+    if mode == "titles" {
+        return out
+    }
+    if mode == "count" {
+        let n = if count < 1 { 1 } else if count > 200 { 200 } else { count }
+        for i in 0..n {
+            out.push("Act ${i + 1}")
+        }
+        return out
+    }
+    out.push("Act I — Arrival")
+    out.push("Act II — The Descent")
+    out.push("Act III — The Last Crossing")
+    out
+}

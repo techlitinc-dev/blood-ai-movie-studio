@@ -1,0 +1,152 @@
+namespace server
+
+pub fn list_projects() -> Vec<ProjectRow> needs { sql.Db } fails { ApiError } {
+    q_all<ProjectRow>(sql"SELECT id, name, logline, genre, aspect_ratio, fps, style_name, style_prompt, style_negative, lens_kit, world_summary, palette, memory_text, approval_mode, daily_cap_cents, spent_cents, active_act_id, active_scene_id, provider, image_model, video_model, rev, created_ns FROM projects ORDER BY created_ns DESC")?
+}
+
+pub fn get_project(id: str) -> ProjectRow needs { sql.Db } fails { ApiError } {
+    q_one<ProjectRow>(sql"SELECT id, name, logline, genre, aspect_ratio, fps, style_name, style_prompt, style_negative, lens_kit, world_summary, palette, memory_text, approval_mode, daily_cap_cents, spent_cents, active_act_id, active_scene_id, provider, image_model, video_model, rev, created_ns FROM projects WHERE id = ${id}")?
+}
+
+pub fn get_act(id: str) -> ActRow needs { sql.Db } fails { ApiError } {
+    q_one<ActRow>(sql"SELECT id, project_id, ord, title, logline, mood, target_minutes, rev FROM acts WHERE id = ${id}")?
+}
+
+pub fn list_acts(project_id: str) -> Vec<ActRow> needs { sql.Db } fails { ApiError } {
+    q_all<ActRow>(sql"SELECT id, project_id, ord, title, logline, mood, target_minutes, rev FROM acts WHERE project_id = ${project_id} ORDER BY ord ASC, id ASC")?
+}
+
+pub fn get_scene(id: str) -> SceneRow needs { sql.Db } fails { ApiError } {
+    q_one<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE id = ${id}")?
+}
+
+@derive(std.Json)
+pub struct ScenePage {
+    pub items: Vec<SceneRow>,
+    pub next_cursor: Option<str> = .None,
+    pub has_more: bool = false,
+}
+
+pub fn list_scenes_page(project_id: str, act_id: str, status: str, location: str, q: str, after_ord: i64, limit_in: i64) -> ScenePage needs { sql.Db } fails { ApiError } {
+    let limit = clamp_limit(limit_in, 200, 500)
+    let like_q = if q.is_empty() { "%" } else { "%${q}%" }
+    let f_act = act_id.clone()
+    let f_status = status.clone()
+    let st_bind2 = status.clone()
+    let f_loc = location.clone()
+    let has_q = if q.is_empty() { "" } else { "1" }
+    let like_q2 = like_q.clone()
+    let rows = q_all<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE project_id = ${project_id} AND (${f_act} = '' OR act_id = ${act_id}) AND (${f_status} = '' OR status = ${st_bind2}) AND (${f_loc} = '' OR location_name = ${f_loc}) AND (${has_q} = '' OR heading LIKE ${like_q} OR synopsis LIKE ${like_q2}) AND ord > ${after_ord} ORDER BY ord ASC, id ASC LIMIT ${limit}")?
+    let has_more = rows.len().to_i64() > limit
+    let items = if has_more { rows.slice(0, limit.to_u64()) } else { rows }
+    let next_cursor: Option<str> = if has_more && items.len() > 0 { .Some("${items[items.len() - 1].ord}") } else { .None }
+    ScenePage { items, next_cursor, has_more }
+}
+
+pub fn list_all_scenes(project_id: str) -> Vec<SceneRow> needs { sql.Db } fails { ApiError } {
+    q_all<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE project_id = ${project_id} ORDER BY (SELECT ord FROM acts WHERE acts.id = scenes.act_id) ASC, scenes.ord ASC, scenes.id ASC")?
+}
+
+pub fn list_scene_lines(scene_id: str) -> Vec<ScriptLineRow> needs { sql.Db } fails { ApiError } {
+    q_all<ScriptLineRow>(sql"SELECT id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev FROM script_lines WHERE scene_id = ${scene_id} ORDER BY scene_line_ord ASC")?
+}
+
+pub fn list_project_lines_page(project_id: str, after_line_ord: i64, limit_in: i64) -> Vec<ScriptLineRow> needs { sql.Db } fails { ApiError } {
+    let limit = clamp_limit(limit_in, 300, 1000)
+    q_all<ScriptLineRow>(sql"SELECT id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev FROM script_lines WHERE project_id = ${project_id} AND line_ord > ${after_line_ord} ORDER BY line_ord ASC LIMIT ${limit}")?
+}
+
+pub fn scene_line_count(scene_id: str) -> i64 needs { sql.Db } fails { ApiError } {
+    let rows = q_all<CountRow>(sql"SELECT count(*) AS n FROM script_lines WHERE scene_id = ${scene_id}")?
+    rows[0].n
+}
+
+pub fn max_project_line_ord(project_id: str) -> i64 needs { sql.Db } fails { ApiError } {
+    let rows = q_all<MaxRow>(sql"SELECT COALESCE(MAX(line_ord), 0) AS m FROM script_lines WHERE project_id = ${project_id}")?
+    rows[0].m
+}
+
+@derive(sql.Row, std.Json)
+pub struct CountRow {
+    pub n: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct MaxRow {
+    pub m: i64,
+}
+
+
+pub fn ensure_canvas_for_scene(scene_id: str, project_id: str) -> CanvasRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let existing = q_opt<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE scene_id = ${scene_id}")?
+    match existing {
+        .Some(c) => c,
+        .None => {
+            let cid = new_id("cv")
+            let cam_x: f64 = 0.0
+            let cam_y: f64 = 0.0
+            let cam_z: f64 = 0.85
+            let _ = q_exec(sql"INSERT INTO canvases(id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom) VALUES(${cid}, ${scene_id}, ${project_id}, 1, ${cam_x}, ${cam_y}, ${cam_z})")?
+            q_one<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE id = ${cid}")?
+        }
+    }
+}
+
+pub fn create_act_record(project_id: str, title: str, logline: str, after_act_id: str) -> ActRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let id = new_id("act")
+    let rev: i64 = 1
+    let ord: i64 = 1000
+    let target: i64 = 10
+    let mood = "dramatic"
+    let _ = q_exec(sql"INSERT INTO acts(id, project_id, ord, title, logline, mood, target_minutes, rev) VALUES(${id}, ${project_id}, ${ord}, ${title}, ${logline}, ${mood}, ${target}, ${rev})")?
+    let acts = list_acts(project_id)?
+    let new_order = move_act_id_after(acts, id, after_act_id)
+    run_queries_tx(renumber_act_queries(new_order))?
+    get_act(id)?
+}
+
+priv fn move_act_id_after(rows: [ActRow], moving_id: str, after_id: str) -> Vec<str> {
+    let others: Vec<str> = Vec.new()
+    for r in rows {
+        if r.id != moving_id { others.push(r.id.clone()) }
+    }
+    let out: Vec<str> = Vec.new()
+    if after_id.is_empty() {
+        out.push(moving_id.clone())
+        for id in others { out.push(id.clone()) }
+        return out
+    }
+    let done = false
+    for id in others {
+        out.push(id.clone())
+        if id == after_id && !done {
+            out.push(moving_id.clone())
+            done = true
+        }
+    }
+    if !done { out.push(moving_id.clone()) }
+    out
+}
+
+pub fn renumber_act_queries(ordered_ids: [str]) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = Vec.new()
+    for i in 0..ordered_ids.len() {
+        let oid = ordered_ids[i].clone()
+        let o = (i.to_i64() + 1) * 1000
+        out.push(sql"UPDATE acts SET ord = ${o} WHERE id = ${oid}")
+    }
+    out
+}
+
+pub fn run_queries_tx(queries: Vec<sql.Query>) -> () needs { sql.Db } fails { ApiError } {
+    if queries.len() == 0 { return }
+    try {
+        sql.tx_write { mut tx =>
+            for qi in 0..queries.len() {
+                let _ = tx.exec(queries[qi])?
+            }
+        }?
+    } catch {
+        e => fail api_err(500, "tx", "${e}")
+    }
+}

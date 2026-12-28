@@ -1,0 +1,179 @@
+namespace server
+
+@derive(std.Json, Show)
+pub struct ApiError {
+    pub status: u16,
+    pub code: str,
+    pub detail: str,
+}
+
+pub fn api_err(status: u16, code: str, detail: str) -> ApiError {
+    ApiError { status, code: code.clone(), detail: detail.clone() }
+}
+
+pub fn q_all<T: sql.Row>(q: sql.Query) -> Vec<T> needs { sql.Db } fails { ApiError } {
+    try { q.query_as<T>()? } catch { e => fail api_err(500, "db", "${e}") }
+}
+
+pub fn q_opt<T: sql.Row>(q: sql.Query) -> Option<T> needs { sql.Db } fails { ApiError } {
+    try { q.query_opt<T>()? } catch { e => fail api_err(500, "db", "${e}") }
+}
+
+pub fn q_one<T: sql.Row>(q: sql.Query) -> T needs { sql.Db } fails { ApiError } {
+    let found = q_opt<T>(q)?
+    match found {
+        .Some(v) => v,
+        .None => fail api_err(404, "not_found", "Requested record was not found"),
+    }
+}
+
+pub fn q_exec(q: sql.Query) -> i64 needs { sql.Db } fails { ApiError } {
+    try { q.exec()? } catch { e => fail api_err(500, "db", "${e}") }
+}
+
+pub fn q_script(s: str) needs { sql.Db } fails { ApiError } {
+    try { sql.exec_script(s)? } catch { e => fail api_err(500, "db", "${e}") }
+}
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_i64()
+}
+
+pub fn new_id(prefix: str) -> str needs { std.sys.Clock } {
+    let mono = std.sys.Clock.now()
+    let mixed = mono ^ (mono >> 11)
+    "${prefix}_${core.hex_u64(mixed)}"
+}
+
+pub fn jenc<T: std.Json>(v: T) -> str {
+    std.json.encode(v)
+}
+
+pub fn jdec<T: std.Json>(s: str) -> T fails { ApiError } {
+    try { std.json.decode<T>(s)? } catch { e => fail api_err(400, "bad_json", "Invalid or incompatible JSON: ${e}") }
+}
+
+pub fn req_json<T: std.Json>(req: http.Request) -> T fails { ApiError } {
+    let s = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    jdec<T>(s)?
+}
+
+pub fn ok_json<T: std.Json>(v: T) -> http.Response {
+    http.Response.json(200u16, v)
+}
+
+pub fn created_json<T: std.Json>(v: T) -> http.Response {
+    http.Response.json(201u16, v)
+}
+
+pub fn body_text(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.body_bytes()) ?? ""
+}
+
+pub fn pct_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i += 1
+        } else if b == 37u8 && i + 2 < s.len() {
+            let hi = hex_val(s.byte(i + 1))
+            let lo = hex_val(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte(((hi * 16 + lo).to_u64()).to_u8())
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i64() + 10 }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i64() + 10 }
+    -1
+}
+
+pub fn query_param(req: http.Request, key: str) -> str {
+    let raw = std.text.from_utf8_slice(req.query()) ?? ""
+    let pairs = raw.split("&")
+    for p in pairs {
+        let kv = p.split("=")
+        if kv.len() >= 2 {
+            if pct_decode(kv[0]) == key {
+                return pct_decode(kv[1])
+            }
+        } else if kv.len() == 1 && pct_decode(kv[0]) == key {
+            return ""
+        }
+    }
+    ""
+}
+
+pub fn query_i64(req: http.Request, key: str, fallback: i64) -> i64 {
+    let s = query_param(req, key)
+    if s.is_empty() { return fallback }
+    std.num.parse_i64(s) ?? fallback
+}
+
+pub fn clamp_limit(v: i64, default_v: i64, max_v: i64) -> i64 {
+    let x = if v <= 0 { default_v } else { v }
+    if x > max_v { max_v } else { x }
+}
+
+pub fn write_file_bytes(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { ApiError } {
+    try { std.sys.Fs.write(path, bytes)? } catch { e => fail api_err(500, "io", "Write failed at ${path}: ${e}") }
+}
+
+pub fn write_file_text(path: str, text: str) -> () needs { std.sys.Fs } fails { ApiError } {
+    try { std.sys.write_text(path, text)? } catch { e => fail api_err(500, "io", "Write text failed at ${path}: ${e}") }
+}
+
+pub fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { ApiError } {
+    try { std.sys.Fs.read_text(path)? } catch { e => fail api_err(404, "not_found", "File missing: ${path}") }
+}
+
+pub fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { ApiError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => fail api_err(500, "io", "Cannot create directory ${path}: ${e}") }
+}
+
+pub fn safe_filename(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    out.to_str() ?? "file"
+}
+
+pub fn run_cmd_args(args: Vec<str>) -> () needs { std.sys.Process } fails { ApiError } {
+    let cmd = std.sys.argv_command(args)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => fail api_err(500, "io", "Process I/O failed"),
+        std.sys.Nonzero { .. } => fail api_err(500, "process", "External tool exited with non-zero status"),
+    }
+}
+
+pub fn b64_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+pub fn b64_decode(s: str) -> Vec<u8> fails { ApiError } {
+    let raw = std.bytes.of_str(s)
+    try { std.enc.base64_decode_vec(raw.view_of(), .Standard)? } catch { e => fail api_err(400, "bad_base64", "Invalid base64 payload") }
+}

@@ -1,0 +1,573 @@
+import { api, esc, icon, toast, openModal, closeModal, mediaUrl, readFileAsB64, SIZE_OPTS, ANGLE_OPTS, labelFrom } from './api.js';
+import { S } from './state.js';
+import { stageItemsModal } from './views_storyboard.js';
+
+const STYLE_PRESETS = [
+  { name: '1970s Sodium Noir', colors: ['#161d24', '#c98a3d', '#2c4a52', '#e2b35e', '#0e1218'], prompt: '1970s 35mm film grain, sodium tungsten practicals against cool moonlight, muted teal and ochre palette, halation, natural skin texture, textured blacks' },
+  { name: 'Blue Hour Silver Halide', colors: ['#0c1422', '#3f5f8c', '#9ab4d4', '#d9e2ef', '#1a2c47'], prompt: 'Blue hour silver halide monochrome, deep silver-gelatin blacks, crisp specular highlights, fine grain, soft atmospheric haze, classic 35mm optical look' },
+  { name: 'Golden Hour Kodachrome', colors: ['#2b1a12', '#d46b32', '#f0b85a', '#4f6b53', '#7b2e2b'], prompt: 'Kodachrome 64 golden hour warmth, saturated primary reds and ochres, creamy halation, sun-flare warmth, rich filmic contrast, 35mm organic grain' },
+  { name: 'Cyberpunk Neon Rain', colors: ['#070b14', '#ff2a85', '#00e5ff', '#6a2c9e', '#121d36'], prompt: 'Neo-Tokyo neon rain, cyan and magenta practical signage reflections on wet asphalt, anamorphic flares, high dynamic range, atmospheric volumetric haze' },
+  { name: 'Pastoral Soft 35mm', colors: ['#2b3323', '#8aa368', '#e4d9b5', '#b88b4a', '#5b6e4f'], prompt: 'Pastoral natural light 35mm, warm wheat and sage palette, gentle highlight roll-off, soft diffusion filter, airy pastoral realism' },
+];
+
+export function refreshBundleLocal() {
+  if (window.__appActions) return window.__appActions.refreshBundle();
+}
+
+export async function renderBiblesView() {
+  const host = document.getElementById('view');
+  const tabs = [
+    ['cast', 'Cast & Character Sheets', 'users'],
+    ['wardrobe', 'Wardrobe Matrix', 'layers'],
+    ['locations', 'Locations & Compass', 'map'],
+    ['props', 'Props', 'frame'],
+    ['styles', 'Visual Style Bible', 'sun'],
+    ['mood', 'Mood & Image-to-Prompt', 'spark'],
+    ['library', 'Reference Library', 'library'],
+  ];
+  host.innerHTML = `
+    <div class="bibles-shell">
+      <aside class="bibles-side">
+        <div class="muted" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.12em;padding:4px 11px 10px">World & Production Design</div>
+        ${tabs.map(([k, l, ic]) => `<button class="side-link ${S.bibleTab === k ? 'active' : ''}" data-btab="${k}">${icon(ic, 15)} ${l}</button>`).join('')}
+        <div class="rail-divider" style="margin:12px 8px"></div>
+        <div class="muted" style="font-size:11px;padding:0 11px;line-height:1.5">Canon bibles lock identity, costume, environment and lighting references for every shot.</div>
+      </aside>
+      <div class="bibles-main" id="bibles-main"></div>
+    </div>`;
+  host.querySelectorAll('[data-btab]').forEach(b => { b.onclick = () => { S.bibleTab = b.dataset.btab; renderBiblesView(); }; });
+  const m = document.getElementById('bibles-main');
+  if (S.bibleTab === 'cast') renderCastTab(m);
+  else if (S.bibleTab === 'wardrobe') renderWardrobeTab(m);
+  else if (S.bibleTab === 'locations') renderLocationsTab(m);
+  else if (S.bibleTab === 'props') renderPropsTab(m);
+  else if (S.bibleTab === 'styles') renderStylesTab(m);
+  else if (S.bibleTab === 'mood') renderMoodTab(m);
+  else renderLibraryTab(m);
+}
+
+function renderCastTab(m) {
+  const chars = (S.bundle && S.bundle.characters) || [];
+  m.innerHTML = `
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <div><h2 class="section-title">Cast & Character Sheets</h2><div class="section-sub">${chars.length} characters · turnaround sheets lock face, build and costume identity across shots.</div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn" id="cast-gen-missing">${icon('spark', 14)} Generate missing sheets</button>
+        <button class="btn primary" id="cast-add">${icon('plus', 14)} New character</button>
+      </div>
+    </div>
+    <div class="card-grid">${chars.map(c => `
+      <div class="char-card" data-char-open="${esc(c.id)}">
+        <div class="char-accent-bar" style="background:${esc(c.color_hex || '#e2b35e')}"></div>
+        <div class="char-hero">
+          ${c.sheet_path ? `<img src="${esc(mediaUrl(c.sheet_path))}" loading="lazy">` : `<div style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-3)">No turnaround yet</div>`}
+        </div>
+        <div class="char-body">
+          <div style="display:flex;justify-content:space-between;align-items:center"><div class="char-name">${esc(c.name)}</div><span class="badge violet">${esc(c.role_tier)}</span></div>
+          <div class="muted" style="font-size:11.5px;margin-top:4px">${esc(c.age || '')} ${c.voice_name ? '· ' + esc(c.voice_name) : ''}</div>
+          <div class="muted" style="font-size:12px;margin-top:8px;line-height:1.45;height:34px;overflow:hidden">${esc(c.appearance || c.canonical_block || c.personality || '')}</div>
+        </div>
+      </div>`).join('')}</div>`;
+  document.getElementById('cast-add').onclick = openNewCharacterModal;
+  document.getElementById('cast-gen-missing').onclick = async () => {
+    const items = chars.filter(c => !c.sheet_path).map(c => ({ kind: 'character_sheet', target_id: c.id, prompt: c.canonical_block || c.appearance }));
+    await stageItemsModal(items, 'Generate missing character sheets');
+  };
+  m.querySelectorAll('[data-char-open]').forEach(el => { el.onclick = () => openCharacterDetailModal(el.dataset.charOpen); });
+}
+
+function openNewCharacterModal() {
+  openModal('Add character to Cast Bible', `
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <div><label class="field-label">Name</label><input class="inp" id="nc-name" style="width:100%" placeholder="Mara Voss"></div>
+      <div><label class="field-label">Role tier</label><select class="sel" id="nc-tier" style="width:100%"><option value="lead">Lead</option><option value="supporting" selected>Supporting</option><option value="minor">Minor</option><option value="background">Background</option></select></div>
+      <div><label class="field-label">Age</label><input class="inp" id="nc-age" style="width:100%" placeholder="34"></div>
+      <div><label class="field-label">Accent color</label><input type="color" class="inp" id="nc-color" value="#6a8d92" style="width:100%;height:36px;padding:2px"></div>
+    </div>
+    <label class="field-label"><span>Physical appearance (face, hair, build, wardrobe)</span></label>
+    <textarea class="txt" id="nc-app" style="width:100%" placeholder="Weathered cheekbones, silver-flecked dark braid, waxed canvas oilskin coat…"></textarea>
+    <label class="field-label"><span>Personality & acting notes</span></label>
+    <textarea class="txt" id="nc-pers" style="width:100%;min-height:52px"></textarea>
+  `, `<button class="btn ghost" id="nc-cancel">Cancel</button><button class="btn primary" id="nc-create">Create character</button>`);
+  document.getElementById('nc-cancel').onclick = closeModal;
+  document.getElementById('nc-create').onclick = async () => {
+    try {
+      await api(`/api/v1/projects/${S.projectId}/characters`, 'POST', { name: document.getElementById('nc-name').value || 'Unnamed', role_tier: document.getElementById('nc-tier').value, age: document.getElementById('nc-age').value, color_hex: document.getElementById('nc-color').value, appearance: document.getElementById('nc-app').value, canonical_block: document.getElementById('nc-app').value, personality: document.getElementById('nc-pers').value });
+      closeModal(); await refreshBundleLocal(); renderBiblesView(); toast('Character added');
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
+export async function openCharacterDetailModal(charId) {
+  const chars = (S.bundle && S.bundle.characters) || [];
+  let c = chars.find(x => x.id === charId);
+  if (!c) return;
+  let costumes = await api(`/api/v1/characters/${charId}/costumes`).catch(() => []);
+  const renderBody = () => `
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:22px">
+      <div>
+        <div style="border:1px solid var(--line-strong);border-radius:10px;overflow:hidden;background:var(--bg-3)">
+          ${c.sheet_path ? `<img src="${esc(mediaUrl(c.sheet_path))}?t=${Date.now()}" style="width:100%;display:block">` : `<div style="padding:60px;text-align:center" class="muted">No character sheet generated</div>`}
+        </div>
+        <div style="display:flex;gap:7px;margin-top:10px;flex-wrap:wrap">
+          <button class="btn sm primary" id="cd-gen-sheet">Generate turnaround</button>
+          <button class="btn sm" id="cd-gen-face">Face close-up</button>
+          <label class="btn sm ghost" style="cursor:pointer">Upload portrait<input type="file" id="cd-upload" accept="image/*" style="display:none"></label>
+        </div>
+        ${c.face_path ? `<div class="muted" style="font-size:11px;margin-top:10px">Face reference:</div><img src="${esc(mediaUrl(c.face_path))}?t=${Date.now()}" style="height:96px;border-radius:8px;border:1px solid var(--line);margin-top:5px">` : ''}
+      </div>
+      <div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px">
+          <div><label class="field-label">Name</label><input class="inp" id="cd-name" value="${esc(c.name)}" style="width:100%"></div>
+          <div><label class="field-label">Age</label><input class="inp" id="cd-age" value="${esc(c.age)}" style="width:100%"></div>
+          <div><label class="field-label">Role</label><select class="sel" id="cd-role" style="width:100%">${['lead', 'supporting', 'minor', 'background'].map(r => `<option value="${r}" ${c.role_tier === r ? 'selected' : ''}>${r}</option>`).join('')}</select></div>
+          <div><label class="field-label">Accent</label><input type="color" class="inp" id="cd-color" value="${esc(c.color_hex || '#6a7d63')}" style="width:100%;height:34px;padding:2px"></div>
+        </div>
+        <label class="field-label"><span>Appearance</span></label>
+        <textarea class="txt" id="cd-app" style="width:100%;min-height:58px">${esc(c.appearance)}</textarea>
+        <label class="field-label"><span>Canonical prompt block (injected into shots)</span></label>
+        <textarea class="txt" id="cd-canon" style="width:100%;min-height:66px">${esc(c.canonical_block)}</textarea>
+        <label class="field-label"><span>Personality & acting choices</span></label>
+        <textarea class="txt" id="cd-pers" style="width:100%;min-height:52px">${esc(c.personality)}</textarea>
+        <label class="field-label"><span>Voice name</span></label>
+        <input class="inp" id="cd-voice" value="${esc(c.voice_name)}" style="width:100%">
+      </div>
+    </div>
+    <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:13px">Costumes (${costumes.length})</b><button class="btn sm" id="cd-add-costume">+ Add costume</button></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${costumes.map(cs => `<span class="chip" title="${esc(cs.prompt)}">${esc(cs.name)}</span>`).join('') || '<span class="muted" style="font-size:11px">No costumes yet</span>'}</div>
+    </div>`;
+  openModal(`Character Bible — ${c.name}`, renderBody(), `<button class="btn ghost" id="cd-close">Close</button><button class="btn primary" id="cd-save">Save bible</button>`, 'xl');
+  const bind = () => {
+    document.getElementById('cd-close').onclick = closeModal;
+    document.getElementById('cd-save').onclick = async () => {
+      try {
+        c = await api(`/api/v1/characters/${charId}`, 'PATCH', { name: document.getElementById('cd-name').value, age: document.getElementById('cd-age').value, role_tier: document.getElementById('cd-role').value, color_hex: document.getElementById('cd-color').value, appearance: document.getElementById('cd-app').value, canonical_block: document.getElementById('cd-canon').value, personality: document.getElementById('cd-pers').value, voice_name: document.getElementById('cd-voice').value });
+        await refreshBundleLocal();
+        toast('Character bible saved');
+      } catch (e) { toast(e.message, true); }
+    };
+    document.getElementById('cd-gen-sheet').onclick = async () => {
+      closeModal();
+      await stageItemsModal([{ kind: 'character_sheet', target_id: c.id, prompt: document.getElementById('cd-canon') ? c.canonical_block : c.canonical_block }], 'Generate character turnaround');
+    };
+    document.getElementById('cd-gen-face').onclick = async () => {
+      closeModal();
+      await stageItemsModal([{ kind: 'face_closeup', target_id: c.id }], 'Generate face close-up');
+    };
+    document.getElementById('cd-upload').onchange = async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      try {
+        const b64 = await readFileAsB64(f);
+        const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
+        await api(`/api/v1/characters/${charId}/paths`, 'POST', { sheet_path: up.url, face_path: up.url });
+        c = await api(`/api/v1/projects/${S.projectId}/characters`).then(list => list.find(x => x.id === charId) || c);
+        await refreshBundleLocal();
+        toast('Portrait uploaded to character bible');
+        closeModal(); openCharacterDetailModal(charId);
+      } catch (err) { toast(err.message, true); }
+    };
+    document.getElementById('cd-add-costume').onclick = () => {
+      openModal('Add costume', `<input class="inp" id="cost-n" style="width:100%" placeholder="Costume name (e.g. Oilskin raincoat)"><input class="inp" id="cost-p" style="width:100%;margin-top:8px" placeholder="Garment details & materials">`, `<button class="btn primary" id="cost-ok">Add</button>`);
+      document.getElementById('cost-ok').onclick = async () => {
+        await api(`/api/v1/characters/${charId}/costumes`, 'POST', { name: document.getElementById('cost-n').value || 'Costume', prompt: document.getElementById('cost-p').value });
+        closeModal(); toast('Costume added');
+      };
+    };
+  };
+  bind();
+}
+
+async function renderWardrobeTab(m) {
+  m.innerHTML = `<div class="muted">Loading wardrobe matrix…</div>`;
+  let wm;
+  try { wm = await api(`/api/v1/projects/${S.projectId}/wardrobe`); } catch (e) { m.innerHTML = esc(e.message); return; }
+  S.wardrobe = wm;
+  const costByChar = {};
+  (wm.costumes || []).forEach(c => { (costByChar[c.character_id] = costByChar[c.character_id] || []).push(c); });
+  const cellMap = {};
+  (wm.cells || []).forEach(c => { cellMap[`${c.act_id}:${c.character_id}`] = c.costume_id; });
+  const acts = (wm.acts || []).sort((a, b) => (a.ord || 0) - (b.ord || 0));
+  const chars = wm.characters || [];
+
+  m.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <div><h2 class="section-title">Wardrobe Matrix</h2><div class="section-sub">Assign costume continuity per Act × Character. Cells inherit character canonical wardrobe when unset.</div></div>
+      <button class="btn primary" id="wm-new-costume">${icon('plus', 13)} Add costume to character</button>
+    </div>
+    <div class="matrix-wrap"><table class="matrix-table">
+      <thead><tr><th>Character</th>${acts.map(a => `<th>${esc(a.title)}</th>`).join('')}</tr></thead>
+      <tbody>${chars.map(c => `<tr>
+        <td><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${esc(c.color_hex || '#e2b35e')};margin-right:7px"></span>${esc(c.name)}</td>
+        ${acts.map(a => {
+          const opts = (costByChar[c.id] || []);
+          const cur = cellMap[`${a.id}:${c.id}`] || '';
+          return `<td><select class="sel wm-cell-sel" data-act="${esc(a.id)}" data-char="${esc(c.id)}" style="width:100%;font-size:11px;padding:4px 6px">
+            <option value="">Default outfit</option>
+            ${opts.map(o => `<option value="${esc(o.id)}" ${cur === o.id ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}
+          </select></td>`;
+        }).join('')}
+      </tr>`).join('')}</tbody>
+    </table></div>`;
+  m.querySelectorAll('.wm-cell-sel').forEach(s => {
+    s.onchange = async () => {
+      try { await api('/api/v1/wardrobe', 'POST', { act_id: s.dataset.act, character_id: s.dataset.char, costume_id: s.value }); toast('Wardrobe cell saved'); } catch (e) { toast(e.message, true); }
+    };
+  });
+  document.getElementById('wm-new-costume').onclick = () => {
+    const opts = chars.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');
+    openModal('Add costume', `<label class="field-label">Character</label><select class="sel" id="wc-ch" style="width:100%">${opts}</select><label class="field-label">Costume name</label><input class="inp" id="wc-n" style="width:100%" placeholder="Storm oilskin"><label class="field-label">Garment prompt</label><textarea class="txt" id="wc-p" style="width:100%"></textarea>`, `<button class="btn primary" id="wc-ok">Add costume</button>`);
+    document.getElementById('wc-ok').onclick = async () => {
+      const cid = document.getElementById('wc-ch').value;
+      await api(`/api/v1/characters/${cid}/costumes`, 'POST', { name: document.getElementById('wc-n').value || 'Costume', prompt: document.getElementById('wc-p').value });
+      closeModal(); renderWardrobeTab(m); toast('Costume added');
+    };
+  };
+}
+
+async function renderLocationsTab(m) {
+  const locs = (S.bundle && S.bundle.locations) || [];
+  if (!S.bibleLocId && locs[0]) S.bibleLocId = locs[0].id;
+  m.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <div><h2 class="section-title">Locations & Compass Plates</h2><div class="section-sub">Clean plates and 360° compass angles anchor environment consistency across coverage.</div></div>
+      <button class="btn primary" id="loc-add-btn">${icon('plus', 13)} Add location</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;margin-bottom:24px">
+      ${locs.map(l => {
+        const plates = S.platesByLoc[l.id] || [];
+        const p0 = plates.find(p => p.angle_code === 'master_clean') || plates[0];
+        return `<div class="char-card" style="cursor:pointer;${S.bibleLocId === l.id ? 'border-color:var(--gold)' : ''}" data-loc-sel="${esc(l.id)}">
+          <div class="char-hero" style="height:138px">${p0 ? `<img src="${esc(mediaUrl(p0.asset_path))}" loading="lazy">` : `<div style="height:100%;display:flex;align-items:center;justify-content:center" class="muted">Load plates…</div>`}</div>
+          <div class="char-body"><div style="display:flex;justify-content:space-between;align-items:center"><b>${esc(l.name)}</b><span class="badge teal">${esc(l.kind)}</span></div><div class="muted plate-cnt" style="font-size:11.5px;margin-top:5px">${plates.length} plates</div></div>
+        </div>`;
+      }).join('')}
+    </div>
+    <div id="loc-detail-box"></div>`;
+
+  for (const l of locs) {
+    if (!S.platesByLoc[l.id]) {
+      try { const r = await api(`/api/v1/locations/${l.id}/plates`); S.platesByLoc[l.id] = r.plates || []; } catch { S.platesByLoc[l.id] = []; }
+      const card = m.querySelector(`[data-loc-sel="${l.id}"]`);
+      if (card) {
+        const cnt = card.querySelector('.plate-cnt');
+        if (cnt) cnt.textContent = `${(S.platesByLoc[l.id] || []).length} plates`;
+      }
+    }
+  }
+  // Re-render hero thumbs now loaded
+  m.querySelectorAll('[data-loc-sel]').forEach(el => {
+    const l = locs.find(x => x.id === el.dataset.locSel);
+    const plates = S.platesByLoc[l.id] || [];
+    const p0 = plates.find(p => p.angle_code === 'master_clean') || plates[0];
+    const hero = el.querySelector('.char-hero');
+    if (p0 && hero) hero.innerHTML = `<img src="${esc(mediaUrl(p0.asset_path))}" loading="lazy">`;
+    el.onclick = () => { S.bibleLocId = l.id; renderLocationsTab(m); };
+  });
+  document.getElementById('loc-add-btn').onclick = () => {
+    openModal('Add location', `<input class="inp" id="nl-name" style="width:100%" placeholder="Location name"><select class="sel" id="nl-kind" style="width:100%;margin-top:8px"><option value="INT">INT — Interior</option><option value="EXT">EXT — Exterior</option></select><textarea class="txt" id="nl-block" style="width:100%;margin-top:8px" placeholder="Canonical architecture, materials, atmosphere…"></textarea>`, `<button class="btn primary" id="nl-ok">Create</button>`);
+    document.getElementById('nl-ok').onclick = async () => {
+      await api(`/api/v1/projects/${S.projectId}/locations`, 'POST', { name: document.getElementById('nl-name').value || 'New Location', kind: document.getElementById('nl-kind').value, canonical_block: document.getElementById('nl-block').value });
+      closeModal(); await refreshBundleLocal(); renderLocationsTab(m);
+    };
+  };
+
+  const sel = locs.find(l => l.id === S.bibleLocId) || locs[0];
+  const box = document.getElementById('loc-detail-box');
+  if (!sel) { box.innerHTML = ''; return; }
+  const plates = S.platesByLoc[sel.id] || [];
+  const todFilter = window.__locTod || '';
+  const shown = plates.filter(p => !todFilter || p.time_of_day === todFilter);
+  box.innerHTML = `
+    <div style="border-top:1px solid var(--line);padding-top:18px">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px">
+        <div><h3 style="margin:0;font-size:18px">${esc(sel.name)}</h3><div class="muted" style="font-size:12px;margin-top:4px;max-width:640px">${esc(sel.canonical_block)}</div></div>
+        <div style="display:flex;gap:7px;flex-wrap:wrap">
+          <button class="btn sm primary" id="loc-gen-clean">${icon('image', 12)} Generate clean plate</button>
+          <button class="btn sm" id="loc-gen-compass">Generate compass angles</button>
+          <label class="btn sm ghost" style="cursor:pointer">Upload plate<input type="file" id="loc-upload" accept="image/*" style="display:none"></label>
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;margin-top:12px;align-items:center;flex-wrap:wrap">
+        <span class="muted" style="font-size:11.5px">Time of day:</span>
+        ${[['', 'All'], ['night', 'Night'], ['dusk', 'Blue hour'], ['golden', 'Golden hour'], ['day', 'Day'], ['dawn', 'Dawn']].map(([v, l]) => `<button class="chip ${todFilter === v ? 'active' : ''}" data-ltod="${v}">${l}</button>`).join('')}
+        <button class="btn ghost sm" id="loc-edit-canon" style="margin-left:auto">Edit canonical description</button>
+      </div>
+      <div class="plate-grid">${shown.map(p => `
+        <div class="plate-card">
+          <img src="${esc(mediaUrl(p.asset_path))}" loading="lazy" data-loc-cv="${esc(p.asset_path)}" style="cursor:pointer" title="Click to place on active scene canvas">
+          <div class="plate-foot"><div><b>${esc(p.label || p.angle_code)}</b><div class="muted" style="font-size:10px">${esc(p.time_of_day)} · ${p.azimuth}°</div></div><span class="badge teal">${esc(p.angle_code)}</span></div>
+        </div>`).join('') || '<div class="muted">No plates for this time-of-day filter.</div>'}</div>
+    </div>`;
+  box.querySelectorAll('[data-ltod]').forEach(b => { b.onclick = () => { window.__locTod = b.dataset.ltod; renderLocationsTab(m); }; });
+  box.querySelectorAll('[data-loc-cv]').forEach(im => {
+    im.onclick = async () => {
+      if (!S.activeSceneId) return;
+      try {
+        const cv = await api(`/api/v1/canvases/by-scene/${S.activeSceneId}`);
+        await api(`/api/v1/canvases/${cv.canvas.id}/batch`, 'POST', { base_rev: -1, ops: [{ op: 'add', kind: 'image_ref', ref_id: im.dataset.locCv, title: 'Location plate reference', x: -120, y: -220, w: 360, h: 280 }] });
+        toast('Plate placed on active scene canvas');
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  document.getElementById('loc-gen-clean').onclick = () => stageItemsModal([{ kind: 'clean_plate', target_id: sel.id, time_of_day: 'night' }], 'Generate clean location plate');
+  document.getElementById('loc-gen-compass').onclick = () => {
+    const items = [['compass_e', 90], ['compass_w', -90], ['compass_s', 180], ['compass_ne', 45], ['compass_nw', -45]].map(([code, deg]) => ({ kind: 'plate_angle', target_id: sel.id, angle_code: code, angle_deg: deg, time_of_day: 'night' }));
+    stageItemsModal(items, 'Generate compass environment angles');
+  };
+  document.getElementById('loc-upload').onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    const b64 = await readFileAsB64(f);
+    const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
+    await api(`/api/v1/locations/${sel.id}/plates`, 'POST', { asset_url: up.url, angle_code: 'master_clean', azimuth: 0, time_of_day: 'day', label: f.name });
+    S.platesByLoc[sel.id] = null;
+    toast('Plate uploaded'); renderLocationsTab(m);
+  };
+  document.getElementById('loc-edit-canon').onclick = () => {
+    openModal('Edit canonical environment', `<textarea class="txt" id="lc-txt" style="width:100%;min-height:130px">${esc(sel.canonical_block)}</textarea>`, `<button class="btn primary" id="lc-save">Save</button>`);
+    document.getElementById('lc-save').onclick = async () => {
+      await api(`/api/v1/locations/${sel.id}`, 'PATCH', { canonical_block: document.getElementById('lc-txt').value });
+      closeModal(); await refreshBundleLocal(); renderLocationsTab(m);
+    };
+  };
+}
+
+function renderPropsTab(m) {
+  const props = (S.bundle && S.bundle.props) || [];
+  m.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center"><div><h2 class="section-title">Props & Hero Objects</h2><div class="section-sub">Hero props with product-sheet views so close-ups match the story.</div></div><button class="btn primary" id="prop-add">${icon('plus', 13)} Add prop</button></div>
+    <div class="card-grid">${props.map(p => `
+      <div class="char-card">
+        <div class="prop-thumb">${p.asset_path ? `<img src="${esc(mediaUrl(p.asset_path))}" loading="lazy">` : `<span class="muted">No prop sheet</span>`}</div>
+        <div class="char-body"><div class="char-name">${esc(p.name)}</div><div class="muted" style="font-size:12px;margin-top:6px;line-height:1.45">${esc(p.description)}</div>
+          <div style="margin-top:10px;display:flex;gap:6px"><button class="btn sm ${p.asset_path ? '' : 'primary'}" data-prop-gen="${esc(p.id)}">${p.asset_path ? 'Regenerate sheet' : 'Generate prop sheet'}</button></div>
+        </div>
+      </div>`).join('')}</div>`;
+  m.querySelectorAll('[data-prop-gen]').forEach(b => { b.onclick = () => { const p = props.find(x => x.id === b.dataset.propGen); stageItemsModal([{ kind: 'prop_sheet', target_id: p.id, prompt: p.description }], 'Generate prop sheet'); }; });
+  document.getElementById('prop-add').onclick = () => {
+    openModal('Add hero prop', `<input class="inp" id="np-n" style="width:100%" placeholder="Prop name"><textarea class="txt" id="np-d" style="width:100%;margin-top:8px" placeholder="Materials, markings, wear, dimensions…"></textarea>`, `<button class="btn primary" id="np-ok">Create</button>`);
+    document.getElementById('np-ok').onclick = async () => {
+      await api(`/api/v1/projects/${S.projectId}/props`, 'POST', { name: document.getElementById('np-n').value || 'Prop', description: document.getElementById('np-d').value });
+      closeModal(); await refreshBundleLocal(); renderPropsTab(m);
+    };
+  };
+}
+
+async function renderStylesTab(m) {
+  const p = S.bundle.project;
+  S.styles = await api(`/api/v1/projects/${S.projectId}/styles`).catch(() => []);
+  m.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px">
+      <div><h2 class="section-title">Visual Style Bible</h2><div class="section-sub">Stock, grain, palette, lens kit and light quality applied to every compiled prompt.</div></div>
+      <div style="display:flex;gap:7px"><button class="btn" id="st-save-preset">Save current as preset</button><button class="btn primary" id="st-save">Apply style to project</button></div>
+    </div>
+    <div class="card-grid" style="grid-template-columns:repeat(auto-fill,minmax(200px,1fr));margin-bottom:24px">
+      ${STYLE_PRESETS.map((sp, i) => `<div class="style-swatch-card ${p.style_name === sp.name ? 'active' : ''}" data-sp="${i}">
+        <div class="swatch-strip">${sp.colors.map(c => `<div style="background:${c}"></div>`).join('')}</div>
+        <b style="font-size:12.5px">${esc(sp.name)}</b>
+        <div class="muted" style="font-size:11px;margin-top:5px;line-height:1.4">${esc(sp.prompt.slice(0, 70))}…</div>
+      </div>`).join('')}
+    </div>
+    <div style="display:grid;grid-template-columns:1.3fr 1fr;gap:24px">
+      <div>
+        <label class="field-label">Style name</label><input class="inp" id="st-name" value="${esc(p.style_name)}" style="width:100%">
+        <label class="field-label">Style prompt recipe</label><textarea class="txt" id="st-prompt" style="width:100%;min-height:110px">${esc(p.style_prompt)}</textarea>
+        <label class="field-label">Lens kit</label><input class="inp" id="st-lens" value="${esc(p.lens_kit)}" style="width:100%" placeholder="35mm / 50mm / 85mm vintage primes, T2.8">
+        <label class="field-label">Genre & tone</label><input class="inp" id="st-genre" value="${esc(p.genre)}" style="width:100%">
+        <label class="field-label">World rules & setting</label><textarea class="txt" id="st-world" style="width:100%;min-height:90px">${esc(p.world_summary)}</textarea>
+      </div>
+      <div>
+        <div class="field-label"><span>Saved presets (${S.styles.length})</span></div>
+        ${S.styles.map(s => `<div style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:8px;background:var(--bg-1);display:flex;justify-content:space-between;align-items:center">
+          <div><b style="font-size:12.5px">${esc(s.name)}</b><div class="muted" style="font-size:11px;max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(s.prompt)}</div></div>
+          <button class="btn sm primary" data-apply-st="${esc(s.id)}">Apply</button>
+        </div>`).join('') || '<div class="muted" style="font-size:12px">No custom saved presets yet.</div>'}
+      </div>
+    </div>`;
+  m.querySelectorAll('[data-sp]').forEach(el => {
+    el.onclick = () => {
+      const sp = STYLE_PRESETS[parseInt(el.dataset.sp, 10)];
+      document.getElementById('st-name').value = sp.name;
+      document.getElementById('st-prompt').value = sp.prompt;
+      m.querySelectorAll('[data-sp]').forEach(x => x.classList.toggle('active', x === el));
+    };
+  });
+  const doSave = async (presetName) => {
+    const body = { name: presetName ? document.getElementById('st-name').value : document.getElementById('st-name').value, style_name: document.getElementById('st-name').value, style_prompt: document.getElementById('st-prompt').value, lens_kit: document.getElementById('st-lens').value, genre: document.getElementById('st-genre').value, world_summary: document.getElementById('st-world').value };
+    await api(`/api/v1/projects/${S.projectId}`, 'PATCH', body);
+    if (presetName) await api(`/api/v1/projects/${S.projectId}/styles`, 'POST', { name: body.style_name, category: 'Cinematic', prompt: body.style_prompt, negative_prompt: '' });
+    await refreshBundleLocal();
+    toast('Style bible updated');
+    renderStylesTab(m);
+  };
+  document.getElementById('st-save').onclick = () => doSave(false);
+  document.getElementById('st-save-preset').onclick = () => doSave(true);
+  m.querySelectorAll('[data-apply-st]').forEach(b => {
+    b.onclick = async () => { await api(`/api/v1/styles/${b.dataset.applySt}/apply`, 'POST', {}); await refreshBundleLocal(); toast('Style preset applied'); renderStylesTab(m); };
+  });
+}
+
+export function openImageToPromptModal(initialAssetUrl = '') {
+  openModal('Image-to-Prompt · Lighting & Palette Reconstruction', `
+    <div class="muted" style="font-size:12px;margin-bottom:10px">Analyze an existing frame, still or reference to extract its 6-color palette, estimated color temperature, key-light direction and a reconstructed prompt.</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <input class="inp" id="ipt-url" style="flex:1;min-width:220px" placeholder="/media/… image URL" value="${esc(initialAssetUrl)}">
+      <label class="btn sm" style="cursor:pointer">Upload image<input type="file" id="ipt-file" accept="image/*" style="display:none"></label>
+      <button class="btn primary sm" id="ipt-run">Analyze</button>
+    </div>
+    <input class="inp" id="ipt-note" style="width:100%;margin-top:8px" placeholder="Optional subject/scene note (e.g. Ferryman in ticket hall)">
+    <div id="ipt-result" style="margin-top:16px"></div>
+  `, '', 'wide');
+  document.getElementById('ipt-file').onchange = async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    const b64 = await readFileAsB64(f);
+    const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
+    document.getElementById('ipt-url').value = up.url;
+    runAnalyze();
+  };
+  const runAnalyze = async () => {
+    const url = document.getElementById('ipt-url').value.trim();
+    if (!url) { toast('Provide an image URL first', true); return; }
+    document.getElementById('ipt-result').innerHTML = `<div class="muted"><span class="spinner"></span> Analyzing pixels…</div>`;
+    try {
+      const r = await api('/api/v1/image-to-prompt', 'POST', { asset_url: url, note: document.getElementById('ipt-note').value });
+      document.getElementById('ipt-result').innerHTML = `
+        <div style="display:grid;grid-template-columns:260px 1fr;gap:18px">
+          <img src="${esc(mediaUrl(url))}" style="width:100%;border-radius:10px;border:1px solid var(--line-strong)">
+          <div>
+            <div class="swatch-strip" style="height:34px">${(r.palette_hex || []).map(h => `<div style="background:${esc(h)}" title="${esc(h)}"></div>`).join('')}</div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin:10px 0">
+              <span class="badge gold">${r.color_temp_estimate_k}K</span>
+              <span class="badge teal">${esc(r.key_light_direction)}</span>
+              <span class="badge violet">${labelFrom(SIZE_OPTS, r.shot_size)} · ${r.estimated_focal_mm}mm</span>
+            </div>
+            <div class="muted" style="font-size:12px">Mood: <b style="color:var(--text-0)">${esc(r.mood || 'cinematic')}</b> · ${esc(r.style_tags || '')}</div>
+            <div class="prompt-box" style="margin-top:10px">${esc(r.reconstructed_prompt)}</div>
+            <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+              <button class="btn primary sm" id="ipt-save-style">Save as Style</button>
+              <button class="btn sm" id="ipt-apply-light">Apply lighting to scene</button>
+              <button class="btn ghost sm" id="ipt-place-canvas">Place on Scene Canvas</button>
+            </div>
+          </div>
+        </div>`;
+      document.getElementById('ipt-save-style').onclick = async () => {
+        await api(`/api/v1/projects/${S.projectId}/styles`, 'POST', { name: `Analyzed ${r.color_temp_estimate_k}K style`, category: 'Analyzed', prompt: r.reconstructed_prompt });
+        await api(`/api/v1/projects/${S.projectId}`, 'PATCH', { style_name: `Analyzed ${r.color_temp_estimate_k}K style`, style_prompt: r.reconstructed_prompt });
+        await refreshBundleLocal();
+        toast('Reconstructed style saved and applied');
+      };
+      document.getElementById('ipt-apply-light').onclick = async () => {
+        const shots = await api(`/api/v1/scenes/${S.activeSceneId}/shots`);
+        for (const s of shots || []) {
+          const row = s.row || s;
+          await api(`/api/v1/shots/${row.id}`, 'PATCH', { kelvin: r.color_temp_estimate_k, key_dir: r.key_light_direction, light_mood: r.mood || row.light_mood });
+        }
+        S.sbLoadedOnce = false;
+        toast('Lighting applied to active scene shots');
+      };
+      document.getElementById('ipt-place-canvas').onclick = async () => {
+        const cv = await api(`/api/v1/canvases/by-scene/${S.activeSceneId}`);
+        await api(`/api/v1/canvases/${cv.canvas.id}/batch`, 'POST', { base_rev: -1, ops: [{ op: 'add', kind: 'image_ref', ref_id: url, title: 'Analyzed reference', x: -80, y: -220, w: 360, h: 280 }] });
+        closeModal(); toast('Reference placed on active scene canvas');
+      };
+    } catch (e) { document.getElementById('ipt-result').innerHTML = `<div class="muted" style="color:var(--red)">${esc(e.message)}</div>`; }
+  };
+  document.getElementById('ipt-run').onclick = runAnalyze;
+  if (initialAssetUrl) runAnalyze();
+}
+
+function renderMoodTab(m) {
+  m.innerHTML = `
+    <h2 class="section-title">Moodboards & Image-to-Prompt</h2>
+    <div class="section-sub">Turn reference photography into production-ready style prompts, palettes and lighting specs.</div>
+    <div style="border:1px solid var(--line);border-radius:14px;padding:20px;background:var(--bg-1);max-width:820px">
+      <div class="muted" style="font-size:12px;margin-bottom:12px">Upload a reference still or paste one of the studio's rendered frames. The Blood server samples real pixels via ffmpeg to compute palette swatches and Kelvin warmth.</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <input class="inp" id="mood-url" style="flex:1;min-width:220px" placeholder="/media/…">
+        <label class="btn sm" style="cursor:pointer">Upload<input type="file" id="mood-file" accept="image/*" style="display:none"></label>
+        <button class="btn primary" id="mood-go">Analyze image</button>
+      </div>
+      <div class="field-label" style="margin-top:16px">Quick start — pick a rendered frame from this film</div>
+      <div class="plate-grid" id="mood-pick-grid"></div>
+    </div>`;
+  document.getElementById('mood-file').onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const b64 = await readFileAsB64(f);
+    const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
+    openImageToPromptModal(up.url);
+  };
+  document.getElementById('mood-go').onclick = () => openImageToPromptModal(document.getElementById('mood-url').value.trim());
+  api(`/api/v1/projects/${S.projectId}/assets`).then(list => {
+    const imgs = (list || []).filter(t => t.asset_path && !t.asset_path.endsWith('.mp4') && !t.asset_path.endsWith('.wav')).slice(0, 8);
+    document.getElementById('mood-pick-grid').innerHTML = imgs.map(t => `<div class="plate-card" style="cursor:pointer" data-mpick="${esc(t.asset_path)}"><img src="${esc(mediaUrl(t.thumb_path || t.asset_path))}" loading="lazy"><div class="plate-foot"><span>${esc(t.label || t.kind)}</span></div></div>`).join('');
+    document.querySelectorAll('[data-mpick]').forEach(el => { el.onclick = () => openImageToPromptModal(el.dataset.mpick); });
+  });
+}
+
+async function renderLibraryTab(m) {
+  const tab = window.__libTab || 'styles';
+  m.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+      <div><h2 class="section-title">Reference Library</h2><div class="section-sub">Reusable styles, plates, character sheets, props and generated media across this film.</div></div>
+      <div style="display:flex;gap:8px"><button class="btn" id="lib-ipt">${icon('spark', 13)} Image-to-Prompt</button><button class="btn primary" id="lib-upload">${icon('plus', 13)} Upload reference</button><input type="file" id="lib-file" accept="image/*" style="display:none"></div>
+    </div>
+    <div class="seg-control" style="margin-bottom:18px">
+      ${[['styles', 'Styles'], ['plates', 'Plates'], ['chars', 'Character Sheets'], ['props', 'Props'], ['media', 'Generated Media']].map(([k, l]) => `<button class="seg-btn ${tab === k ? 'active' : ''}" data-libtab="${k}">${l}</button>`).join('')}
+    </div>
+    <div id="lib-content"></div>`;
+  m.querySelectorAll('[data-libtab]').forEach(b => { b.onclick = () => { window.__libTab = b.dataset.libtab; renderLibraryTab(m); }; });
+  document.getElementById('lib-ipt').onclick = () => openImageToPromptModal();
+  document.getElementById('lib-upload').onclick = () => document.getElementById('lib-file').click();
+  document.getElementById('lib-file').onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const b64 = await readFileAsB64(f);
+    await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
+    toast('Reference uploaded to library'); renderLibraryTab(m);
+  };
+  const c = document.getElementById('lib-content');
+  if (tab === 'styles') {
+    const styles = await api(`/api/v1/projects/${S.projectId}/styles`).catch(() => []);
+    c.innerHTML = `<div class="card-grid">${STYLE_PRESETS.map(sp => `<div class="style-swatch-card"><div class="swatch-strip">${sp.colors.map(h => `<div style="background:${h}"></div>`).join('')}</div><b>${esc(sp.name)}</b><div class="muted" style="font-size:11px;margin:6px 0 10px">${esc(sp.prompt)}</div><button class="btn sm primary" data-lib-apply-preset="${esc(sp.name)}" data-sp-prompt="${esc(sp.prompt)}">Use style</button></div>`).join('')}${styles.map(s => `<div class="style-swatch-card"><b>${esc(s.name)}</b><div class="muted" style="font-size:11px;margin:6px 0 10px">${esc(s.prompt)}</div><button class="btn sm" data-lib-apply-st="${esc(s.id)}">Apply saved style</button></div>`).join('')}</div>`;
+    c.querySelectorAll('[data-lib-apply-preset]').forEach(b => b.onclick = async () => {
+      await api(`/api/v1/projects/${S.projectId}`, 'PATCH', { style_name: b.dataset.libApplyPreset, style_prompt: b.dataset.spPrompt });
+      await refreshBundleLocal(); toast('Style applied to film');
+    });
+    c.querySelectorAll('[data-lib-apply-st]').forEach(b => b.onclick = async () => { await api(`/api/v1/styles/${b.dataset.libApplySt}/apply`, 'POST', {}); await refreshBundleLocal(); toast('Style applied'); });
+  } else if (tab === 'plates') {
+    let allPlates = [];
+    for (const l of S.bundle.locations || []) {
+      const r = await api(`/api/v1/locations/${l.id}/plates`).catch(() => ({ plates: [] }));
+      (r.plates || []).forEach(p => allPlates.push({ ...p, locName: l.name }));
+    }
+    c.innerHTML = `<div class="plate-grid">${allPlates.map(p => `<div class="plate-card"><img src="${esc(mediaUrl(p.asset_path))}" loading="lazy"><div class="plate-foot"><span>${esc(p.locName)} · ${esc(p.label || p.angle_code)}</span><button class="btn sm ghost" data-lib-cv="${esc(p.asset_path)}" data-lib-t="${esc(p.label || p.angle_code)}">+ Canvas</button></div></div>`).join('')}</div>`;
+    bindAddToCanvas(c);
+  } else if (tab === 'chars') {
+    c.innerHTML = `<div class="card-grid">${(S.bundle.characters || []).map(ch => `<div class="plate-card"><div class="prop-thumb" style="height:220px">${ch.sheet_path ? `<img src="${esc(mediaUrl(ch.sheet_path))}">` : ''}</div><div class="plate-foot"><span>${esc(ch.name)}</span><button class="btn sm ghost" data-lib-cv="${esc(ch.sheet_path)}" data-lib-t="${esc(ch.name)}">+ Canvas</button></div></div>`).join('')}</div>`;
+    bindAddToCanvas(c);
+  } else if (tab === 'props') {
+    c.innerHTML = `<div class="card-grid">${(S.bundle.props || []).map(p => `<div class="plate-card"><div class="prop-thumb">${p.asset_path ? `<img src="${esc(mediaUrl(p.asset_path))}">` : ''}</div><div class="plate-foot"><span>${esc(p.name)}</span><button class="btn sm ghost" data-lib-cv="${esc(p.asset_path)}" data-lib-t="${esc(p.name)}">+ Canvas</button></div></div>`).join('')}</div>`;
+    bindAddToCanvas(c);
+  } else {
+    const assets = await api(`/api/v1/projects/${S.projectId}/assets`).catch(() => []);
+    c.innerHTML = `<div class="plate-grid">${assets.map(t => {
+      const isV = (t.asset_path || '').endsWith('.mp4');
+      return `<div class="plate-card">${isV ? `<video src="${esc(mediaUrl(t.asset_path))}" controls muted style="width:100%;aspect-ratio:2.39/1;background:#000"></video>` : `<img src="${esc(mediaUrl(t.thumb_path || t.asset_path))}" loading="lazy" style="cursor:zoom-in" data-lib-view="${esc(mediaUrl(t.asset_path))}">`}<div class="plate-foot"><span>${esc(t.label || t.kind)}</span><button class="btn sm ghost" data-lib-cv="${esc(t.thumb_path || t.asset_path)}" data-lib-t="${esc(t.label || 'Media')}">+ Canvas</button></div></div>`;
+    }).join('')}</div>`;
+    bindAddToCanvas(c);
+    c.querySelectorAll('[data-lib-view]').forEach(im => im.onclick = () => openModal('Media preview', `<img src="${esc(im.dataset.libView)}" style="width:100%;border-radius:10px">`, '', 'wide'));
+  }
+}
+
+function bindAddToCanvas(c) {
+  c.querySelectorAll('[data-lib-cv]').forEach(b => {
+    b.onclick = async () => {
+      if (!S.activeSceneId) { toast('Select a scene first', true); return; }
+      const cv = await api(`/api/v1/canvases/by-scene/${S.activeSceneId}`);
+      await api(`/api/v1/canvases/${cv.canvas.id}/batch`, 'POST', { base_rev: -1, ops: [{ op: 'add', kind: 'image_ref', ref_id: b.dataset.libCv, title: b.dataset.libT, x: -100, y: -200, w: 360, h: 280 }] });
+      toast(`Added "${b.dataset.libT}" to active scene canvas`);
+    };
+  });
+}

@@ -1,0 +1,302 @@
+namespace core
+
+@derive(Copy, Eq, Hash, std.Json, Show)
+pub enum ShotSize { ExtremeWide, Wide, Full, MediumWide, Medium, MediumClose, CloseUp, ExtremeCloseUp, Insert, TwoShot }
+
+@derive(Copy, Eq, Hash, std.Json, Show)
+pub enum CameraAngle { EyeLevel, Low, High, Overhead, Dutch, OverShoulder, Pov, Aerial }
+
+@derive(Copy, Eq, Hash, std.Json, Show)
+pub enum CameraMove { Static, PushIn, PullOut, PanLeft, PanRight, TiltUp, TiltDown, TruckLeft, TruckRight, Orbit, Crane, Handheld, Follow, ZoomIn, ArcCross }
+
+@derive(Copy, Eq, Hash, std.Json, Show)
+pub enum ShotStatus { Todo, InProgress, NeedsReview, Done }
+
+@derive(Copy, Eq, Hash, std.Json, Show)
+pub enum ScriptKind { Act, Scene, Action, Character, Dialogue, Parenthetical, Transition, Shot }
+
+@derive(Eq, std.Json)
+pub struct CameraSpec {
+    pub size: ShotSize = .Medium,
+    pub angle: CameraAngle = .EyeLevel,
+    pub move_kind: CameraMove = .Static,
+    pub focal_mm: u64 = 35,
+    pub aperture_tenths: u64 = 28,
+    pub camera_speed: str = "slow",
+}
+
+@derive(Eq, std.Json)
+pub struct LightingSpec {
+    pub key_direction: str = "camera left 45 degrees",
+    pub quality: str = "soft diffused",
+    pub color_temp_k: u64 = 4500,
+    pub contrast: str = "low-key",
+    pub practicals: str = "warm tungsten lamp behind subject",
+}
+
+@derive(Eq, std.Json)
+pub struct ShotPromptInput {
+    pub subject: str,
+    pub action: str,
+    pub style: str,
+    pub world: str,
+    pub cam: CameraSpec,
+    pub light: LightingSpec,
+}
+
+pub fn format_aperture(tenths: u64) -> str {
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if frac == 0 {
+        "T${whole}"
+    } else {
+        "T${whole}.${frac}"
+    }
+}
+
+pub fn size_code(size: ShotSize) -> str {
+    match size {
+        .ExtremeWide => "extreme_wide",
+        .Wide => "wide",
+        .Full => "full",
+        .MediumWide => "medium_wide",
+        .Medium => "medium",
+        .MediumClose => "medium_close",
+        .CloseUp => "close_up",
+        .ExtremeCloseUp => "extreme_close_up",
+        .Insert => "insert",
+        .TwoShot => "two_shot",
+    }
+}
+
+pub fn size_label(size: ShotSize) -> str {
+    match size {
+        .ExtremeWide => "Extreme Wide",
+        .Wide => "Wide",
+        .Full => "Full",
+        .MediumWide => "Medium Wide",
+        .Medium => "Medium",
+        .MediumClose => "Medium Close",
+        .CloseUp => "Close-Up",
+        .ExtremeCloseUp => "Extreme Close-Up",
+        .Insert => "Insert",
+        .TwoShot => "Two-Shot",
+    }
+}
+
+pub fn parse_size(s: str) -> ShotSize {
+    let t = low(s.trim())
+    if t == "extreme_wide" || t == "extreme wide" || t == "ews" { return .ExtremeWide }
+    if t == "wide" || t == "ws" { return .Wide }
+    if t == "full" || t == "full_shot" || t == "fs" { return .Full }
+    if t == "medium_wide" || t == "medium wide" || t == "cowboy" || t == "mws" { return .MediumWide }
+    if t == "medium" || t == "ms" { return .Medium }
+    if t == "medium_close" || t == "medium close" || t == "mcu" { return .MediumClose }
+    if t == "close_up" || t == "close-up" || t == "closeup" || t == "close up" || t == "cu" { return .CloseUp }
+    if t == "extreme_close_up" || t == "extreme close-up" || t == "ecu" { return .ExtremeCloseUp }
+    if t == "insert" { return .Insert }
+    if t == "two_shot" || t == "two-shot" || t == "two shot" { return .TwoShot }
+    .Medium
+}
+
+pub fn angle_code(a: CameraAngle) -> str {
+    match a {
+        .EyeLevel => "eye_level",
+        .Low => "low",
+        .High => "high",
+        .Overhead => "overhead",
+        .Dutch => "dutch",
+        .OverShoulder => "over_shoulder",
+        .Pov => "pov",
+        .Aerial => "aerial",
+    }
+}
+
+pub fn angle_label(a: CameraAngle) -> str {
+    match a {
+        .EyeLevel => "Eye Level",
+        .Low => "Low",
+        .High => "High",
+        .Overhead => "Overhead",
+        .Dutch => "Dutch",
+        .OverShoulder => "OTS",
+        .Pov => "POV",
+        .Aerial => "Aerial",
+    }
+}
+
+pub fn parse_angle(s: str) -> CameraAngle {
+    let t = low(s.trim())
+    if t == "low" || t == "low_angle" { return .Low }
+    if t == "high" || t == "high_angle" { return .High }
+    if t == "overhead" || t == "top_down" || t == "bird" { return .Overhead }
+    if t == "dutch" || t == "dutch_angle" { return .Dutch }
+    if t == "over_shoulder" || t == "ots" || t == "over-the-shoulder" { return .OverShoulder }
+    if t == "pov" { return .Pov }
+    if t == "aerial" || t == "drone" { return .Aerial }
+    .EyeLevel
+}
+
+pub fn move_code(m: CameraMove) -> str {
+    match m {
+        .Static => "static",
+        .PushIn => "push_in",
+        .PullOut => "pull_out",
+        .PanLeft => "pan_left",
+        .PanRight => "pan_right",
+        .TiltUp => "tilt_up",
+        .TiltDown => "tilt_down",
+        .TruckLeft => "truck_left",
+        .TruckRight => "truck_right",
+        .Orbit => "orbit",
+        .Crane => "crane",
+        .Handheld => "handheld",
+        .Follow => "follow",
+        .ZoomIn => "zoom_in",
+        .ArcCross => "arc_cross",
+    }
+}
+
+pub fn move_label(m: CameraMove) -> str {
+    match m {
+        .Static => "Static",
+        .PushIn => "Push In",
+        .PullOut => "Pull Out",
+        .PanLeft => "Pan Left",
+        .PanRight => "Pan Right",
+        .TiltUp => "Tilt Up",
+        .TiltDown => "Tilt Down",
+        .TruckLeft => "Truck Left",
+        .TruckRight => "Truck Right",
+        .Orbit => "Orbit",
+        .Crane => "Crane",
+        .Handheld => "Handheld",
+        .Follow => "Follow",
+        .ZoomIn => "Zoom In",
+        .ArcCross => "Arc Across Axis",
+    }
+}
+
+pub fn parse_move(s: str) -> CameraMove {
+    let t = low(s.trim())
+    if t == "push_in" || t == "push in" || t == "dolly in" { return .PushIn }
+    if t == "pull_out" || t == "pull out" || t == "pull back" || t == "dolly out" { return .PullOut }
+    if t == "pan_left" || t == "pan left" { return .PanLeft }
+    if t == "pan_right" || t == "pan right" { return .PanRight }
+    if t == "tilt_up" || t == "tilt up" { return .TiltUp }
+    if t == "tilt_down" || t == "tilt down" { return .TiltDown }
+    if t == "truck_left" || t == "truck left" { return .TruckLeft }
+    if t == "truck_right" || t == "truck right" { return .TruckRight }
+    if t == "orbit" { return .Orbit }
+    if t == "crane" || t == "crane up" { return .Crane }
+    if t == "handheld" { return .Handheld }
+    if t == "follow" || t == "tracking" { return .Follow }
+    if t == "zoom_in" || t == "zoom in" { return .ZoomIn }
+    if t == "arc_cross" { return .ArcCross }
+    .Static
+}
+
+pub fn status_code(s: ShotStatus) -> str {
+    match s {
+        .Todo => "todo",
+        .InProgress => "in_progress",
+        .NeedsReview => "needs_review",
+        .Done => "done",
+    }
+}
+
+pub fn status_label(s: ShotStatus) -> str {
+    match s {
+        .Todo => "To do",
+        .InProgress => "In progress",
+        .NeedsReview => "Needs review",
+        .Done => "Done",
+    }
+}
+
+pub fn parse_status(s: str) -> ShotStatus {
+    let t = low(s.trim())
+    if t == "in_progress" || t == "in progress" { return .InProgress }
+    if t == "needs_review" || t == "needs review" { return .NeedsReview }
+    if t == "done" { return .Done }
+    .Todo
+}
+
+pub fn size_words(size: ShotSize) -> str {
+    match size {
+        .ExtremeWide => "extreme wide establishing shot",
+        .Wide => "wide shot",
+        .Full => "full body shot",
+        .MediumWide => "medium wide cowboy shot",
+        .Medium => "medium shot",
+        .MediumClose => "medium close-up",
+        .CloseUp => "close-up shot",
+        .ExtremeCloseUp => "extreme close-up macro shot",
+        .Insert => "insert detail shot",
+        .TwoShot => "side-on two-shot",
+    }
+}
+
+pub fn angle_words(angle: CameraAngle) -> str {
+    match angle {
+        .EyeLevel => "eye-level",
+        .Low => "low angle looking up",
+        .High => "high angle looking down",
+        .Overhead => "top-down overhead bird's-eye",
+        .Dutch => "Dutch tilt canted angle",
+        .OverShoulder => "over-the-shoulder shot",
+        .Pov => "point-of-view subjective camera",
+        .Aerial => "high-altitude aerial drone view",
+    }
+}
+
+pub fn move_words(m: CameraMove) -> str {
+    match m {
+        .Static => "locked-off static tripod camera",
+        .PushIn => "slow dolly push in toward subject",
+        .PullOut => "slow dolly pull back revealing space",
+        .PanLeft => "smooth pan left",
+        .PanRight => "smooth pan right",
+        .TiltUp => "tilt up",
+        .TiltDown => "tilt down",
+        .TruckLeft => "lateral truck left tracking",
+        .TruckRight => "lateral truck right tracking",
+        .Orbit => "smooth arc orbit around subject",
+        .Crane => "crane boom rising",
+        .Handheld => "subtle handheld documentary float",
+        .Follow => "tracking shot following subject from behind",
+        .ZoomIn => "optical zoom in with camera position fixed",
+        .ArcCross => "smooth arc crossing the axis around subject",
+    }
+}
+
+priv fn lens_words(cam: CameraSpec) -> str {
+    let fov = if cam.focal_mm <= 24 { "wide-angle perspective" } else if cam.focal_mm >= 85 { "telephoto compression, shallow depth of field" } else { "natural perspective" }
+    "shot on ${cam.focal_mm}mm lens, ${fov}, ${format_aperture(cam.aperture_tenths)} aperture"
+}
+
+pub fn compile_image_prompt(input: ShotPromptInput) -> str {
+    let cam = input.cam
+    let light = input.light
+    let framing = "${size_words(cam.size)}, ${angle_words(cam.angle)}"
+    "${framing}: ${input.subject} ${input.action}. Setting: ${input.world}. Lighting: ${light.quality} key light from ${light.key_direction}, ${light.color_temp_k}K, ${light.contrast} contrast, ${light.practicals}. Camera/lens: ${lens_words(cam)}. Visual style: ${input.style}."
+}
+
+pub fn compile_motion_prompt(action: str, cam: CameraSpec, duration_ms: u64) -> str {
+    let secs = duration_ms / 1000
+    "${move_words(cam.move_kind)} (${cam.camera_speed}), ${secs}s continuous shot. Action: ${action}. One camera move only; keep subject identity and lighting direction unchanged."
+}
+
+pub fn default_lighting_for_time(tod: str, mood: str) -> LightingSpec {
+    let t = low(tod.trim())
+    if t == "day" {
+        return LightingSpec { key_direction: "high camera right 45 degrees", quality: "soft natural daylight", color_temp_k: 5600, contrast: if mood.contains("tense") { "high contrast" } else { "balanced" }, practicals: "ambient sky bounce and window light" }
+    }
+    if t == "golden" {
+        return LightingSpec { key_direction: "low sun from camera left 60 degrees", quality: "warm golden hour rim light", color_temp_k: 3200, contrast: "warm golden contrast", practicals: "low amber sun flare across horizon" }
+    }
+    if t == "dusk" {
+        return LightingSpec { key_direction: "cool sky top light with warm window practicals", quality: "twilight soft wrap", color_temp_k: 4100, contrast: "blue hour low-key", practicals: "first street lamps switching on" }
+    }
+    LightingSpec { key_direction: "camera left 10 o'clock", quality: "soft directional tungsten", color_temp_k: 2900, contrast: "low-key deep shadow", practicals: "sodium platform lamps and cool moonlight rim" }
+}

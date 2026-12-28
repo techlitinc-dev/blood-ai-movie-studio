@@ -1,0 +1,183 @@
+namespace server
+
+pub struct Palette {
+    pub sky_top: Rgb,
+    pub sky_bottom: Rgb,
+    pub ground: Rgb,
+    pub key: Rgb,
+    pub rim: Rgb,
+    pub accent: Rgb,
+    pub dark: Rgb,
+    pub skin: Rgb,
+}
+
+pub fn palette_for(time_of_day: str, mood: str, kelvin: i64) -> Palette {
+    let t = core.low(time_of_day)
+    let warm_shift = kelvin < 3600
+    let cool_shift = kelvin > 5200
+    if t == "day" || t == "golden" {
+        let top = if t == "golden" { rgb(72, 62, 88) } else { rgb(86, 124, 156) }
+        let bottom = if t == "golden" { rgb(238, 162, 92) } else { rgb(198, 214, 222) }
+        let key = if t == "golden" { rgb(255, 196, 120) } else { rgb(255, 244, 214) }
+        return Palette { sky_top: top, sky_bottom: bottom, ground: rgb(54, 50, 48), key, rim: rgb(255, 210, 150), accent: rgb(212, 148, 64), dark: rgb(22, 24, 30), skin: rgb(214, 178, 148) }
+    }
+    if t == "dusk" {
+        return Palette { sky_top: rgb(30, 38, 74), sky_bottom: rgb(168, 92, 96), ground: rgb(28, 28, 40), key: rgb(238, 166, 120), rim: rgb(132, 176, 222), accent: rgb(222, 134, 78), dark: rgb(14, 16, 26), skin: rgb(206, 168, 144) }
+    }
+    let top = if cool_shift { rgb(12, 26, 44) } else { rgb(14, 24, 36) }
+    let bottom = if warm_shift { rgb(82, 62, 52) } else { rgb(36, 62, 78) }
+    let key = if warm_shift { rgb(255, 192, 112) } else { rgb(168, 214, 236) }
+    let _ = mood
+    Palette { sky_top: top, sky_bottom: bottom, ground: rgb(18, 24, 30), key, rim: rgb(120, 190, 224), accent: rgb(226, 156, 68), dark: rgb(10, 13, 18), skin: rgb(204, 164, 136) }
+}
+
+priv fn draw_lamp(mut c: Canvas, x: f64, y: f64, scale: f64, col: Rgb) {
+    c.line(x, 0.0, x, y - 14.0 * scale, 1.5 * scale, rgb(20, 22, 28), 0.9)
+    c.trap(x - 16.0 * scale, x + 16.0 * scale, x - 24.0 * scale, x + 24.0 * scale, y - 16.0 * scale, y + 2.0 * scale, rgb(26, 28, 34), 0.95)
+    c.ellipse(x, y + 4.0 * scale, 13.0 * scale, 7.0 * scale, col, 0.95, true)
+    c.glow(x, y + 10.0 * scale, 110.0 * scale, col, 0.42)
+    c.glow(x, y + 10.0 * scale, 36.0 * scale, rgb(255, 240, 210), 0.35)
+}
+
+priv fn draw_canopy_bay(mut c: Canvas, w: f64, vp_x: f64, vp_y: f64, iron: Rgb, key: Rgb) {
+    let top_y = vp_y - (vp_y + 40.0) * 0.45
+    c.line(vp_x, vp_y - 40.0, 0.0, top_y, 6.0, iron, 0.85)
+    c.line(vp_x, vp_y - 40.0, w, top_y, 6.0, iron, 0.85)
+    for i in 0..6 {
+        let t = 0.12 + i.to_f64() * 0.15
+        let arch_y = top_y + (vp_y - top_y) * (1.0 - t) * 0.55
+        let span = w * (0.95 - i.to_f64() * 0.12)
+        let cx = vp_x + (if i % 2 == 0 { -1.0 } else { 1.0 }) * 18.0
+        c.line(cx - span * 0.5, arch_y, cx + span * 0.5, arch_y, 3.0 - i.to_f64() * 0.35, iron, 0.75)
+        c.line(cx - span * 0.5, arch_y, vp_x, vp_y - 10.0, 2.2, iron, 0.55)
+        c.line(cx + span * 0.5, arch_y, vp_x, vp_y - 10.0, 2.2, iron, 0.55)
+        draw_lamp(mut c, vp_x + (if i % 2 == 0 { -span * 0.24 } else { span * 0.24 }), arch_y + 42.0 * (0.4 + t), 0.5 + t * 0.5, key)
+    }
+}
+
+pub fn draw_rain(mut c: Canvas, seed: u64, amount: u64, col: Rgb) {
+    let w = c.w.to_f64()
+    let h = c.h.to_f64()
+    for i in 0..amount {
+        let x = hash01(i, 1, seed) * w
+        let y = hash01(i, 2, seed) * h
+        let len = 14.0 + hash01(i, 3, seed) * 30.0
+        c.line(x, y, x - len * 0.18, y + len, 0.6, col, 0.18 + hash01(i, 4, seed) * 0.18)
+    }
+}
+
+pub fn draw_bokeh(mut c: Canvas, seed: u64, key: Rgb, accent: Rgb, count: u64) {
+    for i in 0..count {
+        let x = hash01(i, 11, seed) * c.w.to_f64()
+        let y = hash01(i, 12, seed) * c.h.to_f64() * 0.85
+        let r = 14.0 + hash01(i, 13, seed) * 52.0
+        let col = if i % 3 == 0 { accent } else { key }
+        c.glow(x, y, r, col, 0.12 + hash01(i, 14, seed) * 0.14)
+        c.ellipse(x, y, r * 0.35, r * 0.35, col, 0.07, true)
+    }
+}
+
+pub fn draw_environment(mut c: Canvas, seed: u64, pal: Palette, location_hint: str, weather: str, angle_deg: i64, mode: str, elevation: str) {
+    let hint = core.low(location_hint)
+    let az = core.clamp_i64(angle_deg, -180, 180)
+    let azf = az.to_f64() / 180.0
+    let vp_x = c.w.to_f64() * (0.5 + azf * 0.42)
+    var_horizon(mut c, pal)
+    c.glow(vp_x, c.h.to_f64() * 0.56, c.w.to_f64() * 0.42, pal.key, 0.14)
+
+    let is_platform = hint.contains("platform") || hint.contains("station") || hint.contains("rail") || hint.contains("ferry") || hint.contains("harbour") || hint.contains("harbor") || hint.contains("port")
+    let is_interior = hint.contains("hall") || hint.contains("room") || hint.contains("office") || hint.contains("bar") || hint.contains("cabin") || hint.contains("ticket")
+    let is_rooftop = hint.contains("roof") || hint.contains("city") || hint.contains("street") || hint.contains("alley") || hint.contains("skyline")
+
+    if is_platform || is_interior {
+        draw_canopy_bay(mut c, c.w.to_f64(), vp_x, c.h.to_f64() * 0.54, mix_rgb(pal.dark, pal.rim, 0.12), pal.key)
+        for i in 0..5 {
+            let off = (i.to_f64() - 2.0) * (c.w.to_f64() * 0.19) * (1.0 - azf * 0.25)
+            let colx = vp_x + off + azf * c.w.to_f64() * 0.15
+            let cw = 22.0 - i.to_f64() * 2.0
+            c.rect(colx - cw, c.h.to_f64() * 0.36, cw * 2.0, c.h.to_f64() * 0.64, mix_rgb(pal.dark, pal.sky_bottom, 0.12), 0.82)
+            c.rect(colx - cw, c.h.to_f64() * 0.36, cw * 0.5, c.h.to_f64() * 0.64, pal.rim, 0.12)
+        }
+        if is_platform {
+            let track_y = c.h.to_f64() * 0.82
+            for r in 0..3 {
+                let yoff = r.to_f64() * 22.0
+                c.line(vp_x - 14.0, track_y + yoff, vp_x - 180.0 - r.to_f64() * 90.0, c.h.to_f64(), 2.4, pal.rim, 0.35)
+                c.line(vp_x + 14.0, track_y + yoff, vp_x + 180.0 + r.to_f64() * 90.0, c.h.to_f64(), 2.4, pal.rim, 0.35)
+            }
+            c.trap(vp_x - 120.0, vp_x - 90.0, -40.0, 20.0, track_y - 30.0, c.h.to_f64(), pal.accent, 0.28)
+        } else {
+            c.trap(vp_x - 30.0, vp_x + 30.0, vp_x - 220.0, vp_x + 220.0, c.h.to_f64() * 0.5, c.h.to_f64(), pal.key, 0.08)
+            c.rect(vp_x - 60.0, c.h.to_f64() * 0.36, 120.0, c.h.to_f64() * 0.28, pal.key, 0.12)
+        }
+    } else if is_rooftop {
+        for i in 0..22 {
+            let bx = (i.to_f64() / 21.0) * (c.w.to_f64() + 200.0) - 100.0 - azf * 220.0
+            let bh = c.h.to_f64() * (0.14 + hash01(i, 21, seed) * 0.34)
+            let bw = 40.0 + hash01(i, 22, seed) * 70.0
+            let y0 = c.h.to_f64() * 0.68 - bh
+            c.rect(bx, y0, bw, bh + c.h.to_f64() * 0.4, mix_rgb(pal.dark, pal.sky_top, 0.18 + hash01(i, 23, seed) * 0.12), 0.92)
+            for wy in 0..6 {
+                for wx in 0..3 {
+                    if hash01(i * 31 + wy, wx, seed) > 0.55 {
+                        c.rect(bx + 8.0 + wx.to_f64() * (bw / 3.5), y0 + 10.0 + wy.to_f64() * 22.0, 7.0, 10.0, pal.key, 0.45)
+                    }
+                }
+            }
+        }
+        draw_lamp(mut c, vp_x - 160.0, c.h.to_f64() * 0.42, 0.9, pal.key)
+        draw_lamp(mut c, vp_x + 200.0, c.h.to_f64() * 0.38, 0.8, pal.key)
+    } else {
+        for i in 0..14 {
+            let bx = (i.to_f64() / 13.0) * (c.w.to_f64() + 260.0) - 130.0 - azf * 300.0
+            let bh = c.h.to_f64() * (0.08 + hash01(i, 25, seed) * 0.22)
+            let y0 = c.h.to_f64() * 0.6 - bh
+            c.trap(bx, bx + 90.0, bx - 20.0, bx + 120.0, y0, c.h.to_f64() * 0.68, mix_rgb(pal.dark, pal.rim, 0.08 + hash01(i, 26, seed) * 0.08), 0.75)
+        }
+        draw_lamp(mut c, vp_x + 120.0, c.h.to_f64() * 0.4, 0.8, pal.key)
+    }
+
+    if elevation == "high" || mode == "overhead" {
+        c.glow(c.w.to_f64() * 0.5, c.h.to_f64() * 0.3, c.w.to_f64() * 0.45, pal.rim, 0.08)
+    }
+    if weather.contains("fog") || weather.contains("mist") || weather.contains("rain") {
+        c.rect(0.0, c.h.to_f64() * 0.42, c.w.to_f64(), c.h.to_f64() * 0.22, mix_rgb(pal.rim, pal.sky_bottom, 0.5), 0.12)
+    }
+    if weather.contains("rain") {
+        draw_rain(mut c, seed, 240, mix_rgb(pal.rim, rgb(255, 255, 255), 0.35))
+    }
+    if weather.contains("snow") {
+        for i in 0..180 {
+            let x = hash01(i, 31, seed) * c.w.to_f64()
+            let y = hash01(i, 32, seed) * c.h.to_f64()
+            c.ellipse(x, y, 1.6, 1.6, rgb(240, 244, 250), 0.6, true)
+        }
+    }
+}
+
+priv fn var_horizon(mut c: Canvas, pal: Palette) {
+    c.gradient_v(pal.sky_top, pal.sky_bottom)
+    c.rect(0.0, c.h.to_f64() * 0.62, c.w.to_f64(), c.h.to_f64() * 0.38, pal.ground, 0.88)
+    c.glow(c.w.to_f64() * 0.5, c.h.to_f64() * 0.62, c.w.to_f64() * 0.35, pal.key, 0.16)
+    let track_y = c.h.to_f64() * 0.66
+    for r in 0..4 {
+        let y = track_y + r.to_f64() * c.h.to_f64() * 0.08
+        c.line(0.0, y, c.w.to_f64(), y, 0.8, mix_rgb(pal.rim, pal.ground, 0.4), 0.16)
+    }
+}
+
+pub fn render_character_turnaround(seed: u64, coat_hex: str, style_kind: str) -> Canvas {
+    let pal = palette_for("night", "studio", 4200)
+    let coat = hex_rgb(coat_hex, rgb(96, 108, 96))
+    let w: u64 = 1280
+    let h: u64 = 720
+    let c = Canvas.new(w, h, rgb(44, 48, 56))
+    c.gradient_v(rgb(58, 63, 72), rgb(32, 35, 42))
+    c.glow(w.to_f64() * 0.5, h.to_f64() * 0.32, w.to_f64() * 0.45, rgb(236, 228, 212), 0.16)
+    c.rect(0.0, h.to_f64() * 0.84, w.to_f64(), h.to_f64() * 0.16, rgb(24, 26, 32), 0.8)
+    draw_person(mut c, w.to_f64() * 0.2, h.to_f64() * 0.20, h.to_f64() * 0.037, 0, coat, rgb(58, 34, 26), pal, style_kind, true)
+    draw_person(mut c, w.to_f64() * 0.5, h.to_f64() * 0.20, h.to_f64() * 0.037, 1, coat, rgb(58, 34, 26), pal, style_kind, false)
+    draw_person(mut c, w.to_f64() * 0.8, h.to_f64() * 0.20, h.to_f64() * 0.037, 2, coat, rgb(58, 34, 26), pal, "scarf ${style_kind}", true)
+    c.finish_grain(seed, 0.28)
+    c
+}

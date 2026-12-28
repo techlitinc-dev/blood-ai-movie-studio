@@ -1,0 +1,73 @@
+export const S = {
+  projects: [],
+  projectId: null,
+  bundle: null,         // ProjectBundle { project, acts, characters, locations, props, ... }
+  tab: 'studio',        // studio | story | storyboard | canvas | acts | bibles | editor | library
+  activeSceneId: null,
+  activeActFilter: '',
+  statusFilter: '',
+  sizeFilter: '',
+  charFilter: '',
+  locFilter: '',
+  sceneSearch: '',
+
+  sceneTiles: [],       // SceneTileView[]
+  storyData: null,      // [{ scene, lines, shots }]
+  sbShots: [],          // ShotView[] for storyboard
+  sbScenes: [],         // scene rows for grouping
+  sbView: 'table',
+  sbSelected: new Set(),
+  picMode: 'frame',     // frame | sketch | video
+
+  canvasData: null,     // CanvasPayload
+  canvasSel: new Set(),
+  canvasCam: { x: -60, y: -320, zoom: 0.78 },
+  canvasTool: 'select',
+  linesMode: 'selected',
+  inspTab: 'direction',
+  inspectorOpen: true,
+  locPlatesCache: {},
+
+  bibleTab: 'cast',
+  bibleCharId: null,
+  bibleLocId: null,
+  wardrobe: null,
+  costumesByChar: {},
+  styles: [],
+  platesByLoc: {},
+
+  timelineKey: '',
+  timeline: null,
+  tlSelectedClip: null,
+  tlZoom: 0.09,         // px per ms (90px per sec)
+  tlPlayhead: 0,
+  tlPlaying: false,
+  exports: [],
+
+  gens: [],
+  approvals: [],
+  models: [],
+  settings: null,
+  continuityReport: null,
+
+  chatOpen: true,
+  chatCollapsed: true,
+  chats: [],
+  activeChatId: null,
+  chatMessages: [],
+  chatPersona: 'director',
+  chatSceneCtx: '',     // extra pinned scene id in chat context
+  chatCtxExcluded: new Set(),
+
+  pollBusy: false,
+  lastSig: '',
+  genStatusMap: {},
+  suppressAutoRefresh: false,
+};
+
+export function isInputFocused() {
+  const a = document.activeElement;
+  if (!a) return false;
+  const tag = a.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || a.isContentEditable;
+}

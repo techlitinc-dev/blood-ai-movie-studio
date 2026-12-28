@@ -1,0 +1,6 @@
+data/
+bin/
+hello/
+node_modules/
+.DS_Store
+*.log

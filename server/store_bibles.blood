@@ -1,0 +1,208 @@
+namespace server
+
+@derive(std.Json)
+pub struct CharacterBody {
+    pub name: str,
+    pub role_tier: str = "supporting",
+    pub age: str = "",
+    pub color_hex: str = "#6a7d63",
+    pub appearance: str = "",
+    pub canonical_block: str = "",
+    pub personality: str = "",
+    pub voice_name: str = "",
+}
+
+@derive(std.Json)
+pub struct PatchCharacterBody {
+    pub name: Option<str> = .None,
+    pub role_tier: Option<str> = .None,
+    pub age: Option<str> = .None,
+    pub color_hex: Option<str> = .None,
+    pub appearance: Option<str> = .None,
+    pub canonical_block: Option<str> = .None,
+    pub personality: Option<str> = .None,
+    pub voice_name: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct LocationBody {
+    pub name: str,
+    pub kind: str = "EXT",
+    pub canonical_block: str = "",
+    pub palette: str = "#2c4a52,#c98a3d",
+}
+
+@derive(std.Json)
+pub struct PatchLocationBody {
+    pub name: Option<str> = .None,
+    pub kind: Option<str> = .None,
+    pub canonical_block: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct PropBody {
+    pub name: str,
+    pub description: str = "",
+}
+
+@derive(std.Json)
+pub struct WardrobeSetBody {
+    pub act_id: str,
+    pub character_id: str,
+    pub costume_id: str,
+}
+
+@derive(std.Json)
+pub struct WardrobeMatrix {
+    pub acts: Vec<ActRow>,
+    pub characters: Vec<CharacterRow>,
+    pub cells: Vec<WardrobeRow>,
+    pub costumes: Vec<CostumeRow>,
+}
+
+@derive(std.Json)
+pub struct StyleSaveBody {
+    pub name: str,
+    pub category: str = "Cinematic",
+    pub prompt: str,
+    pub negative_prompt: str = "",
+    pub ref_path: str = "",
+    pub apply_to_project: bool = false,
+}
+
+pub fn list_characters(project_id: str) -> Vec<CharacterRow> needs { sql.Db } fails { ApiError } {
+    q_all<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE project_id = ${project_id} ORDER BY name ASC")?
+}
+
+pub fn get_character(id: str) -> CharacterRow needs { sql.Db } fails { ApiError } {
+    q_one<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE id = ${id}")?
+}
+
+pub fn create_character_full(project_id: str, body: CharacterBody) -> CharacterRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let id = new_id("ch")
+    let canonical = if body.canonical_block.is_empty() { body.appearance } else { body.canonical_block }
+    let _ = q_exec(sql"INSERT INTO characters(id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev) VALUES(${id}, ${project_id}, ${body.name}, ${body.role_tier}, ${body.age}, ${body.color_hex}, ${body.appearance}, ${canonical}, ${body.personality}, ${body.voice_name}, '', '', '', 1)")?
+    get_character(id)?
+}
+
+pub fn patch_character_full(id: str, body: PatchCharacterBody) -> CharacterRow needs { sql.Db } fails { ApiError } {
+    let cur = get_character(id)?
+    let name = body.name.clone() ?? cur.name
+    let role_tier = body.role_tier.clone() ?? cur.role_tier
+    let age = body.age.clone() ?? cur.age
+    let color_hex = body.color_hex.clone() ?? cur.color_hex
+    let appearance = body.appearance.clone() ?? cur.appearance
+    let canonical_block = body.canonical_block.clone() ?? cur.canonical_block
+    let personality = body.personality.clone() ?? cur.personality
+    let voice_name = body.voice_name.clone() ?? cur.voice_name
+    let _ = q_exec(sql"UPDATE characters SET name = ${name}, role_tier = ${role_tier}, age = ${age}, color_hex = ${color_hex}, appearance = ${appearance}, canonical_block = ${canonical_block}, personality = ${personality}, voice_name = ${voice_name}, rev = rev + 1 WHERE id = ${id}")?
+    get_character(id)?
+}
+
+pub fn update_character_paths(id: str, sheet_path: str, face_path: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"UPDATE characters SET sheet_path = ${sheet_path}, face_path = ${face_path}, rev = rev + 1 WHERE id = ${id}")?
+}
+
+pub fn list_costumes(character_id: str) -> Vec<CostumeRow> needs { sql.Db } fails { ApiError } {
+    q_all<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE character_id = ${character_id} ORDER BY name ASC")?
+}
+
+pub fn list_all_costumes_for_project(project_id: str) -> Vec<CostumeRow> needs { sql.Db } fails { ApiError } {
+    q_all<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE character_id IN (SELECT id FROM characters WHERE project_id = ${project_id}) ORDER BY character_id, name")?
+}
+
+pub fn create_costume_full(character_id: str, name: str, prompt: str) -> CostumeRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let id = new_id("cs")
+    let _ = q_exec(sql"INSERT INTO costumes(id, character_id, name, prompt, sheet_path, rev) VALUES(${id}, ${character_id}, ${name}, ${prompt}, '', 1)")?
+    q_one<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE id = ${id}")?
+}
+
+pub fn wardrobe_matrix_full(project_id: str) -> WardrobeMatrix needs { sql.Db } fails { ApiError } {
+    let acts = list_acts(project_id)?
+    let characters = list_characters(project_id)?
+    let costumes = list_all_costumes_for_project(project_id)?
+    let cells = q_all<WardrobeRow>(sql"SELECT act_id, character_id, costume_id FROM wardrobe WHERE act_id IN (SELECT id FROM acts WHERE project_id = ${project_id})")?
+    WardrobeMatrix { acts, characters, cells, costumes }
+}
+
+pub fn set_wardrobe_cell_full(act_id: str, character_id: str, costume_id: str) -> () needs { sql.Db } fails { ApiError } {
+    if costume_id.is_empty() {
+        let _ = q_exec(sql"DELETE FROM wardrobe WHERE act_id = ${act_id} AND character_id = ${character_id}")?
+    } else {
+        let _ = q_exec(sql"INSERT INTO wardrobe(act_id, character_id, costume_id) VALUES(${act_id}, ${character_id}, ${costume_id}) ON CONFLICT(act_id, character_id) DO UPDATE SET costume_id = ${costume_id}")?
+    }
+}
+
+pub fn list_locations(project_id: str) -> Vec<LocationRow> needs { sql.Db } fails { ApiError } {
+    q_all<LocationRow>(sql"SELECT id, project_id, name, kind, canonical_block, palette, rev FROM locations WHERE project_id = ${project_id} ORDER BY name ASC")?
+}
+
+pub fn get_location(id: str) -> LocationRow needs { sql.Db } fails { ApiError } {
+    q_one<LocationRow>(sql"SELECT id, project_id, name, kind, canonical_block, palette, rev FROM locations WHERE id = ${id}")?
+}
+
+pub fn create_location_full(project_id: str, body: LocationBody) -> LocationRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let id = new_id("loc")
+    let _ = q_exec(sql"INSERT INTO locations(id, project_id, name, kind, canonical_block, palette, rev) VALUES(${id}, ${project_id}, ${body.name}, ${body.kind}, ${body.canonical_block}, ${body.palette}, 1)")?
+    get_location(id)?
+}
+
+pub fn patch_location_full(id: str, body: PatchLocationBody) -> LocationRow needs { sql.Db } fails { ApiError } {
+    let cur = get_location(id)?
+    let name = body.name.clone() ?? cur.name
+    let kind = body.kind.clone() ?? cur.kind
+    let canonical_block = body.canonical_block.clone() ?? cur.canonical_block
+    let _ = q_exec(sql"UPDATE locations SET name = ${name}, kind = ${kind}, canonical_block = ${canonical_block}, rev = rev + 1 WHERE id = ${id}")?
+    get_location(id)?
+}
+
+pub fn plates_for_location(location_id: str) -> Vec<PlateRow> needs { sql.Db } fails { ApiError } {
+    q_all<PlateRow>(sql"SELECT id, location_id, angle_code, azimuth, time_of_day, asset_path, label FROM location_plates WHERE location_id = ${location_id} ORDER BY time_of_day, azimuth ASC")?
+}
+
+pub fn insert_plate_row(id: str, location_id: str, angle_code: str, azimuth: i64, time_of_day: str, asset_path: str, label: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"INSERT INTO location_plates(id, location_id, angle_code, azimuth, time_of_day, asset_path, label) VALUES(${id}, ${location_id}, ${angle_code}, ${azimuth}, ${time_of_day}, ${asset_path}, ${label})")?
+}
+
+pub fn best_plate_for_scene_location(location_name: str, tod: str) -> PlateRow needs { sql.Db } fails { ApiError } {
+    let rows = q_all<PlateRow>(sql"SELECT lp.id, lp.location_id, lp.angle_code, lp.azimuth, lp.time_of_day, lp.asset_path, lp.label FROM location_plates lp JOIN locations l ON l.id = lp.location_id WHERE l.name = ${location_name} AND lp.time_of_day = ${tod} AND lp.angle_code = 'master_clean' LIMIT 1")?
+    if rows.len() > 0 { return rows[0].clone() }
+    let fallback = q_all<PlateRow>(sql"SELECT lp.id, lp.location_id, lp.angle_code, lp.azimuth, lp.time_of_day, lp.asset_path, lp.label FROM location_plates lp JOIN locations l ON l.id = lp.location_id WHERE l.name = ${location_name} ORDER BY lp.azimuth LIMIT 1")?
+    if fallback.len() > 0 { return fallback[0].clone() }
+    fail api_err(404, "no_plate", "No plate for location ${location_name}")
+}
+
+pub fn list_props(project_id: str) -> Vec<PropRow> needs { sql.Db } fails { ApiError } {
+    q_all<PropRow>(sql"SELECT id, project_id, name, description, asset_path FROM props WHERE project_id = ${project_id} ORDER BY name ASC")?
+}
+
+pub fn create_prop_full(project_id: str, body: PropBody) -> PropRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let id = new_id("pp")
+    let _ = q_exec(sql"INSERT INTO props(id, project_id, name, description, asset_path) VALUES(${id}, ${project_id}, ${body.name}, ${body.description}, '')")?
+    q_one<PropRow>(sql"SELECT id, project_id, name, description, asset_path FROM props WHERE id = ${id}")?
+}
+
+pub fn update_prop_asset(id: str, asset_path: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"UPDATE props SET asset_path = ${asset_path} WHERE id = ${id}")?
+}
+
+pub fn list_styles(project_id: str) -> Vec<StyleRow> needs { sql.Db } fails { ApiError } {
+    q_all<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns FROM styles WHERE project_id = ${project_id} ORDER BY created_ns DESC")?
+}
+
+pub fn save_style_full(project_id: str, body: StyleSaveBody) -> StyleRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let id = new_id("st")
+    let now = now_ns()
+    let _ = q_exec(sql"INSERT INTO styles(id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns) VALUES(${id}, ${project_id}, ${body.name}, ${body.category}, ${body.prompt}, ${body.negative_prompt}, ${body.ref_path}, 1, ${now})")?
+    if body.apply_to_project {
+        let _ = q_exec(sql"UPDATE projects SET style_name = ${body.name}, style_prompt = ${body.prompt}, style_negative = ${body.negative_prompt}, rev = rev + 1 WHERE id = ${project_id}")?
+    }
+    q_one<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns FROM styles WHERE id = ${id}")?
+}
+
+pub fn apply_style_to_project(style_id: str) -> ProjectRow needs { sql.Db } fails { ApiError } {
+    let st = q_one<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns FROM styles WHERE id = ${style_id}")?
+    let pid = st.project_id.clone()
+    let _ = q_exec(sql"UPDATE projects SET style_name = ${st.name}, style_prompt = ${st.prompt}, style_negative = ${st.negative_prompt}, rev = rev + 1 WHERE id = ${pid}")?
+    get_project(pid)?
+}

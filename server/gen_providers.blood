@@ -1,0 +1,235 @@
+namespace server
+
+@derive(std.Json)
+pub struct GenKeys {
+    pub runpod_key: str = "",
+    pub runpod_img_ep: str = "",
+    pub runpod_vid_ep: str = "",
+    pub openai_key: str = "",
+    pub openai_model: str = "gpt-image-1",
+    pub gemini_key: str = "",
+    pub gemini_model: str = "gemini-2.5-flash-image",
+    pub bfl_key: str = "",
+    pub eleven_key: str = "",
+    pub eleven_voice: str = "",
+    pub llm_key: str = "",
+    pub llm_base: str = "https://api.openai.com/v1",
+    pub llm_model: str = "gpt-4o-mini",
+    pub default_provider: str = "local",
+    pub runpod_image_template: str = "",
+}
+
+pub fn get_kv(key: str) -> str needs { sql.Db } fails { ApiError } {
+    let rows = q_all<KvRow>(sql"SELECT v FROM settings_kv WHERE k = ${key}")?
+    if rows.len() > 0 { rows[0].v.clone() } else { "" }
+}
+
+@derive(sql.Row, std.Json)
+pub struct KvRow {
+    pub v: str,
+}
+
+pub fn put_kv(key: str, value: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"INSERT INTO settings_kv(k, v) VALUES(${key}, ${value}) ON CONFLICT(k) DO UPDATE SET v = ${value}")?
+}
+
+pub fn load_gen_keys() -> GenKeys needs { sql.Db } fails { ApiError } {
+    let raw = get_kv("gen_keys")?
+    if raw.is_empty() { return GenKeys {} }
+    jdec<GenKeys>(raw)?
+}
+
+pub fn save_gen_keys(k: GenKeys) -> () needs { sql.Db } fails { ApiError } {
+    put_kv("gen_keys", jenc(k))?
+}
+
+fn mask_key(k: str) -> str {
+    if k.len() == 0 { return "" }
+    if k.len() <= 4 { return "****" }
+    let tail = k[k.len() - 4..].clone()
+    "••••${tail}"
+}
+
+@derive(std.Json)
+pub struct PublicSettings {
+    pub has_runpod: bool,
+    pub runpod_mask: str,
+    pub runpod_img_ep: str,
+    pub runpod_vid_ep: str,
+    pub has_openai: bool,
+    pub openai_mask: str,
+    pub openai_model: str,
+    pub has_gemini: bool,
+    pub gemini_mask: str,
+    pub gemini_model: str,
+    pub has_bfl: bool,
+    pub bfl_mask: str,
+    pub has_eleven: bool,
+    pub eleven_mask: str,
+    pub has_llm: bool,
+    pub llm_mask: str,
+    pub llm_base: str,
+    pub llm_model: str,
+    pub default_provider: str,
+    pub runpod_image_template: str,
+}
+
+pub fn public_settings_view() -> str needs { sql.Db } fails { ApiError } {
+    let k = load_gen_keys()?
+    jenc(PublicSettings {
+        has_runpod: k.runpod_key.len() > 0, runpod_mask: mask_key(k.runpod_key), runpod_img_ep: k.runpod_img_ep.clone(), runpod_vid_ep: k.runpod_vid_ep.clone(),
+        has_openai: k.openai_key.len() > 0, openai_mask: mask_key(k.openai_key), openai_model: k.openai_model.clone(),
+        has_gemini: k.gemini_key.len() > 0, gemini_mask: mask_key(k.gemini_key), gemini_model: k.gemini_model.clone(),
+        has_bfl: k.bfl_key.len() > 0, bfl_mask: mask_key(k.bfl_key),
+        has_eleven: k.eleven_key.len() > 0, eleven_mask: mask_key(k.eleven_key),
+        has_llm: k.llm_key.len() > 0, llm_mask: mask_key(k.llm_key), llm_base: k.llm_base.clone(), llm_model: k.llm_model.clone(),
+        default_provider: k.default_provider.clone(), runpod_image_template: k.runpod_image_template.clone(),
+    })
+}
+
+@derive(std.Json)
+pub struct SettingsPatchBody {
+    pub runpod_key: str = "",
+    pub runpod_img_ep: str = "",
+    pub runpod_vid_ep: str = "",
+    pub openai_key: str = "",
+    pub openai_model: str = "",
+    pub gemini_key: str = "",
+    pub gemini_model: str = "",
+    pub bfl_key: str = "",
+    pub eleven_key: str = "",
+    pub eleven_voice: str = "",
+    pub llm_key: str = "",
+    pub llm_base: str = "",
+    pub llm_model: str = "",
+    pub default_provider: str = "",
+    pub runpod_image_template: str = "",
+    pub clear_keys: bool = false,
+}
+
+pub fn update_settings_patch(body: SettingsPatchBody) -> str needs { sql.Db } fails { ApiError } {
+    let k = load_gen_keys()?
+    if body.clear_keys {
+        k.runpod_key = ""
+        k.openai_key = ""
+        k.gemini_key = ""
+        k.bfl_key = ""
+        k.eleven_key = ""
+        k.llm_key = ""
+    }
+    if !body.runpod_key.is_empty() { k.runpod_key = body.runpod_key.clone() }
+    if !body.openai_key.is_empty() { k.openai_key = body.openai_key.clone() }
+    if !body.gemini_key.is_empty() { k.gemini_key = body.gemini_key.clone() }
+    if !body.bfl_key.is_empty() { k.bfl_key = body.bfl_key.clone() }
+    if !body.eleven_key.is_empty() { k.eleven_key = body.eleven_key.clone() }
+    if !body.llm_key.is_empty() { k.llm_key = body.llm_key.clone() }
+    if !body.runpod_img_ep.is_empty() { k.runpod_img_ep = body.runpod_img_ep.clone() }
+    if !body.runpod_vid_ep.is_empty() { k.runpod_vid_ep = body.runpod_vid_ep.clone() }
+    if !body.openai_model.is_empty() { k.openai_model = body.openai_model.clone() }
+    if !body.gemini_model.is_empty() { k.gemini_model = body.gemini_model.clone() }
+    if !body.llm_base.is_empty() { k.llm_base = body.llm_base.clone() }
+    if !body.llm_model.is_empty() { k.llm_model = body.llm_model.clone() }
+    if !body.default_provider.is_empty() { k.default_provider = body.default_provider.clone() }
+    if !body.runpod_image_template.is_empty() { k.runpod_image_template = body.runpod_image_template.clone() }
+    save_gen_keys(k)?
+    public_settings_view()?
+}
+
+@derive(std.Json)
+pub struct RunPodInputImage {
+    pub name: str,
+    pub image: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RunPodComfyInput {
+    @std.Json(raw)
+    pub workflow: str,
+    @std.Json(omit_empty: true)
+    pub images: Vec<RunPodInputImage> = [],
+}
+
+@derive(std.Json)
+pub struct RunPodRunBody {
+    pub input: RunPodComfyInput,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RunPodOutputImage {
+    pub filename: str = "",
+    @std.Json(rename: "type")
+    pub kind: str = "",
+    pub data: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RunPodOutput {
+    pub images: Vec<RunPodOutputImage> = [],
+    @std.Json(omit_empty: true)
+    pub files: Vec<RunPodOutputImage> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RunPodJobReply {
+    pub id: str = "",
+    pub status: str = "",
+    pub output: Option<RunPodOutput> = .None,
+    pub delayTime: Option<f64> = .None,
+    pub executionTime: Option<f64> = .None,
+}
+
+pub fn build_flux_api_workflow(prompt: str, negative: str, seed: i64, w: i64, h: i64, steps: i64, ckpt: str) -> str {
+    let pq = std.json.encode(prompt)
+    let nq = std.json.encode(negative)
+    let ck = std.json.encode(ckpt)
+    let tpl = r#"{"3":{"class_type":"KSampler","inputs":{"seed":__SEED__,"steps":__STEPS__,"cfg":1.0,"sampler_name":"euler","scheduler":"simple","denoise":1.0,"model":["4",0],"positive":["6",0],"negative":["7",0],"latent_image":["5",0]}},"4":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":__CKPT__}},"5":{"class_type":"EmptyLatentImage","inputs":{"width":__W__,"height":__H__,"batch_size":1}},"6":{"class_type":"CLIPTextEncode","inputs":{"text":__PROMPT__,"clip":["4",1]}},"7":{"class_type":"CLIPTextEncode","inputs":{"text":__NEG__,"clip":["4",1]}},"8":{"class_type":"VAEDecode","inputs":{"samples":["3",0],"vae":["4",2]}},"9":{"class_type":"SaveImage","inputs":{"filename_prefix":"flicklong","images":["8",0]}}}"#
+    let s_seed = "${seed}"
+    let s_steps = "${steps}"
+    let s_w = "${w}"
+    let s_h = "${h}"
+    let step1 = tpl.replace("__SEED__", s_seed).replace("__STEPS__", s_steps).replace("__W__", s_w).replace("__H__", s_h)
+    step1.replace("__CKPT__", ck).replace("__PROMPT__", pq).replace("__NEG__", nq)
+}
+
+pub fn build_wan_api_workflow(motion_prompt: str, negative: str, seed: i64, w: i64, h: i64, frames: i64, image_name: str, unet_name: str) -> str {
+    let pq = std.json.encode(motion_prompt)
+    let nq = std.json.encode(negative)
+    let im = std.json.encode(image_name)
+    let un = std.json.encode(unet_name)
+    let tpl = r#"{"1":{"class_type":"LoadImage","inputs":{"image":__IMG__}},"2":{"class_type":"UNETLoader","inputs":{"unet_name":__UNET__,"weight_dtype":"default"}},"3":{"class_type":"VAELoader","inputs":{"vae_name":"wan_2.1_vae.safetensors"}},"4":{"class_type":"CLIPLoader","inputs":{"clip_name":"umt5_xxl_fp8_e4m3fn_scaled.safetensors","type":"wan"}},"5":{"class_type":"CLIPTextEncode","inputs":{"text":__PROMPT__,"clip":["4",0]}},"6":{"class_type":"CLIPTextEncode","inputs":{"text":__NEG__,"clip":["4",0]}},"7":{"class_type":"WanImageToVideo","inputs":{"width":__W__,"height":__H__,"length":__FRAMES__,"batch_size":1,"positive":["5",0],"negative":["6",0],"vae":["3",0],"start_image":["1",0]}},"8":{"class_type":"KSampler","inputs":{"seed":__SEED__,"steps":20,"cfg":5.0,"sampler_name":"euler","scheduler":"simple","denoise":1.0,"model":["2",0],"positive":["7",0],"negative":["7",1],"latent_image":["7",2]}},"9":{"class_type":"VAEDecode","inputs":{"samples":["8",0],"vae":["3",0]}},"12":{"class_type":"VHS_VideoCombine","inputs":{"frame_rate":16,"loop_output":false,"filename_prefix":"flicklong_video","format":"video/h264-mp4","images":["9",0]}}}"#
+    let step1 = tpl.replace("__SEED__", "${seed}").replace("__W__", "${w}").replace("__H__", "${h}").replace("__FRAMES__", "${frames}")
+    step1.replace("__IMG__", im).replace("__UNET__", un).replace("__PROMPT__", pq).replace("__NEG__", nq)
+}
+
+@derive(std.Json)
+pub struct ModelInfoView {
+    pub id: str,
+    pub label: str,
+    pub provider: str,
+    pub kind: str,
+    pub est_cost_cents: i64,
+    pub max_identity_refs: i64,
+    pub supports_start_frame: bool,
+    pub supports_end_frame: bool,
+    pub supports_negative: bool,
+    pub supports_seed: bool,
+    pub available: bool,
+    pub note: str,
+}
+
+pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError } {
+    let k = load_gen_keys()?
+    let out_list: Vec<ModelInfoView> = Vec.new()
+    out_list.push(ModelInfoView { id: "studio_concept", label: "Studio Concept Art (Local)", provider: "local", kind: "frame", est_cost_cents: 0, max_identity_refs: 8, supports_start_frame: true, supports_end_frame: false, supports_negative: true, supports_seed: true, available: true, note: "Instant offline painter — runs on this machine" })
+    out_list.push(ModelInfoView { id: "studio_animatic", label: "Studio Motion Clip (Local MP4)", provider: "local", kind: "video", est_cost_cents: 0, max_identity_refs: 4, supports_start_frame: true, supports_end_frame: false, supports_negative: false, supports_seed: true, available: true, note: "Renders animated MP4 motion clips locally via ffmpeg" })
+    out_list.push(ModelInfoView { id: "flux1-dev", label: "RunPod · Flux.1 Dev", provider: "runpod", kind: "frame", est_cost_cents: 4, max_identity_refs: 3, supports_start_frame: false, supports_end_frame: false, supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_img_ep.len() > 0, note: "ComfyUI workflow on RunPod Serverless" })
+    out_list.push(ModelInfoView { id: "flux1-schnell", label: "RunPod · Flux.1 Schnell (Draft)", provider: "runpod", kind: "frame", est_cost_cents: 2, max_identity_refs: 2, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_img_ep.len() > 0, note: "Fast draft stills on your RunPod pool" })
+    out_list.push(ModelInfoView { id: "wan22-i2v", label: "RunPod · Wan 2.2 I2V Video", provider: "runpod", kind: "video", est_cost_cents: 45, max_identity_refs: 1, supports_start_frame: true, supports_end_frame: false, supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_vid_ep.len() > 0, note: "Image-to-video on RunPod ComfyUI" })
+    out_list.push(ModelInfoView { id: k.openai_model, label: "OpenAI Image API", provider: "openai", kind: "frame", est_cost_cents: 6, max_identity_refs: 10, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: false, available: k.openai_key.len() > 0, note: "External OpenAI image generation" })
+    out_list.push(ModelInfoView { id: k.gemini_model, label: "Gemini Image (Nano Banana)", provider: "gemini", kind: "frame", est_cost_cents: 4, max_identity_refs: 9, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: false, available: k.gemini_key.len() > 0, note: "Multi-reference consistency via Gemini API" })
+    out_list
+}

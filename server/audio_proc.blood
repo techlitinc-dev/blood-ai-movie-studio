@@ -1,0 +1,271 @@
+namespace server
+
+@derive(std.Json)
+pub struct AudioUploadBody {
+    pub project_id: str,
+    pub filename: str = "recording.wav",
+    pub data_b64: str = "",
+    pub line_id: str = "",
+    pub scene_id: str = "",
+    pub character_name: str = "",
+}
+
+@derive(std.Json)
+pub struct AudioTakeResult {
+    pub take: TakeRow,
+    pub peaks: Vec<i64> = [],
+    pub speech_ms: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct ScratchVoiceBody {
+    pub project_id: str,
+    pub scene_id: str,
+    pub line_ids: Vec<str> = [],
+}
+
+pub fn save_audio_bytes_and_process(project_id: str, raw_bytes: Vec<u8>, filename: str, line_id: str, kind_label: str, model_name: str) -> AudioTakeResult needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media")?
+    ensure_dir("data/media/audio")?
+    let id = new_id("au")
+    let ext = audio_ext_of(filename)
+    let raw_disk = "data/media/audio/${id}_orig.${ext}"
+    write_file_bytes(raw_disk, raw_bytes)?
+    let wav_disk = "data/media/audio/${id}.wav"
+    let c_args: Vec<str> = Vec.new()
+    c_args.push("ffmpeg")
+    c_args.push("-y")
+    c_args.push("-loglevel")
+    c_args.push("error")
+    c_args.push("-i")
+    c_args.push(raw_disk.clone())
+    c_args.push("-ar")
+    c_args.push("48000")
+    c_args.push("-ac")
+    c_args.push("1")
+    c_args.push("-c:a")
+    c_args.push("pcm_s16le")
+    c_args.push(wav_disk.clone())
+    run_cmd_args(c_args)?
+
+    let pcm_disk = "data/media/audio/${id}.pcm16"
+    let p_args: Vec<str> = Vec.new()
+    p_args.push("ffmpeg")
+    p_args.push("-y")
+    p_args.push("-loglevel")
+    p_args.push("error")
+    p_args.push("-i")
+    p_args.push(wav_disk.clone())
+    p_args.push("-f")
+    p_args.push("s16le")
+    p_args.push("-ac")
+    p_args.push("1")
+    p_args.push("-ar")
+    p_args.push("16000")
+    p_args.push(pcm_disk.clone())
+    run_cmd_args(p_args)?
+
+    let pcm_bytes = try { std.sys.Fs.read(pcm_disk)? } catch { _ => fail api_err(500, "io", "Could not read decoded PCM") }
+    let peaks = compute_peaks_from_pcm(pcm_bytes, 160)
+    let dur_ms = (pcm_bytes.len().to_i64() / 2) * 1000 / 16000
+    let speech_ms = estimate_speech_from_peaks(peaks)
+    let _ = remove_quiet(pcm_disk)
+    let _ = remove_quiet(raw_disk)
+
+    let wav_url = "/media/audio/${id}.wav"
+    let meta = AudioMeta { peaks: peaks.clone(), speech_ms, source_label: kind_label.clone() }
+    let meta_js = jenc(meta)
+    let tid = new_id("tk")
+    let now = now_ns()
+    let label = "Voice · ${kind_label}"
+    let prompt = "Imported or recorded audio take"
+    let model_n = model_name
+    let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${tid}, ${project_id}, '', 'audio', 'succeeded', ${label}, ${wav_url}, '', ${prompt}, '', 0, ${model_n}, 'recorded', 0, ${dur_ms}, 1, '', ${now})")?
+    q_exec(sql"UPDATE takes SET meta_json = ${meta_js} WHERE id = ${tid}")?
+
+    if !line_id.is_empty() {
+        q_exec(sql"UPDATE script_lines SET audio_path = ${wav_url}, audio_duration_ms = ${dur_ms}, rev = rev + 1 WHERE id = ${line_id}")?
+    }
+    let take = get_take_by_id(tid)?
+    AudioTakeResult { take, peaks, speech_ms }
+}
+
+@derive(std.Json)
+pub struct AudioMeta {
+    pub peaks: Vec<i64> = [],
+    pub speech_ms: i64 = 0,
+    pub source_label: str = "",
+}
+
+fn audio_ext_of(name: str) -> str {
+    let s = name.trim()
+    if s.ends_with(".mp3") { return "mp3" }
+    if s.ends_with(".m4a") { return "m4a" }
+    if s.ends_with(".ogg") { return "ogg" }
+    if s.ends_with(".flac") { return "flac" }
+    if s.ends_with(".webm") { return "webm" }
+    "wav"
+}
+
+pub fn compute_peaks_from_pcm(bytes: [u8], window_samples: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    let total_samples = bytes.len().to_i64() / 2
+    let win = if window_samples < 8 { 8 } else { window_samples }
+    let buckets = total_samples / win
+    for b in 0..buckets {
+        let lo_min: i64 = 32767
+        let hi_max: i64 = -32768
+        for k in 0..win {
+            let sample_i = b * win + k
+            let byte_i = sample_i.to_u64() * 2
+            let lo_b = bytes[byte_i].to_i64()
+            let hi_b = bytes[byte_i + 1].to_i64()
+            let u = hi_b * 256 + lo_b
+            let sv = if u >= 32768 { u - 65536 } else { u }
+            if sv < lo_min { lo_min = sv }
+            if sv > hi_max { hi_max = sv }
+        }
+        out.push(lo_min)
+        out.push(hi_max)
+    }
+    out
+}
+
+pub fn estimate_speech_from_peaks(peaks: [i64]) -> i64 {
+    let buckets = peaks.len() / 2
+    if buckets == 0 { return 0 }
+    let active: i64 = 0
+    for i in 0..buckets {
+        let hi = peaks[i * 2 + 1]
+        let lo = peaks[i * 2]
+        let amp = if hi > -lo { hi } else { -lo }
+        if amp > 900 { active += 1 }
+    }
+    active * 10
+}
+
+pub fn synth_scratch_wav_for_text(text: str, seed: u64) -> (Vec<u8>, Vec<i64>, i64) {
+    let sr: u64 = 24000
+    let words = core.count_words(text)
+    let speech_ms_u = core.estimate_speech_ms(words, "natural")
+    let speech_ms = if speech_ms_u < 1200 { 1200 } else { speech_ms_u }
+    let dur_ms = speech_ms + 800
+    let total_samples = (dur_ms * sr) / 1000u64
+    let samples: Vec<i64> = Vec.with_capacity(total_samples)
+    let base_pitch = 115.0 + (hash01(seed, 7, 91) * 65.0)
+    let phase_inc_base = base_pitch / 24000.0
+    let n_words = if words == 0 { 1 } else { words }
+    let word_span_samples = (speech_ms * sr) / 1000u64 / n_words
+    let pre_samples = (200 * sr) / 1000u64
+
+    for i in 0..total_samples {
+        let sample: i64 = 0
+        if i >= pre_samples && i < pre_samples + word_span_samples * n_words {
+            let rel = i - pre_samples
+            let wi = rel / word_span_samples
+            let in_w = rel % word_span_samples
+            let frac = in_w.to_f64() / (word_span_samples.to_f64() + 1.0)
+            let env = if frac < 0.12 { frac / 0.12 } else if frac > 0.86 { (1.0 - frac) / 0.14 } else { 1.0 }
+            let syll = (trig_sin(in_w.to_f64() * 0.0016 + wi.to_f64() * 1.7) + 1.0) * 0.5
+            let pitch_mod = 1.0 + 0.06 * trig_sin(rel.to_f64() * 0.00012) + syll * 0.08
+            let phase = (i.to_f64() * phase_inc_base * pitch_mod) % 1.0
+            let p2 = phase * 2.0
+            let p3 = phase * 3.0
+            let wave = trig_sin(phase * 6.2831853) * 0.55 + trig_sin(p2 * 6.2831853) * 0.28 + trig_sin(p3 * 6.2831853) * 0.17
+            let amp = env * (0.35 + 0.65 * syll) * 15000.0
+            sample = (wave * amp).to_i64()
+        }
+        samples.push(sample)
+    }
+
+    let pcm_len = samples.len() * 2
+    let bytes = std.bytes.Bytes.with_capacity(pcm_len + 44)
+    push_wav_header(mut bytes, sr.to_u32(), 1u16, pcm_len)
+    for s in samples {
+        let v = if s < 0 { (65536 + s).to_u64() } else { s.to_u64() }
+        bytes.push_byte((v & 255u64).to_u8())
+        bytes.push_byte(((v >> 8) & 255u64).to_u8())
+    }
+    let wav_bytes = std.bytes.Bytes.into_vec(move bytes)
+    let peaks = compute_peaks_from_samples(samples, 240)
+    (wav_bytes, peaks, dur_ms.to_i64())
+}
+
+priv fn push_wav_header(mut b: std.bytes.Bytes, sr: u32, channels: u16, data_len: u64) {
+    b.push_str("RIFF")
+    push_u32_le(mut b, (36 + data_len).to_u32())
+    b.push_str("WAVEfmt ")
+    push_u32_le(mut b, 16u32)
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    b.push_byte(channels.to_u8())
+    b.push_byte(0u8)
+    push_u32_le(mut b, sr)
+    push_u32_le(mut b, sr * 2)
+    b.push_byte(2u8)
+    b.push_byte(0u8)
+    b.push_byte(16u8)
+    b.push_byte(0u8)
+    b.push_str("data")
+    push_u32_le(mut b, data_len.to_u32())
+}
+
+priv fn push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 255u32).to_u8())
+    b.push_byte(((v >> 8) & 255u32).to_u8())
+    b.push_byte(((v >> 16) & 255u32).to_u8())
+    b.push_byte(((v >> 24) & 255u32).to_u8())
+}
+
+priv fn compute_peaks_from_samples(samples: [i64], win: i64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    let buckets = samples.len().to_i64() / win
+    for b in 0..buckets {
+        let mn_lo: i64 = 32767
+        let mx_hi: i64 = -32768
+        for k in 0..win {
+            let s = samples[(b * win + k).to_u64()]
+            if s < mn_lo { mn_lo = s }
+            if s > mx_hi { mx_hi = s }
+        }
+        out.push(mn_lo)
+        out.push(mx_hi)
+    }
+    out
+}
+
+pub fn generate_scratch_voices_full(project_id: str, scene_id: str) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    ensure_dir("data/media/audio")?
+    let lines = list_scene_lines(scene_id)?
+    let n: i64 = 0
+    for ln in lines {
+        if ln.kind != "dialogue" { continue }
+        let seed = hash_u64(ln.text.len() ^ now_ns().to_u64())
+        let (wav, peaks, dur_ms) = synth_scratch_wav_for_text(ln.text, seed)
+        let id = new_id("tk")
+        let wav_rel = "data/media/audio/${id}.wav"
+        write_file_bytes(wav_rel, wav)?
+        let url = "/media/audio/${id}.wav"
+        let label = "Scratch voice · ${ln.speaker}"
+        let prompt_t = "Scratch cadence track for animatic timing (record or generate voice to replace)"
+        let now = now_ns()
+        let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${id}, ${project_id}, '', 'audio', 'succeeded', ${label}, ${url}, '', ${prompt_t}, '', 0, 'scratch_formant', 'local_scratch', 0, ${dur_ms}, 1, '', ${now})")?
+        let meta = AudioMeta { peaks, speech_ms: dur_ms - 800, source_label: "scratch" }
+        let mj = jenc(meta)
+        let _ = q_exec(sql"UPDATE takes SET meta_json = ${mj} WHERE id = ${id}")?
+        let lid = ln.id.clone()
+        let _ = q_exec(sql"UPDATE script_lines SET audio_path = ${url}, audio_duration_ms = ${dur_ms}, rev = rev + 1 WHERE id = ${lid}")?
+        n += 1
+    }
+    n
+}
+
+pub fn audio_take_detail(take_id: str) -> AudioTakeResult needs { sql.Db } fails { ApiError } {
+    let t = get_take_by_id(take_id)?
+    let rows = q_all<MetaRow>(sql"SELECT meta_json FROM takes WHERE id = ${take_id}")?
+    let mut_m = AudioMeta {}
+    if rows.len() > 0 && !rows[0].meta_json.is_empty() {
+        mut_m = try { std.json.decode<AudioMeta>(rows[0].meta_json)? } catch { _ => AudioMeta {} }
+    }
+    AudioTakeResult { take: t, peaks: mut_m.peaks.clone(), speech_ms: mut_m.speech_ms }
+}

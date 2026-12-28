@@ -1,0 +1,140 @@
+namespace core
+
+pub fn script_kind_order() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("scene")
+    v.push("action")
+    v.push("character")
+    v.push("dialogue")
+    v.push("shot")
+    v.push("parenthetical")
+    v.push("transition")
+    v.push("act")
+    v
+}
+
+pub fn next_script_kind(kind: str) -> str {
+    match kind {
+        "scene" => "action",
+        "character" => "dialogue",
+        "parenthetical" => "dialogue",
+        "dialogue" => "action",
+        "transition" => "scene",
+        "act" => "scene",
+        _ => "action",
+    }
+}
+
+pub fn step_script_kind(kind: str, forward: bool) -> str {
+    let order = script_kind_order()
+    let idx: i64 = 0
+    for i in 0..order.len() {
+        if order[i] == kind { idx = i.to_i64() }
+    }
+    let next = if forward { idx + 1 } else { idx - 1 }
+    let len = order.len().to_i64()
+    let wrapped = ((next % len) + len) % len
+    order[wrapped.to_u64()].clone()
+}
+
+pub fn is_scene_heading_text(text: str) -> bool {
+    let u = up(text.trim())
+    u.starts_with("INT.") || u.starts_with("EXT.") || u.starts_with("INT ") || u.starts_with("EXT ") || u.starts_with("INT./EXT.") || u.starts_with("I/E")
+}
+
+pub fn looks_like_act_text(text: str) -> bool {
+    let u = up(text.trim())
+    u.starts_with("# ACT ") || u.starts_with("ACT ") || u.starts_with("PROLOGUE") || u.starts_with("EPILOGUE") || u.starts_with("CHAPTER ")
+}
+
+pub fn is_transition_text(text: str) -> bool {
+    let u = up(text.trim())
+    u.ends_with("TO:") || u.starts_with("FADE OUT") || u.starts_with("CUT TO") || u.starts_with("SMASH CUT")
+}
+
+pub fn is_upper_cue(text: str) -> bool {
+    let t = text.trim()
+    let n = t.len()
+    if n < 2 || n > 40 { return false }
+    if t.contains(".") && !t.contains("(") { return false }
+    let letters: u64 = 0
+    let lower: u64 = 0
+    for i in 0..n {
+        let b = t.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            letters += 1
+        } else if b >= 97u8 && b <= 122u8 {
+            lower += 1
+        } else if !(b == 32u8 || b == 45u8 || b == 39u8 || b == 40u8 || b == 41u8 || b == 46u8) {
+            return false
+        }
+    }
+    letters >= 2 && lower == 0
+}
+
+@derive(Eq, std.Json)
+pub struct FountainLine {
+    pub kind: str,
+    pub speaker: str,
+    pub text: str,
+}
+
+pub fn parse_fountain(src: str) -> Vec<FountainLine> {
+    let out: Vec<FountainLine> = Vec.new()
+    let raw_lines = src.lines()
+    let cleaned: Vec<str> = Vec.new()
+    for raw in raw_lines {
+        cleaned.push(raw.trim())
+    }
+    let prev_kind = "blank"
+    let i: u64 = 0
+    while i < cleaned.len() {
+        let t = cleaned[i].clone()
+        if t.is_empty() {
+            prev_kind = "blank"
+            i += 1
+            continue
+        }
+        if looks_like_act_text(t) {
+            let clean = t.replace("# ", "").trim()
+            out.push(FountainLine { kind: "act", speaker: "", text: clean })
+            prev_kind = "act"
+            i += 1
+            continue
+        }
+        if is_scene_heading_text(t) {
+            out.push(FountainLine { kind: "scene", speaker: "", text: t })
+            prev_kind = "scene"
+            i += 1
+            continue
+        }
+        if is_transition_text(t) {
+            out.push(FountainLine { kind: "transition", speaker: "", text: t })
+            prev_kind = "transition"
+            i += 1
+            continue
+        }
+        if t.starts_with("(") && t.ends_with(")") {
+            out.push(FountainLine { kind: "parenthetical", speaker: "", text: t })
+            prev_kind = "parenthetical"
+            i += 1
+            continue
+        }
+        if is_upper_cue(t) && i + 1 < cleaned.len() && !cleaned[i + 1].is_empty() {
+            out.push(FountainLine { kind: "character", speaker: t.clone(), text: t })
+            prev_kind = "character"
+            i += 1
+            continue
+        }
+        if prev_kind == "character" || prev_kind == "parenthetical" || prev_kind == "dialogue" {
+            out.push(FountainLine { kind: "dialogue", speaker: "", text: t })
+            prev_kind = "dialogue"
+            i += 1
+            continue
+        }
+        out.push(FountainLine { kind: "action", speaker: "", text: t })
+        prev_kind = "action"
+        i += 1
+    }
+    out
+}

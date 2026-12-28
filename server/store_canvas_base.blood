@@ -1,0 +1,70 @@
+namespace server
+
+@derive(std.Json)
+pub struct NodeSeed {
+    pub kind: str,
+    pub title: str,
+    pub ref_id: str = "",
+    pub parent_id: str = "",
+    pub body: str = "",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub w: f64 = 320.0,
+    pub h: f64 = 250.0,
+    pub locked: i64 = 0,
+}
+
+pub fn node_insert_q(n: NodeRow) -> sql.Query {
+    sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES(${n.id}, ${n.canvas_id}, ${n.scene_id}, ${n.kind}, ${n.ref_id}, ${n.parent_id}, ${n.x}, ${n.y}, ${n.w}, ${n.h}, ${n.locked}, ${n.title}, ${n.body}, ${n.rev})"
+}
+
+pub fn node_seed_row(canvas_id: str, scene_id: str, seed: NodeSeed) -> NodeRow needs { std.sys.Clock } {
+    NodeRow { id: new_id("nd"), canvas_id: canvas_id.clone(), scene_id: scene_id.clone(), kind: seed.kind.clone(), ref_id: seed.ref_id.clone(), parent_id: seed.parent_id.clone(), x: seed.x, y: seed.y, w: seed.w, h: seed.h, locked: seed.locked, title: seed.title.clone(), body: seed.body.clone(), rev: 1 }
+}
+
+pub fn node_seed_q(canvas_id: str, scene_id: str, seed: NodeSeed) -> sql.Query needs { std.sys.Clock } {
+    node_insert_q(node_seed_row(canvas_id, scene_id, seed))
+}
+
+pub fn starter_canvas_queries_for(canvas_id: str, scene_id: str) -> Vec<sql.Query> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let scene = get_scene(scene_id)?
+    let project_id = scene.project_id.clone()
+    let out: Vec<sql.Query> = Vec.new()
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "section", title: "Scene References", body: "Locked reference strip — characters, clean plate, lighting & props", x: -120.0, y: -580.0, w: 1620.0, h: 350.0, locked: 1 }))
+
+    let summary_body = if scene.synopsis.is_empty() { "${scene.time_of_day} · ${scene.weather} · ${scene.mood}" } else { scene.synopsis }
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "text_note", title: scene.heading, body: summary_body, x: -120.0, y: -195.0, w: 390.0, h: 405.0 }))
+
+    let locs = q_all<LocationRow>(sql"SELECT id, project_id, name, kind, canonical_block, palette, rev FROM locations WHERE project_id = ${project_id} ORDER BY name ASC")?
+    let found_loc: str = ""
+    for l in locs {
+        if l.name == scene.location_name || (scene.location_id != "" && l.id == scene.location_id) {
+            found_loc = l.id.clone()
+        }
+    }
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "location_card", title: scene.location_name, body: "${scene.time_of_day} · ${scene.weather}", ref_id: found_loc, x: -95.0, y: -530.0, w: 250.0, h: 270.0 }))
+
+    let chars = q_all<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE project_id = ${project_id} ORDER BY name ASC LIMIT 2")?
+    for i in 0..chars.len() {
+        let x = 170.0 + i.to_f64() * 265.0
+        out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "character_card", title: chars[i].name.clone(), body: chars[i].role_tier.clone(), ref_id: chars[i].id.clone(), x, y: -530.0, w: 250.0, h: 270.0 }))
+    }
+
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "lighting_plot", title: "Lighting Plot", body: "Key ${scene.time_of_day} · ${scene.mood}", x: 700.0, y: -530.0, w: 250.0, h: 270.0 }))
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "blocking", title: "2D Blocking / 180° Axis", body: "Plan positions, eyelines and cameras", x: 965.0, y: -530.0, w: 250.0, h: 270.0 }))
+
+    let props = list_props(project_id)?
+    if props.len() > 0 {
+        out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "prop_card", title: props[0].name.clone(), body: props[0].description.clone(), ref_id: props[0].id.clone(), x: 1230.0, y: -530.0, w: 250.0, h: 270.0 }))
+    } else {
+        out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "text_note", title: "Weather & Light", body: "${scene.weather} · ${scene.time_of_day}", x: 1230.0, y: -530.0, w: 250.0, h: 270.0 }))
+    }
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "text_note", title: "Soundscape", body: "${scene.weather} ambience · dialogue cues · practicals & room tone", x: 290.0, y: -195.0, w: 390.0, h: 405.0 }))
+
+    out
+}
+
+pub fn get_canvas_by_scene(scene_id: str) -> CanvasRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let s = get_scene(scene_id)?
+    ensure_canvas_for_scene(s.id, s.project_id)?
+}

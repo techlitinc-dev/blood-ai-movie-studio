@@ -1,0 +1,96 @@
+namespace server
+
+pub fn route_c(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } {
+    route_c_inner(mut req) catch { e => http.Response.json(e.status, e) }
+}
+
+fn route_c_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let rid = req.route_id()
+    if rid == 180 {
+        let b = req_json<StageRouteBody>(req)?
+        return ok_json(stage_items_full(b.project_id, b.items, b.chat_id)?)
+    }
+    if rid == 181 {
+        let gid = param_or(req, 0)
+        enqueue_generation_ids(ids_one_pub(gid))?
+        return ok_json(get_gen(gid)?)
+    }
+    if rid == 182 { return ok_json(cancel_generation_full(param_or(req, 0))?) }
+    if rid == 183 { return ok_json(active_or_recent_gens(param_or(req, 0))?) }
+    if rid == 184 {
+        let only_p = query_param(req, "pending") != "0"
+        return ok_json(list_approval_views(param_or(req, 0), only_p)?)
+    }
+    if rid == 185 { return ok_json(get_approval_view(param_or(req, 0))?) }
+    if rid == 186 { return ok_json(decide_approval_full(param_or(req, 0), req_json<ApprovalDecideBody>(req)?)?) }
+    if rid == 187 {
+        let pid = param_or(req, 0)
+        return ok_json(run_continuity_full(pid, query_param(req, "scene_id"), query_param(req, "act_id"))?)
+    }
+    if rid == 188 {
+        let b = req_json<FixContinuityBody>(req)?
+        return ok_json(CountOnly { n: apply_continuity_fix_full(b)? })
+    }
+
+    if rid == 200 {
+        let b = req_json<AudioUploadBody>(req)?
+        let bytes = b64_decode(b.data_b64)?
+        return ok_json(save_audio_bytes_and_process(b.project_id, bytes, b.filename, b.line_id, b.character_name, "recorded_audio")?)
+    }
+    if rid == 201 { return ok_json(audio_take_detail(param_or(req, 0))?) }
+    if rid == 202 {
+        let b = req_json<ScratchVoiceBody>(req)?
+        return ok_json(CountOnly { n: generate_scratch_voices_full(b.project_id, b.scene_id)? })
+    }
+    if rid == 203 {
+        let key = query_param(req, "key")
+        if key.is_empty() { fail api_err(400, "key_required", "timeline key query param required") }
+        return ok_json(get_timeline_payload(key)?)
+    }
+    if rid == 204 {
+        let b = req_json<AutoEditRouteBody>(req)?
+        let ab = AutoEditBody { scope: b.scope.clone(), scope_id: b.scope_id.clone(), use_sketches: b.use_sketches }
+        let key = if b.timeline_key.is_empty() { timeline_key_str(b.scope, b.scope_id) } else { b.timeline_key }
+        return ok_json(auto_edit_timeline_full(key, ab, b.project_id)?)
+    }
+    if rid == 205 {
+        let b = req_json<TimelineOpsRouteBody>(req)?
+        return ok_json(apply_timeline_ops(b.timeline_key, TimelineOpsBody { ops: b.ops.clone() }))?
+    }
+    if rid == 206 {
+        let b = req_json<StartExportBody>(req)?
+        let pid = query_param(req, "project_id")
+        let use_pid = if pid.is_empty() { active_proj_for_timeline(b.timeline_key.clone())? } else { pid }
+        return ok_json(start_export_full(use_pid, b)?)
+    }
+    if rid == 207 { return ok_json(list_exports(param_or(req, 0))?) }
+
+    if rid == 220 { return ok_json(list_threads_full(param_or(req, 0))?) }
+    if rid == 221 { return created_json(create_thread_full(param_or(req, 0), req_json<CreateThreadBody>(req)?)?) }
+    if rid == 222 { return ok_json(list_messages_full(param_or(req, 0))?) }
+    if rid == 223 { return ok_json(send_chat_full(param_or(req, 0), req_json<SendChatBody>(req)?)?) }
+
+    http.Response.text(404, "unknown route in group c")
+}
+
+fn ids_one_pub(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(id.clone())
+    v
+}
+
+fn active_proj_for_timeline(key: str) -> str needs { sql.Db } fails { ApiError } {
+    let parts = key.split(":")
+    if parts.len() >= 2 {
+        let scope = parts[0]
+        let sid = parts[1]
+        if scope == "scene" { let s_tmp = get_scene(sid)?
+            return s_tmp.project_id.clone() }
+        if scope == "act" { let a_tmp = get_act(sid)?
+            return a_tmp.project_id.clone() }
+        if scope == "project" { return sid.clone() }
+    }
+    let projs = list_projects()?
+    if projs.len() > 0 { return projs[0].id.clone() }
+    fail api_err(404, "no_project", "No project found for timeline")
+}

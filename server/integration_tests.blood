@@ -1,0 +1,355 @@
+namespace server
+
+priv fn rm_file_quiet(path: str) -> () needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)? } catch { _ => {} }
+}
+
+priv fn rm_tree_quiet(path: str) -> () needs { std.sys.Fs } {
+    try { std.sys.Fs.remove_tree(path)? } catch { _ => {} }
+}
+
+priv fn local_exists(rel: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(rel) ?? false
+}
+
+priv fn setup_test_film(name: str, mode: str) -> ProjectRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let p = create_project_with_structure(CreateProjectBody {
+        name: name.clone(), logline: "Integration test film about time and salt water.",
+        genre: "Noir", aspect_ratio: "2.39:1", fps: 24,
+        style_name: "Test Noir", style_prompt: "moody 35mm grain, teal and amber", act_mode: "preset3",
+    })?
+    let apm = mode.clone()
+    let pid2 = p.id.clone()
+    let _ = q_exec(sql"UPDATE projects SET approval_mode = ${apm} WHERE id = ${pid2}")?
+    get_project(p.id)?
+}
+
+priv fn http_json_str(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+test "HTTP routes create project, scene 1:1 canvas, line-driven scene creation and story order" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let b1 = std.json.encode(CreateProjectBody { name: "HTTP Noir Test", act_mode: "count", act_count: 5 })
+        let rp = http.call(.Post, "/api/v1/projects", "Content-Type: application/json", b1)
+        assert rp.status == 201u16
+        let proj = std.json.decode<ProjectRow>(http_json_str(rp))?
+        assert proj.name == "HTTP Noir Test"
+
+        let acts = list_acts(proj.id)?
+        assert acts.len() == 5
+        let s1 = create_scene_full(proj.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. CABIN - NIGHT" }, Vec.new())?
+        let s2 = create_scene_full(proj.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. PIER - DUSK" }, Vec.new())?
+        let s3 = create_scene_full(proj.id, CreateSceneBody { act_id: acts[1].id.clone(), heading: "EXT. DECK - DAWN" }, Vec.new())?
+
+        let all_sc = list_all_scenes(proj.id)?
+        assert all_sc.len() == 4
+        let pos1: i64 = 0
+        let pos2: i64 = 0
+        let pos3: i64 = 0
+        for i in 0..all_sc.len() {
+            if all_sc[i].id == s1.id { pos1 = i.to_i64() }
+            if all_sc[i].id == s2.id { pos2 = i.to_i64() }
+            if all_sc[i].id == s3.id { pos3 = i.to_i64() }
+        }
+        assert pos1 < pos2 && pos2 < pos3
+        assert all_sc[pos2.to_u64()].scene_num == all_sc[pos1.to_u64()].scene_num + 1
+        assert all_sc[pos3.to_u64()].scene_num == 1
+
+        // Separate 1:1 canvases and starter nodes
+        let cv1 = get_canvas_by_scene(s1.id)?
+        let cv2 = get_canvas_by_scene(s2.id)?
+        assert cv1.id != cv2.id
+
+        // INT. line in script creates a new scene on the HTTP route
+        let body_js = std.json.encode(AppendLinesBody {
+            scene_id: s2.id.clone(), after_line_id: "",
+            lines: [
+                LineInput { kind: "action", text: "She lowers the lantern.", speaker: "", delivery: "" },
+                LineInput { kind: "scene", text: "EXT. LIGHTHOUSE STAIRS - NIGHT", speaker: "", delivery: "" },
+                LineInput { kind: "dialogue", text: "Stay behind me.", speaker: "MARA", delivery: "" },
+            ],
+        })
+        let lr = http.call(.Post, "/api/v1/scenes/${s2.id}/lines", "Content-Type: application/json", body_js)
+        assert lr.status == 200u16
+        let ar = std.json.decode<AppendLinesResult>(http_json_str(lr))?
+        assert ar.created_scenes.len() == 1
+        assert ar.created_scenes[0].heading == "EXT. LIGHTHOUSE STAIRS - NIGHT"
+        let all_after = list_all_scenes(proj.id)?
+        assert all_after.len() == 5
+
+        // Health and poll endpoints respond
+        let hz = http.call(.Get, "/healthz")
+        assert hz.status == 200u16
+        let poll = http.call(.Get, "/api/v1/poll?project_id=${proj.id}")
+        assert poll.status == 200u16
+    }
+}
+
+test "conditional undo restores edited lines but skips lines modified since" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let p = setup_test_film("Undo Test Film", "auto")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. OFFICE - NIGHT" }, Vec.new())?
+        let _ = append_lines_to_scene_pub(sc.id, [LineInput { kind: "dialogue", text: "Original first line", speaker: "A", delivery: "" }, LineInput { kind: "dialogue", text: "Original second line", speaker: "B", delivery: "" }], "")?
+        let ls = list_scene_lines(sc.id)?
+        let l0 = ls[0].clone()
+        let l1 = ls[1].clone()
+
+        let steps: Vec<UndoStep> = [
+            UndoStep { kind: "restore", table: "script_lines", id: l0.id.clone(), data_json: jenc(l0), target_rev: l0.rev + 1 },
+            UndoStep { kind: "restore", table: "script_lines", id: l1.id.clone(), data_json: jenc(l1), target_rev: l1.rev + 1 },
+        ]
+        let t0 = l0.text.clone()
+        let t1 = l1.text.clone()
+        let _ = q_exec(sql"UPDATE script_lines SET text = 'Changed one', rev = rev + 1 WHERE id = ${l0.id}")?
+        let _ = q_exec(sql"UPDATE script_lines SET text = 'Changed two', rev = rev + 1 WHERE id = ${l1.id}")?
+        // Manual edit after change on l1 should block its undo
+        let _ = q_exec(sql"UPDATE script_lines SET text = 'User edited again', rev = rev + 1 WHERE id = ${l1.id}")?
+        let _ = save_undo_group(p.id, "Test batch edit", steps)?
+        let u = undo_latest_group(p.id)?
+        assert u.reverted == 1
+        assert u.skipped == 1
+        assert get_line(l0.id)?.text == t0
+        assert get_line(l1.id)?.text == "User edited again"
+        assert t0.len() > 0 && t1.len() > 0
+    }
+}
+
+test "manual approval stages frames and partial approve renders only checked local takes" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = setup_test_film("Partial Approve Film", "manual")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. QUAY - NIGHT" }, Vec.new())?
+        let shots = plan_shots_for_scene_full(sc.id, "lean")?
+        assert shots.len() >= 2
+        assert shots.len() < 10
+
+        // Shot cards live on this scene canvas only
+        let cv = get_canvas_by_scene(sc.id)?
+        let nodes = list_canvas_nodes(cv.id)?
+        let shot_card_count: u64 = 0
+        for n in nodes {
+            if n.kind == "shot_card" { shot_card_count += 1 }
+            assert n.scene_id == sc.id
+        }
+        assert shot_card_count == shots.len()
+
+        let items = [StageItemIn { kind: "frame", shot_id: shots[0].id.clone(), scene_id: sc.id.clone(), place_node: true }, StageItemIn { kind: "frame", shot_id: shots[1].id.clone(), scene_id: sc.id.clone(), place_node: true }]
+        let st = stage_items_full(p.id, items, "")?
+        assert st.approval_id != ""
+        let av0 = get_approval_view(st.approval_id)?
+        assert av0.items.len() == 2
+
+        // Uncheck item 2, run item 1 only
+        let dec: Vec<ApprovalDecisionItem> = [ApprovalDecisionItem { gen_id: av0.items[0].gen_id.clone(), checked: true, model: "studio_concept", prompt: av0.items[0].prompt.clone() }, ApprovalDecisionItem { gen_id: av0.items[1].gen_id.clone(), checked: false, model: "studio_concept", prompt: av0.items[1].prompt.clone() }]
+        let _ = decide_approval_full(st.approval_id, ApprovalDecideBody { decisions: dec, skip_all: false })?
+        for k in 0..20 {
+            let n = advance_jobs(p.id, 2)?
+            if n == 0 { break }
+        }
+        let takes = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id = ${shots[0].id} AND status = 'succeeded'")?
+        assert takes.len() >= 1
+        let url = takes[0].asset_path.clone()
+        assert url.starts_with("/media/")
+        assert local_exists(local_path_from_url(url))
+        // Unchecked item remains staged
+        let t2 = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id = ${shots[1].id}")?
+        assert t2.len() == 1
+        assert t2[0].status == "staged"
+
+        for t in takes { rm_file_quiet(local_path_from_url(t.asset_path.clone())) }
+        rm_file_quiet(local_path_from_url(takes[0].thumb_path.clone()))
+    }
+}
+
+@derive(std.Json)
+struct ProbeTextIn { pub text: str = "" }
+@derive(std.Json)
+struct ProbeDimIn { pub width: i64 = 0, pub height: i64 = 0 }
+@derive(std.Json)
+struct ProbeSeedIn { pub seed: i64 = 0 }
+@derive(std.Json)
+struct ProbeWanIn { pub width: i64 = 0, pub length: i64 = 0 }
+@derive(std.Json)
+struct ProbeNodeT { pub inputs: ProbeTextIn, pub class_type: str = "" }
+@derive(std.Json)
+struct ProbeNodeD { pub inputs: ProbeDimIn, pub class_type: str = "" }
+@derive(std.Json)
+struct ProbeNodeS { pub inputs: ProbeSeedIn, pub class_type: str = "" }
+@derive(std.Json)
+struct ProbeNodeW { pub inputs: ProbeWanIn, pub class_type: str = "" }
+@derive(std.Json)
+struct FluxWfProbe {
+    @std.Json(rename: "6") pub prompt_node: ProbeNodeT,
+    @std.Json(rename: "5") pub size_node: ProbeNodeD,
+    @std.Json(rename: "3") pub sampler_node: ProbeNodeS,
+}
+@derive(std.Json)
+struct WanWfProbe {
+    @std.Json(rename: "5") pub prompt_node: ProbeNodeT,
+    @std.Json(rename: "7") pub dims_node: ProbeNodeW,
+    @std.Json(rename: "8") pub sampler_node: ProbeNodeS,
+}
+
+test "RunPod ComfyUI workflow builders emit valid JSON with unicode and quote prompts" {
+    let tricky = "Ada says \"hold the watch\" — 雨の夜 🌧️ close-up, 35mm"
+    let wf = build_flux_api_workflow(tricky, "blurry, text, watermark", 123456789, 1344, 768, 24, "flux1-dev.safetensors")
+    let decoded = std.json.decode<FluxWfProbe>(wf)?
+    assert decoded.prompt_node.inputs.text == tricky
+    assert decoded.size_node.inputs.width == 1344
+    assert decoded.size_node.inputs.height == 768
+    assert decoded.sampler_node.inputs.seed == 123456789
+    let wan_prompt = "slow dolly in, \"rain\" 🌧️"
+    let wf2 = build_wan_api_workflow(wan_prompt, "warp", 42, 1280, 536, 49, "start.png", "wan2.2_i2v.safetensors")
+    let decoded2 = std.json.decode<WanWfProbe>(wf2)?
+    assert decoded2.prompt_node.inputs.text == wan_prompt
+    assert decoded2.dims_node.inputs.width == 1280
+    assert decoded2.dims_node.inputs.length == 49
+}
+
+test "image-to-prompt analyzer extracts six swatches and Kelvin estimate from rendered still" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let id = new_id("iptt")
+        let fname = "test_ipt_${id}.jpg"
+        let rel = "data/media/${fname}"
+        let c = render_shot_image(ShotRenderSpec { seed: 77, time_of_day: "golden", weather: "clear", location_hint: "Harbor breakwater", size: "wide", angle: "eye_level", kelvin: 3200, subject_hex: "#6a7d63", subject2_hex: "#465668", style_kind: "bob coat", is_insert: false, prop_kind: "watch", film_frame: true })
+        c.save_jpg(rel, 88)?
+        assert local_exists(rel)
+        let out = analyze_image_to_prompt_full(ImageToPromptBody { asset_url: "/media/${fname}", note: "Harbor figure in amber light" })?
+        assert out.palette_hex.len() == 6
+        assert out.color_temp_estimate_k >= 1800 && out.color_temp_estimate_k <= 12000
+        assert out.reconstructed_prompt.len() > 20
+        rm_file_quiet(rel)
+    }
+}
+
+test "timeline auto-edit and export worker render real H.264 MP4 with EDL and CSV sidecars" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let p = setup_test_film("Export Test Film", "auto")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. DECK - DAWN" }, Vec.new())?
+        let _ = append_lines_to_scene_pub(sc.id, [LineInput { kind: "dialogue", text: "The harbor is quiet.", speaker: "ADA", delivery: "" }], "")?
+        let shots = plan_shots_for_scene_full(sc.id, "lean")?
+        assert shots.len() >= 1
+        let n_scr = generate_scratch_voices_full(p.id, sc.id)?
+        assert n_scr >= 1
+        let key = timeline_key_str("scene", sc.id)
+        for s in shots {
+            let _ = q_exec(sql"UPDATE shots SET duration_ms = 1500 WHERE id = ${s.id}")?
+        }
+        let tl = auto_edit_timeline_full(key, AutoEditBody { scope: "scene", scope_id: sc.id.clone(), use_sketches: true }, p.id)?
+        assert tl.clips.len() >= 1
+
+        // Stage local frame for first shot so export uses fresh still if none existed
+
+        let ex = start_export_full(p.id, StartExportBody { timeline_key: key, resolution: "1080p", label: "Integration Master" })?
+        for k in 0..40 {
+            let _ = advance_exports(p.id)?
+            let cur = list_exports(p.id)?
+            let var_done = false
+            for e in cur {
+                if e.id == ex.id && e.status == "succeeded" { var_done = true }
+            }
+            if var_done { break }
+        }
+        let done_list = list_exports(p.id)?
+        let found_path = ""
+        for e in done_list {
+            if e.id == ex.id {
+                assert e.status == "succeeded"
+                found_path = e.video_path.clone()
+            }
+        }
+        assert found_path.starts_with("/media/exports/")
+        let disk_mp4 = local_path_from_url(found_path)
+        assert local_exists(disk_mp4)
+        let csv_disk = disk_mp4.replace(".mp4", "_shots.csv")
+        let edl_disk = disk_mp4.replace(".mp4", ".edl")
+        assert local_exists(csv_disk)
+        assert local_exists(edl_disk)
+
+        let pcmd = std.sys.command("ffprobe")
+        for pa in ["-v", "error", "-show_entries", "format=duration:stream=codec_name,width,height", "-of", "json"] {
+            std.sys.arg(mut pcmd, pa.clone())
+        }
+        std.sys.arg(mut pcmd, disk_mp4.clone())
+        let probe = std.sys.Process.run(pcmd)?
+        assert probe.stdout.contains("h264")
+        assert probe.stdout.contains("1280")
+        assert probe.stdout.contains("536")
+
+        // Cleanup exported artifacts and work directory
+        rm_file_quiet(disk_mp4)
+        rm_file_quiet(csv_disk)
+        rm_file_quiet(edl_disk)
+        let work_dir = "data/media/exports/work_${ex.id}"
+        rm_tree_quiet(work_dir)
+        rm_file_quiet(disk_mp4.replace(".mp4", ".mp4.tmp"))
+        let base_rel = "data/media/exports/base_${ex.id}.mp4"
+        rm_file_quiet(base_rel)
+        let final_lines = list_scene_lines(sc.id)?
+        for fl in final_lines {
+            if !fl.audio_path.is_empty() { rm_file_quiet(local_path_from_url(fl.audio_path.clone())) }
+        }
+    }
+}
+
+test "agent tighten intent returns inline diffs and Revert restores exact lines" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = setup_test_film("Agent Diff Film", "auto")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. PARLOR - NIGHT" }, Vec.new())?
+        let _ = append_lines_to_scene_pub(sc.id, [LineInput { kind: "dialogue", text: "Well, I think that we cannot stay here tonight.", speaker: "ADA", delivery: "" }], "")?
+        let before_lines = list_scene_lines(sc.id)?
+        let orig_text = ""
+        for l in before_lines { if l.kind == "dialogue" { orig_text = l.text.clone() } }
+        assert orig_text != ""
+
+        let res = send_chat_full(p.id, SendChatBody { thread_id: "", text: "Please tighten the dialogue in this scene", persona: "director", scene_id: sc.id.clone(), node_ids: [], context_label: "" })?
+        let advanced = advance_agent_messages(p.id)?
+        assert advanced == 1
+        let msg_rows = q_all<ChatMessageRow>(sql"SELECT id, project_id, chat_id, role, persona, text, meta_json, status, created_ns FROM chat_messages WHERE id = ${res.assistant_message_id}")?
+        let m = msg_rows[0].clone()
+        assert m.status == "complete"
+        let meta = jdec<AgentMeta>(m.meta_json)?
+        assert meta.diffs.len() >= 1
+        assert meta.op_group_id != ""
+
+        // Edit one diffed line manually before revert -> should be skipped
+        let first_d = meta.diffs[0].clone()
+        let u = apply_undo_group(meta.op_group_id.clone())?
+        assert u.reverted >= 1
+        let after = list_scene_lines(sc.id)?
+        let restored_ok = false
+        for l in after { if l.kind == "dialogue" && l.text == orig_text { restored_ok = true } }
+        assert restored_ok
+        assert first_d.old_text == orig_text
+    }
+}
+
+test "inserted script lines are recorded in project undo and removed on undo" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let p = setup_test_film("Line Insert Undo Film", "auto")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. BRIDGE - DAY" }, Vec.new())?
+        let _ = append_lines_to_scene_pub(sc.id, [LineInput { kind: "action", text: "Base action line", speaker: "", delivery: "" }], "")?
+        let before = list_scene_lines(sc.id)?
+        assert before.len() == 1
+        let anchor = before[0].id.clone()
+        let added = append_lines_to_scene_pub(sc.id, [LineInput { kind: "dialogue", text: "New line typed with Enter", speaker: "RIO", delivery: "" }], anchor)?
+        assert added.len() == 2
+        let u = undo_latest_group(p.id)?
+        assert u.reverted == 1
+        let after = list_scene_lines(sc.id)?
+        assert after.len() == 1
+        assert after[0].text == "Base action line"
+    }
+}

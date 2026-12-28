@@ -1,0 +1,238 @@
+namespace core
+
+@derive(std.Json, Eq)
+pub struct PlanLine {
+    pub id: str,
+    pub kind: str,
+    pub speaker: str,
+    pub text: str,
+}
+
+@derive(std.Json, Eq)
+pub struct PlanCharacter {
+    pub id: str,
+    pub name: str,
+    pub canonical_block: str,
+    pub costume: str,
+    pub color_hex: str,
+}
+
+@derive(std.Json, Eq)
+pub struct PlanSceneInput {
+    pub scene_id: str,
+    pub heading: str,
+    pub synopsis: str,
+    pub mood: str,
+    pub time_of_day: str,
+    pub weather: str,
+    pub location_name: str,
+    pub density: str = "standard",
+    pub lines: Vec<PlanLine>,
+    pub characters: Vec<PlanCharacter>,
+}
+
+@derive(std.Json, Eq)
+pub struct PlannedShot {
+    pub description: str,
+    pub purpose: str,
+    pub size: str,
+    pub angle: str,
+    pub focal_mm: u64,
+    pub move_kind: str,
+    pub move_speed: str,
+    pub duration_ms: u64,
+    pub key_dir: str,
+    pub kelvin: u64,
+    pub light_mood: str,
+    pub composition: str,
+    pub mood: str,
+    pub dialogue: str,
+    pub line_ids_json: str,
+    pub sound: str,
+    pub axis_side: str,
+    pub subject: str,
+    pub action: str,
+    pub light_quality: str,
+}
+
+priv fn speaker_index(chars: [PlanCharacter], name: str) -> i64 {
+    let target = low(name.trim())
+    for i in 0..chars.len() {
+        if low(chars[i].name.trim()) == target { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn sound_for_text(text: str, weather: str, location: str) -> str {
+    let cues: Vec<str> = Vec.new()
+    let w = low(weather)
+    if w.contains("rain") { cues.push("rain patter on canopy") }
+    if w.contains("wind") { cues.push("low wind whistle") }
+    if low(text).contains("step") || low(text).contains("walk") { cues.push("footsteps on hard floor") }
+    if low(text).contains("door") { cues.push("heavy door latch and hinge creak") }
+    if low(text).contains("watch") { cues.push("delicate mechanical tick of brass watch") }
+    if low(text).contains("train") || low(text).contains("platform") { cues.push("distant rail rumble and air brake hiss") }
+    if low(text).contains("bell") { cues.push("single ferry bell toll") }
+    if cues.is_empty() { cues.push("ambient room tone of ${location}") }
+    std.text.join(cues, "; ")
+}
+
+priv fn make_planned(desc: str, purpose: str, size: str, angle: str, focal: u64, mv: str, speed: str, dur: u64, key_dir: str, kelvin: u64, light_mood: str, comp: str, mood: str, dialogue: str, ids: [str], sound: str, axis: str, subject: str, action: str, light_q: str) -> PlannedShot {
+    PlannedShot {
+        description: desc.clone(),
+        purpose: purpose.clone(),
+        size: size.clone(),
+        angle: angle.clone(),
+        focal_mm: focal,
+        move_kind: mv.clone(),
+        move_speed: speed.clone(),
+        duration_ms: dur,
+        key_dir: key_dir.clone(),
+        kelvin,
+        light_mood: light_mood.clone(),
+        composition: comp.clone(),
+        mood: mood.clone(),
+        dialogue: dialogue.clone(),
+        line_ids_json: str_list_json(ids),
+        sound: sound.clone(),
+        axis_side: axis.clone(),
+        subject: subject.clone(),
+        action: action.clone(),
+        light_quality: light_q.clone(),
+    }
+}
+
+pub fn plan_scene_shots(input: PlanSceneInput) -> Vec<PlannedShot> {
+    let out: Vec<PlannedShot> = Vec.new()
+    let light = default_lighting_for_time(input.time_of_day, input.mood)
+    let loc_label = if input.location_name.is_empty() { input.heading } else { input.location_name }
+    let is_int = input.heading.contains("INT")
+    let establishing_size = if is_int { "wide" } else { "extreme_wide" }
+    let wide_move = if input.mood.contains("tense") { "static" } else { "crane" }
+    out.push(make_planned(
+        "Establishing wide of ${loc_label}, ${input.time_of_day}, ${input.weather} — geography and scale before coverage.",
+        "establish", establishing_size, "eye_level", 24, wide_move, "slow", 4500,
+        light.key_direction, light.color_temp_k, light.contrast, "leading lines converging on set landmark", input.mood,
+        "", [], sound_for_text(input.synopsis, input.weather, loc_label), "on_line",
+        "environment of ${loc_label} with cast placed in deep space", "establish spatial geography and atmosphere", light.quality
+    ))
+
+    let turn_speakers: Vec<str> = Vec.new()
+    let turn_id_csv: Vec<str> = Vec.new()
+    let turn_spoken: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < input.lines.len() {
+        let ln = input.lines[i]
+        if ln.kind == "character" {
+            let speaker = ln.text.clone()
+            let ids: Vec<str> = Vec.new()
+            let spoken: Vec<str> = Vec.new()
+            let j = i + 1
+            ids.push(ln.id.clone())
+            while j < input.lines.len() && (input.lines[j].kind == "parenthetical" || input.lines[j].kind == "dialogue") {
+                ids.push(input.lines[j].id.clone())
+                if input.lines[j].kind == "dialogue" { spoken.push(input.lines[j].text.clone()) }
+                j += 1
+            }
+            turn_speakers.push(speaker)
+            turn_id_csv.push(std.text.join(ids, ","))
+            turn_spoken.push(std.text.join(spoken, " "))
+            i = j
+        } else {
+            i += 1
+        }
+    }
+
+    let total_turns = turn_speakers.len()
+    let cap_turns: u64 = if input.density == "lean" { 5 } else if input.density == "rich" { 22 } else { 11 }
+    let mut_sel: Vec<u64> = Vec.new()
+    let t: u64 = 0
+    while t < total_turns {
+        if total_turns <= cap_turns {
+            mut_sel.push(t)
+        } else {
+            let pick_n = (t * cap_turns) / total_turns
+            let prev_n = if t == 0 { 0 } else { ((t - 1) * cap_turns) / total_turns }
+            if pick_n != prev_n { mut_sel.push(t) }
+        }
+        t += 1
+    }
+
+    let master_subject = if input.characters.len() >= 2 {
+        "${input.characters[0].name} and ${input.characters[1].name}"
+    } else if input.characters.len() == 1 {
+        input.characters[0].name
+    } else {
+        "the scene's principal cast"
+    }
+    out.push(make_planned(
+        "Master two-shot holding both characters in frame so the cut can always return to geography.",
+        "master", "medium_wide", "eye_level", 35, "static", "slow", 5000,
+        light.key_direction, light.color_temp_k, light.contrast, "balanced two-figure composition across shared space", input.mood,
+        "", [], sound_for_text(input.synopsis, input.weather, loc_label), "a",
+        master_subject, "play the exchange across the shared frame", light.quality
+    ))
+
+    for u_sel in 0..mut_sel.len() {
+        let u_ti = mut_sel[u_sel]
+        let speaker = turn_speakers[u_ti].clone()
+        let line_text = turn_spoken[u_ti].clone()
+        let words = count_words(line_text)
+        let ids_csv = turn_id_csv[u_ti].clone()
+        let line_ids: Vec<str> = ids_csv.split(",")
+        let other = if u_ti + 1 < turn_speakers.len() { turn_speakers[u_ti + 1].clone() } else { "scene partner" }
+        let axis = if u_ti % 2 == 0 { "a" } else { "b" }
+        let is_insert_turn = contains_any(line_text, ["watch", "letter", "key", "ring", "photo", "photograph", "envelope", "ticket", "pocket", "drawer", "gun", "knife", "glass"])
+        let is_emotional = contains_any(line_text, ["never", "stop", "midnight", "alone", "sorry", "truth", "lie", "dead", "gone", "promise", "leave", "stay"]) || line_text.ends_with("!")
+        let min_dur = min_shot_for_dialogue_ms(words, "natural")
+        let dur = if min_dur < 3500 { 3500 } else { min_dur }
+        let label_q = if speaker.trim().len() > 0 { speaker.clone() } else { other.clone() }
+        let texture = speaker_texture(input, speaker)
+
+        if is_insert_turn && u_ti % 2 == 1 {
+            let prop_subject = if contains_any(line_text, ["watch"]) { "the brass pocket watch" } else if contains_any(line_text, ["letter", "envelope", "ticket"]) { "the paper slip in gloved fingers" } else { "the story-turning prop" }
+            out.push(make_planned(
+                "Insert detail: ${prop_subject} revealed in close framing while ${label_q} speaks.",
+                "insert", "insert", "high", 100, "static", "slow", 3500,
+                light.key_direction, light.color_temp_k, light.contrast, "prop fills center third, background falls off", "precise",
+                "${label_q}: \"${line_text}\"", line_ids, sound_for_text(line_text, input.weather, loc_label), axis,
+                prop_subject, "held steady under a single hard edge highlight", light.quality
+            ))
+        }
+
+        if is_emotional {
+            out.push(make_planned(
+                "Close-up on ${label_q} — let the reaction land before the next line.",
+                "close", "close_up", if u_ti % 3 == 1 { "low" } else { "eye_level" }, 85, if u_ti % 2 == 0 { "push_in" } else { "static" }, "very slow", dur,
+                light.key_direction, light.color_temp_k, light.contrast, "eyes on upper third line, tight headroom", if input.mood.is_empty() { "tense" } else { input.mood },
+                "${label_q}: \"${line_text}\"", line_ids, sound_for_text(line_text, input.weather, loc_label), axis,
+                "${label_q} (${texture})", "micro-expression shifts as the line lands; hold gaze", light.quality
+            ))
+        } else {
+            let mv = if u_ti % 4 == 0 { "push_in" } else { "static" }
+            out.push(make_planned(
+                "Over-the-shoulder on ${label_q} from ${other}'s side of the axis.",
+                "ots", "medium_close", "over_shoulder", 50, mv, "slow", dur,
+                light.key_direction, light.color_temp_k, light.contrast, "foreground shoulder anchors left or right third", input.mood,
+                "${label_q}: \"${line_text}\"", line_ids, sound_for_text(line_text, input.weather, loc_label), axis,
+                "${label_q} (${texture})", "delivers line with natural breathing and eyeline to partner", light.quality
+            ))
+        }
+    }
+
+    out.push(make_planned(
+        "Slow pull back releasing the room as the moment lands — clean scene-out.",
+        "transition", "wide", "high", 28, "pull_out", "slow", 5000,
+        light.key_direction, light.color_temp_k, light.contrast, "characters small in frame, negative space around them", "resolved",
+        "", [], sound_for_text("", input.weather, loc_label), "on_line",
+        "the space and remaining cast", "camera pulls back and up away from the characters", light.quality
+    ))
+    out
+}
+
+priv fn speaker_texture(input: PlanSceneInput, speaker: str) -> str {
+    let idx = speaker_index(input.characters, speaker)
+    if idx < 0 { return "distinctive silhouette" }
+    let c = input.characters[idx.to_u64()]
+    if c.costume.is_empty() { c.canonical_block.clone() } else { c.costume.clone() }
+}

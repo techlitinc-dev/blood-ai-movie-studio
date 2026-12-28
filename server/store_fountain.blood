@@ -1,0 +1,99 @@
+namespace server
+
+@derive(std.Json)
+pub struct ImportScriptResult {
+    pub scenes_created: i64,
+    pub lines_created: i64,
+    pub acts_created: i64,
+}
+
+pub fn import_fountain_full(project_id: str, text: str, target_act_id: str) -> ImportScriptResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let parsed = core.parse_fountain(text)
+    let cur_act = target_act_id.clone()
+    if cur_act.is_empty() {
+        let acts = list_acts(project_id)?
+        if acts.len() > 0 { cur_act = acts[0].id.clone() } else { fail api_err(400, "no_act", "Project has no acts") }
+    }
+    let cur_scene = ""
+    let scenes_created: i64 = 0
+    let lines_created: i64 = 0
+    let acts_created: i64 = 0
+
+
+    for ln in parsed {
+        if ln.kind == "act" {
+            let existing = list_acts(project_id)?
+            let matched = find_act_by_title(existing, ln.text.clone())
+            if matched.is_empty() {
+                let na = create_act_record(project_id, ln.text, "", "")?
+                cur_act = na.id.clone()
+                acts_created += 1
+            } else {
+                cur_act = matched
+            }
+        } else if ln.kind == "scene" {
+            let cb = CreateSceneBody { act_id: cur_act.clone(), heading: ln.text.clone(), synopsis: "" }
+            let sc = create_scene_full(project_id, cb, Vec.new())?
+            cur_scene = sc.id.clone()
+            scenes_created += 1
+        } else {
+            if cur_scene.is_empty() {
+                let cb = CreateSceneBody { act_id: cur_act.clone(), heading: "INT. IMPORTED SCENE - DAY" }
+                let sc = create_scene_full(project_id, cb, Vec.new())?
+                cur_scene = sc.id.clone()
+                scenes_created += 1
+            }
+            let li = LineInput { kind: ln.kind.clone(), text: ln.text.clone(), speaker: ln.speaker.clone(), delivery: "" }
+            let body = AppendLinesBody { scene_id: cur_scene.clone(), lines: [li] }
+            let _ = append_script_lines_full(project_id, body)?
+            lines_created += 1
+        }
+    }
+    ImportScriptResult { scenes_created, lines_created, acts_created }
+}
+
+fn find_act_by_title(acts: [ActRow], title: str) -> str needs { sql.Db } {
+    let t = core.low(title)
+    for a in acts {
+        if core.low(a.title) == t { return a.id.clone() }
+    }
+    ""
+}
+
+pub fn export_fountain_full(project_id: str) -> str needs { sql.Db } fails { ApiError } {
+    let acts = list_acts(project_id)?
+    let out = std.bytes.Bytes.new()
+    for a in acts {
+        out.push_str("ACT ${a.title.replace("Act ", "")}\n\n")
+        let scenes = q_all<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE act_id = ${a.id} ORDER BY ord ASC")?
+        for sc in scenes {
+            let sid = sc.id.clone()
+            out.push_str(sc.heading)
+            out.push_str("\n\n")
+            let lines = list_scene_lines(sid)?
+            for ln in lines {
+                if ln.kind == "scene" { continue }
+                if ln.kind == "character" {
+                    out.push_str("\n")
+                    out.push_str(core.up(ln.text))
+                    out.push_str("\n")
+                } else if ln.kind == "dialogue" {
+                    out.push_str(ln.text)
+                    out.push_str("\n")
+                } else if ln.kind == "parenthetical" {
+                    let t = if ln.text.starts_with("(") { ln.text.clone() } else { "(${ln.text})" }
+                    out.push_str(t)
+                    out.push_str("\n")
+                } else if ln.kind == "transition" {
+                    out.push_str("\n")
+                    out.push_str(core.up(ln.text))
+                    out.push_str("\n\n")
+                } else {
+                    out.push_str(ln.text)
+                    out.push_str("\n\n")
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}

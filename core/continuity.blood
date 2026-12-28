@@ -1,0 +1,56 @@
+namespace core
+
+@derive(Copy, Eq, std.Json, Show)
+pub enum AxisSide { SideA, SideB, OnLine }
+
+pub fn angle_diff_deg(a: i64, b: i64) -> i64 {
+    let raw = (a - b) % 360
+    let pos = if raw < 0 { raw + 360 } else { raw }
+    if pos > 180 { 360 - pos } else { pos }
+}
+
+pub fn side_of_axis(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> AxisSide {
+    let dx = bx - ax
+    let dy = by - ay
+    let cross = dx * (py - ay) - dy * (px - ax)
+    let len2 = dx * dx + dy * dy
+    let abs_cross = if cross < 0.0 { -cross } else { cross }
+    if abs_cross * abs_cross < 0.0625 * len2 { return .OnLine }
+    if cross > 0.0 { .SideA } else { .SideB }
+}
+
+pub fn estimate_speech_ms(words: u64, pace: str) -> u64 {
+    if words == 0 { return 0 }
+    let per_word: u64 = if pace == "slow" { 520 } else if pace == "fast" { 300 } else { 400 }
+    let base = words * per_word
+    if base < 1200 { 1200 } else { base }
+}
+
+pub fn min_shot_for_dialogue_ms(words: u64, pace: str) -> u64 {
+    estimate_speech_ms(words, pace) + 1500
+}
+
+@derive(Copy, Eq)
+pub struct PlateCandidate {
+    pub azimuth_deg: i64,
+    pub time_match: bool,
+    pub elevation_match: bool,
+    pub weather_match: bool,
+    pub is_active: bool,
+}
+
+pub fn best_plate_index(cands: [PlateCandidate], target_azimuth: i64) -> i64 {
+    let best: i64 = -1
+    let best_key: i64 = -1
+    for i in 0..cands.len() {
+        let c = cands[i]
+        if !c.is_active { continue }
+        let d = angle_diff_deg(c.azimuth_deg, target_azimuth)
+        let key = (if c.time_match { 1_000_000_000 } else { 0 }) + (if c.elevation_match { 10_000_000 } else { 0 }) + (if c.weather_match { 100_000 } else { 0 }) + (1_000_000 - d) * 1000
+        if key > best_key {
+            best_key = key
+            best = i.to_i64()
+        }
+    }
+    best
+}

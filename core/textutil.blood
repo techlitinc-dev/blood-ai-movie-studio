@@ -1,0 +1,72 @@
+namespace core
+
+pub fn low(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn up(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn contains_any(s: str, terms: [str]) -> bool {
+    let t = low(s)
+    for term in terms {
+        if t.contains(term) { return true }
+    }
+    false
+}
+
+pub fn count_words(s: str) -> u64 {
+    let parts = s.split(" ")
+    let n: u64 = 0
+    for p in parts {
+        if p.trim().len() > 0 { n += 1 }
+    }
+    n
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+pub fn hex_u64(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0..16 {
+        let shift = (15 - i) * 4
+        let nib = (n >> shift) & 15u64
+        out.push_byte(digits.byte(nib))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+pub fn str_list_json(parts: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(std.json.encode(parts[i]))
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}

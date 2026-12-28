@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FLICKLONG — Director's Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <aside class="icon-rail" id="icon-rail"></aside>
+    <div class="shell-main">
+      <header class="topbar" id="topbar"></header>
+      <div class="scopebar" id="scopebar"></div>
+      <main class="view-host" id="view"></main>
+    </div>
+  </div>
+
+  <div id="floating-story" class="floating-panel story-float hidden"></div>
+  <div id="player-panel" class="floating-panel player-float hidden"></div>
+  <section id="chat-dock" class="chat-dock"></section>
+  <div id="modal-root"></div>
+  <div id="context-menu" class="ctx-menu hidden"></div>
+  <div id="toasts" class="toasts"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

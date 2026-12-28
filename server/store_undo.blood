@@ -1,0 +1,96 @@
+namespace server
+
+@derive(std.Json)
+pub struct UndoResult {
+    pub group_id: str,
+    pub label: str,
+    pub reverted: i64,
+    pub skipped: i64,
+}
+
+pub fn apply_undo_group(group_id: str) -> UndoResult needs { sql.Db } fails { ApiError } {
+    let g = q_one<OpGroupRow>(sql"SELECT id, project_id, label, steps_json, undone, created_ns FROM op_groups WHERE id = ${group_id}")?
+    if g.undone != 0 {
+        return UndoResult { group_id: g.id, label: g.label, reverted: 0, skipped: 0 }
+    }
+    let steps = jdec<Vec<UndoStep>>(g.steps_json)?
+    let totals = apply_steps_undo(steps)
+    let _ = q_exec(sql"UPDATE op_groups SET undone = 1 WHERE id = ${group_id}")?
+    UndoResult { group_id: g.id, label: g.label, reverted: totals.0, skipped: totals.1 }
+}
+
+priv fn apply_steps_undo(steps: [UndoStep]) -> (i64, i64) needs { sql.Db } {
+    let ok_count: i64 = 0
+    let bad_count: i64 = 0
+    let n = steps.len()
+    let i: u64 = 0
+    while i < n {
+        let idx = n - 1 - i
+        let applied = apply_one_undo_wrapper(steps[idx].clone())
+        if applied { ok_count += 1 } else { bad_count += 1 }
+        i += 1
+    }
+    (ok_count, bad_count)
+}
+
+priv fn apply_one_undo_wrapper(s: UndoStep) -> bool needs { sql.Db } {
+    apply_one_undo_inner(s) catch { _ => false }
+}
+
+priv fn apply_one_undo_inner(s: UndoStep) -> bool needs { sql.Db } fails { ApiError } {
+    if s.table == "script_lines" {
+        if s.kind == "reinsert_row" {
+            let row = jdec<ScriptLineRow>(s.data_json)?
+            let n = q_exec(line_row_insert_q(row))?
+            return n > 0
+        }
+        if s.kind == "delete_row" {
+            let n = q_exec(sql"DELETE FROM script_lines WHERE id = ${s.id} AND rev = ${s.target_rev}")?
+            return n > 0
+        }
+        let row = jdec<ScriptLineRow>(s.data_json)?
+        let n = q_exec(sql"UPDATE script_lines SET kind = ${row.kind}, text = ${row.text}, speaker = ${row.speaker}, delivery = ${row.delivery}, scene_id = ${row.scene_id}, act_id = ${row.act_id}, scene_line_ord = ${row.scene_line_ord}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${s.target_rev}")?
+        return n > 0
+    }
+    if s.table == "shots" {
+        if s.kind == "reinsert_row" {
+            let row = jdec<ShotRow>(s.data_json)?
+            let n = q_exec(insert_shot_row_q(row))?
+            return n > 0
+        }
+        if s.kind == "delete_row" {
+            let n = q_exec(sql"DELETE FROM shots WHERE id = ${s.id} AND rev = ${s.target_rev}")?
+            return n > 0
+        }
+        let row = jdec<ShotRow>(s.data_json)?
+        let n = q_exec(sql"UPDATE shots SET description = ${row.description}, status = ${row.status}, size = ${row.size}, angle = ${row.angle}, focal_mm = ${row.focal_mm}, move_kind = ${row.move_kind}, duration_ms = ${row.duration_ms}, prompt_override = ${row.prompt_override}, key_dir = ${row.key_dir}, kelvin = ${row.kelvin}, light_mood = ${row.light_mood}, light_quality = ${row.light_quality}, purpose = ${row.purpose}, subject = ${row.subject}, action = ${row.action}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${s.target_rev}")?
+        return n > 0
+    }
+    if s.table == "canvas_edges" {
+        let row = jdec<EdgeRow>(s.data_json)?
+        let n = q_exec(edge_insert_q(row))?
+        return n > 0
+    }
+    if s.table == "canvas_nodes" {
+        let row = jdec<NodeRow>(s.data_json)?
+        if s.kind == "delete_row" {
+            let n = q_exec(sql"DELETE FROM canvas_nodes WHERE id = ${s.id} AND rev = ${s.target_rev}")?
+            return n > 0
+        }
+        if s.kind == "reinsert_row" {
+            let n = q_exec(node_insert_q(row))?
+            return n > 0
+        }
+        let n = q_exec(sql"UPDATE canvas_nodes SET x = ${row.x}, y = ${row.y}, w = ${row.w}, h = ${row.h}, locked = ${row.locked}, title = ${row.title}, body = ${row.body}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${s.target_rev}")?
+        return n > 0
+    }
+    false
+}
+
+pub fn undo_latest_group(project_id: str) -> UndoResult needs { sql.Db } fails { ApiError } {
+    let groups = q_all<OpGroupRow>(sql"SELECT id, project_id, label, steps_json, undone, created_ns FROM op_groups WHERE project_id = ${project_id} AND undone = 0 ORDER BY created_ns DESC, id DESC LIMIT 1")?
+    if groups.len() == 0 {
+        return UndoResult { group_id: "", label: "Nothing to undo", reverted: 0, skipped: 0 }
+    }
+    apply_undo_group(groups[0].id.clone())?
+}

@@ -1,0 +1,425 @@
+namespace server
+
+pub fn schema_migrations() -> Vec<sql.Migration> {
+    let v1 = "CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, logline TEXT NOT NULL, genre TEXT NOT NULL, aspect_ratio TEXT NOT NULL, fps INTEGER NOT NULL, style_name TEXT NOT NULL, style_prompt TEXT NOT NULL, style_negative TEXT NOT NULL, lens_kit TEXT NOT NULL, world_summary TEXT NOT NULL, palette TEXT NOT NULL, memory_text TEXT NOT NULL, approval_mode TEXT NOT NULL, daily_cap_cents INTEGER NOT NULL, spent_cents INTEGER NOT NULL, active_act_id TEXT NOT NULL, active_scene_id TEXT NOT NULL, provider TEXT NOT NULL, image_model TEXT NOT NULL, video_model TEXT NOT NULL, rev INTEGER NOT NULL, created_ns INTEGER NOT NULL);
+CREATE TABLE acts(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, ord INTEGER NOT NULL, title TEXT NOT NULL, logline TEXT NOT NULL, mood TEXT NOT NULL, target_minutes INTEGER NOT NULL, rev INTEGER NOT NULL);
+CREATE INDEX acts_proj_idx ON acts(project_id, ord);
+CREATE TABLE scenes(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, act_id TEXT NOT NULL, ord INTEGER NOT NULL, scene_num INTEGER NOT NULL, heading TEXT NOT NULL, int_ext TEXT NOT NULL, location_name TEXT NOT NULL, location_id TEXT NOT NULL, time_of_day TEXT NOT NULL, weather TEXT NOT NULL, synopsis TEXT NOT NULL, mood TEXT NOT NULL, status TEXT NOT NULL, cont_note TEXT NOT NULL, rev INTEGER NOT NULL);
+CREATE INDEX scenes_act_idx ON scenes(project_id, act_id, ord);
+CREATE INDEX scenes_loc_idx ON scenes(project_id, location_name);
+CREATE TABLE script_lines(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, scene_id TEXT NOT NULL, act_id TEXT NOT NULL, line_ord INTEGER NOT NULL, scene_line_ord INTEGER NOT NULL, kind TEXT NOT NULL, speaker TEXT NOT NULL, text TEXT NOT NULL, delivery TEXT NOT NULL, audio_path TEXT NOT NULL, audio_duration_ms INTEGER NOT NULL, rev INTEGER NOT NULL);
+CREATE INDEX script_scene_idx ON script_lines(scene_id, scene_line_ord);
+CREATE INDEX script_proj_idx ON script_lines(project_id, line_ord);
+CREATE TABLE characters(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, role_tier TEXT NOT NULL, age TEXT NOT NULL, color_hex TEXT NOT NULL, appearance TEXT NOT NULL, canonical_block TEXT NOT NULL, personality TEXT NOT NULL, voice_name TEXT NOT NULL, sheet_path TEXT NOT NULL, face_path TEXT NOT NULL, lora_note TEXT NOT NULL, rev INTEGER NOT NULL);
+CREATE INDEX chars_proj_idx ON characters(project_id);
+CREATE TABLE costumes(id TEXT PRIMARY KEY, character_id TEXT NOT NULL, name TEXT NOT NULL, prompt TEXT NOT NULL, sheet_path TEXT NOT NULL, rev INTEGER NOT NULL);
+CREATE INDEX costumes_char_idx ON costumes(character_id);
+CREATE TABLE wardrobe(act_id TEXT NOT NULL, character_id TEXT NOT NULL, costume_id TEXT NOT NULL, PRIMARY KEY(act_id, character_id));
+CREATE TABLE locations(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, canonical_block TEXT NOT NULL, palette TEXT NOT NULL, rev INTEGER NOT NULL);
+CREATE TABLE location_plates(id TEXT PRIMARY KEY, location_id TEXT NOT NULL, angle_code TEXT NOT NULL, azimuth INTEGER NOT NULL, time_of_day TEXT NOT NULL, asset_path TEXT NOT NULL, label TEXT NOT NULL);
+CREATE INDEX plates_loc_idx ON location_plates(location_id);
+CREATE TABLE props(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, asset_path TEXT NOT NULL);
+CREATE INDEX props_proj_idx ON props(project_id);
+CREATE TABLE shots(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, act_id TEXT NOT NULL, scene_id TEXT NOT NULL, film_ord INTEGER NOT NULL, shot_number INTEGER NOT NULL, description TEXT NOT NULL, purpose TEXT NOT NULL, status TEXT NOT NULL, size TEXT NOT NULL, angle TEXT NOT NULL, focal_mm INTEGER NOT NULL, aperture_tenths INTEGER NOT NULL, move_kind TEXT NOT NULL, move_speed TEXT NOT NULL, duration_ms INTEGER NOT NULL, key_dir TEXT NOT NULL, kelvin INTEGER NOT NULL, light_mood TEXT NOT NULL, light_quality TEXT NOT NULL, composition TEXT NOT NULL, mood TEXT NOT NULL, dialogue TEXT NOT NULL, line_ids_json TEXT NOT NULL, sound TEXT NOT NULL, prompt_override TEXT NOT NULL, frame_take_id TEXT NOT NULL, video_take_id TEXT NOT NULL, sketch_take_id TEXT NOT NULL, lock_sketch INTEGER NOT NULL DEFAULT 0, lock_frame INTEGER NOT NULL DEFAULT 0, lock_video INTEGER NOT NULL DEFAULT 0, subject TEXT NOT NULL, action TEXT NOT NULL, axis_side TEXT NOT NULL, rev INTEGER NOT NULL);
+CREATE INDEX shots_scene_idx ON shots(scene_id, film_ord);
+CREATE INDEX shots_proj_idx ON shots(project_id, film_ord);
+CREATE INDEX shots_status_idx ON shots(project_id, status);
+CREATE TABLE takes(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, shot_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, label TEXT NOT NULL, asset_path TEXT NOT NULL, thumb_path TEXT NOT NULL, prompt TEXT NOT NULL, negative_prompt TEXT NOT NULL, seed INTEGER NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL, cost_cents INTEGER NOT NULL, duration_ms INTEGER NOT NULL, in_use INTEGER NOT NULL, error TEXT NOT NULL, created_ns INTEGER NOT NULL);
+CREATE INDEX takes_shot_idx ON takes(shot_id, created_ns);
+CREATE INDEX takes_proj_idx ON takes(project_id);
+CREATE TABLE canvases(id TEXT PRIMARY KEY, scene_id TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL, rev INTEGER NOT NULL, cam_x REAL NOT NULL, cam_y REAL NOT NULL, cam_zoom REAL NOT NULL);
+CREATE TABLE canvas_nodes(id TEXT PRIMARY KEY, canvas_id TEXT NOT NULL, scene_id TEXT NOT NULL, kind TEXT NOT NULL, ref_id TEXT NOT NULL, parent_id TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, w REAL NOT NULL, h REAL NOT NULL, locked INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, rev INTEGER NOT NULL);
+CREATE INDEX nodes_canvas_idx ON canvas_nodes(canvas_id, x, y);
+CREATE TABLE canvas_edges(id TEXT PRIMARY KEY, canvas_id TEXT NOT NULL, src_id TEXT NOT NULL, dst_id TEXT NOT NULL, role TEXT NOT NULL, label TEXT NOT NULL);
+CREATE INDEX edges_canvas_idx ON canvas_edges(canvas_id);
+CREATE TABLE generations(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, scene_id TEXT NOT NULL, shot_id TEXT NOT NULL, node_id TEXT NOT NULL, kind TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL, prompt TEXT NOT NULL, negative_prompt TEXT NOT NULL, params_json TEXT NOT NULL, ref_paths_json TEXT NOT NULL, seed INTEGER NOT NULL, est_cost_cents INTEGER NOT NULL, cost_cents INTEGER NOT NULL, provider_job_id TEXT NOT NULL, take_id TEXT NOT NULL, error TEXT NOT NULL, progress INTEGER NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, duration_ms INTEGER NOT NULL, created_ns INTEGER NOT NULL, updated_ns INTEGER NOT NULL);
+CREATE INDEX gens_status_idx ON generations(status, progress);
+CREATE INDEX gens_proj_idx ON generations(project_id, created_ns);
+CREATE TABLE approvals(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, chat_id TEXT NOT NULL, mode TEXT NOT NULL, kind TEXT NOT NULL, items_json TEXT NOT NULL, total_cost_cents INTEGER NOT NULL, status TEXT NOT NULL, created_ns INTEGER NOT NULL);
+CREATE INDEX appr_proj_idx ON approvals(project_id, status);
+CREATE TABLE op_groups(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, label TEXT NOT NULL, steps_json TEXT NOT NULL, undone INTEGER NOT NULL DEFAULT 0, created_ns INTEGER NOT NULL);
+CREATE INDEX ops_proj_idx ON op_groups(project_id, created_ns);
+CREATE TABLE chat_threads(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, persona TEXT NOT NULL, created_ns INTEGER NOT NULL);
+CREATE TABLE chat_messages(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, chat_id TEXT NOT NULL, role TEXT NOT NULL, persona TEXT NOT NULL, text TEXT NOT NULL, meta_json TEXT NOT NULL, status TEXT NOT NULL, created_ns INTEGER NOT NULL);
+CREATE INDEX msg_chat_idx ON chat_messages(chat_id, created_ns);
+CREATE INDEX msg_status_idx ON chat_messages(status);
+CREATE TABLE timeline_clips(id TEXT PRIMARY KEY, timeline_key TEXT NOT NULL, track TEXT NOT NULL, ord INTEGER NOT NULL, start_ms INTEGER NOT NULL, duration_ms INTEGER NOT NULL, source_in_ms INTEGER NOT NULL, volume REAL NOT NULL, title TEXT NOT NULL, asset_path TEXT NOT NULL, kind TEXT NOT NULL, shot_id TEXT NOT NULL, scale_from REAL NOT NULL, scale_to REAL NOT NULL);
+CREATE INDEX tl_track_idx ON timeline_clips(timeline_key, track, start_ms);
+CREATE TABLE exports(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, timeline_key TEXT NOT NULL, label TEXT NOT NULL, status TEXT NOT NULL, progress INTEGER NOT NULL, video_path TEXT NOT NULL, resolution TEXT NOT NULL, error TEXT NOT NULL, created_ns INTEGER NOT NULL);
+CREATE INDEX exp_proj_idx ON exports(project_id, created_ns);
+CREATE TABLE settings_kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);"
+    let v2 = "CREATE INDEX nodes_parent_idx ON canvas_nodes(canvas_id, parent_id);
+CREATE INDEX plates_angle_idx ON location_plates(location_id, time_of_day, angle_code);
+CREATE INDEX gens_take_idx ON generations(take_id);"
+    let out: Vec<sql.Migration> = Vec.new()
+    out.push(sql.Migration { version: 1, name: "flicklong_core_schema", up: v1 })
+    out.push(sql.Migration { version: 2, name: "flicklong_indexes", up: v2 })
+    out.push(sql.Migration { version: 3, name: "style_presets_table", up: "CREATE TABLE styles(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL, prompt TEXT NOT NULL, negative_prompt TEXT NOT NULL, ref_path TEXT NOT NULL, preset_version INTEGER NOT NULL DEFAULT 1, created_ns INTEGER NOT NULL)" })
+    out.push(sql.Migration { version: 4, name: "take_meta_json", up: "ALTER TABLE takes ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'" })
+    out
+}
+
+pub fn run_migrations() -> () needs { sql.Db } fails { ApiError } {
+    let ms = schema_migrations()
+    let _ = try { sql.migrate(ms)? } catch { e => fail api_err(500, "migrate", "Migration failed: ${e}") }
+}
+
+@derive(sql.Row, std.Json)
+pub struct ProjectRow {
+    pub id: str,
+    pub name: str,
+    pub logline: str,
+    pub genre: str,
+    pub aspect_ratio: str,
+    pub fps: i64,
+    pub style_name: str,
+    pub style_prompt: str,
+    pub style_negative: str,
+    pub lens_kit: str,
+    pub world_summary: str,
+    pub palette: str,
+    pub memory_text: str,
+    pub approval_mode: str,
+    pub daily_cap_cents: i64,
+    pub spent_cents: i64,
+    pub active_act_id: str,
+    pub active_scene_id: str,
+    pub provider: str,
+    pub image_model: str,
+    pub video_model: str,
+    pub rev: i64,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct ActRow {
+    pub id: str,
+    pub project_id: str,
+    pub ord: i64,
+    pub title: str,
+    pub logline: str,
+    pub mood: str,
+    pub target_minutes: i64,
+    pub rev: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct SceneRow {
+    pub id: str,
+    pub project_id: str,
+    pub act_id: str,
+    pub ord: i64,
+    pub scene_num: i64,
+    pub heading: str,
+    pub int_ext: str,
+    pub location_name: str,
+    pub location_id: str,
+    pub time_of_day: str,
+    pub weather: str,
+    pub synopsis: str,
+    pub mood: str,
+    pub status: str,
+    pub cont_note: str,
+    pub rev: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct ScriptLineRow {
+    pub id: str,
+    pub project_id: str,
+    pub scene_id: str,
+    pub act_id: str,
+    pub line_ord: i64,
+    pub scene_line_ord: i64,
+    pub kind: str,
+    pub speaker: str,
+    pub text: str,
+    pub delivery: str,
+    pub audio_path: str,
+    pub audio_duration_ms: i64,
+    pub rev: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct CharacterRow {
+    pub id: str,
+    pub project_id: str,
+    pub name: str,
+    pub role_tier: str,
+    pub age: str,
+    pub color_hex: str,
+    pub appearance: str,
+    pub canonical_block: str,
+    pub personality: str,
+    pub voice_name: str,
+    pub sheet_path: str,
+    pub face_path: str,
+    pub lora_note: str,
+    pub rev: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct CostumeRow {
+    pub id: str,
+    pub character_id: str,
+    pub name: str,
+    pub prompt: str,
+    pub sheet_path: str,
+    pub rev: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct LocationRow {
+    pub id: str,
+    pub project_id: str,
+    pub name: str,
+    pub kind: str,
+    pub canonical_block: str,
+    pub palette: str,
+    pub rev: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct PlateRow {
+    pub id: str,
+    pub location_id: str,
+    pub angle_code: str,
+    pub azimuth: i64,
+    pub time_of_day: str,
+    pub asset_path: str,
+    pub label: str,
+}
+
+@derive(sql.Row, std.Json)
+pub struct PropRow {
+    pub id: str,
+    pub project_id: str,
+    pub name: str,
+    pub description: str,
+    pub asset_path: str,
+}
+
+@derive(sql.Row, std.Json)
+pub struct ShotRow {
+    pub id: str,
+    pub project_id: str,
+    pub act_id: str,
+    pub scene_id: str,
+    pub film_ord: i64,
+    pub shot_number: i64,
+    pub description: str,
+    pub purpose: str,
+    pub status: str,
+    pub size: str,
+    pub angle: str,
+    pub focal_mm: i64,
+    pub aperture_tenths: i64,
+    pub move_kind: str,
+    pub move_speed: str,
+    pub duration_ms: i64,
+    pub key_dir: str,
+    pub kelvin: i64,
+    pub light_mood: str,
+    pub light_quality: str,
+    pub composition: str,
+    pub mood: str,
+    pub dialogue: str,
+    pub line_ids_json: str,
+    pub sound: str,
+    pub prompt_override: str,
+    pub frame_take_id: str,
+    pub video_take_id: str,
+    pub sketch_take_id: str,
+    pub lock_sketch: i64,
+    pub lock_frame: i64,
+    pub lock_video: i64,
+    pub subject: str,
+    pub action: str,
+    pub axis_side: str,
+    pub rev: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct TakeRow {
+    pub id: str,
+    pub project_id: str,
+    pub shot_id: str,
+    pub kind: str,
+    pub status: str,
+    pub label: str,
+    pub asset_path: str,
+    pub thumb_path: str,
+    pub prompt: str,
+    pub negative_prompt: str,
+    pub seed: i64,
+    pub model: str,
+    pub provider: str,
+    pub cost_cents: i64,
+    pub duration_ms: i64,
+    pub in_use: i64,
+    pub error: str,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct CanvasRow {
+    pub id: str,
+    pub scene_id: str,
+    pub project_id: str,
+    pub rev: i64,
+    pub cam_x: f64,
+    pub cam_y: f64,
+    pub cam_zoom: f64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct NodeRow {
+    pub id: str,
+    pub canvas_id: str,
+    pub scene_id: str,
+    pub kind: str,
+    pub ref_id: str,
+    pub parent_id: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub locked: i64,
+    pub title: str,
+    pub body: str,
+    pub rev: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct EdgeRow {
+    pub id: str,
+    pub canvas_id: str,
+    pub src_id: str,
+    pub dst_id: str,
+    pub role: str,
+    pub label: str,
+}
+
+@derive(sql.Row, std.Json)
+pub struct GenRow {
+    pub id: str,
+    pub project_id: str,
+    pub scene_id: str,
+    pub shot_id: str,
+    pub node_id: str,
+    pub kind: str,
+    pub provider: str,
+    pub model: str,
+    pub status: str,
+    pub prompt: str,
+    pub negative_prompt: str,
+    pub params_json: str,
+    pub ref_paths_json: str,
+    pub seed: i64,
+    pub est_cost_cents: i64,
+    pub cost_cents: i64,
+    pub provider_job_id: str,
+    pub take_id: str,
+    pub error: str,
+    pub progress: i64,
+    pub width: i64,
+    pub height: i64,
+    pub duration_ms: i64,
+    pub created_ns: i64,
+    pub updated_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct ApprovalRow {
+    pub id: str,
+    pub project_id: str,
+    pub chat_id: str,
+    pub mode: str,
+    pub kind: str,
+    pub items_json: str,
+    pub total_cost_cents: i64,
+    pub status: str,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct OpGroupRow {
+    pub id: str,
+    pub project_id: str,
+    pub label: str,
+    pub steps_json: str,
+    pub undone: i64,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct ChatThreadRow {
+    pub id: str,
+    pub project_id: str,
+    pub title: str,
+    pub persona: str,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct ChatMessageRow {
+    pub id: str,
+    pub project_id: str,
+    pub chat_id: str,
+    pub role: str,
+    pub persona: str,
+    pub text: str,
+    pub meta_json: str,
+    pub status: str,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct TimelineClipRow {
+    pub id: str,
+    pub timeline_key: str,
+    pub track: str,
+    pub ord: i64,
+    pub start_ms: i64,
+    pub duration_ms: i64,
+    pub source_in_ms: i64,
+    pub volume: f64,
+    pub title: str,
+    pub asset_path: str,
+    pub kind: str,
+    pub shot_id: str,
+    pub scale_from: f64,
+    pub scale_to: f64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct ExportRow {
+    pub id: str,
+    pub project_id: str,
+    pub timeline_key: str,
+    pub label: str,
+    pub status: str,
+    pub progress: i64,
+    pub video_path: str,
+    pub resolution: str,
+    pub error: str,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct StyleRow {
+    pub id: str,
+    pub project_id: str,
+    pub name: str,
+    pub category: str,
+    pub prompt: str,
+    pub negative_prompt: str,
+    pub ref_path: str,
+    pub preset_version: i64,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct MetaRow {
+    pub meta_json: str,
+}

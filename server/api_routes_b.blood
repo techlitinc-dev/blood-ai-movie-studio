@@ -1,0 +1,108 @@
+namespace server
+
+pub fn route_b(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } {
+    route_b_inner(mut req) catch { e => http.Response.json(e.status, e) }
+}
+
+fn route_b_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let rid = req.route_id()
+    if rid == 100 {
+        let pid = param_or(req, 0)
+        return ok_json(list_shots_view_page(pid, query_param(req, "act_id"), query_param(req, "scene_id"), query_param(req, "status"), query_param(req, "size"), query_param(req, "q"), query_i64(req, "after_ord", 0), query_i64(req, "limit", 150))?)
+    }
+    if rid == 101 { return ok_json(list_scene_shot_views(param_or(req, 0))?) }
+    if rid == 102 {
+        let sid = param_or(req, 0)
+        let inp = req_json<ShotInput>(req)?
+        return created_json(create_manual_shot_full(sid, inp, inp.after_shot_id)?)
+    }
+    if rid == 103 {
+        let sid = param_or(req, 0)
+        let b = req_json<PlanShotsBody>(req)?
+        let sc = get_scene(sid)?
+        let created = plan_shots_for_scene_full(sid, b.density)?
+        let views: Vec<ShotView> = Vec.new()
+        for s in created { views.push(build_shot_view(s)?) }
+
+        let appr_out = ""
+        let staged_n: i64 = 0
+        let enq_n: i64 = 0
+        if b.make_frames {
+            let items: Vec<StageItemIn> = Vec.new()
+            for s in list_scene_shots(sid)? { items.push(StageItemIn { kind: "frame", shot_id: s.id.clone(), scene_id: sid.clone() }) }
+            let res = stage_items_full(sc.project_id, items, "")?
+            appr_out = res.approval_id.clone()
+            staged_n = res.staged
+            enq_n = res.enqueued
+        }
+        return ok_json(PlanShotsResult { shots: views, approval_id: appr_out, staged: staged_n, enqueued: enq_n })
+    }
+    if rid == 104 { return ok_json(build_shot_view(get_shot(param_or(req, 0))?)?) }
+    if rid == 105 { return ok_json(patch_shot_full(param_or(req, 0), req_json<PatchShotBody>(req)?)?) }
+    if rid == 106 {
+        let b = req_json<BatchShotStatusBody>(req)?
+        return ok_json(CountOnly { n: batch_set_shot_status(b.shot_ids, b.status)? })
+    }
+    if rid == 107 {
+        let b = req_json<IdsBody>(req)?
+        return ok_json(CountOnly { n: delete_shots_full(b.ids)? })
+    }
+    if rid == 108 { return ok_json(CountOnly { n: move_shots_to_scene_full(req_json<MoveShotsBody>(req)?)? }) }
+    if rid == 109 { return ok_json(takes_for_shot(param_or(req, 0), query_param(req, "kind"))?) }
+    if rid == 110 {
+        let b = req_json<SelectTakeBody>(req)?
+        return ok_json(select_take_for_shot(param_or(req, 0), b.kind, b.take_id)?)
+    }
+    if rid == 111 { return ok_json(coverage_for_scene_full(param_or(req, 0))?) }
+    if rid == 112 {
+        delete_take_full(param_or(req, 0))?
+        return ok_json(BoolOk { ok: true })
+    }
+
+    if rid == 130 { let cv = get_canvas_by_scene(param_or(req, 0))?; return ok_json(canvas_payload(cv.id)?) }
+    if rid == 131 { return ok_json(canvas_payload(param_or(req, 0))?) }
+    if rid == 132 {
+        let b = req_json<CanvasBatchBody>(req)?
+        return ok_json(apply_canvas_batch(param_or(req, 0), b)?)
+    }
+
+    if rid == 150 { return ok_json(list_characters(param_or(req, 0))?) }
+    if rid == 151 { return created_json(create_character_full(param_or(req, 0), req_json<CharacterBody>(req)?)?) }
+    if rid == 152 { return ok_json(patch_character_full(param_or(req, 0), req_json<PatchCharacterBody>(req)?)?) }
+    if rid == 153 {
+        let cid = param_or(req, 0)
+        let b = req_json<CreateCostumeBody>(req)?
+        return created_json(create_costume_full(cid, b.name.clone(), b.prompt.clone())?)
+    }
+    if rid == 154 { return ok_json(wardrobe_matrix_full(param_or(req, 0))?) }
+    if rid == 155 {
+        let b = req_json<WardrobeSetBody>(req)?
+        set_wardrobe_cell_full(b.act_id, b.character_id, b.costume_id)?
+        return ok_json(wardrobe_matrix_full(get_act(b.act_id)?.project_id)?)
+    }
+    if rid == 156 { return ok_json(list_locations(param_or(req, 0))?) }
+    if rid == 157 { return created_json(create_location_full(param_or(req, 0), req_json<LocationBody>(req)?)?) }
+    if rid == 158 { return ok_json(patch_location_full(param_or(req, 0), req_json<PatchLocationBody>(req)?)?) }
+    if rid == 159 { return ok_json(location_detail_bundle(param_or(req, 0))?) }
+    if rid == 160 { return ok_json(list_props(param_or(req, 0))?) }
+    if rid == 161 { return created_json(create_prop_full(param_or(req, 0), req_json<PropBody>(req)?)?) }
+    if rid == 162 { return ok_json(list_styles(param_or(req, 0))?) }
+    if rid == 163 { return created_json(save_style_full(param_or(req, 0), req_json<StyleSaveBody>(req)?)?) }
+    if rid == 164 { return ok_json(apply_style_to_project(param_or(req, 0))?) }
+    if rid == 165 { return ok_json(list_costumes(param_or(req, 0))?) }
+    if rid == 166 { return ok_json(patch_character_paths_full(param_or(req, 0), req_json<PatchCharacterPathsBody>(req)?)?) }
+    if rid == 167 { return created_json(add_plate_url_full(param_or(req, 0), req_json<AddPlateUrlBody>(req)?)?) }
+
+    http.Response.text(404, "unknown route in group b")
+}
+
+@derive(std.Json)
+pub struct CountOnly {
+    pub n: i64,
+}
+
+@derive(std.Json)
+pub struct CreateCostumeBody {
+    pub name: str,
+    pub prompt: str = "",
+}

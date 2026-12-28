@@ -1,0 +1,19 @@
+namespace server
+
+test "render sample concept art previews for inspection" {
+    provide { std.sys.Host } {
+        ensure_dir("/tmp/flick_art")?
+        let sheet = render_character_turnaround(11, "#6a7d63", "bob scarf trench")
+        sheet.save_jpg("/tmp/flick_art/sheet.jpg", 88)?
+        let face = render_face_closeup(12, "#6a7d63", "#341e16", 3000, "night", "bob scarf trench")
+        face.save_jpg("/tmp/flick_art/face.jpg", 88)?
+        let plate = render_location_plate_image(13, "Platform 9 railway", "night", "rain", -40, "eye")
+        plate.save_jpg("/tmp/flick_art/plate.jpg", 88)?
+        let wide = render_shot_image(ShotRenderSpec { seed: 21, time_of_day: "night", weather: "rain", location_hint: "Platform 9 station", size: "wide", angle: "eye_level", kelvin: 3000, subject_hex: "#6a7d63", subject2_hex: "#465668", style_kind: "bob scarf", is_insert: false, prop_kind: "watch", film_frame: true })
+        wide.save_jpg("/tmp/flick_art/wide.jpg", 88)?
+        let close = render_shot_image(ShotRenderSpec { seed: 22, time_of_day: "night", weather: "rain", location_hint: "Ticket Hall interior", size: "close_up", angle: "low", kelvin: 2900, subject_hex: "#6a7d63", subject2_hex: "#465668", style_kind: "bob scarf", is_insert: false, prop_kind: "watch", film_frame: true })
+        close.save_jpg("/tmp/flick_art/close.jpg", 88)?
+        let ins = render_shot_image(ShotRenderSpec { seed: 23, time_of_day: "night", weather: "rain", location_hint: "Platform 9", size: "insert", angle: "high", kelvin: 3100, subject_hex: "#6a7d63", subject2_hex: "#465668", style_kind: "watch", is_insert: true, prop_kind: "brass pocket watch", film_frame: true })
+        ins.save_jpg("/tmp/flick_art/insert.jpg", 88)?
+    }
+}

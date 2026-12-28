@@ -1,0 +1,285 @@
+namespace server
+
+pub fn advance_exports(project_id: str) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let rows = q_all<ExportRow>(sql"SELECT id, project_id, timeline_key, label, status, progress, video_path, resolution, error, created_ns FROM exports WHERE status IN ('queued', 'rendering') AND (${project_id} = '' OR project_id = ${project_id}) ORDER BY created_ns ASC LIMIT 1")?
+    if rows.len() == 0 { return 0 }
+    try {
+        step_export_job(rows[0].clone())?
+    } catch {
+        err => {
+            let msg = err.detail.clone()
+            let eid = rows[0].id.clone()
+            let _ = q_exec(sql"UPDATE exports SET status = 'failed', error = ${msg} WHERE id = ${eid}")?
+            return 0
+        }
+    }
+    1
+}
+
+fn sec_str_from_ms(ms: i64) -> str {
+    let safe_ms = if ms < 0 { 0 } else { ms }
+    let secs = safe_ms / 1000
+    let rem = safe_ms % 1000
+    let rstr = if rem < 10 { "00${rem}" } else if rem < 100 { "0${rem}" } else { "${rem}" }
+    "${secs}.${rstr}"
+}
+
+fn pad4(n: i64) -> str {
+    if n < 10 { return "000${n}" }
+    if n < 100 { return "00${n}" }
+    if n < 1000 { return "0${n}" }
+    "${n}"
+}
+
+fn tc_from_ms_24(ms: i64) -> str {
+    let total_frames = ms * 24 / 1000
+    let f = total_frames % 24
+    let secs_total = total_frames / 24
+    let s = secs_total % 60
+    let m = (secs_total / 60) % 60
+    let h = secs_total / 3600
+    let fp = if f < 10 { "0${f}" } else { "${f}" }
+    let sp = if s < 10 { "0${s}" } else { "${s}" }
+    let mp = if m < 10 { "0${m}" } else { "${m}" }
+    let hp = if h < 10 { "0${h}" } else { "${h}" }
+    "${hp}:${mp}:${sp}:${fp}"
+}
+
+priv fn step_export_job(ex: ExportRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media/exports")?
+    let work_dir = "data/media/exports/work_${ex.id}"
+    ensure_dir(work_dir)?
+    let clips = q_all<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE timeline_key = ${ex.timeline_key} AND track = 'main' ORDER BY start_ms ASC, ord ASC")?
+    if clips.len() == 0 { fail api_err(400, "empty_timeline", "Timeline has no clips on Main track — run Auto edit on a scene first") }
+    let _ = q_exec(sql"UPDATE exports SET status = 'rendering' WHERE id = ${ex.id}")?
+
+    let total = clips.len().to_i64()
+    let i: i64 = 0
+    let ren_tick: i64 = 0
+    let done_now: i64 = 0
+    while i < total {
+        let seg_rel = "${work_dir}/seg_${pad4(i)}.mp4"
+        if (std.sys.Fs.exists(seg_rel) ?? false) {
+            done_now += 1
+        } else if ren_tick < 4 {
+            render_one_segment(ex.id, clips[i.to_u64()].clone(), seg_rel, i)?
+            done_now += 1
+            ren_tick += 1
+        }
+        i += 1
+    }
+
+    let pct = 5 + (done_now * 80) / total
+    let _ = q_exec(sql"UPDATE exports SET progress = ${pct} WHERE id = ${ex.id}")?
+    if done_now < total { return }
+
+    let base_disk = "data/media/exports/base_${ex.id}.mp4"
+    let concat_txt = "${work_dir}/concat.txt"
+    let out = std.bytes.Bytes.new()
+    for i2 in 0..total {
+        let seg_rel = "${work_dir}/seg_${pad4(i2)}.mp4"
+        let abs_seg = try { std.sys.Fs.resolve(seg_rel)? } catch { _ => fail api_err(500, "resolve", "Could not resolve segment path") }
+        out.push_str("file '")
+        out.push_str(abs_seg)
+        out.push_str("'\n")
+    }
+    let txt = out.to_str() ?? ""
+    write_file_text(concat_txt, txt)?
+    run_ffmpeg_concat(concat_txt, base_disk)?
+    mux_export_audio_and_sidecars(ex, base_disk, clips)?
+}
+
+priv fn run_ffmpeg_concat(concat_file: str, out_mp4: str) -> () needs { std.sys.Process } fails { ApiError } {
+    let args: Vec<str> = Vec.new()
+    args.push("ffmpeg")
+    args.push("-y")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-f")
+    args.push("concat")
+    args.push("-safe")
+    args.push("0")
+    args.push("-i")
+    args.push(concat_file.clone())
+    args.push("-c")
+    args.push("copy")
+    args.push("-video_track_timescale")
+    args.push("12288")
+    args.push(out_mp4.clone())
+    run_cmd_args(args)?
+}
+
+priv fn render_one_segment(ex_id: str, clip: TimelineClipRow, seg_rel: str, index: i64) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock, sql.Db } fails { ApiError } {
+    let frames = (clip.duration_ms * 24 / 1000)
+    let fcount = if frames < 8 { 8 } else { frames }
+    let fstr = "${fcount}"
+    let vf_scale = "scale=1280:536:force_original_aspect_ratio=increase,crop=1280:536,setsar=1,fps=24,format=yuv420p"
+    let args: Vec<str> = Vec.new()
+    args.push("ffmpeg")
+    args.push("-y")
+    args.push("-loglevel")
+    args.push("error")
+
+    if clip.kind == "video" && clip.asset_path.ends_with(".mp4") {
+        let src_disk = local_path_from_url(clip.asset_path)
+        args.push("-ss")
+        args.push(sec_str_from_ms(clip.source_in_ms))
+        args.push("-i")
+        args.push(src_disk)
+        args.push("-t")
+        args.push(sec_str_from_ms(clip.duration_ms))
+        args.push("-vf")
+        args.push(vf_scale)
+    } else {
+        let img_disk = clip_image_local_path(ex_id, clip, index)?
+        args.push("-i")
+        args.push(img_disk)
+        let zexpr = if clip.scale_to > clip.scale_from + 0.02 { "min(zoom+0.0008,1.15)" } else { "1.0" }
+        let zvf = "scale=2560:1072,zoompan=z='${zexpr}':d=${fstr}:s=1280x536:fps=24,format=yuv420p"
+        args.push("-vf")
+        args.push(zvf)
+        args.push("-frames:v")
+        args.push(fstr.clone())
+    }
+    args.push("-an")
+    args.push("-c:v")
+    args.push("libx264")
+    args.push("-preset")
+    args.push("ultrafast")
+    args.push("-crf")
+    args.push("23")
+    args.push("-video_track_timescale")
+    args.push("12288")
+    args.push(seg_rel.clone())
+    run_cmd_args(args)?
+}
+
+priv fn clip_image_local_path(ex_id: str, clip: TimelineClipRow, index: i64) -> str needs { std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Process } fails { ApiError } {
+    if !clip.asset_path.is_empty() {
+        let p = local_path_from_url(clip.asset_path)
+        if (std.sys.Fs.exists(p) ?? false) { return p }
+    }
+    let slate_path = "data/media/exports/work_${ex_id}/slate_${pad4(index)}.jpg"
+    let seed = hash_u64(index.to_u64() * 31 + ex_id.len())
+    let c = render_location_plate_image(seed, "Platform 9 station night", "night", "rain", 0, "eye")
+    c.save_jpg(slate_path, 85)?
+    slate_path
+}
+
+priv fn mux_export_audio_and_sidecars(ex: ExportRow, base_disk: str, main_clips: [TimelineClipRow]) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let audio_clips = q_all<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE timeline_key = ${ex.timeline_key} AND track != 'main' AND track != 'title' AND asset_path != '' ORDER BY start_ms ASC")?
+    let valid_audio: Vec<TimelineClipRow> = Vec.new()
+    for ac in audio_clips {
+        let p = local_path_from_url(ac.asset_path)
+        if (std.sys.Fs.exists(p) ?? false) { valid_audio.push(ac.clone()) }
+    }
+
+    let out_name = "export_${ex.id}.mp4"
+    let base_abs = try { std.sys.Fs.resolve(base_disk)? } catch { _ => fail api_err(500, "resolve", "Could not resolve base video path") }
+    let out_abs = "data/media/exports/${out_name}"
+
+    let args: Vec<str> = Vec.new()
+    args.push("ffmpeg")
+    args.push("-y")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-i")
+    args.push(base_abs.clone())
+
+    for ac in valid_audio {
+        args.push("-i")
+        args.push(local_path_from_url(ac.asset_path))
+    }
+    let n_audio = valid_audio.len().to_i64()
+    if n_audio == 0 {
+        args.push("-f")
+        args.push("lavfi")
+        args.push("-i")
+        args.push("anullsrc=channel_layout=stereo:sample_rate=48000")
+    }
+
+    if n_audio > 0 {
+        let parts: Vec<str> = Vec.new()
+        let labels: Vec<str> = Vec.new()
+        for j in 0..n_audio {
+            let idx = j + 1
+            let ac = valid_audio[j.to_u64()]
+            let v_fac = clampf(ac.volume, 0.0, 4.0)
+            let part = "[${idx}:a]aformat=channel_layouts=stereo,atrim=0:${sec_str_from_ms(ac.duration_ms)},volume=${v_fac},adelay=${ac.start_ms}|${ac.start_ms}[a${idx}]"
+            parts.push(part)
+            labels.push("[a${idx}]")
+        }
+        let joined = std.text.join(parts, ";")
+        let labels_join = std.text.join(labels, "")
+        let mix_full = if n_audio == 1 { "${joined};[a1]anull[aout]" } else { "${joined};${labels_join}amix=inputs=${n_audio}:duration=longest:normalize=0[aout]" }
+        args.push("-filter_complex")
+        args.push(mix_full)
+        args.push("-map")
+        args.push("0:v")
+        args.push("-map")
+        args.push("[aout]")
+    } else {
+        args.push("-map")
+        args.push("0:v")
+        args.push("-map")
+        args.push("1:a")
+    }
+
+    args.push("-c:v")
+    args.push("copy")
+    args.push("-c:a")
+    args.push("aac")
+    args.push("-b:a")
+    args.push("192k")
+    args.push("-t")
+    args.push(sec_str_from_ms(total_main_duration_ms(main_clips)))
+    args.push("-shortest")
+    args.push("-movflags")
+    args.push("+faststart")
+    args.push(out_abs.clone())
+    run_cmd_args(args)?
+
+    if !(std.sys.Fs.exists(out_abs) ?? false) { fail api_err(500, "export_missing", "Export finished but MP4 not found on disk") }
+    write_export_sidecars(ex.id, main_clips)?
+    let url = "/media/exports/${out_name}"
+    let _ = q_exec(sql"UPDATE exports SET status = 'succeeded', progress = 100, video_path = ${url}, error = '' WHERE id = ${ex.id}")?
+    let _ = remove_tree_quiet("data/media/exports/work_${ex.id}")
+    let _ = remove_quiet(base_disk)
+}
+
+fn total_main_duration_ms(clips: [TimelineClipRow]) -> i64 {
+    let end_ms: i64 = 0
+    for c in clips {
+        if c.start_ms + c.duration_ms > end_ms { end_ms = c.start_ms + c.duration_ms }
+    }
+    if end_ms < 500 { 500 } else { end_ms }
+}
+
+priv fn write_export_sidecars(ex_id: str, clips: [TimelineClipRow]) -> () needs { std.sys.Fs } fails { ApiError } {
+    let csv_b = std.bytes.Bytes.new()
+    csv_b.push_str("shot_index,title,duration_ms,start_tc,asset\n")
+    let edl_b = std.bytes.Bytes.new()
+    edl_b.push_str("TITLE: FLICKLONG CUT\nFCM: NON-DROP FRAME\n\n")
+    let tl_cursor: i64 = 0
+    for i in 0..clips.len() {
+        let c = clips[i]
+        let num = i + 1
+        let safe_title = c.title.replace("\"", "'")
+        csv_b.push_str("${num},${safe_title},${c.duration_ms},${tc_from_ms_24(tl_cursor)},${c.asset_path}\n")
+        let rec_in = tc_from_ms_24(tl_cursor)
+        let rec_out = tc_from_ms_24(tl_cursor + c.duration_ms)
+        let src_in = tc_from_ms_24(c.source_in_ms)
+        let src_out = tc_from_ms_24(c.source_in_ms + c.duration_ms)
+        edl_b.push_str("00${num}  AX       V     C        ${src_in} ${src_out} ${rec_in} ${rec_out}\n")
+        edl_b.push_str("* FROM CLIP NAME: ${c.title}\n\n")
+        tl_cursor += c.duration_ms
+    }
+    write_file_text("data/media/exports/export_${ex_id}_shots.csv", csv_b.to_str() ?? "")?
+    write_file_text("data/media/exports/export_${ex_id}.edl", edl_b.to_str() ?? "")?
+}
+
+pub fn remove_tree_quiet(path: str) -> i64 needs { std.sys.Fs } {
+    let r = try { let _ = std.sys.Fs.remove_tree(path)?
+        1 } catch { _ => 0 }
+    r
+}

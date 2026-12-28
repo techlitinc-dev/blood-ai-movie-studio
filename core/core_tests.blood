@@ -1,0 +1,111 @@
+namespace core
+
+test "aperture formats T stops without trailing zero" {
+    assert format_aperture(14) == "T1.4"
+    assert format_aperture(20) == "T2"
+    assert format_aperture(28) == "T2.8"
+    assert format_aperture(56) == "T5.6"
+}
+
+test "prompt compiler produces lens and motion phrases" {
+    let cam = CameraSpec { size: .CloseUp, angle: .Low, move_kind: .PushIn, focal_mm: 85, aperture_tenths: 20 }
+    let input = ShotPromptInput { subject: "Ada", action: "studies a watch", style: "noir", world: "platform", cam, light: default_lighting_for_time("night", "tense") }
+    let p = compile_image_prompt(input)
+    assert p.contains("close-up shot, low angle looking up")
+    assert p.contains("85mm lens")
+    assert p.contains("T2 aperture")
+    let m = compile_motion_prompt(input.action, input.cam, 5000)
+    assert m.starts_with("slow dolly push in")
+    let back = std.json.decode<CameraSpec>(std.json.encode(input.cam))?
+    assert back.focal_mm == 85
+    assert back.size == .CloseUp
+}
+
+test "angle diff and axis side geometry behave" {
+    assert angle_diff_deg(350, 10) == 20
+    assert angle_diff_deg(10, 350) == 20
+    assert angle_diff_deg(0, 180) == 180
+    assert side_of_axis(0.0, 0.0, 4.0, 0.0, 1.0, 2.0) == .SideA
+    assert side_of_axis(0.0, 0.0, 4.0, 0.0, 1.0, -2.0) == .SideB
+    assert side_of_axis(0.0, 0.0, 4.0, 0.0, 2.0, 0.0) == .OnLine
+}
+
+test "axis side antisymmetric under swapping endpoints" (seed: u64, mut random: std.Tape) {
+    for i in 0..200 {
+        let _ = i
+        let px = (random.pick(2000).to_i64() - 1000).to_f64() / 100.0
+        let py = (random.pick(2000).to_i64() - 1000).to_f64() / 100.0
+        let s1 = side_of_axis(0.0, 0.0, 4.0, 0.0, px, py)
+        let s2 = side_of_axis(4.0, 0.0, 0.0, 0.0, px, py)
+        assert (s1 == .SideA && s2 == .SideB) || (s1 == .SideB && s2 == .SideA) || (s1 == .OnLine && s2 == .OnLine)
+    }
+}
+
+test "best plate prioritizes time and angle" {
+    let cands = [
+        PlateCandidate { azimuth_deg: 90, time_match: true, elevation_match: true, weather_match: true, is_active: true },
+        PlateCandidate { azimuth_deg: 0, time_match: false, elevation_match: true, weather_match: true, is_active: true },
+        PlateCandidate { azimuth_deg: 15, time_match: true, elevation_match: true, weather_match: true, is_active: true },
+    ]
+    assert best_plate_index(cands, 5) == 2
+}
+
+test "fountain parser parses act scene character parenthetical dialogue transition" {
+    let src = "ACT I — ARRIVAL\n\nINT. PLATFORM 9 - NIGHT\n\nRain hammers the canopy.\n\nADA\n(low, steady)\nYou stopped it, didn't you?\n\nFERRYMAN\nOnly for the hour.\n\nCUT TO:\n"
+    let lines = parse_fountain(src)
+    assert lines.len() == 9
+    assert lines[0].kind == "act"
+    assert lines[1].kind == "scene"
+    assert lines[2].kind == "action"
+    assert lines[3].kind == "character"
+    assert lines[4].kind == "parenthetical"
+    assert lines[5].kind == "dialogue"
+    assert lines[6].kind == "character"
+    assert lines[7].kind == "dialogue"
+    assert lines[8].kind == "transition"
+    assert next_script_kind("character") == "dialogue"
+    assert step_script_kind("scene", true) == "action"
+    assert step_script_kind("scene", false) == "act"
+}
+
+test "shot planner builds coverage with linked dialogue and inserts" {
+    let input = PlanSceneInput {
+        scene_id: "s1",
+        heading: "INT. TICKET HALL - NIGHT",
+        synopsis: "Ada receives a stopped watch.",
+        mood: "tense",
+        time_of_day: "night",
+        weather: "rain",
+        location_name: "Platform 9 Ticket Hall",
+        lines: [
+            PlanLine { id: "l1", kind: "action", speaker: "", text: "Ada enters shaking rain from her coat." },
+            PlanLine { id: "l2", kind: "character", speaker: "FERRYMAN", text: "FERRYMAN" },
+            PlanLine { id: "l3", kind: "dialogue", speaker: "", text: "Tickets are no good after midnight." },
+            PlanLine { id: "l4", kind: "character", speaker: "ADA", text: "ADA" },
+            PlanLine { id: "l5", kind: "dialogue", speaker: "", text: "Then look at the watch he never let me keep." },
+            PlanLine { id: "l6", kind: "action", speaker: "", text: "He opens the brass pocket watch." },
+        ],
+        characters: [
+            PlanCharacter { id: "c1", name: "Ada Voss", canonical_block: "chestnut bob, olive trench", costume: "olive trench", color_hex: "#c98a3d" },
+            PlanCharacter { id: "c2", name: "Ferryman", canonical_block: "grey beard, oilskin hat", costume: "oilskin coat", color_hex: "#5b7a8c" },
+        ],
+    }
+    let shots = plan_scene_shots(input)
+    assert shots.len() >= 5
+    assert shots[0].purpose == "establish"
+    assert shots[shots.len() - 1].purpose == "transition"
+    let found_dlg = false
+    for s in shots {
+        if s.dialogue.len() > 0 { found_dlg = true }
+    }
+    assert found_dlg
+}
+
+test "string list json roundtrips through Vec str" {
+    let items: Vec<str> = ["a\"b", "rain\nline", "third"]
+    let js = str_list_json(items)
+    let back = std.json.decode<Vec<str>>(js)?
+    assert back.len() == 3
+    assert back[0] == "a\"b"
+    assert back[1] == "rain\nline"
+}

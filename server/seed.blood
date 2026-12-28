@@ -1,0 +1,281 @@
+namespace server
+
+pub fn seed_demo_if_empty() -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    ensure_dir("data")?
+    ensure_dir("data/media")?
+    ensure_dir("data/media/audio")?
+    ensure_dir("data/media/exports")?
+    let existing = list_projects()?
+    if existing.len() > 0 { return 0 }
+
+    let proj = create_project_with_structure(CreateProjectBody {
+        name: "The Last Ferry",
+        logline: "A ferryman discovers his last passenger carries the watch that stops time for everyone except her.",
+        genre: "Neo-noir psychological thriller",
+        aspect_ratio: "2.39:1",
+        fps: 24,
+        style_name: "1970s Sodium Noir",
+        style_prompt: "1970s 35mm film grain, sodium tungsten practicals against cool moonlight, muted teal and ochre palette, halation, natural skin texture",
+        act_mode: "preset3",
+        act_count: 3,
+    })?
+    let pid = proj.id.clone()
+    let _ = q_exec(sql"UPDATE projects SET approval_mode = 'auto', active_act_id = '', active_scene_id = '' WHERE id = ${pid}")?
+
+    let acts = list_acts(pid)?
+    let a1_title = "Act I — The Crossing"
+    let a2_title = "Act II — The Stopped Watch"
+    let a3_title = "Act III — What the Tide Keeps"
+    let _ = q_exec(sql"UPDATE acts SET title = ${a1_title}, logline = 'A ferryman meets the passenger who knows his past.' WHERE id = ${acts[0].id}")?
+    let _ = q_exec(sql"UPDATE acts SET title = ${a2_title}, logline = 'A brass watch reveals a night that should never have happened.' WHERE id = ${acts[1].id}")?
+    let _ = q_exec(sql"UPDATE acts SET title = ${a3_title}, logline = 'At dawn, only one version of the night can survive.' WHERE id = ${acts[2].id}")?
+
+    let loc1 = create_location_full(pid, LocationBody { name: "Platform 9", kind: "EXT", canonical_block: "rain-slick 1960s railway platform, iron girder canopy, cast-iron columns, sodium lamps, brass departure board, distant steam", palette: "#2c4a52,#c98a3d" })?
+    let loc2 = create_location_full(pid, LocationBody { name: "Ticket Hall", kind: "INT", canonical_block: "wood-panelled ticket hall with arched glass, brass grille windows, tile floor, hanging clock, pool tables in background, rain on high windows", palette: "#24363c,#d09a45" })?
+
+    seed_location_plates_for(loc1.id, loc1.name, 101)?
+    seed_location_plates_for(loc2.id, "Ticket Hall interior", 202)?
+
+    let ada = seed_demo_character(pid, DemoCharSpec { name: "Ada Voss", role_tier: "lead", age: "late 30s", color_hex: "#7b9a78", appearance: "woman, late 30s, sharp cheekbones, chestnut bob tucked behind right ear, narrow scar through left eyebrow, olive sage trench coat with brass buttons, weathered leather satchel", style_kind: "bob scarf trench", voice_name: "Low alto, cool controlled edge", c1_name: "Olive trench (clean)", c2_name: "Rain-soaked trench, torn sleeve" })?
+    let _ferry = seed_demo_character(pid, DemoCharSpec { name: "Old Ferryman", role_tier: "lead", age: "late 60s", color_hex: "#4c6578", appearance: "man, late 60s, thick grey beard, weathered face, oilskin hat, dark blue oilskin coat, brass pocket watch on chain, two missing fingertips on left hand", style_kind: "hat beard oilskin", voice_name: "Weathered gravel bass, slow cadence", c1_name: "Oilskin coat", c2_name: "Oilskin coat, blood on cuff" })?
+    let _ins = seed_demo_character(pid, DemoCharSpec { name: "The Inspector", role_tier: "supporting", age: "50s", color_hex: "#8c6b4a", appearance: "man, 50s, narrow face, rimless spectacles, brown wool overcoat, leather briefcase", style_kind: "scarf trench", voice_name: "Dry clipped baritone", c1_name: "Wool overcoat", c2_name: "Wool overcoat" })?
+
+    let _cs_clean = create_costume_full(ada.id, "Harbor trench (clean)", "olive sage trench coat, clean wool, brass buttons")?
+    let cs2 = create_costume_full(ada.id, "Rain-soaked coat, torn sleeve", "olive sage trench coat soaked dark with rain, torn right sleeve seam, mud hem")?
+    let fc = q_all<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE character_id = ${ada.id} ORDER BY name ASC")?
+    let clean_id = if fc.len() > 0 { fc[0].id.clone() } else { cs2.id.clone() }
+    set_wardrobe_cell_full(acts[0].id, ada.id, clean_id)?
+    set_wardrobe_cell_full(acts[1].id, ada.id, cs2.id)?
+    set_wardrobe_cell_full(acts[2].id, ada.id, cs2.id)?
+
+    let watch_prop = create_prop_full(pid, PropBody { name: "Brass Pocket Watch", description: "Antique brass hunter-case pocket watch, cracked glass at three o'clock, stopped at midnight, engraved anchor on lid" })?
+    let watch_c = render_prop_sheet(303, "brass pocket watch")
+    let watch_disk = "data/media/prop_${watch_prop.id}.jpg"
+    watch_c.save_jpg(watch_disk, 88)?
+    update_prop_asset(watch_prop.id, "/media/prop_${watch_prop.id}.jpg")?
+
+    save_style_full(pid, StyleSaveBody { name: "1970s Sodium Noir", category: "Cinematic", prompt: proj.style_prompt.clone(), negative_prompt: proj.style_negative.clone(), ref_path: "", apply_to_project: false })?
+    save_style_full(pid, StyleSaveBody { name: "Blue Hour Silver Halide", category: "Cinematic", prompt: "cool blue-hour moonlight, silver gelatin monochrome contrast, deep velvety shadows, 35mm Tri-X grain, mist", negative_prompt: "no color cast, no neon", ref_path: "", apply_to_project: false })?
+    save_style_full(pid, StyleSaveBody { name: "Golden Hour Kodachrome", category: "Cinematic", prompt: "golden hour low sun, Kodachrome 64 warm reds and ochre greens, soft lens halation, nostalgic filmic contrast", negative_prompt: "no modern cyan grading", ref_path: "", apply_to_project: false })?
+
+    let s1 = create_demo_scene_with_script(pid, acts[0].id, DemoSceneSpec { heading: "EXT. PLATFORM 9 - NIGHT", loc_name: loc1.name, weather: "rain", mood: "apprehensive", synopsis: "A lone ferry docks in driving rain; Ada Voss steps ashore carrying a locked leather satchel." }, [
+        LineInput { kind: "scene", text: "EXT. PLATFORM 9 - NIGHT", speaker: "", delivery: "" },
+        LineInput { kind: "action", text: "Rain needles the iron canopy. The ferry's lamp sways as its gangplank drops onto wet timber." },
+        LineInput { kind: "character", text: "ADA VOSS", speaker: "ADA VOSS", delivery: "" },
+        LineInput { kind: "parenthetical", text: "(under her breath)" },
+        LineInput { kind: "dialogue", text: "Right on time. That's the worst part.", speaker: "", delivery: "" },
+        LineInput { kind: "action", text: "She steps off the plank. At the ticket barrier an OLD FERRYMAN watches her satchel, not her face." },
+        LineInput { kind: "character", text: "FERRYMAN", speaker: "FERRYMAN", delivery: "" },
+        LineInput { kind: "dialogue", text: "Hall's closing. Buy your passage inside.", speaker: "", delivery: "" },
+    ])?
+
+    let hero = create_demo_scene_with_script(pid, acts[1].id, DemoSceneSpec { heading: "INT. PLATFORM 9 TICKET HALL - NIGHT", loc_name: loc2.name, weather: "rain", mood: "tense", synopsis: "Inside the ticket hall Ada confronts the ferryman about a brass pocket watch that has stopped at midnight — and started running backward." }, [
+        LineInput { kind: "scene", text: "INT. PLATFORM 9 TICKET HALL - NIGHT", speaker: "", delivery: "" },
+        LineInput { kind: "action", text: "Rain streaks the arched glass. A brass clock over the ticket grille reads twelve exactly. Ada sets her satchel on the counter between them." },
+        LineInput { kind: "character", text: "FERRYMAN", speaker: "FERRYMAN", delivery: "" },
+        LineInput { kind: "parenthetical", text: "(without turning from the grille)" },
+        LineInput { kind: "dialogue", text: "Ticket's no good after midnight.", speaker: "", delivery: "" },
+        LineInput { kind: "character", text: "ADA", speaker: "ADA", delivery: "" },
+        LineInput { kind: "parenthetical", text: "(eyes on his watch chain)" },
+        LineInput { kind: "dialogue", text: "Then you'll want what's inside my bag.", speaker: "", delivery: "" },
+        LineInput { kind: "action", text: "The ferryman draws the brass pocket watch from his waistcoat. He snaps it open. Its hands are running backward." },
+        LineInput { kind: "character", text: "FERRYMAN", speaker: "FERRYMAN", delivery: "" },
+        LineInput { kind: "dialogue", text: "It stopped at the exact minute she left.", speaker: "", delivery: "" },
+        LineInput { kind: "action", text: "Above them the big station clock shudders — its minute hand ticks backward one notch." },
+        LineInput { kind: "character", text: "ADA", speaker: "ADA", delivery: "" },
+        LineInput { kind: "parenthetical", text: "(quietly, certain)", delivery: "" },
+        LineInput { kind: "dialogue", text: "No. It started again when I came back.", speaker: "", delivery: "" },
+    ])?
+
+    let s3 = create_demo_scene_with_script(pid, acts[1].id, DemoSceneSpec { heading: "EXT. HARBOR BREAKWATER - DUSK", loc_name: "Platform 9", weather: "fog", mood: "dread", synopsis: "Ada follows the ferryman's lantern to the breakwater while the tide pulls back past its own markers." }, [
+        LineInput { kind: "scene", text: "EXT. HARBOR BREAKWATER - DUSK", speaker: "", delivery: "" },
+        LineInput { kind: "action", text: "Fog rolls in off the black water. The ferryman's lantern swings against the rail, throwing long shadows over rusted mooring rings." },
+        LineInput { kind: "character", text: "FERRYMAN", speaker: "FERRYMAN", delivery: "" },
+        LineInput { kind: "dialogue", text: "The tide doesn't go out like this unless something is calling it.", speaker: "", delivery: "" },
+        LineInput { kind: "character", text: "ADA", speaker: "ADA", delivery: "" },
+        LineInput { kind: "dialogue", text: "Then something has been waiting twenty years for an answer.", speaker: "", delivery: "" },
+    ])?
+
+    let _s4 = create_demo_scene_with_script(pid, acts[2].id, DemoSceneSpec { heading: "EXT. FERRY DECK - DAWN", loc_name: "Platform 9", weather: "clear", mood: "resolve", synopsis: "As first light breaks over the harbor Ada makes her choice between the crossing and the town." }, [
+        LineInput { kind: "scene", text: "EXT. FERRY DECK - DAWN", speaker: "", delivery: "" },
+        LineInput { kind: "action", text: "Cold gold light breaks over the water. The ferry's engine idles below decks." },
+        LineInput { kind: "character", text: "ADA", speaker: "ADA", delivery: "" },
+        LineInput { kind: "dialogue", text: "Keep the watch. I'll stay for the hour that was taken.", speaker: "", delivery: "" },
+        LineInput { kind: "character", text: "FERRYMAN", speaker: "FERRYMAN", delivery: "" },
+        LineInput { kind: "dialogue", text: "Nobody ever chooses the hour back.", speaker: "", delivery: "" },
+    ])?
+
+    let hero_shots = plan_shots_for_scene_full(hero.id, "standard")?
+    render_frames_for_shots(hero_shots, 12, 6)?
+    add_variation_takes_and_videos(hero_shots)?
+
+    let _ = plan_shots_for_scene_full(s1.id, "lean")?
+    render_first_n_frames(s1.id, 3, 70)?
+
+    let s3_shots = plan_shots_for_scene_full(s3.id, "lean")?
+    render_first_n_shots_list(s3_shots, 3, 90)?
+
+    let hero_for_status = list_scene_shots(hero.id)?
+    for i in 0..hero_for_status.len() {
+        let sid = hero_for_status[i].id.clone()
+        let st = if i < 4 { "done" } else if i < 7 { "in_progress" } else if i == 7 { "needs_review" } else { "todo" }
+        let _ = q_exec(sql"UPDATE shots SET status = ${st} WHERE id = ${sid}")?
+    }
+
+    let _ = generate_scratch_voices_full(pid, hero.id)?
+    let hero_timeline_key = timeline_key_str("scene", hero.id)
+    let _ = auto_edit_timeline_full(hero_timeline_key, AutoEditBody { scope: "scene", scope_id: hero.id.clone(), use_sketches: true }, pid)?
+
+    let _ = q_exec(sql"UPDATE projects SET active_act_id = ${acts[1].id}, active_scene_id = ${hero.id}, approval_mode = 'auto' WHERE id = ${pid}")?
+    ensure_default_thread(pid)?
+    seed_staged_video_approval(pid, hero.id, hero_shots)?
+
+    let cv = get_canvas_by_scene(hero.id)?
+    let _extra_char = list_characters(pid)?
+    let _ = prop_card_on_canvas(cv.id, hero.id, watch_prop.id, watch_prop.name.clone(), 2070.0)?
+    1
+}
+
+fn render_frames_for_shots(shots: [ShotRow], seed_base: u64, count_n: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let n = if shots.len().to_i64() < count_n { shots.len().to_i64() } else { count_n }
+    for i in 0..n {
+        let sid = shots[i.to_u64()].id.clone()
+        let _ = render_local_take_now(sid, "frame", seed_base + i.to_u64() * 37, "", true)?
+    }
+}
+
+fn render_first_n_frames(scene_id: str, n: i64, seed_base: u64) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let shots = list_scene_shots(scene_id)?
+    render_frames_for_shots(shots, seed_base, n)?
+}
+
+fn render_first_n_shots_list(shots: [ShotRow], n: i64, seed_base: u64) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    render_frames_for_shots(shots, seed_base, n)?
+}
+
+fn add_variation_takes_and_videos(shots: [ShotRow]) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if shots.len() >= 4 {
+        let s3_id = shots[3].id.clone()
+        let _ = render_local_take_now(s3_id, "frame", 9001, "", false)?
+        let v_id = shots[1].id.clone()
+        let _ = render_local_take_now(v_id, "video", 9101, "", true)?
+        let v2_id = shots[5].id.clone()
+        let _ = render_local_take_now(v2_id, "video", 9201, "", false)?
+        let s4_id = shots[3].id.clone()
+        let _ = q_exec(sql"UPDATE shots SET status = 'needs_review' WHERE id = ${s4_id}")?
+    }
+}
+
+fn prop_card_on_canvas(canvas_id: str, scene_id: str, prop_id: str, name: str, x: f64) -> i64 needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let existing = q_all<IdOnlyRow>(sql"SELECT id FROM canvas_nodes WHERE canvas_id = ${canvas_id} AND kind = 'prop_card'")?
+    if existing.len() > 0 {
+        return q_exec(sql"UPDATE canvas_nodes SET ref_id = ${prop_id}, title = ${name} WHERE id = ${existing[0].id}")?
+    }
+    q_exec(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "prop_card", title: name.clone(), ref_id: prop_id.clone(), x, y: -510.0, w: 330.0 }))?
+}
+
+
+@derive(sql.Row, std.Json)
+pub struct IdOnlyRow {
+    pub id: str,
+}
+
+@derive(std.Json)
+pub struct DemoSceneSpec {
+    pub heading: str,
+    pub loc_name: str,
+    pub weather: str,
+    pub mood: str,
+    pub synopsis: str,
+}
+
+@derive(std.Json)
+pub struct DemoCharSpec {
+    pub name: str,
+    pub role_tier: str,
+    pub age: str,
+    pub color_hex: str,
+    pub appearance: str,
+    pub style_kind: str,
+    pub voice_name: str,
+    pub c1_name: str,
+    pub c2_name: str,
+}
+
+fn create_demo_scene_with_script(project_id: str, act_id: str, spec: DemoSceneSpec, lines: [LineInput]) -> SceneRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cb = CreateSceneBody { act_id: act_id.clone(), heading: spec.heading.clone(), location_name: spec.loc_name.clone(), weather: spec.weather.clone(), mood: spec.mood.clone(), synopsis: spec.synopsis.clone(), time_of_day: "night" }
+    let sc = create_scene_full(project_id, cb, Vec.new())?
+    let lc: Vec<LineInput> = Vec.new()
+    for l in lines { if l.kind != "scene" { lc.push(l.clone()) } }
+    let existing = list_scene_lines(sc.id)?
+    let anchor_id = if existing.len() > 0 { existing[0].id.clone() } else { "" }
+    let _ = append_lines_to_scene_pub(sc.id, lc, anchor_id)?
+    get_scene(sc.id)?
+}
+
+fn seed_location_plates_for(loc_id: str, loc_hint: str, seed_base: u64) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    let specs: Vec<(str, i64, str, str)> = Vec.new()
+    specs.push(("master_clean", 0, "night", "Master clean plate"))
+    specs.push(("compass_e", 90, "night", "East view"))
+    specs.push(("compass_w", -90, "night", "West view"))
+    specs.push(("compass_s", 180, "night", "Reverse view"))
+    specs.push(("master_clean", 0, "golden", "Golden hour clean"))
+    specs.push(("master_clean", 0, "dusk", "Blue hour clean"))
+    for i in 0..specs.len() {
+        let code = specs[i].0.clone()
+        let az = specs[i].1
+        let tod = specs[i].2.clone()
+        let lbl = specs[i].3.clone()
+        let c = render_location_plate_image(seed_base + i * 19, loc_hint, tod, if tod == "night" { "rain" } else { "clear" }, az, "eye")
+        let fname = "plate_${loc_id}_${code}_${tod}_${i}.jpg"
+        c.save_jpg("data/media/${fname}", 88)?
+        insert_plate_row(new_id("pl"), loc_id, code, az, tod, "/media/${fname}", lbl)?
+    }
+}
+
+fn seed_demo_character(project_id: str, spec: DemoCharSpec) -> CharacterRow needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    let ch = create_character_full(project_id, CharacterBody { name: spec.name.clone(), role_tier: spec.role_tier.clone(), age: spec.age.clone(), color_hex: spec.color_hex.clone(), appearance: spec.appearance.clone(), canonical_block: spec.appearance.clone(), personality: "Measured, guarded, carries an old promise", voice_name: spec.voice_name.clone() })?
+    let sheet = render_character_turnaround(hash_u64(spec.name.len() * 31 + 7), ch.color_hex.clone(), spec.style_kind.clone())
+    let sheet_file = "data/media/sheet_${ch.id}.jpg"
+    sheet.save_jpg(sheet_file, 88)?
+    let face = render_face_closeup(hash_u64(spec.name.len() * 77 + 3), ch.color_hex.clone(), "#3b241c", 3000, "night", spec.style_kind.clone())
+    let face_file = "data/media/face_${ch.id}.jpg"
+    face.save_jpg(face_file, 88)?
+    update_character_paths(ch.id, "/media/sheet_${ch.id}.jpg", "/media/face_${ch.id}.jpg")?
+
+    let _c1 = create_costume_full(ch.id, spec.c1_name, ch.canonical_block)?
+    let _c2 = create_costume_full(ch.id, spec.c2_name, "${ch.canonical_block}, rain-soaked weathered state")?
+    get_character(ch.id)?
+}
+
+fn seed_staged_video_approval(project_id: str, scene_id: str, shots: [ShotRow]) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if shots.len() < 4 { return }
+    let _ = q_exec(sql"UPDATE projects SET approval_mode = 'manual' WHERE id = ${project_id}")?
+    let batch: Vec<StageItemIn> = Vec.new()
+    batch.push(StageItemIn { kind: "video", shot_id: shots[1].id.clone(), scene_id: scene_id.clone(), model: "studio_animatic", provider: "local" })
+    batch.push(StageItemIn { kind: "video", shot_id: shots[3].id.clone(), scene_id: scene_id.clone(), model: "studio_animatic", provider: "local" })
+    let staged = stage_items_full(project_id, batch, "")?
+    let _ = q_exec(sql"UPDATE projects SET approval_mode = 'auto' WHERE id = ${project_id}")?
+
+    let th = ensure_default_thread(project_id)?
+    let umsg_id = new_id("cm")
+    let amsg_id = new_id("cm")
+    let now = now_ns() + 1000
+    let utext = "Stage two hero motion shots from the ticket hall so I can check camera move pacing before committing to them."
+    let _ = q_exec(sql"INSERT INTO chat_messages(id, project_id, chat_id, role, persona, text, meta_json, status, created_ns) VALUES(${umsg_id}, ${project_id}, ${th.id}, 'user', 'director', ${utext}, '{}', 'complete', ${now})")?
+    let meta = AgentMeta {
+        actions: ["Planned 2 motion prompts with one named camera move and speed each", "Placed staged video placeholders on Scene Canvas and Storyboard takes"],
+        diffs: [], approval_id: staged.approval_id.clone(), op_group_id: "",
+        suggestions: strs_pipe("Make storyboard for this scene|Animate shots in this scene"),
+        links: craft_link_pub("canvas", scene_id.clone(), "Open Scene Canvas"),
+    }
+    let mj = jenc(meta)
+    let atext = "I staged 2 motion shots from the ticket hall as **Slow Push In (slow)** and **Pull Out (slow)** camera moves, wired to each shot's frame. Review the approval card below — you can uncheck either shot and it will stay staged on the canvas."
+    let _ = q_exec(sql"INSERT INTO chat_messages(id, project_id, chat_id, role, persona, text, meta_json, status, created_ns) VALUES(${amsg_id}, ${project_id}, ${th.id}, 'assistant', 'director', ${atext}, ${mj}, 'complete', ${now + 50})")?
+}
+
+fn craft_link_pub(k: str, id: str, label: str) -> Vec<LinkChip> {
+    let v: Vec<LinkChip> = Vec.new()
+    v.push(LinkChip { kind: k.clone(), id: id.clone(), label: label.clone() })
+    v
+}

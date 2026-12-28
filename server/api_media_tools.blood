@@ -1,0 +1,176 @@
+namespace server
+
+pub fn mime_for_path(p: str) -> str {
+    if p.ends_with(".html") { return "text/html; charset=utf-8" }
+    if p.ends_with(".css") { return "text/css; charset=utf-8" }
+    if p.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if p.ends_with(".json") { return "application/json; charset=utf-8" }
+    if p.ends_with(".svg") { return "image/svg+xml" }
+    if p.ends_with(".png") { return "image/png" }
+    if p.ends_with(".jpg") || p.ends_with(".jpeg") { return "image/jpeg" }
+    if p.ends_with(".webp") { return "image/webp" }
+    if p.ends_with(".mp4") { return "video/mp4" }
+    if p.ends_with(".wav") { return "audio/wav" }
+    if p.ends_with(".mp3") { return "audio/mpeg" }
+    if p.ends_with(".csv") { return "text/csv; charset=utf-8" }
+    "application/octet-stream"
+}
+
+pub fn json_text_response(status: u16, raw_json: str) -> http.Response {
+    http.Response.text(status, raw_json.clone()).with_content_type("application/json; charset=utf-8")
+}
+
+fn is_safe_media_rel(rel: str) -> bool {
+    if rel.is_empty() || rel.contains("..") || rel.contains("\\") || rel.starts_with("/") { return false }
+    true
+}
+
+fn parse_range_spec(header: str, file_len: u64) -> (u64, u64, bool) {
+    if !header.starts_with("bytes=") || file_len == 0 { return (0u64, file_len, false) }
+    let spec = header.replace("bytes=", "")
+    let parts = spec.split("-")
+    if parts.len() < 2 { return (0u64, file_len, false) }
+    let first = parts[0].trim()
+    let second = parts[1].trim()
+    if first.is_empty() {
+        let tail = std.num.parse_u64(second) ?? 0u64
+        if tail == 0 { return (0u64, file_len, false) }
+        let start = if file_len > tail { file_len - tail } else { 0u64 }
+        return (start, file_len - 1, true)
+    }
+    let start = std.num.parse_u64(first) ?? 0u64
+    if start >= file_len { return (0u64, file_len, false) }
+    let end = if second.is_empty() { file_len - 1 } else {
+        let e = std.num.parse_u64(second) ?? (file_len - 1)
+        if e >= file_len { file_len - 1 } else { e }
+    }
+    if end < start { return (0u64, file_len, false) }
+    (start, end, true)
+}
+
+pub fn serve_disk_file(disk_path: str, range_header: str, cache_secs: i64) -> http.Response needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(disk_path) ?? false
+    if !exists { return http.Response.text(404, "not found") }
+    let data = try { std.sys.Fs.read(disk_path)? } catch { _ => { return http.Response.text(500, "read failed") } }
+    let total = data.len()
+    let mt = mime_for_path(disk_path)
+    let cache_val = "public, max-age=${cache_secs}"
+    let pr = parse_range_spec(range_header, total)
+    if pr.2 {
+        let slice_b = data.slice(pr.0, pr.1 + 1)
+        return http.Response.bytes(206u16, slice_b)
+            .with_content_type(mt)
+            .with_header("Content-Range", "bytes ${pr.0}-${pr.1}/${total}")
+            .with_header("Accept-Ranges", "bytes")
+            .with_header("Cache-Control", cache_val)
+    }
+    http.Response.bytes(200u16, data)
+        .with_content_type(mt)
+        .with_header("Accept-Ranges", "bytes")
+        .with_header("Cache-Control", cache_val)
+}
+
+fn web_root_dir() -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("server/web_static/index.html") ?? false) { return "server/web_static" }
+    "web_static"
+}
+
+pub fn serve_web_asset(path: str) -> http.Response needs { std.sys.Fs } {
+    let rel = if path == "/" || path.is_empty() { "index.html" } else { path.replace("/web_static/", "") }
+    let rel_clean = rel.replace("/static/", "")
+    if rel_clean.contains("..") || rel_clean.contains("\\") { return http.Response.text(400, "bad path") }
+    let root = web_root_dir()
+    let full = "${root}/${rel_clean}"
+    let exists = std.sys.Fs.exists(full) ?? false
+    if exists {
+        return serve_disk_file(full, "", 60)
+    }
+    let index_exists = std.sys.Fs.exists("${root}/index.html") ?? false
+    if index_exists {
+        return serve_disk_file("${root}/index.html", "", 0)
+    }
+    http.Response.text(404, "frontend not built")
+}
+
+pub fn serve_media_url(rel_after_media: str, range_header: str) -> http.Response needs { std.sys.Fs } {
+    if !is_safe_media_rel(rel_after_media) { return http.Response.text(400, "invalid media path") }
+    serve_disk_file("data/media/${rel_after_media}", range_header, 3600)
+}
+
+pub fn process_upload_full(body: UploadBody) -> UploadResult needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media/uploads")?
+    let bytes = b64_decode(body.data_b64)?
+    let id = new_id("up")
+    let raw_path = "data/media/uploads/${id}_raw"
+    write_file_bytes(raw_path, bytes)?
+    let jpg_disk = "data/media/uploads/upload_${id}.jpg"
+    convert_image_to_jpg(raw_path, jpg_disk, 1600)?
+    let _ = remove_quiet(raw_path)
+    if !(std.sys.Fs.exists(jpg_disk) ?? false) { fail api_err(400, "bad_image", "Could not decode uploaded image file — upload PNG, JPEG or WebP") }
+    UploadResult { url: "/media/uploads/upload_${id}.jpg", thumb_url: "/media/uploads/upload_${id}.jpg" }
+}
+
+pub fn analyze_image_to_prompt_full(body: ImageToPromptBody) -> ImageToPromptOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media")?
+    let local_in = if body.asset_url.starts_with("/media/") { local_path_from_url(body.asset_url) } else { body.asset_url }
+    if !(std.sys.Fs.exists(local_in) ?? false) { fail api_err(404, "no_asset", "Reference image file not found") }
+    let tmpid = new_id("tmp")
+    let rgb_raw = "data/media/ipt_${tmpid}.rgb"
+    let args: Vec<str> = Vec.new()
+    args.push("ffmpeg")
+    args.push("-y")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-i")
+    args.push(local_in.clone())
+    args.push("-vf")
+    args.push("scale=6:1")
+    args.push("-f")
+    args.push("rawvideo")
+    args.push("-pix_fmt")
+    args.push("rgb24")
+    args.push(rgb_raw.clone())
+    run_cmd_args(args)?
+
+    let rgb = try { std.sys.Fs.read(rgb_raw)? } catch { _ => fail api_err(500, "ipt_io", "Could not read sampled palette") }
+    let _ = remove_quiet(rgb_raw)
+    let palette: Vec<str> = Vec.new()
+    let warm_sum: i64 = 0
+    let cool_sum: i64 = 0
+    for i in 0..6 {
+        let b0 = i * 3
+        if b0 + 2 < rgb.len() {
+            let r = rgb[b0].to_i64()
+            let g = rgb[b0 + 1].to_i64()
+            let b = rgb[b0 + 2].to_i64()
+            palette.push(rgb_hex_str(r, g, b))
+            warm_sum += r
+            cool_sum += b
+        }
+    }
+    let warm = warm_sum - cool_sum
+    let kelvin: i64 = if warm > 160 { 2900 } else if warm > 50 { 3600 } else if warm < -80 { 6200 } else { 4600 }
+    let direction = if warm > 60 { "warm side key from camera left 9 o'clock with deep shadow right" } else { "soft diffused key from camera left 45 degrees with cool ambient fill" }
+    let note_suffix = if body.note.is_empty() { "" } else { " — reference intent: ${body.note}" }
+    let prompt = "Composition and framing matched to reference palette (${std.text.join(palette, ", ")}), ${direction}, approximately ${kelvin}K color temperature, cinematic texture and natural contrast${note_suffix}"
+    ImageToPromptOut {
+        palette_hex: palette,
+        key_light_direction: direction,
+        color_temp_estimate_k: kelvin,
+        shot_size: "medium",
+        camera_angle: "eye_level",
+        estimated_focal_mm: 50,
+        style_tags: "cinematic reference study, palette-matched lighting, filmic contrast",
+        mood: if warm > 80 { "warm, intimate, nostalgic" } else { "cool, atmospheric, contemplative" },
+        reconstructed_prompt: prompt,
+    }
+}
+
+pub fn delete_take_full(take_id: str) -> () needs { sql.Db } fails { ApiError } {
+    let _t = get_take_by_id(take_id)?
+    let tid = take_id.clone()
+    let _ = q_exec(sql"UPDATE shots SET frame_take_id = '' WHERE frame_take_id = ${tid}")?
+    let _ = q_exec(sql"UPDATE shots SET video_take_id = '' WHERE video_take_id = ${tid}")?
+    let _ = q_exec(sql"UPDATE shots SET sketch_take_id = '' WHERE sketch_take_id = ${tid}")?
+    let _ = q_exec(sql"DELETE FROM takes WHERE id = ${tid}")?
+}

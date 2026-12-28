@@ -1,0 +1,20 @@
+namespace server
+
+pub fn policy_requires_approval(mode: str, has_video: bool, batch_count: i64, total_cost_cents: i64, batch_threshold_cents: i64) -> bool {
+    let m = core.low(mode)
+    if m == "autopilot" { return false }
+    if m == "auto" {
+        if has_video { return true }
+        if batch_threshold_cents > 0 && total_cost_cents >= batch_threshold_cents { return true }
+        return false
+    }
+    true
+}
+
+test "policy respects manual auto and autopilot modes" {
+    assert policy_requires_approval("manual", false, 1, 0, 100)
+    assert policy_requires_approval("auto", true, 1, 0, 100)
+    assert !policy_requires_approval("auto", false, 2, 20, 100)
+    assert policy_requires_approval("auto", false, 2, 120, 100)
+    assert !policy_requires_approval("autopilot", true, 40, 9999, 100)
+}

@@ -1,0 +1,223 @@
+namespace server
+
+pub fn get_line(id: str) -> ScriptLineRow needs { sql.Db } fails { ApiError } {
+    q_one<ScriptLineRow>(sql"SELECT id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev FROM script_lines WHERE id = ${id}")?
+}
+
+pub fn patch_scene_full(id: str, body: PatchSceneBody) -> SceneRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_scene(id)?
+    if body.base_rev.is_some() && (body.base_rev ?? 0) != cur.rev {
+        fail api_err(409, "rev_conflict", "Scene was edited by someone else")
+    }
+    let heading = body.heading.clone() ?? cur.heading
+    let parts = parse_heading_parts(heading)
+    let location_name = if body.location_name.is_some() { body.location_name ?? cur.location_name } else if body.heading.is_some() { parts.1 } else { cur.location_name }
+    let time_of_day = body.time_of_day.clone() ?? cur.time_of_day
+    let weather = body.weather.clone() ?? cur.weather
+    let synopsis = body.synopsis.clone() ?? cur.synopsis
+    let mood = body.mood.clone() ?? cur.mood
+    let status = body.status.clone() ?? cur.status
+    let cont_note = body.cont_note.clone() ?? cur.cont_note
+    let act_id = body.act_id.clone() ?? cur.act_id
+    let int_ext = parts.0
+    let _ = q_exec(sql"UPDATE scenes SET heading = ${heading}, int_ext = ${int_ext}, location_name = ${location_name}, act_id = ${act_id}, time_of_day = ${time_of_day}, weather = ${weather}, synopsis = ${synopsis}, mood = ${mood}, status = ${status}, cont_note = ${cont_note}, rev = rev + 1 WHERE id = ${id}")?
+    if body.heading.is_some() {
+        sync_heading_script_line(id, heading)?
+    }
+    if cur.act_id != act_id {
+        run_queries_tx(normalize_story_queries(cur.project_id)?)?
+    }
+    let updated = get_scene(id)?
+    updated
+}
+
+priv fn sync_heading_script_line(scene_id: str, heading: str) -> () needs { sql.Db } fails { ApiError } {
+    let lines = list_scene_lines(scene_id)?
+    if lines.len() > 0 && lines[0].kind == "scene" {
+        let lid = lines[0].id.clone()
+        let _ = q_exec(sql"UPDATE script_lines SET text = ${heading} WHERE id = ${lid}")?
+    }
+}
+
+pub fn reorder_scenes_full(project_id: str, ordered_ids: [str]) -> Vec<SceneRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let qs: Vec<sql.Query> = Vec.new()
+    for i in 0..ordered_ids.len() {
+        let oid = ordered_ids[i].clone()
+        let o = (i.to_i64() + 1) * 1000
+        qs.push(sql"UPDATE scenes SET ord = ${o} WHERE id = ${oid}")
+    }
+    run_queries_tx(qs)?
+    run_queries_tx(normalize_story_queries(project_id)?)?
+    list_all_scenes(project_id)?
+}
+
+pub fn move_scene_full(scene_id: str, body: MoveSceneBody) -> SceneRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let scene = get_scene(scene_id)?
+    let target_act = get_act(body.target_act_id)?
+    if target_act.project_id != scene.project_id { fail api_err(400, "bad_act", "Target act is in a different project") }
+    let _ = q_exec(sql"UPDATE scenes SET act_id = ${body.target_act_id} WHERE id = ${scene_id}")?
+    run_queries_tx(normalize_story_queries(scene.project_id)?)?
+    {
+        let all = list_all_scenes(scene.project_id)?
+        let all_ids: Vec<str> = Vec.new()
+        for a in all { all_ids.push(a.id.clone()) }
+        let moving: Vec<str> = Vec.new()
+        moving.push(scene_id.clone())
+        let new_order = order_ids_with_moves(all_ids, moving, body.after_scene_id, false)
+        run_queries_tx(scene_ord_queries_pub(new_order))?
+        run_queries_tx(normalize_story_queries(scene.project_id)?)?
+    }
+    get_scene(scene_id)?
+}
+
+fn scene_ord_queries_pub(ordered_ids: [str]) -> Vec<sql.Query> {
+    let out: Vec<sql.Query> = Vec.new()
+    for i in 0..ordered_ids.len() {
+        let oid = ordered_ids[i].clone()
+        let o = (i.to_i64() + 1) * 1000
+        out.push(sql"UPDATE scenes SET ord = ${o} WHERE id = ${oid}")
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct AppendLinesResult {
+    pub lines: Vec<ScriptLineRow>,
+    pub created_scenes: Vec<SceneRow>,
+    pub op_group_id: str = "",
+}
+
+pub fn append_script_lines_full(project_id: str, body: AppendLinesBody) -> AppendLinesResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let scenes = list_all_scenes(project_id)?
+    if scenes.len() == 0 {
+        let acts = list_acts(project_id)?
+        if acts.len() == 0 { fail api_err(400, "no_act", "Create an act before adding lines") }
+        let b = CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. OPENING SCENE - DAY" }
+        let _ = create_scene_full(project_id, b, Vec.new())?
+    }
+    let anchor_scene_id = resolve_anchor_scene(project_id, body.scene_id, body.after_line_id)?
+    let anchor_scene = get_scene(anchor_scene_id)?
+    let cur_target = anchor_scene_id.clone()
+    let chunk: Vec<LineInput> = Vec.new()
+    let all_lines: Vec<ScriptLineRow> = Vec.new()
+    let created_scenes: Vec<SceneRow> = Vec.new()
+    for line in body.lines {
+        if line.kind == "scene" {
+            let flushed = flush_line_chunk(cur_target.clone(), chunk, body.after_line_id)?
+            for l in flushed { all_lines.push(l.clone()) }
+            let cb = CreateSceneBody { act_id: anchor_scene.act_id.clone(), heading: line.text.clone(), after_scene_id: cur_target.clone() }
+            let ns = create_scene_full(project_id, cb, Vec.new())?
+            cur_target = ns.id.clone()
+            created_scenes.push(ns)
+            chunk = Vec.new()
+        } else {
+            chunk.push(line.clone())
+        }
+    }
+    let last_flushed = flush_line_chunk(cur_target.clone(), chunk, body.after_line_id)?
+    for l in last_flushed { all_lines.push(l.clone()) }
+    run_queries_tx(normalize_story_queries(project_id)?)?
+    AppendLinesResult { lines: all_lines, created_scenes, op_group_id: "" }
+}
+
+priv fn flush_line_chunk(scene_id: str, items: [LineInput], after_line_id: str) -> Vec<ScriptLineRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if items.len() == 0 { return Vec.new() }
+    append_lines_to_scene_pub(scene_id, items, after_line_id)?
+}
+
+priv fn resolve_anchor_scene(project_id: str, scene_id: str, after_line_id: str) -> str needs { sql.Db } fails { ApiError } {
+    if !scene_id.is_empty() { return scene_id.clone() }
+    if !after_line_id.is_empty() {
+        let ln = get_line(after_line_id)?
+        if ln.project_id == project_id { return ln.scene_id }
+    }
+    let scenes = list_all_scenes(project_id)?
+    if scenes.len() > 0 { return scenes[0].id.clone() }
+    fail api_err(404, "no_scene", "No scenes exist in project")
+}
+
+pub fn append_lines_to_scene_pub(scene_id: str, inputs: [LineInput], after_line_id: str) -> Vec<ScriptLineRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let scene = get_scene(scene_id)?
+    let existing = list_scene_lines(scene_id)?
+    let existing_ids: Vec<str> = Vec.new()
+    for e in existing { existing_ids.push(e.id.clone()) }
+    let new_ids: Vec<str> = Vec.new()
+    let undo_steps: Vec<UndoStep> = Vec.new()
+    let qs: Vec<sql.Query> = Vec.new()
+    for inp in inputs {
+        let lid = new_id("ln")
+        new_ids.push(lid.clone())
+        undo_steps.push(UndoStep { kind: "delete_row", table: "script_lines", id: lid.clone(), data_json: "{}", target_rev: 1 })
+        let speaker_clean = if inp.kind == "character" { core.up(inp.speaker.clone()) } else { inp.speaker.clone() }
+        qs.push(line_row_insert_q(ScriptLineRow { id: lid, project_id: scene.project_id.clone(), scene_id: scene_id.clone(), act_id: scene.act_id.clone(), line_ord: 1, scene_line_ord: 1, kind: inp.kind.clone(), speaker: speaker_clean, text: inp.text.clone(), delivery: inp.delivery.clone(), audio_path: "", audio_duration_ms: 0, rev: 1 }))
+    }
+    run_queries_tx(qs)?
+    let final_ids = order_ids_with_moves(existing_ids, new_ids, after_line_id, after_line_id.is_empty())
+    run_line_ord_in_scene(final_ids)?
+    if undo_steps.len() > 0 {
+        let _ = save_undo_group(scene.project_id.clone(), "Insert script lines", undo_steps)?
+    }
+    list_scene_lines(scene_id)?
+}
+
+fn run_line_ord_in_scene(final_ids: [str]) -> () needs { sql.Db } fails { ApiError } {
+    let qs: Vec<sql.Query> = Vec.new()
+    for i in 0..final_ids.len() {
+        let lid = final_ids[i].clone()
+        let ord = (i.to_i64() + 1) * 1000
+        qs.push(sql"UPDATE script_lines SET scene_line_ord = ${ord} WHERE id = ${lid}")
+    }
+    run_queries_tx(qs)?
+}
+
+pub fn patch_script_line_full(id: str, body: PatchLineBody) -> ScriptLineRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_line(id)?
+    if body.base_rev.is_some() && (body.base_rev ?? 0) != cur.rev {
+        fail api_err(409, "rev_conflict", "Line was edited by someone else")
+    }
+    let kind = body.kind.clone() ?? cur.kind
+    let text = body.text.clone() ?? cur.text
+    let speaker = body.speaker.clone() ?? cur.speaker
+    let delivery = body.delivery.clone() ?? cur.delivery
+    let steps: Vec<UndoStep> = [
+        UndoStep { kind: "restore", table: "script_lines", id: cur.id, data_json: jenc(cur), target_rev: cur.rev + 1 },
+    ]
+    let project_id = cur.project_id
+    let scene_id = cur.scene_id
+    let _ = q_exec(sql"UPDATE script_lines SET kind = ${kind}, text = ${text}, speaker = ${speaker}, delivery = ${delivery}, rev = rev + 1 WHERE id = ${id}")?
+    if cur.kind == "scene" || kind == "scene" {
+        sync_scene_from_heading(scene_id, text, kind)?
+    }
+    let _ = save_undo_group(project_id, "Edit script line", steps)?
+    get_line(id)?
+}
+
+priv fn sync_scene_from_heading(scene_id: str, text: str, kind: str) -> () needs { sql.Db } fails { ApiError } {
+    if kind != "scene" { return }
+    let parts = parse_heading_parts(text)
+    let int_ext = parts.0
+    let loc = parts.1
+    let tod = if parts.2.is_empty() { "night" } else { parts.2 }
+    let _ = q_exec(sql"UPDATE scenes SET heading = ${text}, int_ext = ${int_ext}, location_name = ${loc}, time_of_day = ${tod}, rev = rev + 1 WHERE id = ${scene_id}")?
+}
+
+pub fn delete_script_line_full(id: str) -> UndoResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_line(id)?
+    if cur.kind == "scene" {
+        let cnt = scene_line_count(cur.scene_id)?
+        if cnt > 1 {
+            fail api_err(422, "scene_heading_locked", "Scene heading has ${cnt - 1} lines in it — delete or move those lines first, or delete the scene")
+        }
+    }
+    let steps: Vec<UndoStep> = [UndoStep { kind: "reinsert_row", table: "script_lines", id: cur.id, data_json: jenc(cur), target_rev: 0 }]
+    let gid = save_undo_group(cur.project_id, "Delete script line", steps)?
+    let _ = q_exec(sql"DELETE FROM script_lines WHERE id = ${id}")?
+    let _scene = get_scene(cur.scene_id)?
+    let remaining = list_scene_lines(cur.scene_id)?
+    if remaining.len() > 0 {
+        let ids: Vec<str> = Vec.new()
+        for r in remaining { ids.push(r.id.clone()) }
+        run_line_ord_in_scene(ids)?
+    }
+    UndoResult { group_id: gid, label: "Delete script line", reverted: 0, skipped: 0 }
+}

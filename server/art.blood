@@ -1,0 +1,252 @@
+namespace server
+
+@derive(Copy)
+pub struct Rgb {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+pub struct Canvas {
+    pub w: u64,
+    pub h: u64,
+    pub px: Vec<u8>,
+}
+
+pub fn rgb(r: i64, g: i64, b: i64) -> Rgb {
+    Rgb { r: r.to_f64(), g: g.to_f64(), b: b.to_f64() }
+}
+
+pub fn clampf(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+pub fn minf(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+pub fn maxf(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+pub fn mix_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    let k = clampf(t, 0.0, 1.0)
+    Rgb { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k }
+}
+
+pub fn hex_rgb(hex: str, fallback: Rgb) -> Rgb {
+    let s = hex.trim()
+    if s.len() != 7 { return fallback }
+    if s.byte(0) != 35u8 { return fallback }
+    let r = hex_pair(s.byte(1), s.byte(2))
+    let g = hex_pair(s.byte(3), s.byte(4))
+    let b = hex_pair(s.byte(5), s.byte(6))
+    if r < 0 || g < 0 || b < 0 { return fallback }
+    rgb(r, g, b)
+}
+
+priv fn hex_pair(a: u8, b: u8) -> i64 {
+    let ha = hex_digit(a)
+    let hb = hex_digit(b)
+    if ha < 0 || hb < 0 { return -1 }
+    ha * 16 + hb
+}
+
+priv fn hex_digit(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i64() }
+    if b >= 65u8 && b <= 70u8 { return (b - 65u8).to_i64() + 10 }
+    if b >= 97u8 && b <= 102u8 { return (b - 97u8).to_i64() + 10 }
+    -1
+}
+
+@overflow(wrap)
+pub fn hash_u64(n: u64) -> u64 {
+    let xmix = n ^ (n >> 30)
+    let a = xmix * 0xbf58476d1ce4e5b9u64
+    let b = a ^ (a >> 27)
+    let c = b * 0x94d049bb133111ebu64
+    c ^ (c >> 31)
+}
+
+@overflow(wrap)
+pub fn hash01(a: u64, b: u64, seed: u64) -> f64 {
+    let h = hash_u64((a * 73856093) ^ (b * 19349663) ^ seed)
+    let v = h & 0xffffu64
+    v.to_f64() / 65535.0
+}
+
+pub fn Canvas.new(w: u64, h: u64, fill: Rgb) -> Canvas {
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let r = clampf(fill.r, 0.0, 255.0).to_u64().to_u8()
+    let g = clampf(fill.g, 0.0, 255.0).to_u64().to_u8()
+    let b = clampf(fill.b, 0.0, 255.0).to_u64().to_u8()
+    let total = w * h
+    let i: u64 = 0
+    while i < total {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(255u8)
+        i += 1
+    }
+    Canvas { w, h, px }
+}
+
+pub fn Canvas.set_px(mut c: Canvas, x: i64, y: i64, col: Rgb, alpha: f64) {
+    if x < 0 || y < 0 { return }
+    let ux = x.to_u64()
+    let uy = y.to_u64()
+    if ux >= c.w || uy >= c.h { return }
+    let a = clampf(alpha, 0.0, 1.0)
+    if a <= 0.0 { return }
+    let idx = (uy * c.w + ux) * 4
+    let r0 = c.px[idx].to_f64()
+    let g0 = c.px[idx + 1].to_f64()
+    let b0 = c.px[idx + 2].to_f64()
+    let nr = clampf(r0 + (col.r - r0) * a, 0.0, 255.0).to_u64().to_u8()
+    let ng = clampf(g0 + (col.g - g0) * a, 0.0, 255.0).to_u64().to_u8()
+    let nb = clampf(b0 + (col.b - b0) * a, 0.0, 255.0).to_u64().to_u8()
+    c.px[idx] = nr
+    c.px[idx + 1] = ng
+    c.px[idx + 2] = nb
+    c.px[idx + 3] = 255u8
+}
+
+pub fn Canvas.gradient_v(mut c: Canvas, top: Rgb, bottom: Rgb) {
+    for y in 0..c.h {
+        let t = y.to_f64() / (c.h - 1).to_f64()
+        let col = mix_rgb(top, bottom, t)
+        let r = clampf(col.r, 0.0, 255.0).to_u64().to_u8()
+        let g = clampf(col.g, 0.0, 255.0).to_u64().to_u8()
+        let b = clampf(col.b, 0.0, 255.0).to_u64().to_u8()
+        for x in 0..c.w {
+            let idx = (y * c.w + x) * 4
+            c.px[idx] = r
+            c.px[idx + 1] = g
+            c.px[idx + 2] = b
+            c.px[idx + 3] = 255u8
+        }
+    }
+}
+
+pub fn Canvas.glow(mut c: Canvas, cx: f64, cy: f64, radius: f64, col: Rgb, strength: f64) {
+    let r2 = radius * radius
+    let x0 = (cx - radius).to_i64()
+    let x1 = (cx + radius).to_i64()
+    let y0 = (cy - radius).to_i64()
+    let y1 = (cy + radius).to_i64()
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x.to_f64() - cx
+            let dy = y.to_f64() - cy
+            let d2 = (dx * dx + dy * dy) / (r2 + 0.0001)
+            if d2 < 1.0 {
+                let f = 1.0 - d2
+                c.set_px(x, y, col, f * f * strength)
+            }
+        }
+    }
+}
+
+pub fn Canvas.rect(mut c: Canvas, x0: f64, y0: f64, w: f64, h: f64, col: Rgb, alpha: f64) {
+    for y in y0.to_i64()..(y0 + h).to_i64() {
+        for x in x0.to_i64()..(x0 + w).to_i64() {
+            c.set_px(x, y, col, alpha)
+        }
+    }
+}
+
+pub fn Canvas.trap(mut c: Canvas, tx0: f64, tx1: f64, bx0: f64, bx1: f64, y0: f64, y1: f64, col: Rgb, alpha: f64) {
+    let ya = y0.to_i64()
+    let yb = y1.to_i64()
+    if yb <= ya { return }
+    for y in ya..yb {
+        let t = (y.to_f64() - y0) / (y1 - y0)
+        let lx = tx0 + (bx0 - tx0) * t
+        let rx = tx1 + (bx1 - tx1) * t
+        for x in lx.to_i64()..rx.to_i64() {
+            c.set_px(x, y, col, alpha)
+        }
+    }
+}
+
+pub fn Canvas.line(mut c: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, radius: f64, col: Rgb, alpha: f64) {
+    let minx = minf(x0, x1) - radius - 1.0
+    let maxx = maxf(x0, x1) + radius + 1.0
+    let miny = minf(y0, y1) - radius - 1.0
+    let maxy = maxf(y0, y1) + radius + 1.0
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len2 = dx * dx + dy * dy + 0.0001
+    for y in miny.to_i64()..=maxy.to_i64() {
+        for x in minx.to_i64()..=maxx.to_i64() {
+            let px = x.to_f64()
+            let py = y.to_f64()
+            let raw_t = ((px - x0) * dx + (py - y0) * dy) / len2
+            let t = clampf(raw_t, 0.0, 1.0)
+            let qx = x0 + t * dx
+            let qy = y0 + t * dy
+            let dist2 = (px - qx) * (px - qx) + (py - qy) * (py - qy)
+            if dist2 <= radius * radius {
+                c.set_px(x, y, col, alpha)
+            }
+        }
+    }
+}
+
+pub fn Canvas.ellipse(mut c: Canvas, cx: f64, cy: f64, rx: f64, ry: f64, col: Rgb, alpha: f64, lit_from_left: bool) {
+    for y in (cy - ry - 1.0).to_i64()..=(cy + ry + 1.0).to_i64() {
+        for x in (cx - rx - 1.0).to_i64()..=(cx + rx + 1.0).to_i64() {
+            let nx = (x.to_f64() - cx) / (rx + 0.0001)
+            let ny = (y.to_f64() - cy) / (ry + 0.0001)
+            let d2 = nx * nx + ny * ny
+            if d2 <= 1.0 {
+                let raw_t = (if lit_from_left { 0.5 - nx * 0.5 } else { 0.5 + nx * 0.5 }) - ny * 0.15
+                let light_t = clampf(raw_t, 0.0, 1.0)
+                let shade = mix_rgb(mix_rgb(col, rgb(0, 0, 0), 0.55), col, 0.45 + 0.55 * light_t)
+                c.set_px(x, y, shade, alpha)
+            }
+        }
+    }
+}
+
+pub fn Canvas.finish_grain(mut c: Canvas, seed: u64, vignette: f64) {
+    let halfw = c.w.to_f64() / 2.0
+    let halfh = c.h.to_f64() / 2.0
+    for y in 0..c.h {
+        let ny = (y.to_f64() - halfh) / halfh
+        for x in 0..c.w {
+            let nx_w = (x.to_f64() - halfw) / halfw
+            let r2 = (nx_w * nx_w + ny * ny) * 0.5
+            let vig = 1.0 - vignette * r2 * r2
+            let g = (hash01(x, y, seed) - 0.5) * 9.0
+            let idx = (y * c.w + x) * 4
+            c.px[idx] = clampf(c.px[idx].to_f64() * vig + g, 0.0, 255.0).to_u64().to_u8()
+            c.px[idx + 1] = clampf(c.px[idx + 1].to_f64() * vig + g, 0.0, 255.0).to_u64().to_u8()
+            c.px[idx + 2] = clampf(c.px[idx + 2].to_f64() * vig + g, 0.0, 255.0).to_u64().to_u8()
+        }
+    }
+}
+
+pub fn Canvas.save_jpg(c: Canvas, path: str, quality: u32) -> () needs { std.sys.Fs } fails { ApiError } {
+    let img = image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: c.px.clone() }
+    let bytes = image.jpeg_encode(img, quality) catch { e => fail api_err(500, "encode", "JPEG encode failed: ${e}") }
+    write_file_bytes(path, bytes)?
+}
+
+pub fn Canvas.thumb_jpg(c: Canvas, path: str, tw: u32, th: u32) -> () needs { std.sys.Fs } fails { ApiError } {
+    let img = image.Image { w: c.w.to_u32(), h: c.h.to_u32(), pixels: c.px.clone() }
+    let small = image.resize(img, tw, th) catch { e => fail api_err(500, "resize", "Resize failed: ${e}") }
+    let bytes = image.jpeg_encode(small, 84) catch { e => fail api_err(500, "thumb", "Thumb encode failed: ${e}") }
+    write_file_bytes(path, bytes)?
+}
+
+pub fn Canvas.to_grayscale(mut c: Canvas) {
+    let n = c.w * c.h
+    for i in 0..n {
+        let idx = i * 4
+        let luma = (c.px[idx].to_u64() * 299 + c.px[idx + 1].to_u64() * 587 + c.px[idx + 2].to_u64() * 114) / 1000
+        let l = luma.to_u8()
+        c.px[idx] = l
+        c.px[idx + 1] = l
+        c.px[idx + 2] = l
+    }
+}

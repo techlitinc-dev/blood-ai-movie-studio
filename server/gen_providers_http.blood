@@ -1,0 +1,185 @@
+namespace server
+
+fn http_timeout_read() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 120_000, idle_ms: 60_000 }
+}
+
+fn http_timeout_fast() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 8_000, headers_ms: 15_000, total_ms: 20_000, idle_ms: 15_000 }
+}
+
+priv fn bearer_req(url: str, key: str) -> http.ClientRequest fails { ApiError } {
+    let r = http.ClientRequest.get(url)
+    try { r.with_bearer(key)? } catch { _ => fail api_err(400, "header", "API key contains invalid header characters") }
+}
+
+priv fn post_bearer_json(url: str, key: str, body_json: str, timeout: http.ClientTimeout) -> http.ClientRequest fails { ApiError } {
+    let base = http.ClientRequest.post(url)
+    let with_auth = try { base.with_bearer(key)? } catch { _ => fail api_err(400, "header", "Invalid API key header value") }
+    with_auth.with_json_body(body_json).with_timeout(timeout)
+}
+
+pub fn runpod_submit_with_images(endpoint_id: str, workflow_json: str, images: Vec<RunPodInputImage>, api_key: str) -> RunPodJobReply needs { http.Client } fails { ApiError } {
+    let body = RunPodRunBody { input: RunPodComfyInput { workflow: workflow_json.clone(), images: images.clone() } }
+    let url = "https://api.runpod.ai/v2/${endpoint_id}/run"
+    let req = post_bearer_json(url, api_key, jenc(body), http_timeout_read())?
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_http", "Could not reach RunPod API — check network or endpoint URL") }
+    if resp.status < 200 || resp.status >= 300 {
+        fail api_err(502, "runpod_status", "RunPod submit returned HTTP ${resp.status}")
+    }
+    try { resp.json<RunPodJobReply>()? } catch { _ => fail api_err(502, "runpod_json", "RunPod submit response was not valid job JSON") }
+}
+
+pub fn runpod_poll(endpoint_id: str, job_id: str, api_key: str) -> RunPodJobReply needs { http.Client } fails { ApiError } {
+    let url = "https://api.runpod.ai/v2/${endpoint_id}/status/${job_id}"
+    let req = bearer_req(url, api_key)?.with_timeout(http_timeout_fast())
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_poll", "RunPod status poll failed") }
+    if resp.status < 200 || resp.status >= 300 {
+        fail api_err(502, "runpod_poll_status", "RunPod status returned HTTP ${resp.status}")
+    }
+    try { resp.json<RunPodJobReply>()? } catch { _ => fail api_err(502, "runpod_json", "RunPod status response was not valid JSON") }
+}
+
+pub fn runpod_cancel(endpoint_id: str, job_id: str, api_key: str) -> () needs { http.Client } fails { ApiError } {
+    let url = "https://api.runpod.ai/v2/${endpoint_id}/cancel/${job_id}"
+    let base = http.ClientRequest.post(url).with_json_body("{}")
+    let req = (try { base.with_bearer(api_key)? } catch { _ => fail api_err(400, "header", "Bad key") }).with_timeout(http_timeout_fast())
+    let _ = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_cancel", "RunPod cancel failed") }
+}
+
+pub fn runpod_health_json(endpoint_id: str, api_key: str) -> str needs { http.Client } fails { ApiError } {
+    let url = "https://api.runpod.ai/v2/${endpoint_id}/health"
+    let req = bearer_req(url, api_key)?.with_timeout(http_timeout_fast())
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_health", "RunPod health check could not connect — verify endpoint ID and key") }
+    if resp.status < 200 || resp.status >= 300 {
+        fail api_err(502, "runpod_health_status", "RunPod health returned HTTP ${resp.status} — check endpoint ID and API key")
+    }
+    let txt = try { resp.text()? } catch { _ => fail api_err(502, "runpod_health", "Unreadable health response") }
+    txt
+}
+
+pub fn download_url_bytes(url: str) -> Vec<u8> needs { http.Client } fails { ApiError } {
+    let req = http.ClientRequest.get(url).with_timeout(http_timeout_read()).with_max_response_bytes(128 * 1024 * 1024)
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "download", "Could not download generated asset") }
+    if resp.status < 200 || resp.status >= 300 { fail api_err(502, "download_status", "Download returned HTTP ${resp.status}") }
+    let slice = resp.bytes()
+    let out: Vec<u8> = Vec.new()
+    for b in slice { out.push(b) }
+    out
+}
+
+@derive(std.Json)
+pub struct OpenAiImageReq {
+    pub model: str,
+    pub prompt: str,
+    pub size: str,
+    pub n: i64 = 1,
+}
+
+@derive(std.Json)
+pub struct OpenAiImageItem {
+    pub b64_json: Option<str> = .None,
+    pub url: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct OpenAiImageResp {
+    pub data: Vec<OpenAiImageItem> = [],
+}
+
+pub fn openai_gen_image(prompt: str, model: str, api_key: str) -> Vec<u8> needs { http.Client } fails { ApiError } {
+    let body = OpenAiImageReq { model: model.clone(), prompt: prompt.clone(), size: "1536x1024", n: 1 }
+    let req = post_bearer_json("https://api.openai.com/v1/images/generations", api_key, jenc(body), http_timeout_read())?
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "openai_http", "OpenAI Images request failed") }
+    if resp.status < 200 || resp.status >= 300 { fail api_err(502, "openai_status", "OpenAI Images returned HTTP ${resp.status} — verify API key and model name") }
+    let parsed = try { resp.json<OpenAiImageResp>()? } catch { _ => fail api_err(502, "openai_json", "OpenAI response JSON did not match expected format") }
+    if parsed.data.len() == 0 { fail api_err(502, "openai_empty", "OpenAI returned no images") }
+    let first = parsed.data[0]
+    if first.b64_json.is_some() {
+        return b64_decode(first.b64_json ?? "")?
+    }
+    if first.url.is_some() {
+        return download_url_bytes(first.url ?? "")?
+    }
+    fail api_err(502, "openai_no_payload", "OpenAI image item had neither b64_json nor url")
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GeminiInlineData {
+    pub mimeType: str = "",
+    pub data: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GeminiPart {
+    pub text: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub inlineData: Option<GeminiInlineData> = .None,
+}
+
+@derive(std.Json)
+pub struct GeminiContent {
+    pub role: str = "user",
+    pub parts: Vec<GeminiPart> = [],
+}
+
+@derive(std.Json)
+pub struct GeminiConfig {
+    pub responseModalities: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GeminiReq {
+    pub contents: Vec<GeminiContent>,
+    pub generationConfig: GeminiConfig,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GeminiRespPart {
+    pub inlineData: Option<GeminiInlineData> = .None,
+}
+
+@derive(std.Json)
+pub struct GeminiRespContent {
+    pub parts: Vec<GeminiRespPart> = [],
+}
+
+@derive(std.Json)
+pub struct GeminiCandidate {
+    pub content: Option<GeminiRespContent> = .None,
+}
+
+@derive(std.Json)
+pub struct GeminiResp {
+    pub candidates: Vec<GeminiCandidate> = [],
+}
+
+pub fn gemini_gen_image(prompt: str, model: str, api_key: str) -> Vec<u8> needs { http.Client } fails { ApiError } {
+    let parts: Vec<GeminiPart> = Vec.new()
+    parts.push(GeminiPart { text: .Some(prompt.clone()), inlineData: .None })
+    let body = GeminiReq { contents: [GeminiContent { role: "user", parts }], generationConfig: GeminiConfig { responseModalities: ["IMAGE"] } }
+    let url = "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent"
+    let base = http.ClientRequest.post(url).with_json_body(jenc(body)).with_timeout(http_timeout_read())
+    let req = (try { base.with_header("x-goog-api-key", api_key)? } catch { _ => fail api_err(400, "header", "Invalid Gemini key header") })
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "gemini_http", "Gemini request failed") }
+    if resp.status < 200 || resp.status >= 300 { fail api_err(502, "gemini_status", "Gemini API returned HTTP ${resp.status} — check API key and model name") }
+    let parsed = try { resp.json<GeminiResp>()? } catch { _ => fail api_err(502, "gemini_json", "Gemini response JSON did not match expected shape") }
+    for cand in parsed.candidates {
+        let c_opt = cand.content.clone()
+        if c_opt.is_some() {
+            let c = c_opt ?? GeminiRespContent {}
+            for p in c.parts {
+                let pd = p.inlineData.clone()
+                if pd.is_some() {
+                    let d = (pd ?? GeminiInlineData {}).data.clone()
+                    if !d.is_empty() { return b64_decode(d)? }
+                }
+            }
+        }
+    }
+    fail api_err(502, "gemini_empty", "Gemini returned no inline image data")
+}

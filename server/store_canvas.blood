@@ -1,0 +1,239 @@
+namespace server
+
+pub fn edge_insert_q(e: EdgeRow) -> sql.Query {
+    sql"INSERT INTO canvas_edges(id, canvas_id, src_id, dst_id, role, label) VALUES(${e.id}, ${e.canvas_id}, ${e.src_id}, ${e.dst_id}, ${e.role}, ${e.label})"
+}
+
+pub fn get_canvas_by_id(id: str) -> CanvasRow needs { sql.Db } fails { ApiError } {
+    q_one<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE id = ${id}")?
+}
+
+pub fn list_canvas_nodes(canvas_id: str) -> Vec<NodeRow> needs { sql.Db } fails { ApiError } {
+    q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${canvas_id} ORDER BY CASE WHEN kind = 'section' THEN 0 ELSE 1 END, y ASC, x ASC, id ASC LIMIT 5000")?
+}
+
+pub fn list_canvas_edges(canvas_id: str) -> Vec<EdgeRow> needs { sql.Db } fails { ApiError } {
+    q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE canvas_id = ${canvas_id} ORDER BY id ASC")?
+}
+
+@derive(std.Json)
+pub struct CanvasPayload {
+    pub canvas: CanvasRow,
+    pub nodes: Vec<NodeRow>,
+    pub edges: Vec<EdgeRow>,
+    pub shots: Vec<ShotView> = [],
+    pub takes: Vec<TakeRow> = [],
+}
+
+pub fn canvas_payload(canvas_id: str) -> CanvasPayload needs { sql.Db } fails { ApiError } {
+    let cv = get_canvas_by_id(canvas_id)?
+    let nodes = list_canvas_nodes(canvas_id)?
+    let edges = list_canvas_edges(canvas_id)?
+    let shots = if cv.scene_id.is_empty() { Vec.new() } else { list_scene_shot_views(cv.scene_id)? }
+    let sid = cv.scene_id.clone()
+    let takes = if sid.is_empty() { Vec.new() } else { q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ${sid})")? }
+    CanvasPayload { canvas: cv, nodes, edges, shots, takes }
+}
+
+@derive(std.Json)
+pub struct CanvasOpItem {
+    pub op: str,
+    pub id: str = "",
+    pub kind: str = "text_note",
+    pub ref_id: str = "",
+    pub title: str = "",
+    pub body: str = "",
+    pub parent_id: str = "",
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+    pub w: Option<f64> = .None,
+    pub h: Option<f64> = .None,
+    pub locked: Option<i64> = .None,
+    pub src_id: str = "",
+    pub dst_id: str = "",
+    pub role: str = "lineage",
+    pub label: str = "",
+    pub node_ids: Vec<str> = [],
+    pub mode: str = "",
+    pub cam_x: f64 = 0.0,
+    pub cam_y: f64 = 0.0,
+    pub cam_zoom: f64 = 1.0,
+}
+
+@derive(std.Json)
+pub struct CanvasBatchBody {
+    pub base_rev: i64 = -1,
+    pub ops: Vec<CanvasOpItem> = [],
+}
+
+@derive(std.Json)
+pub struct CanvasBatchResult {
+    pub canvas_rev: i64,
+    pub applied: i64,
+    pub skipped: i64,
+    pub nodes: Vec<NodeRow>,
+    pub edges: Vec<EdgeRow>,
+}
+
+fn valid_edge_role(role: str) -> bool {
+    let r = core.low(role)
+    r == "identity" || r == "environment" || r == "style" || r == "composition" || r == "start_frame" || r == "end_frame" || r == "motion_ref" || r == "audio_ref" || r == "edit_target" || r == "lineage" || r == "pose" || r == "costume"
+}
+
+priv fn node_by_id_in(nodes: [NodeRow], id: str) -> Option<NodeRow> {
+    for n in nodes {
+        if n.id == id { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn is_in_locked_section(node: NodeRow, all_nodes: [NodeRow]) -> bool {
+    if node.parent_id.is_empty() { return false }
+    for n in all_nodes {
+        if n.id == node.parent_id && n.kind == "section" && n.locked == 1 { return true }
+    }
+    false
+}
+
+pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cv = get_canvas_by_id(canvas_id)?
+    if body.base_rev >= 0 && body.base_rev != cv.rev {
+        fail api_err(409, "rev_conflict", "Canvas rev mismatch — expected ${body.base_rev}, current ${cv.rev}")
+    }
+    let all_nodes = list_canvas_nodes(canvas_id)?
+    let undo_steps: Vec<UndoStep> = Vec.new()
+    let applied: i64 = 0
+    let skipped: i64 = 0
+    let view_only = body.ops.len() > 0
+    for op in body.ops {
+        if op.op == "set_view" {
+            let _ = q_exec(sql"UPDATE canvases SET cam_x = ${op.cam_x}, cam_y = ${op.cam_y}, cam_zoom = ${op.cam_zoom} WHERE id = ${canvas_id}")?
+        } else if op.op == "add" {
+            let nid = if op.id.is_empty() { new_id("nd") } else { op.id }
+            let nx = op.x ?? 0.0
+            let ny = op.y ?? 0.0
+            let nw = op.w ?? 320.0
+            let nh = op.h ?? 250.0
+            let lk = op.locked ?? 0
+            let row = NodeRow { id: nid.clone(), canvas_id: canvas_id.clone(), scene_id: cv.scene_id.clone(), kind: op.kind.clone(), ref_id: op.ref_id.clone(), parent_id: op.parent_id.clone(), x: nx, y: ny, w: nw, h: nh, locked: lk, title: op.title.clone(), body: op.body.clone(), rev: 1 }
+            let _ = q_exec(node_insert_q(row))?
+            undo_steps.push(UndoStep { kind: "delete_row", table: "canvas_nodes", id: nid, data_json: "", target_rev: 1 })
+            applied += 1
+        } else if op.op == "update" {
+            match node_by_id_in(all_nodes, op.id) {
+                .None => skipped += 1,
+                .Some(cur) => {
+                    if is_in_locked_section(cur, all_nodes) {
+                        skipped += 1
+                    } else if cur.locked == 1 && (op.x.is_some() || op.y.is_some() || op.w.is_some() || op.h.is_some()) {
+                        skipped += 1
+                    } else {
+                        let nx = op.x ?? cur.x
+                        let ny = op.y ?? cur.y
+                        let nw = op.w ?? cur.w
+                        let nh = op.h ?? cur.h
+                        let lk = op.locked ?? cur.locked
+                        let title = if op.title.is_empty() { cur.title } else { op.title }
+                        let body_t = if op.body.is_empty() { cur.body } else { op.body }
+                        undo_steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: cur.id.clone(), data_json: jenc(cur), target_rev: cur.rev + 1 })
+let _ = q_exec(sql"UPDATE canvas_nodes SET x = ${nx}, y = ${ny}, w = ${nw}, h = ${nh}, locked = ${lk}, title = ${title}, body = ${body_t}, ref_id = ${op.ref_id}, rev = rev + 1 WHERE id = ${cur.id}")?
+                        applied += 1
+                    }
+                }
+            }
+        } else if op.op == "move_section" {
+            let dx = op.x ?? 0.0
+            let dy = op.y ?? 0.0
+            for n in all_nodes {
+                if n.id == op.id || n.parent_id == op.id {
+                    undo_steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: n.id.clone(), data_json: jenc(n), target_rev: n.rev + 1 })
+                    let _ = q_exec(sql"UPDATE canvas_nodes SET x = x + ${dx}, y = y + ${dy}, rev = rev + 1 WHERE id = ${n.id}")?
+                }
+            }
+            applied += 1
+        } else if op.op == "section_props" {
+            match node_by_id_in(all_nodes, op.id) {
+                .None => skipped += 1,
+                .Some(cur) => {
+                    undo_steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: cur.id.clone(), data_json: jenc(cur), target_rev: cur.rev + 1 })
+                    let lk = op.locked ?? cur.locked
+                    let title = if op.title.is_empty() { cur.title } else { op.title }
+                    let _ = q_exec(sql"UPDATE canvas_nodes SET locked = ${lk}, title = ${title}, body = ${op.body}, rev = rev + 1 WHERE id = ${cur.id}")?
+                    applied += 1
+                }
+            }
+        } else if op.op == "delete" {
+            let target_ids = if op.node_ids.len() > 0 { op.node_ids } else { ids_one(op.id) }
+            for tid in target_ids {
+                match node_by_id_in(all_nodes, tid) {
+                    .None => ()
+                    .Some(cur) => {
+                        if cur.locked == 1 || is_in_locked_section(cur, all_nodes) {
+                            skipped += 1
+                        } else {
+                            undo_steps.push(UndoStep { kind: "reinsert_row", table: "canvas_nodes", id: cur.id.clone(), data_json: jenc(cur), target_rev: 0 })
+                            let _ = q_exec(sql"DELETE FROM canvas_edges WHERE src_id = ${cur.id} OR dst_id = ${cur.id}")?
+                            let _ = q_exec(sql"DELETE FROM canvas_nodes WHERE id = ${cur.id}")?
+                            applied += 1
+                        }
+                    }
+                }
+            }
+        } else if op.op == "edge_add" {
+            let role = if valid_edge_role(op.role) { core.low(op.role) } else { "lineage" }
+            let src_exists = node_by_id_in(all_nodes, op.src_id).is_some()
+            let dst_exists = node_by_id_in(all_nodes, op.dst_id).is_some()
+            if src_exists && dst_exists && op.src_id != op.dst_id {
+                let eid = if op.id.is_empty() { new_id("ed") } else { op.id }
+                let _ = q_exec(edge_insert_q(EdgeRow { id: eid, canvas_id: canvas_id.clone(), src_id: op.src_id.clone(), dst_id: op.dst_id.clone(), role: role.clone(), label: op.label.clone() }))?
+                applied += 1
+            } else {
+                skipped += 1
+            }
+        } else if op.op == "edge_del" {
+            let _ = q_exec(sql"DELETE FROM canvas_edges WHERE id = ${op.id} AND canvas_id = ${canvas_id}")?
+            applied += 1
+        } else if op.op == "tidy" {
+            let prior_tidy = tidy_shot_cards(canvas_id)?
+            for st in prior_tidy { undo_steps.push(st.clone()) }
+            applied += 1
+        }
+    }
+    let group_id = save_undo_group(cv.project_id, "Canvas edits", undo_steps)?
+    let _ = group_id
+    let rev_inc: i64 = if view_only { 1 } else { 0 }
+    if rev_inc > 0 {
+        let _ = q_exec(sql"UPDATE canvases SET rev = rev + 1 WHERE id = ${canvas_id}")?
+    }
+    let fresh_cv = get_canvas_by_id(canvas_id)?
+    let nodes = list_canvas_nodes(canvas_id)?
+    let edges = list_canvas_edges(canvas_id)?
+    CanvasBatchResult { canvas_rev: fresh_cv.rev, applied, skipped, nodes, edges }
+}
+
+fn ids_one(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(id.clone())
+    v
+}
+
+priv fn tidy_shot_cards(canvas_id: str) -> Vec<UndoStep> needs { sql.Db } fails { ApiError } {
+    let cv = get_canvas_by_id(canvas_id)?
+    let shots = list_scene_shots(cv.scene_id)?
+    let all_nodes = list_canvas_nodes(canvas_id)?
+    let steps: Vec<UndoStep> = Vec.new()
+    for i in 0..shots.len() {
+        let shot_id = shots[i].id.clone()
+        for nd in all_nodes {
+            if nd.kind == "shot_card" && nd.ref_id == shot_id {
+                let col = i.to_f64() % 4.0
+                let row_i = (i / 4).to_f64()
+                let nx = -120.0 + col * 390.0
+                let ny = 260.0 + row_i * 350.0
+                steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: nd.id.clone(), data_json: jenc(nd), target_rev: nd.rev + 1 })
+                let _ = q_exec(sql"UPDATE canvas_nodes SET x = ${nx}, y = ${ny}, rev = rev + 1 WHERE id = ${nd.id}")?
+            }
+        }
+    }
+    steps
+}

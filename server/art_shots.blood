@@ -1,0 +1,162 @@
+namespace server
+
+pub fn render_location_plate_image(seed: u64, location_hint: str, time_of_day: str, weather: str, angle_deg: i64, elevation: str) -> Canvas {
+    let pal = palette_for(time_of_day, "", 4200)
+    let c = Canvas.new(1280, 536, pal.dark)
+    draw_environment(mut c, seed, pal, location_hint, weather, angle_deg, "wide", elevation)
+    draw_bokeh(mut c, seed, pal.key, pal.accent, 10)
+    c.finish_grain(seed, 0.34)
+    c
+}
+
+pub fn render_face_closeup(seed: u64, coat_hex: str, hair_hex: str, kelvin: i64, tod: str, style_kind: str) -> Canvas {
+    let pal = palette_for(tod, "intense", kelvin)
+    let coat = hex_rgb(coat_hex, rgb(86, 98, 86))
+    let hair = hex_rgb(hair_hex, rgb(52, 30, 22))
+    let c = Canvas.new(960, 540, pal.dark)
+    draw_environment(mut c, seed, pal, "platform night", "clear", 0, "close", "eye")
+    draw_bokeh(mut c, seed, pal.key, pal.accent, 22)
+    draw_person(mut c, c.w.to_f64() * 0.5, c.h.to_f64() * 0.40, c.h.to_f64() * 0.165, 0, coat, hair, pal, style_kind, true)
+    c.glow(c.w.to_f64() * 0.28, c.h.to_f64() * 0.35, c.w.to_f64() * 0.32, pal.key, 0.1)
+    c.finish_grain(seed, 0.42)
+    c
+}
+
+pub struct ShotRenderSpec {
+    pub seed: u64,
+    pub time_of_day: str,
+    pub weather: str,
+    pub location_hint: str,
+    pub size: str,
+    pub angle: str,
+    pub kelvin: i64,
+    pub subject_hex: str,
+    pub subject2_hex: str,
+    pub style_kind: str,
+    pub is_insert: bool,
+    pub prop_kind: str,
+    pub film_frame: bool,
+}
+
+pub fn render_shot_image(spec: ShotRenderSpec) -> Canvas {
+    let pal = palette_for(spec.time_of_day, "", spec.kelvin)
+    let w: u64 = 1280
+    let h: u64 = 536
+    let c = Canvas.new(w, h, pal.dark)
+    let sz = spec.size
+
+    if sz == "insert" || spec.is_insert {
+        draw_insert_prop(mut c, spec.seed, pal, spec.prop_kind)
+    } else {
+        draw_environment(mut c, spec.seed, pal, spec.location_hint, spec.weather, 0, sz, "eye")
+        draw_bokeh(mut c, spec.seed, pal.key, pal.accent, if sz.contains("close") { 20 } else { 10 })
+        let coat1 = hex_rgb(spec.subject_hex, rgb(92, 110, 92))
+        let coat2 = hex_rgb(spec.subject2_hex, rgb(70, 86, 100))
+        let hair = rgb(52, 30, 22)
+        let fh = c.h.to_f64()
+        let fw = c.w.to_f64()
+        let hz = fh * 0.62
+        if sz == "extreme_wide" {
+            draw_person(mut c, fw * 0.36, hz - fh * 0.02, fh * 0.017, 0, coat1, hair, pal, spec.style_kind, true)
+            draw_person(mut c, fw * 0.64, hz - fh * 0.01, fh * 0.016, 1, coat2, hair, pal, "hat", false)
+        } else if sz == "wide" || sz == "full" {
+            let hr = if sz == "wide" { fh * 0.026 } else { fh * 0.034 }
+            draw_person(mut c, fw * 0.38, fh * 0.83 - hr * 17.2, hr, 0, coat1, hair, pal, spec.style_kind, true)
+            draw_person(mut c, fw * 0.63, fh * 0.83 - hr * 16.8, hr * 0.98, 1, coat2, hair, pal, "hat beard", false)
+        } else if sz == "medium" || sz == "medium_wide" || sz == "two_shot" {
+            let hr = fh * 0.072
+            draw_person(mut c, fw * 0.38, fh * 0.28, hr, 0, coat1, hair, pal, spec.style_kind, true)
+            draw_person(mut c, fw * 0.64, fh * 0.29, hr * 1.02, 1, coat2, hair, pal, "hat beard", false)
+        } else if spec.angle == "over_shoulder" || sz == "medium_close" {
+            let hr = fh * 0.115
+            draw_person(mut c, fw * 0.55, fh * 0.34, hr, 0, coat1, hair, pal, spec.style_kind, true)
+            if spec.angle == "over_shoulder" {
+                c.ellipse(fw * 0.06, fh * 0.98, fw * 0.22, fh * 0.62, mix_rgb(pal.dark, rgb(0, 0, 0), 0.6), 0.92, false)
+                c.ellipse(fw * 0.04, fh * 0.42, fw * 0.11, fh * 0.22, mix_rgb(pal.dark, rgb(0, 0, 0), 0.65), 0.95, false)
+            }
+        } else if sz == "extreme_close_up" {
+            draw_person(mut c, fw * 0.5, fh * 0.46, fh * 0.26, 0, coat1, hair, pal, spec.style_kind, true)
+        } else {
+            draw_person(mut c, fw * 0.5, fh * 0.40, fh * 0.165, 0, coat1, hair, pal, spec.style_kind, true)
+        }
+    }
+
+    c.finish_grain(spec.seed, if sz.contains("close") { 0.46 } else { 0.34 })
+    if spec.film_frame {
+        let bar = (h / 22).to_f64()
+        c.rect(0.0, 0.0, w.to_f64(), bar, rgb(5, 6, 8), 1.0)
+        c.rect(0.0, h.to_f64() - bar, w.to_f64(), bar, rgb(5, 6, 8), 1.0)
+    }
+    c
+}
+
+pub fn render_prop_sheet(seed: u64, prop_kind: str) -> Canvas {
+    let pal = palette_for("night", "tense", 3200)
+    let c = Canvas.new(960, 540, pal.dark)
+    c.gradient_v(rgb(38, 36, 34), rgb(18, 18, 22))
+    draw_insert_prop(mut c, seed, pal, prop_kind)
+    c.finish_grain(seed, 0.35)
+    c
+}
+
+priv fn draw_insert_prop(mut c: Canvas, seed: u64, pal: Palette, prop_kind: str) {
+    let hint = core.low(prop_kind)
+    let w = c.w.to_f64()
+    let h = c.h.to_f64()
+    c.gradient_v(mix_rgb(pal.ground, pal.sky_top, 0.3), pal.dark)
+    for i in 0..14 {
+        c.glow(hash01(i, 41, seed) * w, hash01(i, 42, seed) * h, 40.0 + hash01(i, 43, seed) * 60.0, pal.key, 0.08)
+    }
+    if hint.contains("watch") || hint.contains("clock") || hint.is_empty() {
+        let cx = w * 0.5
+        let cy = h * 0.52
+        let r = h * 0.36
+        for k in 0..16 {
+            let x0 = cx - 60.0 - k.to_f64() * 18.0
+            let y0 = cy - r * 0.9 - k.to_f64() * 2.0
+            c.ellipse(x0, y0, 12.0, 7.0 + k.to_f64() * 0.08, rgb(150, 116, 54), 0.65, true)
+        }
+        c.ellipse(cx, cy, r * 1.04, r * 1.04, rgb(212, 170, 88), 1.0, true)
+        c.ellipse(cx, cy, r * 0.92, r * 0.92, rgb(132, 96, 42), 1.0, true)
+        c.ellipse(cx, cy, r * 0.84, r * 0.84, rgb(232, 224, 204), 1.0, true)
+        for t in 0..12 {
+            let ang = t.to_f64() * 0.5236
+            let sx = cx + trig_cos(ang) * r * 0.7
+            let sy = cy + trig_sin(ang) * r * 0.7
+            c.ellipse(sx, sy, 4.0, 4.0, rgb(48, 40, 32), 0.95, true)
+        }
+        let minute_a: f64 = 0.2
+        let hour_a: f64 = 2.6
+        c.line(cx, cy, cx + trig_cos(minute_a) * r * 0.62, cy - trig_sin(minute_a) * r * 0.62, 3.0, rgb(32, 28, 26), 1.0)
+        c.line(cx, cy, cx + trig_cos(hour_a) * r * 0.42, cy - trig_sin(hour_a) * r * 0.42, 4.5, rgb(32, 28, 26), 1.0)
+        c.ellipse(cx, cy, 6.0, 6.0, rgb(212, 170, 88), 1.0, true)
+        c.ellipse(cx, cy - r * 1.12, r * 0.14, r * 0.16, rgb(196, 156, 74), 1.0, true)
+        c.glow(cx - r * 0.3, cy - r * 0.3, r * 0.5, rgb(255, 252, 240), 0.14)
+    } else if hint.contains("letter") || hint.contains("envelope") || hint.contains("ticket") || hint.contains("photo") {
+        let cx = w * 0.5
+        let cy = h * 0.52
+        let pw = w * 0.32
+        let ph = h * 0.44
+        c.rect(cx - pw * 0.5 + 10.0, cy - ph * 0.5 + 14.0, pw, ph, rgb(0, 0, 0), 0.4)
+        c.rect(cx - pw * 0.5, cy - ph * 0.5, pw, ph, rgb(214, 198, 164), 1.0)
+        c.trap(cx - pw * 0.5, cx + pw * 0.5, cx, cx + 1.0, cy - ph * 0.5, cy + ph * 0.12, rgb(192, 176, 142), 1.0)
+        c.ellipse(cx, cy + ph * 0.08, 24.0, 24.0, rgb(142, 38, 32), 0.95, true)
+    } else {
+        c.ellipse(w * 0.5, h * 0.55, w * 0.18, h * 0.24, pal.accent, 0.95, true)
+        c.rect(w * 0.44, h * 0.18, w * 0.12, h * 0.2, mix_rgb(pal.accent, pal.key, 0.3), 0.9)
+    }
+    draw_rain(mut c, seed, 50, pal.rim)
+}
+
+pub fn trig_sin(x: f64) -> f64 {
+    let pi: f64 = 3.14159265358979
+    let two_pi: f64 = 6.28318530717958
+    let m = ((x % two_pi) + two_pi) % two_pi
+    let xf = m - pi
+    let x2 = xf * xf
+    xf * (1.0 - x2 / 6.0 + (x2 * x2) / 120.0 - (x2 * x2 * x2) / 5040.0 + (x2 * x2 * x2 * x2) / 362880.0)
+}
+
+pub fn trig_cos(x: f64) -> f64 {
+    trig_sin(x + 1.57079632679489)
+}

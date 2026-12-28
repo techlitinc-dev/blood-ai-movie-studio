@@ -1,0 +1,47 @@
+namespace server
+
+fn db_file_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("FLICK_DB_PATH") ?? "data/flicklong.db"
+}
+
+fn server_port() -> u16 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("FLICK_PORT") ?? "8080"
+    let p = std.num.parse_u64(raw) ?? 8080u64
+    p.to_u16()
+}
+
+priv fn run_studio_server() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, http.Client } fails { std.sys.IoError, sql.Error, http.RouteConflict, ApiError } {
+    ensure_dir("data")?
+    let db_path = db_file_path()
+    provide { sql.sqlite.Open(db_path, .{}) } {
+        run_migrations()?
+        let seeded = seed_demo_if_empty()?
+        if seeded > 0 {
+            std.sys.Stdio.eprintln("Seeded demo film: The Last Ferry")
+        }
+        std.sys.Stdio.eprintln("FLICKLONG studio listening on http://127.0.0.1:${server_port()}")
+        provide { StudioApp.Root } {
+            http.serve_with(server_port(), http.ServeOptions {
+                config: http.Config { max_body: 64 * 1024 * 1024 },
+                drain_ms: 2000,
+            }, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        run_studio_server() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("I/O error starting FLICKLONG")
+                1u8
+            },
+
+            _ => {
+                std.sys.Stdio.eprintln("Studio startup error — check database permissions and port availability")
+                1u8
+            },
+        }
+    }
+}

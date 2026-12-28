@@ -1,0 +1,439 @@
+namespace server
+
+@derive(std.Json)
+pub struct ShotView {
+    pub row: ShotRow,
+    pub prompt_preview: str,
+    pub frame_asset: str = "",
+    pub video_asset: str = "",
+    pub sketch_asset: str = "",
+    pub takes_count: i64 = 0,
+    pub motion_prompt: str = "",
+}
+
+@derive(std.Json)
+pub struct ShotPageView {
+    pub items: Vec<ShotView>,
+    pub next_cursor: Option<str> = .None,
+    pub has_more: bool = false,
+}
+
+@derive(std.Json)
+pub struct PatchShotBody {
+    pub description: Option<str> = .None,
+    pub purpose: Option<str> = .None,
+    pub status: Option<str> = .None,
+    pub size: Option<str> = .None,
+    pub angle: Option<str> = .None,
+    pub focal_mm: Option<i64> = .None,
+    pub aperture_tenths: Option<i64> = .None,
+    pub move_kind: Option<str> = .None,
+    pub move_speed: Option<str> = .None,
+    pub duration_ms: Option<i64> = .None,
+    pub key_dir: Option<str> = .None,
+    pub kelvin: Option<i64> = .None,
+    pub light_mood: Option<str> = .None,
+    pub composition: Option<str> = .None,
+    pub mood: Option<str> = .None,
+    pub sound: Option<str> = .None,
+    pub prompt_override: Option<str> = .None,
+    pub subject: Option<str> = .None,
+    pub action: Option<str> = .None,
+    pub dialogue: Option<str> = .None,
+    pub light_quality: Option<str> = .None,
+    pub base_rev: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct ShotInput {
+    pub description: str = "New shot",
+    pub purpose: str = "coverage",
+    pub size: str = "medium",
+    pub angle: str = "eye_level",
+    pub focal_mm: i64 = 35,
+    pub move_kind: str = "static",
+    pub move_speed: str = "slow",
+    pub duration_ms: i64 = 4000,
+    pub after_shot_id: str = "",
+}
+
+@derive(std.Json)
+pub struct BatchShotStatusBody {
+    pub shot_ids: Vec<str> = [],
+    pub status: str = "todo",
+}
+
+@derive(std.Json)
+pub struct MoveShotsBody {
+    pub shot_ids: Vec<str> = [],
+    pub scene_id: str,
+    pub after_shot_id: str = "",
+}
+
+@derive(std.Json)
+pub struct PlanShotsBody {
+    pub density: str = "standard",
+    pub mode: str = "append",
+    pub make_frames: bool = false,
+}
+
+pub fn get_shot(id: str) -> ShotRow needs { sql.Db } fails { ApiError } {
+    q_one<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${id}")?
+}
+
+pub fn list_scene_shots(scene_id: str) -> Vec<ShotRow> needs { sql.Db } fails { ApiError } {
+    q_all<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE scene_id = ${scene_id} ORDER BY film_ord ASC, id ASC")?
+}
+
+pub fn list_project_shots(project_id: str) -> Vec<ShotRow> needs { sql.Db } fails { ApiError } {
+    q_all<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE project_id = ${project_id} ORDER BY film_ord ASC, id ASC")?
+}
+
+pub fn shot_prompt_text(s: ShotRow, proj: ProjectRow, scene: SceneRow) -> str {
+    if !s.prompt_override.is_empty() { return s.prompt_override.clone() }
+    let cam = core.CameraSpec { size: core.parse_size(s.size), angle: core.parse_angle(s.angle), move_kind: core.parse_move(s.move_kind), focal_mm: s.focal_mm.to_u64(), aperture_tenths: s.aperture_tenths.to_u64(), camera_speed: s.move_speed.clone() }
+    let light = core.LightingSpec { key_direction: s.key_dir.clone(), quality: s.light_quality.clone(), color_temp_k: s.kelvin.to_u64(), contrast: s.light_mood.clone(), practicals: "motivated practical lights" }
+    let world = "${scene.location_name}, ${scene.time_of_day}, ${scene.weather}"
+    let input = core.ShotPromptInput { subject: s.subject.clone(), action: s.action.clone(), style: proj.style_prompt.clone(), world, cam, light }
+    core.compile_image_prompt(input)
+}
+
+pub fn shot_motion_text(s: ShotRow) -> str {
+    let cam = core.CameraSpec { size: core.parse_size(s.size), angle: core.parse_angle(s.angle), move_kind: core.parse_move(s.move_kind), focal_mm: s.focal_mm.to_u64(), aperture_tenths: s.aperture_tenths.to_u64(), camera_speed: s.move_speed.clone() }
+    core.compile_motion_prompt(s.action, cam, s.duration_ms.to_u64())
+}
+
+pub fn build_shot_view(s: ShotRow) -> ShotView needs { sql.Db } fails { ApiError } {
+    let proj = get_project(s.project_id)?
+    let scene = get_scene(s.scene_id)?
+    let frame_asset = take_asset_path(s.frame_take_id)?
+    let video_asset = take_asset_path(s.video_take_id)?
+    let sketch_asset = take_asset_path(s.sketch_take_id)?
+    let cnt_rows = q_all<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE shot_id = ${s.id} AND status = 'succeeded'")?
+    let prompt_preview = shot_prompt_text(s, proj, scene)
+    let mp = shot_motion_text(s)
+    ShotView { row: s.clone(), prompt_preview, frame_asset, video_asset, sketch_asset, takes_count: cnt_rows[0].n, motion_prompt: mp }
+}
+
+priv fn take_asset_path(take_id: str) -> str needs { sql.Db } fails { ApiError } {
+    if take_id.is_empty() { return "" }
+    let t = q_opt<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE id = ${take_id}")?
+    match t {
+        .Some(row) => row.thumb_path,
+        .None => "",
+    }
+}
+
+pub fn list_shots_view_page(project_id: str, act_id: str, scene_id: str, status: str, size: str, q: str, after_ord: i64, limit_in: i64) -> ShotPageView needs { sql.Db } fails { ApiError } {
+    let limit = clamp_limit(limit_in, 150, 400)
+    let like_q = if q.is_empty() { "%" } else { "%${q}%" }
+    let rows = q_all<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE project_id = ${project_id} AND (act_id = ${act_id} OR ${act_id} = '') AND (scene_id = ${scene_id} OR ${scene_id} = '') AND (status = ${status} OR ${status} = '') AND (size = ${size} OR ${size} = '') AND (${q} = '' OR description LIKE ${like_q} OR dialogue LIKE ${like_q}) AND film_ord > ${after_ord} ORDER BY film_ord ASC, id ASC LIMIT ${limit}")?
+    let has_more = rows.len().to_i64() > limit
+    let slice_rows = if has_more { rows.slice(0, limit.to_u64()) } else { rows }
+    let items: Vec<ShotView> = Vec.new()
+    for r in slice_rows { items.push(build_shot_view(r.clone())?) }
+    let next_cursor: Option<str> = if has_more && slice_rows.len() > 0 { .Some("${slice_rows[slice_rows.len() - 1].film_ord}") } else { .None }
+    ShotPageView { items, next_cursor, has_more }
+}
+
+pub fn list_scene_shot_views(scene_id: str) -> Vec<ShotView> needs { sql.Db } fails { ApiError } {
+    let rows = list_scene_shots(scene_id)?
+    let out: Vec<ShotView> = Vec.new()
+    for r in rows { out.push(build_shot_view(r)?) }
+    out
+}
+
+pub fn normalize_shot_order_queries(project_id: str) -> Vec<sql.Query> needs { sql.Db } fails { ApiError } {
+    let scenes = list_all_scenes(project_id)?
+    let out: Vec<sql.Query> = Vec.new()
+    for i in 0..scenes.len() {
+        let sc_id = scenes[i].id.clone()
+        let sid_act = scenes[i].act_id.clone()
+        let rows = list_scene_shots(sc_id)?
+        for j in 0..rows.len() {
+            let shot_id = rows[j].id.clone()
+            let film_o = (i.to_i64() * 100000 + j.to_i64() + 1) * 1000
+            let shot_num = j.to_i64() + 1
+            out.push(sql"UPDATE shots SET film_ord = ${film_o}, shot_number = ${shot_num}, act_id = ${sid_act} WHERE id = ${shot_id}")
+        }
+    }
+    out
+}
+
+pub fn insert_shot_row_q(row: ShotRow) -> sql.Query {
+    sql"INSERT INTO shots(id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev) VALUES(${row.id}, ${row.project_id}, ${row.act_id}, ${row.scene_id}, ${row.film_ord}, ${row.shot_number}, ${row.description}, ${row.purpose}, ${row.status}, ${row.size}, ${row.angle}, ${row.focal_mm}, ${row.aperture_tenths}, ${row.move_kind}, ${row.move_speed}, ${row.duration_ms}, ${row.key_dir}, ${row.kelvin}, ${row.light_mood}, ${row.light_quality}, ${row.composition}, ${row.mood}, ${row.dialogue}, ${row.line_ids_json}, ${row.sound}, ${row.prompt_override}, '', '', '', 0, 0, 0, ${row.subject}, ${row.action}, ${row.axis_side}, 1)"
+}
+
+pub fn relayout_scene_shot_cards(scene_id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let shots = list_scene_shots(scene_id)?
+    let canvas = get_canvas_by_scene(scene_id)?
+    let cid = canvas.id.clone()
+    let nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${cid} AND kind = 'shot_card'")?
+    for i in 0..shots.len() {
+        let sid = shots[i].id.clone()
+        let col = (i % 4).to_f64()
+        let row_i = (i / 4).to_f64()
+        let nx = -120.0 + col * 390.0
+        let ny = 260.0 + row_i * 350.0
+        for n in nodes {
+            if n.ref_id == sid {
+                let nid = n.id.clone()
+                let _ = q_exec(sql"UPDATE canvas_nodes SET x = ${nx}, y = ${ny} WHERE id = ${nid}")?
+            }
+        }
+    }
+}
+
+pub fn insert_shots_planned(scene_id: str, planned: [core.PlannedShot], place_on_canvas: bool) -> Vec<ShotRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let scene = get_scene(scene_id)?
+    let existing = list_scene_shots(scene_id)?
+    let _proj = get_project(scene.project_id)?
+    let canvas = get_canvas_by_scene(scene_id)?
+    let qs: Vec<sql.Query> = Vec.new()
+    let new_ids: Vec<str> = Vec.new()
+    for i in 0..planned.len() {
+        let p = planned[i]
+        let sid = new_id("sh")
+        new_ids.push(sid.clone())
+        let kelvin: i64 = p.kelvin.to_i64()
+        let focal = p.focal_mm.to_i64()
+        let dur = p.duration_ms.to_i64()
+        let row = ShotRow {
+            id: sid.clone(), project_id: scene.project_id.clone(), act_id: scene.act_id.clone(), scene_id: scene_id.clone(),
+            film_ord: 1, shot_number: 1, description: p.description.clone(), purpose: p.purpose.clone(), status: "todo",
+            size: p.size.clone(), angle: p.angle.clone(), focal_mm: focal, aperture_tenths: 28, move_kind: p.move_kind.clone(), move_speed: p.move_speed.clone(),
+            duration_ms: dur, key_dir: p.key_dir.clone(), kelvin, light_mood: p.light_mood.clone(), light_quality: p.light_quality.clone(),
+            composition: p.composition.clone(), mood: p.mood.clone(), dialogue: p.dialogue.clone(), line_ids_json: p.line_ids_json.clone(),
+            sound: p.sound.clone(), prompt_override: "", frame_take_id: "", video_take_id: "", sketch_take_id: "",
+            lock_sketch: 0, lock_frame: 0, lock_video: 0, subject: p.subject.clone(), action: p.action.clone(), axis_side: p.axis_side.clone(), rev: 1,
+        }
+        qs.push(insert_shot_row_q(row))
+        if place_on_canvas {
+            let pos = existing.len() + i
+            let col_f = (pos % 4).to_f64()
+            let row_f = (pos / 4).to_f64()
+            let nx = -120.0 + col_f * 390.0
+            let ny = 260.0 + row_f * 350.0
+            qs.push(node_seed_q(canvas.id, scene_id, NodeSeed { kind: "shot_card", title: "Shot", ref_id: sid.clone(), body: p.size.clone(), x: nx, y: ny, w: 360.0, h: 270.0 }))
+        }
+    }
+    run_queries_tx(qs)?
+    run_queries_tx(normalize_shot_order_queries(scene.project_id)?)?
+    if place_on_canvas { relayout_scene_shot_cards(scene_id)? }
+    list_scene_shots(scene_id)?
+}
+
+pub fn plan_shots_for_scene_full(scene_id: str, density: str) -> Vec<ShotRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let scene = get_scene(scene_id)?
+    let script_lines = list_scene_lines(scene_id)?
+    let plines: Vec<core.PlanLine> = Vec.new()
+    for l in script_lines {
+        plines.push(core.PlanLine { id: l.id.clone(), kind: l.kind.clone(), speaker: l.speaker.clone(), text: l.text.clone() })
+    }
+    let chars = list_characters(scene.project_id)?
+    let pchars: Vec<core.PlanCharacter> = Vec.new()
+        for c in chars {
+        let costume_id = effective_costume_id(scene.act_id, c.id)?
+        let costume_p = costume_prompt_or(costume_id, c.canonical_block)?
+        pchars.push(core.PlanCharacter { id: c.id.clone(), name: c.name.clone(), canonical_block: c.canonical_block.clone(), costume: costume_p, color_hex: c.color_hex.clone() })
+    }
+    let input = core.PlanSceneInput {
+        scene_id: scene.id.clone(),
+        heading: scene.heading.clone(),
+        synopsis: scene.synopsis.clone(),
+        mood: scene.mood,
+        time_of_day: scene.time_of_day.clone(),
+        weather: scene.weather.clone(),
+        location_name: scene.location_name.clone(),
+        density: density.clone(),
+        lines: plines,
+        characters: pchars,
+    }
+    let planned = core.plan_scene_shots(input)
+    insert_shots_planned(scene_id, planned, true)?
+}
+
+priv fn costume_prompt_or(costume_id: str, fallback: str) -> str needs { sql.Db } fails { ApiError } {
+    if costume_id.is_empty() { return fallback.clone() }
+    let c = q_opt<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE id = ${costume_id}")?
+    match c {
+        .Some(row) => row.prompt,
+        .None => fallback,
+    }
+}
+
+pub fn effective_costume_id(act_id: str, character_id: str) -> str needs { sql.Db } fails { ApiError } {
+    let rows = q_all<WardrobeRow>(sql"SELECT act_id, character_id, costume_id FROM wardrobe WHERE act_id = ${act_id} AND character_id = ${character_id}")?
+    if rows.len() > 0 { rows[0].costume_id.clone() } else { "" }
+}
+
+@derive(sql.Row, std.Json)
+pub struct WardrobeRow {
+    pub act_id: str,
+    pub character_id: str,
+    pub costume_id: str,
+}
+
+pub fn create_manual_shot_full(scene_id: str, input: ShotInput, after_shot_id: str) -> ShotView needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let scene = get_scene(scene_id)?
+    let light = core.default_lighting_for_time(scene.time_of_day, scene.mood)
+    let sid = new_id("sh")
+    let row = ShotRow {
+        id: sid.clone(), project_id: scene.project_id.clone(), act_id: scene.act_id.clone(), scene_id: scene_id.clone(),
+        film_ord: 1, shot_number: 1, description: input.description.clone(), purpose: input.purpose.clone(), status: "todo",
+        size: core.size_code(core.parse_size(input.size)), angle: core.angle_code(core.parse_angle(input.angle)), focal_mm: input.focal_mm, aperture_tenths: 28,
+        move_kind: core.move_code(core.parse_move(input.move_kind)), move_speed: input.move_speed.clone(), duration_ms: input.duration_ms,
+        key_dir: light.key_direction, kelvin: light.color_temp_k.to_i64(), light_mood: light.contrast, light_quality: light.quality,
+        composition: "rule of thirds", mood: scene.mood.clone(), dialogue: "", line_ids_json: "[]", sound: "${scene.weather} ambience",
+        prompt_override: "", frame_take_id: "", video_take_id: "", sketch_take_id: "", lock_sketch: 0, lock_frame: 0, lock_video: 0,
+        subject: "cast in frame", action: input.description.clone(), axis_side: "a", rev: 1,
+    }
+    let _ = q_exec(insert_shot_row_q(row))?
+    if scene.location_name != "" {
+        let _ = q_exec(sql"UPDATE shots SET subject = ${scene.location_name} WHERE id = ${sid}")?
+    }
+    let existing = list_scene_shots(scene_id)?
+    let ids: Vec<str> = Vec.new()
+    for e in existing {
+        if e.id != sid { ids.push(e.id.clone()) }
+    }
+    let ordered = order_ids_with_moves(ids, [sid.clone()], after_shot_id, after_shot_id.is_empty())
+    run_scene_shot_ord_queries(scene_id, ordered)?
+    run_queries_tx(normalize_shot_order_queries(scene.project_id)?)?
+    let canvas = get_canvas_by_scene(scene_id)?
+    let idx_in_scene = index_of_id(ids, sid)
+    let col = idx_in_scene % 4
+    let row_i = idx_in_scene / 4
+    let nx = -120.0 + col.to_f64() * 390.0
+    let ny = 260.0 + row_i.to_f64() * 350.0
+    let _ = q_exec(node_seed_q(canvas.id, scene_id, NodeSeed { kind: "shot_card", title: "Shot", ref_id: sid.clone(), body: "shot", x: nx, y: ny, w: 360.0, h: 270.0 }))?
+    relayout_scene_shot_cards(scene_id)?
+    build_shot_view(get_shot(sid)?)?
+}
+
+fn index_of_id(ids: [str], target: str) -> i64 {
+    for i in 0..ids.len() {
+        if ids[i] == target { return i.to_i64() }
+    }
+    ids.len().to_i64()
+}
+
+fn run_scene_shot_ord_queries(scene_id: str, ordered_ids: [str]) -> () needs { sql.Db } fails { ApiError } {
+    let qs: Vec<sql.Query> = Vec.new()
+    for i in 0..ordered_ids.len() {
+        let sid = ordered_ids[i].clone()
+        let fo = (i.to_i64() + 1) * 100000
+        qs.push(sql"UPDATE shots SET film_ord = ${fo} WHERE scene_id = ${scene_id} AND id = ${sid}")
+    }
+    run_queries_tx(qs)?
+}
+
+pub fn patch_shot_full(id: str, body: PatchShotBody) -> ShotView needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_shot(id)?
+    if body.base_rev.is_some() && (body.base_rev ?? 0) != cur.rev { fail api_err(409, "rev_conflict", "Shot was edited") }
+    let steps: Vec<UndoStep> = [UndoStep { kind: "restore", table: "shots", id: cur.id.clone(), data_json: jenc(cur), target_rev: cur.rev + 1 }]
+    let _ = save_undo_group(cur.project_id, "Edit shot", steps)?
+    let description = body.description.clone() ?? cur.description
+    let purpose = body.purpose.clone() ?? cur.purpose
+    let status = body.status.clone() ?? cur.status
+    let size = body.size.clone() ?? cur.size
+    let angle = body.angle.clone() ?? cur.angle
+    let focal_mm = body.focal_mm ?? cur.focal_mm
+    let aperture_tenths = body.aperture_tenths ?? cur.aperture_tenths
+    let move_kind = body.move_kind.clone() ?? cur.move_kind
+    let move_speed = body.move_speed.clone() ?? cur.move_speed
+    let duration_ms = body.duration_ms ?? cur.duration_ms
+    let key_dir = body.key_dir.clone() ?? cur.key_dir
+    let kelvin = body.kelvin ?? cur.kelvin
+    let light_mood = body.light_mood.clone() ?? cur.light_mood
+    let composition = body.composition.clone() ?? cur.composition
+    let mood = body.mood.clone() ?? cur.mood
+    let sound = body.sound.clone() ?? cur.sound
+    let prompt_override = body.prompt_override.clone() ?? cur.prompt_override
+    let subject = body.subject.clone() ?? cur.subject
+    let action = body.action.clone() ?? cur.action
+    let dialogue = body.dialogue.clone() ?? cur.dialogue
+    let light_quality = body.light_quality.clone() ?? cur.light_quality
+    let _ = q_exec(sql"UPDATE shots SET description = ${description}, purpose = ${purpose}, status = ${status}, size = ${size}, angle = ${angle}, focal_mm = ${focal_mm}, aperture_tenths = ${aperture_tenths}, move_kind = ${move_kind}, move_speed = ${move_speed}, duration_ms = ${duration_ms}, key_dir = ${key_dir}, kelvin = ${kelvin}, light_mood = ${light_mood}, light_quality = ${light_quality}, composition = ${composition}, mood = ${mood}, sound = ${sound}, dialogue = ${dialogue}, prompt_override = ${prompt_override}, subject = ${subject}, action = ${action}, rev = rev + 1 WHERE id = ${id}")?
+    build_shot_view(get_shot(id)?)?
+}
+
+pub fn batch_set_shot_status(ids: [str], status: str) -> i64 needs { sql.Db } fails { ApiError } {
+    let n: i64 = 0
+    for id in ids {
+        let _ = q_exec(sql"UPDATE shots SET status = ${status}, rev = rev + 1 WHERE id = ${id}")?
+        n += 1
+    }
+    n
+}
+
+pub fn delete_shots_full(ids: [str]) -> i64 needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let n: i64 = 0
+    for id in ids {
+        let s = get_shot(id)?
+        let nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE kind = 'shot_card' AND ref_id = ${id}")?
+        let steps: Vec<UndoStep> = [UndoStep { kind: "reinsert_row", table: "shots", id: s.id.clone(), data_json: jenc(s), target_rev: 0 }]
+        let _ = save_undo_group(s.project_id, "Delete shot", steps)?
+        for nd in nodes {
+            let nid = nd.id.clone()
+            let _ = q_exec(sql"DELETE FROM canvas_edges WHERE src_id = ${nid} OR dst_id = ${nid}")?
+            let _ = q_exec(sql"DELETE FROM canvas_nodes WHERE id = ${nid}")?
+        }
+        let _ = q_exec(sql"DELETE FROM shots WHERE id = ${id}")?
+        run_queries_tx(normalize_shot_order_queries(s.project_id)?)?
+        n += 1
+    }
+    n
+}
+
+pub fn move_shots_to_scene_full(body: MoveShotsBody) -> i64 needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let target_scene = get_scene(body.scene_id)?
+    let target_canvas = get_canvas_by_scene(body.scene_id)?
+    let existing_target = list_scene_shots(body.scene_id)?
+    let move_list: Vec<str> = Vec.new()
+    for id in body.shot_ids { move_list.push(id.clone()) }
+    let n: i64 = 0
+    for sid in body.shot_ids {
+        let _ = q_exec(sql"UPDATE shots SET scene_id = ${target_scene.id}, act_id = ${target_scene.act_id} WHERE id = ${sid}")?
+        let nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE kind = 'shot_card' AND ref_id = ${sid}")?
+        for nd in nodes {
+            let nid = nd.id.clone()
+            let cid_new = target_canvas.id.clone()
+            let sid_sc = target_scene.id.clone()
+            let _ = q_exec(sql"UPDATE canvas_nodes SET canvas_id = ${cid_new}, scene_id = ${sid_sc}, x = ${nd.x}, y = ${nd.y} WHERE id = ${nid}")?
+        }
+        n += 1
+    }
+    let ids_target: Vec<str> = Vec.new()
+    for e in existing_target { ids_target.push(e.id.clone()) }
+    let combined = order_ids_with_moves(ids_target, move_list, body.after_shot_id, false)
+    run_scene_shot_ord_queries(body.scene_id, combined)?
+    run_queries_tx(normalize_shot_order_queries(target_scene.project_id)?)?
+    n
+}
+
+pub fn get_take_by_id(id: str) -> TakeRow needs { sql.Db } fails { ApiError } {
+    q_one<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE id = ${id}")?
+}
+
+pub fn takes_for_shot(shot_id: str, kind: str) -> Vec<TakeRow> needs { sql.Db } fails { ApiError } {
+    q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id = ${shot_id} AND (kind = ${kind} OR ${kind} = '') ORDER BY created_ns DESC")?
+}
+
+pub fn select_take_for_shot(shot_id: str, kind: str, take_id: str) -> ShotView needs { sql.Db } fails { ApiError } {
+    let s = get_shot(shot_id)?
+    if kind == "frame" {
+        let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${shot_id} AND kind = 'frame'")?
+        let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${take_id}, lock_frame = 1, rev = rev + 1 WHERE id = ${shot_id}")?
+    } else if kind == "video" {
+        let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${shot_id} AND kind = 'video'")?
+        let _ = q_exec(sql"UPDATE shots SET video_take_id = ${take_id}, lock_video = 1, rev = rev + 1 WHERE id = ${shot_id}")?
+    } else {
+        let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${shot_id} AND kind = 'sketch'")?
+        let _ = q_exec(sql"UPDATE shots SET sketch_take_id = ${take_id}, lock_sketch = 1, rev = rev + 1 WHERE id = ${shot_id}")?
+    }
+    if take_id != "" {
+        let _ = q_exec(sql"UPDATE takes SET in_use = 1 WHERE id = ${take_id}")?
+    }
+    build_shot_view(get_shot(s.id)?)?
+}

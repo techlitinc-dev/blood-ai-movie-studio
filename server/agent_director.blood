@@ -1,0 +1,364 @@
+namespace server
+
+@derive(std.Json)
+pub struct DiffEntry {
+    pub line_id: str = "",
+    pub label: str = "",
+    pub old_text: str = "",
+    pub new_text: str = "",
+}
+
+@derive(std.Json)
+pub struct LinkChip {
+    pub kind: str,
+    pub id: str = "",
+    pub label: str,
+}
+
+@derive(std.Json)
+pub struct AgentMeta {
+    pub actions: Vec<str> = [],
+    pub diffs: Vec<DiffEntry> = [],
+    pub approval_id: str = "",
+    pub op_group_id: str = "",
+    pub suggestions: Vec<str> = [],
+    pub links: Vec<LinkChip> = [],
+}
+
+@derive(std.Json)
+pub struct SendChatBody {
+    pub thread_id: str = "",
+    pub text: str,
+    pub persona: str = "director",
+    pub scene_id: str = "",
+    pub node_ids: Vec<str> = [],
+    pub context_label: str = "",
+}
+
+@derive(std.Json)
+pub struct SendChatResult {
+    pub thread_id: str,
+    pub assistant_message_id: str,
+}
+
+@derive(std.Json)
+pub struct CreateThreadBody {
+    pub title: str = "New chat",
+    pub persona: str = "director",
+}
+
+@derive(std.Json)
+pub struct LlmMsg {
+    pub role: str,
+    pub content: str,
+}
+
+@derive(std.Json)
+pub struct LlmChatReq {
+    pub model: str,
+    pub messages: Vec<LlmMsg>,
+}
+
+@derive(std.Json)
+pub struct LlmChoiceMsg {
+    pub content: str = "",
+}
+
+@derive(std.Json)
+pub struct LlmChoice {
+    pub message: LlmChoiceMsg,
+}
+
+@derive(std.Json)
+pub struct LlmChatResp {
+    pub choices: Vec<LlmChoice> = [],
+}
+
+pub fn ensure_default_thread(project_id: str) -> ChatThreadRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let existing = q_all<ChatThreadRow>(sql"SELECT id, project_id, title, persona, created_ns FROM chat_threads WHERE project_id = ${project_id} ORDER BY created_ns ASC LIMIT 1")?
+    if existing.len() > 0 { return existing[0].clone() }
+    let id = new_id("th")
+    let now = now_ns()
+    let title = "Director session"
+    let persona = "director"
+    let _ = q_exec(sql"INSERT INTO chat_threads(id, project_id, title, persona, created_ns) VALUES(${id}, ${project_id}, ${title}, ${persona}, ${now})")?
+    let mid = new_id("cm")
+    let welcome = "I am your film director and storybuilder. Ask me to write a scene, plan shots, make a storyboard on this scene's separate canvas, change lighting or lens, tighten dialogue, run a continuity check, or auto-edit the scene. Selected canvas nodes and your active scene give me context."
+    let wm_sug = default_suggestions()
+    wm_sug.push("Check continuity for the project")
+    let wm = AgentMeta { suggestions: wm_sug, actions: [], diffs: [], approval_id: "", op_group_id: "", links: [] }
+    let mj = jenc(wm)
+    let _ = q_exec(sql"INSERT INTO chat_messages(id, project_id, chat_id, role, persona, text, meta_json, status, created_ns) VALUES(${mid}, ${project_id}, ${id}, 'assistant', 'director', ${welcome}, ${mj}, 'complete', ${now + 10})")?
+    q_one<ChatThreadRow>(sql"SELECT id, project_id, title, persona, created_ns FROM chat_threads WHERE id = ${id}")?
+}
+
+pub fn list_threads_full(project_id: str) -> Vec<ChatThreadRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = ensure_default_thread(project_id)?
+    q_all<ChatThreadRow>(sql"SELECT id, project_id, title, persona, created_ns FROM chat_threads WHERE project_id = ${project_id} ORDER BY created_ns ASC")?
+}
+
+pub fn create_thread_full(project_id: str, body: CreateThreadBody) -> ChatThreadRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let id = new_id("th")
+    let now = now_ns()
+    let _ = q_exec(sql"INSERT INTO chat_threads(id, project_id, title, persona, created_ns) VALUES(${id}, ${project_id}, ${body.title}, ${body.persona}, ${now})")?
+    q_one<ChatThreadRow>(sql"SELECT id, project_id, title, persona, created_ns FROM chat_threads WHERE id = ${id}")?
+}
+
+pub fn list_messages_full(thread_id: str) -> Vec<ChatMessageRow> needs { sql.Db } fails { ApiError } {
+    q_all<ChatMessageRow>(sql"SELECT id, project_id, chat_id, role, persona, text, meta_json, status, created_ns FROM chat_messages WHERE chat_id = ${thread_id} ORDER BY created_ns ASC LIMIT 200")?
+}
+
+pub fn send_chat_full(project_id: str, body: SendChatBody) -> SendChatResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let tid = if body.thread_id.is_empty() { ensure_default_thread(project_id)?.id } else { body.thread_id }
+    let now = now_ns()
+    let uid = new_id("cm")
+    let ctx = ChatUserCtx { scene_id: body.scene_id.clone(), node_ids: body.node_ids.clone(), context_label: body.context_label.clone() }
+    let ctx_js = jenc(ctx)
+    let user_text = body.text
+    let persona = if body.persona.is_empty() { "director" } else { body.persona }
+    let _ = q_exec(sql"INSERT INTO chat_messages(id, project_id, chat_id, role, persona, text, meta_json, status, created_ns) VALUES(${uid}, ${project_id}, ${tid}, 'user', ${persona}, ${user_text}, ${ctx_js}, 'complete', ${now})")?
+    let aid = new_id("cm")
+    let pending_meta = jenc(AgentMeta { suggestions: [], actions: [], diffs: [], approval_id: "", op_group_id: "", links: [] })
+    let _ = q_exec(sql"INSERT INTO chat_messages(id, project_id, chat_id, role, persona, text, meta_json, status, created_ns) VALUES(${aid}, ${project_id}, ${tid}, 'assistant', ${persona}, 'Reading context and planning next moves…', ${pending_meta}, 'working', ${now + 5})")?
+    SendChatResult { thread_id: tid, assistant_message_id: aid }
+}
+
+@derive(std.Json)
+pub struct ChatUserCtx {
+    pub scene_id: str = "",
+    pub node_ids: Vec<str> = [],
+    pub context_label: str = "",
+}
+
+pub fn advance_agent_messages(project_id: str) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let rows = q_all<ChatMessageRow>(sql"SELECT id, project_id, chat_id, role, persona, text, meta_json, status, created_ns FROM chat_messages WHERE status = 'working' AND (${project_id} = '' OR project_id = ${project_id}) ORDER BY created_ns ASC LIMIT 1")?
+    if rows.len() == 0 { return 0 }
+    let msg = rows[0].clone()
+    let r = try {
+        run_one_agent_turn(msg.clone())?
+        1
+    } catch {
+        err => {
+            let m2 = "I hit a problem carrying that out: ${err.detail}"
+            let _ = q_exec(sql"UPDATE chat_messages SET text = ${m2}, status = 'complete' WHERE id = ${msg.id}")?
+            0
+        }
+    }
+    r
+}
+
+priv fn run_one_agent_turn(msg: ChatMessageRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let user_rows = q_all<ChatMessageRow>(sql"SELECT id, project_id, chat_id, role, persona, text, meta_json, status, created_ns FROM chat_messages WHERE chat_id = ${msg.chat_id} AND role = 'user' ORDER BY created_ns DESC LIMIT 1")?
+    if user_rows.len() == 0 {
+        let _ = q_exec(sql"UPDATE chat_messages SET text = 'What would you like to work on next?', status = 'complete' WHERE id = ${msg.id}")?
+        return
+    }
+    let umsg = user_rows[0].clone()
+    let uctx = if umsg.meta_json.is_empty() { ChatUserCtx {} } else { jdec<ChatUserCtx>(umsg.meta_json)? }
+    let out = run_director_intent(msg.project_id, umsg.persona, umsg.text, uctx)?
+    let mj = jenc(out.meta)
+    let text = out.text.clone()
+    let _ = q_exec(sql"UPDATE chat_messages SET text = ${text}, meta_json = ${mj}, status = 'complete' WHERE id = ${msg.id}")?
+}
+
+@derive(std.Json)
+pub struct TurnOut {
+    pub text: str = "",
+    pub meta: AgentMeta,
+}
+
+fn run_director_intent(project_id: str, persona: str, text: str, ctx: ChatUserCtx) -> TurnOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let _proj = get_project(project_id)?
+    let t = core.low(text)
+    let scene_id = resolve_chat_scene_id(project_id, ctx.scene_id)?
+    let meta = AgentMeta { actions: [], diffs: [], approval_id: "", op_group_id: "", suggestions: default_suggestions(), links: [] }
+
+    if contains_any_str(t, ["write a scene", "create a scene", "add a scene", "write scene"]) {
+        return write_new_scene_turn(project_id, text.clone(), t.clone(), scene_id, meta, ctx.node_ids.clone())?
+    }
+    if contains_any_str(t, ["plan shots", "shot list", "break into shots", "plan my shots", "plan the shots"]) {
+        let sc_id = scene_id
+        let shots = plan_shots_for_scene_full(sc_id, "standard")?
+                let mut_m2 = meta.clone()
+        mut_m2.actions = build_planned_actions(sc_id, shots.len().to_i64())?
+        if contains_any_str(t, ["make storyboard", "generate frames", "and frame", "and shoot", "render"]) {
+            let stage_res = stage_scene_frames(project_id, sc_id, true)?
+            mut_m2.approval_id = stage_res.approval_id.clone()
+            mut_m2.actions.push(if !stage_res.approval_id.is_empty() { "Staged frames for your approval" } else { "Started rendering frames now" })
+        }
+        mut_m2.links = link_pair("canvas", sc_id, "Open Scene Canvas", "storyboard", sc_id, "View in Storyboard")
+        mut_m2.suggestions = strs_pipe("Make storyboard for this scene|Make these shots moodier|Animate shots in this scene")
+        return TurnOut { text: "Planned ${shots.len()} storyboard shots in ${scene_label(sc_id)?}, laid out on that scene's own canvas and added to Storyboard. Nothing was rendered yet unless you asked — review shot sizes, lenses and lighting before making frames.", meta: mut_m2 }
+    }
+    if contains_any_str(t, ["make storyboard", "generate frames", "render frames", "stage frames", "make frames", "draw the storyboard"]) {
+        let sc_id = scene_id
+        let stage_res = stage_scene_frames(project_id, sc_id, t.contains("all") || t.contains("redo"))?
+        let mut_m = meta.clone()
+        mut_m.approval_id = stage_res.approval_id.clone()
+        mut_m.actions = if !stage_res.approval_id.is_empty() {
+            let v: Vec<str> = Vec.new()
+            v.push("Staged ${stage_res.staged} frame generations on Scene Canvas")
+            v.push("Estimated total cost $${format_cents(stage_res.total_cost_cents)} — approve below to render")
+            v
+        } else {
+            let v: Vec<str> = Vec.new()
+            v.push("Rendering ${stage_res.enqueued} frames now")
+            v.push("Take cards on Scene Canvas and Storyboard update live")
+            v
+        }
+        mut_m.links = craft_link_single("canvas", sc_id, "Open Scene Canvas")
+        mut_m.suggestions = strs_pipe("Make storyboard for this scene|Animate shots in this scene|Check continuity")
+        let msg_txt = if !stage_res.approval_id.is_empty() {
+            "I staged ${stage_res.staged} frame generations with character identity and location clean-plate references wired onto Scene Canvas. Review the approval card below — unchecked frames stay staged on the board so you can run them later."
+        } else {
+            "Rendering ${stage_res.enqueued} frames now. Watch Scene Canvas and Storyboard fill in live — each finished take records its full prompt, seed and reference set."
+        }
+        return TurnOut { text: msg_txt, meta: mut_m }
+    }
+    if contains_any_str(t, ["animate", "make video", "video for", "shoot video", "motion for"]) {
+        let sc_id = scene_id
+        let shots = list_scene_shots(sc_id)?
+        let batch: Vec<StageItemIn> = Vec.new()
+        for s in shots {
+            if t.contains("only selected") && ctx.node_ids.len() == 0 { continue }
+            batch.push(StageItemIn { kind: "video", shot_id: s.id.clone(), scene_id: sc_id.clone(), prompt: shot_motion_text(s), model: "", provider: "", })
+        }
+        if batch.len() == 0 { return TurnOut { text: "There are no shots in this scene yet. Ask me to plan shots first, then animate them.", meta } }
+        let r2 = stage_items_full(project_id, batch, "")?
+        let mut_m = meta.clone()
+        mut_m.approval_id = r2.approval_id.clone()
+        mut_m.links = craft_link_single("canvas", sc_id, "Open Scene Canvas")
+        let mtxt = if !r2.approval_id.is_empty() {
+            "I prepared ${batch.len()} video motion prompts — each naming one camera move and its speed at the start. Review cost in the approval card below before running."
+        } else {
+            "Started ${r2.enqueued} motion jobs. Video takes will appear in each shot's Takes and on Scene Canvas as they finish."
+        }
+        return TurnOut { text: mtxt, meta: mut_m }
+    }
+    if contains_any_str(t, ["tighten", "rewrite dialogue", "improve dialogue", "sharpen dialogue", "punch up"]) {
+        return tighten_dialogue_turn(project_id, scene_id.clone(), meta)?
+    }
+    if contains_any_str(t, ["lighting", "darker", "moodier", "warmer", "golden hour", "colder", "brighter light", "low-key", "low key"]) {
+        return lighting_turn(project_id, scene_id.clone(), t.clone(), ctx.node_ids.clone(), meta)?
+    }
+    if contains_any_str(t, ["85mm", "50mm", "35mm", "24mm", "wider", "closer", "close-up", "close up"]) && contains_any_str(t, ["shot", "lens", "make", "change", "set", "all"]) {
+        return lens_turn(project_id, scene_id.clone(), t.clone(), meta)?
+    }
+    if contains_any_str(t, ["continuity"]) {
+        let rep = run_continuity_full(project_id, "", "")?
+        let mut_m = meta.clone()
+        mut_m.links = craft_link_single("continuity", project_id, "Open continuity report")
+        let sum_lines: Vec<str> = Vec.new()
+        let lim = if rep.findings.len() > 4 { 4 } else { rep.findings.len() }
+        for i in 0..lim { sum_lines.push("• ${rep.findings[i].message}") }
+        let body = if sum_lines.len() == 0 { "No continuity issues found right now — wardrobes, time-of-day and dialogue timing look clean on the checked rules." } else { "Top findings:\n${std.text.join(sum_lines, "\n")}" }
+        let txt = "Continuity pass across the project found ${rep.open_count} item(s). ${body}"
+        return TurnOut { text: txt, meta: mut_m }
+    }
+    if contains_any_str(t, ["tidy", "organize canvas", "organise"]) && contains_any_str(t, ["canvas", "board", "tidy"]) {
+        let cv = get_canvas_by_scene(scene_id)?
+        let b = CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "tidy" }] }
+        let _ = apply_canvas_batch(cv.id, b)?
+        let mut_m = meta.clone()
+        mut_m.actions = ["Arranged shot cards in story-order grid on Scene Canvas"]
+        mut_m.op_group_id = latest_group_for_project(project_id)?
+        mut_m.links = craft_link_single("canvas", scene_id, "Open Scene Canvas")
+        return TurnOut { text: "Tidied Scene Canvas into a clean story-order grid — locked reference sections stayed untouched. You can Undo this from the top bar or Revert here.", meta: mut_m }
+    }
+    if contains_any_str(t, ["auto edit", "assemble scene", "build the cut", "animatic"]) {
+        let b = AutoEditBody { scope: "scene", scope_id: scene_id.clone(), use_sketches: true }
+        let key = timeline_key_str("scene", scene_id)
+        let tl = auto_edit_timeline_full(key, b, project_id)?
+        let total_d = sum_clips_dur(tl.clips)
+        let mut_m = meta.clone()
+        mut_m.actions = ["Built Main track from In-use takes and sketches", "Aligned linked dialogue audio on Dialogue track"]
+        mut_m.links = craft_link_single("editor", scene_id, "Open Video Editor")
+        return TurnOut { text: "Auto-assembled a ${total_d / 1000}s scene cut (${tl.clips.len()} clips across tracks) using In-use video takes, frames or sketches and any linked dialogue audio. Open the Video Editor to trim and export it.", meta: mut_m }
+    }
+
+    creative_answer_turn(project_id, persona.clone(), text.clone(), scene_id.clone(), meta)?
+}
+
+priv fn default_suggestions() -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push("Plan shots for this scene")
+    v.push("Write a scene about the ferryman's secret")
+    v.push("Make storyboard for this scene")
+    v.push("Tighten dialogue in this scene")
+    v
+}
+
+fn contains_any_str(text: str, terms: [str]) -> bool {
+    core.contains_any(text, terms)
+}
+
+priv fn resolve_chat_scene_id(project_id: str, given: str) -> str needs { sql.Db } fails { ApiError } {
+    if !given.is_empty() { let s = get_scene(given)?; return s.id.clone() }
+    let p = get_project(project_id)?
+    if !p.active_scene_id.is_empty() { return p.active_scene_id.clone() }
+    let scenes = list_all_scenes(project_id)?
+    if scenes.len() > 0 { return scenes[0].id.clone() }
+    fail api_err(404, "no_scene", "Project has no scenes yet — create one in Story first")
+}
+
+priv fn scene_label(scene_id: str) -> str needs { sql.Db } fails { ApiError } {
+    let s = get_scene(scene_id)?
+    "Scene ${s.scene_num} (${s.heading})"
+}
+
+priv fn format_cents(c: i64) -> str {
+    let dollars = c / 100
+    let cents = c % 100
+    let cp = if cents < 10 { "0${cents}" } else { "${cents}" }
+    "${dollars}.${cp}"
+}
+
+fn link_pair(k1: str, id1: str, l1: str, k2: str, id2: str, l2: str) -> Vec<LinkChip> {
+    let v: Vec<LinkChip> = Vec.new()
+    v.push(LinkChip { kind: k1.clone(), id: id1.clone(), label: l1.clone() })
+    if k2 != "" { v.push(LinkChip { kind: k2.clone(), id: id2.clone(), label: l2.clone() }) }
+    v
+}
+
+fn sum_clips_dur(clips: [TimelineClipRow]) -> i64 {
+    let total_main: i64 = 0
+    for c in clips { if c.track == "main" { total_main += c.duration_ms } }
+    total_main
+}
+
+fn stage_scene_frames(project_id: str, scene_id: str, all_shots: bool) -> StageBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let shots = list_scene_shots(scene_id)?
+    let batch: Vec<StageItemIn> = Vec.new()
+    for s in shots {
+        if !all_shots && !s.frame_take_id.is_empty() { continue }
+        batch.push(StageItemIn { kind: "frame", shot_id: s.id.clone(), scene_id: scene_id.clone() })
+    }
+    if batch.len() == 0 && shots.len() > 0 {
+        for s in shots { batch.push(StageItemIn { kind: "frame", shot_id: s.id.clone(), scene_id: scene_id.clone() }) }
+    }
+    stage_items_full(project_id, batch, "")?
+}
+
+fn build_planned_actions(scene_id: str, count: i64) -> Vec<str> needs { sql.Db } fails { ApiError } {
+    let out: Vec<str> = Vec.new()
+    out.push("Planned ${count} shots with shot size, angle, lens, move and lighting columns")
+    out.push("Placed matching shot cards in story order on Scene Canvas (${scene_label(scene_id)?})")
+    out.push("Left frames un-rendered so you review prompts and references first")
+    out
+}
+
+fn latest_group_for_project(project_id: str) -> str needs { sql.Db } fails { ApiError } {
+    let gs = q_all<OpGroupRow>(sql"SELECT id, project_id, label, steps_json, undone, created_ns FROM op_groups WHERE project_id = ${project_id} AND undone = 0 ORDER BY created_ns DESC, id DESC LIMIT 1")?
+    if gs.len() > 0 { return gs[0].id.clone() }
+    ""
+}
+
+pub fn strs_pipe(s: str) -> Vec<str> {
+    s.split("|")
+}
+
+pub fn craft_link_single(k: str, id: str, label: str) -> Vec<LinkChip> {
+    let v: Vec<LinkChip> = Vec.new()
+    v.push(LinkChip { kind: k.clone(), id: id.clone(), label: label.clone() })
+    v
+}

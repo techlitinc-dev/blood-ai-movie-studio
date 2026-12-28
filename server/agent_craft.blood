@@ -1,0 +1,295 @@
+namespace server
+
+pub fn write_new_scene_turn(project_id: str, prompt: str, t: str, anchor_scene_id: str, meta: AgentMeta, node_ids: [str]) -> TurnOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = node_ids
+    let anchor = get_scene(anchor_scene_id)?
+    let tod = detect_tod(t)
+    let weather = detect_weather(t)
+    let loc_label = detect_location_label(t, anchor.location_name)
+    let heading = if loc_label.starts_with("INT") || loc_label.starts_with("EXT") { loc_label } else { "EXT. ${core.up(loc_label)} - ${core.up(tod)}" }
+    let parts = parse_heading_parts(heading)
+    let mood = if t.contains("sad") || t.contains("grief") || t.contains("farewell") { "melancholic" } else if t.contains("tense") || t.contains("secret") || t.contains("noir") { "tense" } else { "quietly charged" }
+    let synopsis = build_scene_synopsis(prompt, loc_label, mood)
+    let cb = CreateSceneBody { act_id: anchor.act_id.clone(), heading: heading.clone(), location_name: parts.1.clone(), time_of_day: tod.clone(), weather: weather.clone(), synopsis: synopsis.clone(), mood: mood.clone() }
+    let sc = create_scene_full(project_id, cb, Vec.new())?
+
+    let chars = list_characters(project_id)?
+    let c1_name = if chars.len() > 0 { core.up(first_name_token(chars[0].name)) } else { "ADA" }
+    let c2_name = if chars.len() > 1 { core.up(first_name_token(chars[1].name)) } else { "FERRYMAN" }
+    let c1 = c1_name.replace(" ", "")
+    let c2 = c2_name.replace(" ", "")
+    let script = craft_scene_dialogue(c1, c2, loc_label, mood, t)
+    let body = AppendLinesBody { scene_id: sc.id.clone(), lines: script }
+    let appended = append_script_lines_full(project_id, body)?
+
+    if t.contains("plan") || t.contains("board") || t.contains("shot") {
+        let _ = plan_shots_for_scene_full(sc.id, "standard")?
+    }
+
+    let new_act = sc.act_id.clone()
+    let new_sid = sc.id.clone()
+    let _ = q_exec(sql"UPDATE projects SET active_scene_id = ${new_sid}, active_act_id = ${new_act} WHERE id = ${project_id}")?
+
+    let mut_m = meta.clone()
+    mut_m.actions = Vec.new()
+    mut_m.actions.push("Created Scene ${sc.scene_num}: ${heading} with its own separate Scene Canvas")
+    mut_m.actions.push("Wrote ${appended.lines.len()} screenplay lines (action, cues, parentheticals and dialogue)")
+    if t.contains("plan") || t.contains("shot") {
+        mut_m.actions.push("Planned storyboard shots on the new Scene Canvas")
+    }
+    mut_m.links = craft_link2("canvas", sc.id.clone(), "Open new Scene Canvas", "storyboard", sc.id.clone(), "Open in Storyboard")
+    mut_m.suggestions = strs_pipe("Make storyboard for this scene|Plan shots for this scene|Tighten dialogue in this scene")
+    let txt = "I wrote a new scene for you — **${heading}** (mood: ${mood}, weather: ${weather}) — with ${appended.lines.len()} screenplay lines and placed it in ${anchor_act_title(sc.act_id)?}. It has its own separate canvas, and it is now your active scene."
+    TurnOut { text: txt, meta: mut_m }
+}
+
+pub fn tighten_dialogue_turn(project_id: str, scene_id: str, meta: AgentMeta) -> TurnOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let lines = list_scene_lines(scene_id)?
+    let steps: Vec<UndoStep> = Vec.new()
+    let diffs: Vec<DiffEntry> = Vec.new()
+    for ln in lines {
+        if ln.kind != "dialogue" { continue }
+        let next_t = tighten_text(ln.text)
+        if next_t != ln.text {
+            steps.push(UndoStep { kind: "restore", table: "script_lines", id: ln.id.clone(), data_json: jenc(ln), target_rev: ln.rev + 1 })
+            let lid = ln.id.clone()
+            let nt = next_t.clone()
+            let _ = q_exec(sql"UPDATE script_lines SET text = ${nt}, rev = rev + 1 WHERE id = ${lid}")?
+            diffs.push(DiffEntry { line_id: ln.id.clone(), label: if ln.speaker.is_empty() { "Dialogue" } else { ln.speaker.clone() }, old_text: ln.text.clone(), new_text: next_t })
+        }
+    }
+    let mut_m = meta.clone()
+    if diffs.len() == 0 {
+        return TurnOut { text: "I reviewed the dialogue lines in this scene — they are already crisp and economical, so I left every line unchanged. Ask me to rewrite with a specific subtext note if you want a bolder pass.", meta: mut_m }
+    }
+    mut_m.diffs = diffs.clone()
+    mut_m.op_group_id = save_undo_group(project_id, "Tighten dialogue", steps)?
+    mut_m.actions = ["Tightened ${diffs.len()} dialogue line(s) with less filler and stronger subtext".clone()]
+    TurnOut { text: "Tightened ${diffs.len()} line(s) — see the inline changes below. Click Revert to restore any line you have not edited since my pass.", meta: mut_m }
+}
+
+priv fn tighten_text(s: str) -> str {
+    let out_t = s.trim()
+    let fillers: Vec<str> = ["I think that ", "I think ", "I mean, ", "You know, ", "you know, ", "Well, ", "well, ", "kind of ", "sort of "]
+    for f in fillers {
+        out_t = out_t.replace(f, "")
+    }
+    let fixed = out_t.replace("do not", "don't").replace("cannot", "can't").replace("will not", "won't").replace("going to", "gonna")
+    let trimmed = fixed.trim().clone()
+    if trimmed.len() == 0 { return s.clone() }
+    trimmed
+}
+
+pub fn lighting_turn(project_id: str, scene_id: str, t: str, node_ids: [str], meta: AgentMeta) -> TurnOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let kelvin: i64 = if t.contains("golden") { 3200 } else if t.contains("cool") || t.contains("cold") || t.contains("blue") { 6400 } else if t.contains("darker") || t.contains("moodier") || t.contains("noir") { 2700 } else if t.contains("warm") { 3100 } else if t.contains("brighter") || t.contains("day") { 5600 } else { 3200 }
+    let key_dir = if kelvin == 6400 { "cool moonlight rim from camera right 11 o'clock" } else if t.contains("darker") || t.contains("moodier") { "hard low key from camera left 8 o'clock with negative fill right" } else { "low warm practical from camera left 10 o'clock" }
+    let contrast = if t.contains("darker") || t.contains("moodier") { "deep low-key, 8:1 ratio, rich crushed blacks" } else if kelvin == 6400 { "cool moonlight, soft haze" } else { "warm golden highlights, gentle shadow falloff" }
+    let quality = if kelvin == 6400 { "hard silver moonlight edge" } else { "soft warm tungsten key" }
+
+    let shots = selected_or_scene_shots(scene_id, node_ids)?
+    let steps: Vec<UndoStep> = Vec.new()
+    let diffs: Vec<DiffEntry> = Vec.new()
+    for s in shots {
+        steps.push(UndoStep { kind: "restore", table: "shots", id: s.id.clone(), data_json: jenc(s), target_rev: s.rev + 1 })
+        let sid = s.id.clone()
+        let old_summary = "Key: ${s.key_dir} · ${s.kelvin}K · ${s.light_mood}"
+        let new_summary = "Key: ${key_dir} · ${kelvin}K · ${contrast}"
+        let _ = q_exec(sql"UPDATE shots SET kelvin = ${kelvin}, key_dir = ${key_dir}, light_mood = ${contrast}, light_quality = ${quality}, rev = rev + 1 WHERE id = ${sid}")?
+        diffs.push(DiffEntry { label: "Shot ${s.shot_number}", old_text: old_summary, new_text: new_summary })
+    }
+    let mut_m = meta.clone()
+    mut_m.diffs = diffs
+    mut_m.op_group_id = save_undo_group(project_id, "Lighting direction pass", steps)?
+    mut_m.actions = ["Updated lens/lighting prompt specs on ${shots.len()} shot(s) — staged prompts recompile automatically".clone()]
+    TurnOut { text: "Applied lighting direction to ${shots.len()} shot(s): ${contrast}, ${kelvin}K, motivated key direction ${key_dir}. Re-stage frames to see the new look; existing approved takes are untouched.", meta: mut_m }
+}
+
+priv fn selected_or_scene_shots(scene_id: str, node_ids: [str]) -> Vec<ShotRow> needs { sql.Db } fails { ApiError } {
+    if node_ids.len() == 0 { return list_scene_shots(scene_id)? }
+    let out: Vec<ShotRow> = Vec.new()
+    for nid in node_ids {
+        let nd = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${nid}")?
+        if nd.is_some() {
+            let n = nd ?? NodeRow { id: "", canvas_id: "", scene_id: "", kind: "", ref_id: "", parent_id: "", x: 0.0, y: 0.0, w: 0.0, h: 0.0, locked: 0, title: "", body: "", rev: 1 }
+            if !n.ref_id.is_empty() {
+                let s = q_opt<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${n.ref_id}")?
+                if s is .Some(v) { out.push(v) }
+            }
+        }
+    }
+    if out.len() == 0 { return list_scene_shots(scene_id)? }
+    out
+}
+
+pub fn lens_turn(project_id: str, scene_id: str, t: str, meta: AgentMeta) -> TurnOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let mm: i64 = if t.contains("24mm") { 24 } else if t.contains("28mm") { 28 } else if t.contains("35mm") { 35 } else if t.contains("50mm") { 50 } else if t.contains("85mm") { 85 } else if t.contains("100mm") { 100 } else if t.contains("135mm") { 135 } else { 35 }
+    let size_target = if t.contains("closer") || t.contains("close-up") || t.contains("close up") { "close_up" } else if t.contains("wider") { "wide" } else { "" }
+    let shots = list_scene_shots(scene_id)?
+    let steps: Vec<UndoStep> = Vec.new()
+    let mut_changed: i64 = 0
+    for s in shots {
+        if mm == 0 && size_target.is_empty() { continue }
+        steps.push(UndoStep { kind: "restore", table: "shots", id: s.id.clone(), data_json: jenc(s), target_rev: s.rev + 1 })
+        let sid = s.id.clone()
+        let new_mm = if mm > 0 { mm } else { s.focal_mm }
+        let new_size = if size_target != "" { size_target } else { s.size }
+        let _ = q_exec(sql"UPDATE shots SET focal_mm = ${new_mm}, size = ${new_size}, rev = rev + 1 WHERE id = ${sid}")?
+        mut_changed += 1
+    }
+    let mut_m = meta.clone()
+    mut_m.op_group_id = save_undo_group(project_id, "Lens and framing pass", steps)?
+    mut_m.actions = ["Updated focal length and shot size on ${mut_changed} shot(s) in the scene".clone()]
+    TurnOut { text: "Updated lens and framing on ${mut_changed} shot(s) — check the live prompt previews in Shot Inspector before staging new frames.", meta: mut_m }
+}
+
+pub fn creative_answer_turn(project_id: str, persona: str, text: str, scene_id: str, meta: AgentMeta) -> TurnOut needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    let keys = load_gen_keys()?
+    let sc = get_scene(scene_id)?
+    let chars = list_characters(project_id)?
+    let char_names: Vec<str> = Vec.new()
+    for c in chars { char_names.push(c.name.clone()) }
+    let names_join = if char_names.len() > 0 { std.text.join(char_names, ", ") } else { "unassigned cast" }
+
+    if !keys.llm_key.is_empty() {
+        let sys_prompt = "You are the ${persona} AI director on FLICKLONG, a film studio. Project style: ${proj_style(project_id)?}. Current scene: ${sc.heading}, mood ${sc.mood}. Cast: ${names_join}. Project memory: ${proj_memory(project_id)?}. Give concise, specific film direction — shot sizes, lens mm, lighting direction, acting beats and pacing. Do not claim you changed project files."
+        let answer = try { call_llm_chat(sys_prompt, text, keys)? } catch { _ => "" }
+        if !answer.is_empty() {
+            let mut_m = meta.clone()
+            mut_m.links = craft_link("canvas", scene_id.clone(), "Open Scene Canvas")
+            return TurnOut { text: answer, meta: mut_m }
+        }
+    }
+
+    let mut_m = meta.clone()
+    mut_m.links = craft_link("canvas", scene_id.clone(), "Open Scene Canvas")
+    let mood_hint = if core.low(text).contains("tense") { "tight negative space, 85mm on ${mm_hint_focal()}" } else { "patient 50mm coverage with room for silence" }
+    let answer = "Here is how I would direct this on ${sc.heading} (mood: ${sc.mood}, style: ${style_name(project_id)?}):\n\n1. **Lens & framing** — hold ${mood_hint}; keep your ${names_short(names_join)} geography readable in a 35mm master before moving to singles.\n2. **Light & color** — keep key motivated by a practical or window in the set (around 3000K warm key against cool fill) so faces sit in the world rather than on top of it.\n3. **Acting beat** — give each character one physical action per shot; let silence carry the turn after a line lands rather than cutting away immediately.\n\nAsk me to write a scene, plan shots, tighten dialogue, change lighting or make the storyboard — I will apply them directly to Story, Storyboard and this scene's canvas."
+    TurnOut { text: answer, meta: mut_m }
+}
+
+fn proj_style(project_id: str) -> str needs { sql.Db } fails { ApiError } {
+    get_project(project_id)?.style_prompt
+}
+
+fn proj_memory(project_id: str) -> str needs { sql.Db } fails { ApiError } {
+    get_project(project_id)?.memory_text
+}
+
+fn style_name(project_id: str) -> str needs { sql.Db } fails { ApiError } {
+    get_project(project_id)?.style_name
+}
+
+fn mm_hint_focal() -> u64 { 85u64 }
+
+fn names_short(s: str) -> str {
+    if s.len() > 60 { "the two leads" } else { s.clone() }
+}
+
+fn craft_link(kind: str, id: str, label: str) -> Vec<LinkChip> {
+    let v: Vec<LinkChip> = Vec.new()
+    v.push(LinkChip { kind: kind.clone(), id: id.clone(), label: label.clone() })
+    v
+}
+
+fn craft_link2(kind: str, id: str, label: str, kind2: str, id2: str, label2: str) -> Vec<LinkChip> {
+    let v = craft_link(kind, id, label)
+    if kind2 != "" { v.push(LinkChip { kind: kind2.clone(), id: id2.clone(), label: label2.clone() }) }
+    v
+}
+
+fn first_name_token(s: str) -> str {
+    let parts = s.split(" ")
+    if parts.len() > 0 { parts[0].clone() } else { s.clone() }
+}
+
+fn detect_tod(t: str) -> str {
+    if t.contains("dawn") { return "dawn" }
+    if t.contains("dusk") { return "dusk" }
+    if t.contains("morning") || t.contains("day") { return "day" }
+    if t.contains("golden") { return "golden" }
+    "night"
+}
+
+fn detect_weather(t: str) -> str {
+    if t.contains("storm") { return "storm" }
+    if t.contains("rain") { return "rain" }
+    if t.contains("snow") { return "snow" }
+    if t.contains("fog") || t.contains("mist") { return "fog" }
+    "clear"
+}
+
+fn detect_location_label(t: str, fallback: str) -> str {
+    if t.contains("pier") || t.contains("dock") || t.contains("harbour") || t.contains("harbor") { return "Foggy Harbor Pier" }
+    if t.contains("roof") { return "Rain-Soaked Rooftop" }
+    if t.contains("train") || t.contains("compartment") { return "INT. Night Train Compartment".replace("INT. ", "") }
+    if t.contains("cafe") || t.contains("diner") { return "Late-Night Diner" }
+    if t.contains("bridge") { return "Iron Bridge Overlook" }
+    if t.contains("alley") { return "Neon Alleyway" }
+    if !fallback.is_empty() { return fallback.clone() }
+    "Ticket Hall"
+}
+
+fn build_scene_synopsis(prompt: str, loc: str, mood: str) -> str {
+    "In ${loc}, ${mood} tension surfaces: ${prompt.trim()}"
+}
+
+fn anchor_act_title(act_id: str) -> str needs { sql.Db } fails { ApiError } {
+    let a = get_act(act_id)?
+    a.title.clone()
+}
+
+fn craft_scene_dialogue(c1: str, c2: str, loc: str, mood: str, t: str) -> Vec<LineInput> {
+    let secret = t.contains("secret") || t.contains("lie") || t.contains("truth") || t.contains("watch")
+    let farewell = t.contains("goodbye") || t.contains("farewell") || t.contains("leave")
+    let lines: Vec<LineInput> = Vec.new()
+    lines.push(LineInput { kind: "action", text: "${mood} stillness settles over ${loc}. Mist hangs low over ${loc}. A single practical lamp hums against the dark." })
+    lines.push(LineInput { kind: "action", text: "${c1} stops at the edge of the light, listening to the quiet before speaking." })
+    lines.push(LineInput { kind: "character", text: c2.clone(), speaker: c2.clone() })
+    lines.push(LineInput { kind: "parenthetical", text: "(not looking up)" })
+    if secret {
+        lines.push(LineInput { kind: "dialogue", text: "You kept it. After everything, you still kept it." })
+        lines.push(LineInput { kind: "character", text: c1.clone(), speaker: c1.clone() })
+        lines.push(LineInput { kind: "dialogue", text: "Some things don't belong to whoever buys them." })
+        lines.push(LineInput { kind: "action", text: "${c1} opens their hand slowly. Something small catches the lamp light between their palms." })
+        lines.push(LineInput { kind: "character", text: c2.clone(), speaker: c2.clone() })
+        lines.push(LineInput { kind: "parenthetical", text: "(voice low, almost gentle)" })
+        lines.push(LineInput { kind: "dialogue", text: "Then you already know what it costs." })
+    } else if farewell {
+        lines.push(LineInput { kind: "dialogue", text: "The crossing leaves in ten minutes. Say it now or don't." })
+        lines.push(LineInput { kind: "character", text: c1.clone(), speaker: c1.clone() })
+        lines.push(LineInput { kind: "dialogue", text: "If I say it, you won't go." })
+        lines.push(LineInput { kind: "action", text: "Wind moves through ${loc}. Neither of them steps back." })
+        lines.push(LineInput { kind: "character", text: c2.clone(), speaker: c2.clone() })
+        lines.push(LineInput { kind: "dialogue", text: "Then watch me go." })
+    } else {
+        lines.push(LineInput { kind: "dialogue", text: "Tell me the truth. All of it — not the version you practiced." })
+        lines.push(LineInput { kind: "character", text: c1.clone(), speaker: c1.clone() })
+        lines.push(LineInput { kind: "parenthetical", text: "(barely above a breath)" })
+        lines.push(LineInput { kind: "dialogue", text: "I thought if I kept quiet, nobody else would get hurt." })
+        lines.push(LineInput { kind: "action", text: "${c2} studies ${c1}'s face for a long beat, deciding what to believe." })
+        lines.push(LineInput { kind: "character", text: c2.clone(), speaker: c2.clone() })
+        lines.push(LineInput { kind: "dialogue", text: "It is never only you who gets hurt." })
+    }
+    let tail = "The light shifts across ${loc} as the moment settles — neither of them has moved."
+    lines.push(LineInput { kind: "action", text: tail })
+    lines.push(LineInput { kind: "transition", text: "CUT TO:" })
+    lines
+}
+
+pub fn call_llm_chat(sys_prompt: str, user_prompt: str, keys: GenKeys) -> str needs { http.Client } fails { ApiError } {
+    let msgs: Vec<LlmMsg> = Vec.new()
+    msgs.push(LlmMsg { role: "system", content: sys_prompt.clone() })
+    msgs.push(LlmMsg { role: "user", content: user_prompt.clone() })
+    let req_body = LlmChatReq { model: keys.llm_model.clone(), messages: msgs }
+    let full_url = keys.llm_base.trim()
+    let url2 = full_url.replace("/chat/completions", "")
+    let base_clean = if url2.ends_with("/") { url2[..url2.len() - 1].clone() } else { url2 }
+    let final_url2 = "${base_clean}/chat/completions"
+    let b = http.ClientRequest.post(final_url2).with_json_body(jenc(req_body)).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 90_000, idle_ms: 45_000 })
+    let req = try { b.with_bearer(keys.llm_key)? } catch { _ => fail api_err(400, "header", "Invalid LLM API key header") }
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "llm_http", "LLM endpoint unreachable") }
+    if resp.status < 200 || resp.status >= 300 { fail api_err(502, "llm_status", "LLM returned HTTP ${resp.status}") }
+    let parsed = try { resp.json<LlmChatResp>()? } catch { _ => fail api_err(502, "llm_json", "LLM response JSON format unexpected") }
+    if parsed.choices.len() > 0 { return parsed.choices[0].message.content.clone() }
+    ""
+}

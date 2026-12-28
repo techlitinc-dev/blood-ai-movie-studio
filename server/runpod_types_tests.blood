@@ -1,0 +1,16 @@
+namespace server
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TestRpReply {
+    pub id: str = "",
+    pub status: str = "",
+    pub delayTime: Option<f64> = .None,
+    pub executionTime: Option<f64> = .None,
+}
+
+test "f64 option decodes integer and float" {
+    let a = std.json.decode<TestRpReply>(r#"{"id":"x","status":"COMPLETED","delayTime":120,"executionTime":3450.5}"#)?
+    assert a.delayTime == .Some(120.0)
+    assert a.executionTime == .Some(3450.5)
+}
