@@ -1,0 +1,73 @@
+namespace server
+
+@derive(std.Json)
+pub struct MusicCueBody {
+    pub project_id: str,
+    pub scene_id: str = "",
+    pub mood: str = "dark ambient",
+    pub duration_sec: i64 = 8,
+}
+
+pub fn generate_music_cue_full(b: MusicCueBody) -> NodeRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let scenes = list_all_scenes(b.project_id)?
+    if scenes.len() == 0 { fail api_err(400, "no_scene", "Project has no scenes") }
+    let mut_sc = scenes[0].id.clone()
+    if !b.scene_id.is_empty() {
+        for s in scenes {
+            if s.id == b.scene_id { mut_sc = s.id.clone() }
+        }
+    }
+    let mut_dur = b.duration_sec
+    if mut_dur < 4 { mut_dur = 4 }
+    if mut_dur > 30 { mut_dur = 30 }
+    let fade_st = mut_dur - 2
+    let lm = core.low(b.mood)
+    let warm = lm.contains("warm") || lm.contains("golden") || lm.contains("hope")
+    let calm = lm.contains("calm") || lm.contains("soft") || lm.contains("dream")
+    let f0 = if warm { "220" } else if calm { "174.61" } else { "110" }
+    let f1 = if warm { "277.18" } else if calm { "220" } else { "130.81" }
+    let f2 = if warm { "329.63" } else if calm { "261.63" } else { "164.81" }
+    ensure_dir("data/media/audio")?
+    let cid = new_id("mc")
+    let fname = "music_${cid}.wav"
+    let disk = "data/media/audio/${fname}"
+    let s0 = "sine=frequency=${f0}:duration=${mut_dur}"
+    let s1 = "sine=frequency=${f1}:duration=${mut_dur}"
+    let s2 = "sine=frequency=${f2}:duration=${mut_dur}"
+    let filt = "[0:a]volume=1.5[a0];[1:a]volume=1.1[a1];[2:a]volume=0.9[a2];[a0][a1][a2]amix=inputs=3:duration=longest,lowpass=f=850,afade=t=in:st=0:d=2,afade=t=out:st=${fade_st}:d=2,volume=1.4[aout]"
+    let args: Vec<str> = Vec.new()
+    args.push("ffmpeg")
+    args.push("-y")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-f")
+    args.push("lavfi")
+    args.push("-i")
+    args.push(s0)
+    args.push("-f")
+    args.push("lavfi")
+    args.push("-i")
+    args.push(s1)
+    args.push("-f")
+    args.push("lavfi")
+    args.push("-i")
+    args.push(s2)
+    args.push("-filter_complex")
+    args.push(filt)
+    args.push("-map")
+    args.push("[aout]")
+    args.push("-ac")
+    args.push("1")
+    args.push("-ar")
+    args.push("48000")
+    args.push("-c:a")
+    args.push("pcm_s16le")
+    args.push(disk.clone())
+    run_cmd_args(args)?
+    if !(std.sys.Fs.exists(disk) ?? false) { fail api_err(500, "music_failed", "Music synthesis did not produce a WAV file") }
+    let url = "/media/audio/${fname}"
+    let canvas = get_canvas_by_scene(mut_sc.clone())?
+    let node = node_seed_row(canvas.id, mut_sc.clone(), NodeSeed { kind: "audio_ref", title: "Music · ${b.mood}", body: url.clone(), ref_id: url, x: 0.0, y: 0.0, w: 290.0, h: 170.0 })
+    let _ = q_exec(node_insert_q(node))?
+    node
+}

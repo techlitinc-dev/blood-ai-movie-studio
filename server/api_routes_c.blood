@@ -70,6 +70,7 @@ fn route_c_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
     if rid == 222 { return ok_json(list_messages_full(param_or(req, 0))?) }
     if rid == 223 { return ok_json(send_chat_full(param_or(req, 0), req_json<SendChatBody>(req)?)?) }
 
+    if rid == 224 { return created_json(generate_music_cue_full(req_json<MusicCueBody>(req)?)?) }
     http.Response.text(404, "unknown route in group c")
 }
 

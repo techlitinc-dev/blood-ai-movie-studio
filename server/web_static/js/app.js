@@ -60,10 +60,8 @@ export async function switchProject(pid) {
 
 export async function switchTab(tab) {
   S.tab = tab;
-  if (tab !== 'canvas' && !S.chatCollapsed) {
-    S.chatCollapsed = true;
-    renderChatDock();
-  }
+  S.chatCollapsed = tab !== 'canvas';
+  renderChatDock();
   S.sbLoadedOnce = S.sbLoadedOnce && tab === 'storyboard' ? true : S.sbLoadedOnce;
   if (tab === 'library') S.bibleTab = 'library';
   if (tab === 'bibles' && S.bibleTab === 'library') S.bibleTab = 'cast';
@@ -166,7 +164,7 @@ function renderTopbar() {
 
 function renderScopebar() {
   const sb = document.getElementById('scopebar');
-  if (S.tab === 'studio' || S.tab === 'library') { sb.style.display = 'none'; return; }
+  if (S.tab === 'studio' || S.tab === 'library' || S.tab === 'canvas') { sb.style.display = 'none'; return; }
   sb.style.display = 'flex';
   const acts = (S.bundle && S.bundle.acts) || [];
   const locs = Array.from(new Set(S.sceneTiles.map(t => (t.row || t).location_name).filter(Boolean)));
@@ -457,6 +455,8 @@ window.__appActions = {
   triggerPoll: () => { pollNow(); setTimeout(pollNow, 500); },
   undoProject,
   openContinuityModal,
+  openHelp: openHelpModal,
+  openImageToPrompt: openImageToPromptModal,
   autoEditScene: (sid) => { S.activeSceneId = sid; switchTab('editor').then(() => setTimeout(() => autoEditTimeline(), 150)); },
   switchTab,
   switchProject,
@@ -543,7 +543,9 @@ async function boot() {
     const chosen = S.projects.find(sp => (sp.row || sp).id === saved) || S.projects[0];
     await switchProject(chosen.row ? chosen.row.id : chosen.id);
     S.tab = 'canvas';
+    S.chatCollapsed = false;
     renderChrome();
+    renderChatDock();
     await renderCurrentView(true);
     setTimeout(pollNow, 400);
     setInterval(pollNow, 1300);

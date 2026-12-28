@@ -99,6 +99,7 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Post, "/api/v1/projects/{id}/chats", 221)?
         b.add(.Get, "/api/v1/chats/{cid}/messages", 222)?
         b.add(.Post, "/api/v1/projects/{id}/chat", 223)?
+        b.add(.Post, "/api/v1/canvas/music-cue", 224)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

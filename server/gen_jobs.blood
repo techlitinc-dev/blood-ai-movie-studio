@@ -472,7 +472,8 @@ priv fn render_still_canvas_for(g: GenRow, params: StageItemIn, seed_u: u64) -> 
             is_insert: is_ins, prop_kind: if core.low(s.description).contains("watch") { "watch" } else { s.description.clone() }, film_frame: true,
         })
     }
-    render_location_plate_image(seed_u, "Platform 9 night", "night", "rain", 0, "eye")
+    let hint = if params.prompt.is_empty() { "Platform 9 night" } else { params.prompt }
+    render_location_plate_image(seed_u, hint, "night", "rain", 0, "eye")
 }
 
 priv fn get_prop_by_id(id: str) -> PropRow needs { sql.Db } fails { ApiError } {

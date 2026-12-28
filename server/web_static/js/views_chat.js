@@ -1,4 +1,4 @@
-import { api, esc, icon, toast, openModal, closeModal, showCtxMenu } from './api.js';
+import { api, esc, icon, toast, openModal, closeModal, showCtxMenu, mediaUrl } from './api.js';
 import { S } from './state.js';
 import { renderApprovalDecisionUI } from './views_storyboard.js';
 
@@ -33,110 +33,238 @@ export async function initChatsForProject() {
 }
 
 export function renderChatDock() {
-  document.body.classList.toggle('chat-open', S.chatOpen);
+  const isSide = S.tab === 'canvas';
+  const expandedSide = isSide && !S.chatCollapsed;
+  document.body.classList.toggle('chat-open', !S.chatCollapsed);
+  document.body.classList.toggle('chat-side-open', expandedSide);
   document.body.classList.toggle('chat-collapsed', S.chatCollapsed);
   const dock = document.getElementById('chat-dock');
-  dock.className = `chat-dock ${S.chatCollapsed ? 'collapsed' : ''}`;
-  const scene = S.sceneTiles.map(t => t.row || t).find(s => s.id === S.activeSceneId) || {};
+  dock.className = isSide ? `chat-dock flick-side ${S.chatCollapsed ? 'collapsed' : ''}` : `chat-dock ${S.chatCollapsed ? 'collapsed' : ''}`;
   const mode = (S.bundle && S.bundle.project && S.bundle.project.approval_mode) || 'auto';
+  const curThread = (S.chats || []).find(c => c.id === S.activeChatId) || { title: 'New chat' };
+  const bellHtml = `${icon('bell', 14)}${(S.approvals || []).length ? `<span class="notif-badge">${S.approvals.length}</span>` : ''}`;
 
-  dock.innerHTML = `
-    <div class="chat-head" id="chat-head-bar" style="cursor:pointer" title="Click to ${S.chatCollapsed ? 'open' : 'collapse'} AI Director">
-      <span class="chat-title-dot"></span>
-      <b style="font-size:12.5px">AI Director</b>
-      ${S.chatCollapsed
-        ? '<span class="muted" style="font-size:11px">Ask for scenes, shots, rewrites…</span><div style="flex:1"></div><button class="btn ghost sm" id="chat-appr-bell" title="Pending approvals" style="position:relative;padding:4px 7px">' + icon('bell', 14) + ((S.approvals || []).length ? `<span class="notif-badge">${S.approvals.length}</span>` : '') + '</button><button class="btn ghost sm" id="chat-collapse-btn" title="Expand">▲</button>'
-        : `<select class="sel" id="chat-persona-sel" style="width:126px;padding:3px 6px;font-size:11px;margin-left:4px" title="Agent persona">
-        ${PERSONAS.map(([k, l]) => `<option value="${k}" ${S.chatPersona === k ? 'selected' : ''}>${l}</option>`).join('')}
-      </select>
-      <div style="flex:1"></div>
-      <button class="btn ghost sm" id="chat-appr-bell" title="Pending approvals" style="position:relative;padding:4px 7px">${icon('bell', 14)}${(S.approvals || []).length ? `<span class="notif-badge">${S.approvals.length}</span>` : ''}</button>
-      <button class="btn ghost sm" id="chat-collapse-btn" title="Minimize">—</button>`}
-    </div>
-    <div class="chat-body-wrap">
-      <div class="chat-tabs" id="chat-tabs-bar">
-        ${(S.chats || []).slice(-6).map(t => `<button class="chat-tab ${t.id === S.activeChatId ? 'active' : ''}" data-th="${esc(t.id)}" style="border:none;text-align:left" title="${esc(t.title)}"><span style="overflow:hidden;text-overflow:ellipsis">${esc(t.title)}</span>${t.id === S.activeChatId ? '<span class="x-close" data-delth="" style="opacity:.5">·</span>' : ''}</button>`).join('')}
-        <button class="chat-tab" id="chat-new-btn" title="New thread">+</button>
-      </div>
-      <div class="chat-scroll" id="chat-scroll"></div>
-      <div class="chat-ctx-tray" id="chat-ctx-tray"></div>
-      <div class="chat-input-area">
-        <div class="chat-box" style="position:relative">
-          <textarea id="chat-textarea" placeholder="Direct the film… @ to mention a scene or character" style="width:100%;background:transparent;border:none;color:var(--text-0);font-size:12.5px;min-height:44px;max-height:110px;resize:none;outline:none;font-family:inherit"></textarea>
-        </div>
-        <div class="chat-tools-row">
-          <select class="sel" id="chat-mode-sel" title="Generation approval policy" style="width:auto;font-size:10.5px;padding:2px 6px">
-            ${[['manual', 'Manual'], ['auto', 'Auto'], ['autopilot', 'Autopilot']].map(([v, l]) => `<option value="${v}" ${mode === v ? 'selected' : ''}>${l}</option>`).join('')}
-          </select>
-          <button class="btn ghost sm" id="chat-attach-btn" title="Attach reference image" style="padding:4px 6px">${icon('plus', 14)}</button>
-          <input type="file" id="chat-attach-file" accept="image/*" style="display:none">
-          <button class="btn ghost sm" id="chat-mic-btn" title="Dictate (browser speech recognition)" style="padding:4px 6px">${icon('mic', 14)}</button>
+  if (isSide) {
+    if (S.chatCollapsed) {
+      dock.innerHTML = `
+        <div class="chat-head" id="chat-head-bar" style="cursor:pointer;height:38px;padding:6px 12px" title="Open AI Director">
+          <span class="chat-title-dot"></span><b style="font-size:12px;color:#e6e2da">AI Director</b>
           <div style="flex:1"></div>
-          <button class="btn primary sm" id="chat-send-btn">Send ⏎</button>
+          <button class="cv-plain-btn" id="chat-appr-bell" title="Pending approvals">${bellHtml}</button>
+          <button class="cv-plain-btn" id="chat-collapse-btn" title="Expand chat">«</button>
+        </div>`;
+    } else {
+      dock.innerHTML = `
+        <div class="chat-head flick-side-head" id="chat-head-bar" style="cursor:default">
+          <button class="cv-plain-btn" id="chat-collapse-btn" title="Collapse chat" style="font-size:14px;letter-spacing:-2px;padding:2px 6px">»</button>
+          <button class="chat-new-label" id="chat-title-btn" title="Switch chat thread">${esc(curThread.title || 'New chat')} ▾</button>
+          <button class="cv-plain-btn" id="chat-new-btn" title="New chat" style="font-size:16px">+</button>
+          <div style="flex:1"></div>
+          <button class="cv-plain-btn ${S.showStarters ? 'active' : ''}" id="chat-starters-btn" title="Show/hide starter ideas" style="font-size:13px">✦</button>
+          <button class="cv-plain-btn" id="chat-threads-btn" title="Chat history" style="font-size:14px">↺</button>
+          <button class="cv-plain-btn" id="chat-appr-bell" title="Pending approvals" style="position:relative;padding:3px 6px">${bellHtml}</button>
         </div>
+        <div class="chat-body-wrap flick-side-body">
+          <div id="chat-welcome"></div>
+          <div class="chat-scroll" id="chat-scroll"></div>
+          <div class="chat-ctx-tray" id="chat-ctx-tray"></div>
+          <div style="padding:4px 14px 0"><button class="chat-help-link" id="chat-help-link">${icon('help', 13)} Need help</button></div>
+          <div class="chat-input-area flick-side-input">
+            <div class="chat-box flick-chat-box">
+              <textarea id="chat-textarea" placeholder="Direct a shot, write a scene… @ to mention" style="width:100%;background:transparent;border:none;color:#e8e5df;font-size:12.5px;min-height:38px;max-height:100px;resize:none;outline:none;font-family:inherit"></textarea>
+            </div>
+            <div class="chat-tools-row" style="align-items:center;margin-top:4px">
+              <button class="cv-plain-btn" id="chat-attach-btn" title="Attach reference image" style="padding:4px 6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.4 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></button>
+              <input type="file" id="chat-attach-file" accept="image/*" style="display:none">
+              <button class="cv-plain-btn" id="chat-at-btn" title="Mention scene or character" style="font-size:15px;padding:3px 7px">@</button>
+              <button class="cv-plain-btn" id="chat-persona-btn" title="Agent persona (${esc(S.chatPersona)})" style="padding:4px 6px">${icon('spark', 15)}</button>
+              <div style="flex:1"></div>
+              <select class="chat-auto-sel" id="chat-mode-sel" title="Approval policy">
+                ${[['manual', 'Manual'], ['auto', 'Auto'], ['autopilot', 'Autopilot']].map(([v, l]) => `<option value="${v}" ${mode === v ? 'selected' : ''}>${l}</option>`).join('')}
+              </select>
+              <button class="chat-send-round" id="chat-send-btn" title="Send (Enter)" style="background:#2c2c2c;color:#ddd">↑</button>
+              <button class="chat-mic-round" id="chat-mic-btn" title="Speak your idea"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="#111" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+            </div>
+          </div>
+        </div>`;
+    }
+  } else {
+    // Compact floating dock on non-canvas tabs
+    dock.innerHTML = `
+      <div class="chat-head" id="chat-head-bar" style="cursor:pointer" title="Click to ${S.chatCollapsed ? 'open' : 'collapse'} AI Director">
+        <span class="chat-title-dot"></span>
+        <b style="font-size:12.5px">AI Director</b>
+        ${S.chatCollapsed
+          ? '<span class="muted" style="font-size:11px">Ask for scenes, shots, rewrites…</span><div style="flex:1"></div><button class="btn ghost sm" id="chat-appr-bell" title="Pending approvals" style="position:relative;padding:4px 7px">' + icon('bell', 14) + ((S.approvals || []).length ? `<span class="notif-badge">${S.approvals.length}</span>` : '') + '</button><button class="btn ghost sm" id="chat-collapse-btn" title="Expand">▲</button>'
+          : `<select class="sel" id="chat-persona-sel" style="width:126px;padding:3px 6px;font-size:11px;margin-left:4px" title="Agent persona">
+          ${PERSONAS.map(([k, l]) => `<option value="${k}" ${S.chatPersona === k ? 'selected' : ''}>${l}</option>`).join('')}
+        </select>
+        <div style="flex:1"></div>
+        <button class="btn ghost sm" id="chat-appr-bell" title="Pending approvals" style="position:relative;padding:4px 7px">${icon('bell', 14)}${(S.approvals || []).length ? `<span class="notif-badge">${S.approvals.length}</span>` : ''}</button>
+        <button class="btn ghost sm" id="chat-collapse-btn" title="Minimize">—</button>`}
       </div>
-    </div>`;
+      <div class="chat-body-wrap">
+        <div class="chat-tabs" id="chat-tabs-bar">
+          ${(S.chats || []).slice(-6).map(t => `<button class="chat-tab ${t.id === S.activeChatId ? 'active' : ''}" data-th="${esc(t.id)}" style="border:none;text-align:left" title="${esc(t.title)}">${esc(t.title)}</button>`).join('')}
+          <button class="chat-tab" id="chat-new-btn-non">+</button>
+        </div>
+        <div class="chat-scroll" id="chat-scroll"></div>
+        <div class="chat-ctx-tray" id="chat-ctx-tray"></div>
+        <div class="chat-input-area">
+          <div class="chat-box">
+            <textarea id="chat-textarea" placeholder="Direct the film… @ to mention a scene or character" style="width:100%;background:transparent;border:none;color:var(--text-0);font-size:12.5px;min-height:44px;max-height:110px;resize:none;outline:none;font-family:inherit"></textarea>
+          </div>
+          <div class="chat-tools-row">
+            <select class="sel" id="chat-mode-sel" style="width:auto;font-size:10.5px;padding:2px 6px">${[['manual', 'Manual'], ['auto', 'Auto'], ['autopilot', 'Autopilot']].map(([v, l]) => `<option value="${v}" ${mode === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+            <button class="btn ghost sm" id="chat-attach-btn" style="padding:4px 6px">${icon('plus', 14)}</button>
+            <input type="file" id="chat-attach-file" accept="image/*" style="display:none">
+            <div style="flex:1"></div>
+            <button class="btn primary sm" id="chat-send-btn">Send ⏎</button>
+          </div>
+        </div>
+      </div>`;
+  }
 
-  document.getElementById('chat-collapse-btn').onclick = (e) => { e.stopPropagation(); S.chatCollapsed = !S.chatCollapsed; renderChatDock(); drawMessages(true); };
-  document.getElementById('chat-head-bar').onclick = (e) => {
-    if (e.target.closest('button') || e.target.closest('select')) return;
-    S.chatCollapsed = !S.chatCollapsed; renderChatDock(); drawMessages(true);
+  const cb = document.getElementById('chat-collapse-btn');
+  if (cb) cb.onclick = (e) => { e.stopPropagation(); S.chatCollapsed = !S.chatCollapsed; renderChatDock(); drawMessages(true); drawWelcomeSide(); };
+  const hb = document.getElementById('chat-head-bar');
+  if (hb) hb.onclick = (e) => {
+    if (!S.chatCollapsed) return;
+    if (e.target.closest('button')) return;
+    S.chatCollapsed = false; renderChatDock(); drawMessages(true); drawWelcomeSide();
   };
   const ps = document.getElementById('chat-persona-sel');
   if (ps) ps.onchange = (e) => { S.chatPersona = e.target.value; };
-  document.getElementById('chat-appr-bell').onclick = openApprovalsModal;
-  document.getElementById('chat-new-btn').onclick = async () => {
+  const bell = document.getElementById('chat-appr-bell');
+  if (bell) bell.onclick = (e) => { e.stopPropagation(); openApprovalsModal(); };
+
+  const newThread = async () => {
     try {
-      const t = await api(`/api/v1/projects/${S.projectId}/chats`, 'POST', { title: `Chat ${(S.chats || []).length + 1}`, persona: S.chatPersona });
+      const t = await api(`/api/v1/projects/${S.projectId}/chats`, 'POST', { title: `New chat ${(S.chats || []).length + 1}`, persona: S.chatPersona });
       S.chats.push(t); S.activeChatId = t.id; S.chatMessages = []; lastMsgSig = '';
-      renderChatDock(); drawMessages(true);
+      S.hideStarters = false;
+      renderChatDock(); drawMessages(true); drawWelcomeSide();
     } catch (e) { toast(e.message, true); }
   };
-  dock.querySelectorAll('[data-th]').forEach(b => {
-    b.onclick = async () => {
-      S.activeChatId = b.dataset.th;
-      lastMsgSig = ''; S.chatMessages = [];
-      try { S.chatMessages = await api(`/api/v1/chats/${S.activeChatId}/messages`); } catch {}
-      lastMsgSig = msgSignature(S.chatMessages);
-      renderChatDock(); drawMessages(true);
-    };
-  });
-  document.getElementById('chat-mode-sel').onchange = async (e) => {
+  const nb1 = document.getElementById('chat-new-btn'); if (nb1) nb1.onclick = (e) => { e.stopPropagation(); newThread(); };
+  const nb2 = document.getElementById('chat-new-btn-non'); if (nb2) nb2.onclick = newThread;
+
+  const switchThread = async (tid) => {
+    S.activeChatId = tid; lastMsgSig = ''; S.chatMessages = [];
+    try { S.chatMessages = await api(`/api/v1/chats/${S.activeChatId}/messages`); } catch {}
+    lastMsgSig = msgSignature(S.chatMessages);
+    renderChatDock(); drawMessages(true); drawWelcomeSide();
+  };
+  dock.querySelectorAll('[data-th]').forEach(b => { b.onclick = () => switchThread(b.dataset.th); });
+
+  const showThreadMenu = (x, y) => {
+    showCtxMenu(x, y, (S.chats || []).map(t => ({ label: `${t.title}${t.id === S.activeChatId ? '  ✓' : ''}`, action: () => switchThread(t.id) })));
+  };
+  const ttb = document.getElementById('chat-title-btn');
+  if (ttb) ttb.onclick = (e) => { const r = ttb.getBoundingClientRect(); showThreadMenu(r.left, r.bottom + 4); };
+  const trb = document.getElementById('chat-threads-btn');
+  if (trb) trb.onclick = (e) => { const r = trb.getBoundingClientRect(); showThreadMenu(r.right - 240, r.bottom + 4); };
+  const stb = document.getElementById('chat-starters-btn');
+  if (stb) stb.onclick = (e) => { e.stopPropagation(); S.hideStarters = !S.hideStarters; S.showStarters = false; renderChatDock(); drawMessages(true); drawWelcomeSide(); };
+
+  const ms = document.getElementById('chat-mode-sel');
+  if (ms) ms.onchange = async (e) => {
     await api(`/api/v1/projects/${S.projectId}`, 'PATCH', { approval_mode: e.target.value });
     if (S.bundle) S.bundle.project.approval_mode = e.target.value;
     toast(`Approval mode: ${e.target.value}`);
   };
 
   const ta = document.getElementById('chat-textarea');
-  ta.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChatFromInput(); }
-  });
-  ta.addEventListener('input', () => { maybeShowMentionMenu(ta); });
-  document.getElementById('chat-send-btn').onclick = sendChatFromInput;
+  if (ta) {
+    ta.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChatFromInput(); }
+    });
+    ta.addEventListener('input', () => { maybeShowMentionMenu(ta); });
+  }
+  const sb = document.getElementById('chat-send-btn'); if (sb) sb.onclick = sendChatFromInput;
 
-  document.getElementById('chat-attach-btn').onclick = () => document.getElementById('chat-attach-file').click();
-  document.getElementById('chat-attach-file').onchange = async (e) => {
+  const ab = document.getElementById('chat-attach-btn');
+  if (ab) ab.onclick = () => document.getElementById('chat-attach-file').click();
+  const af = document.getElementById('chat-attach-file');
+  if (af) af.onchange = async (e) => {
     const f = e.target.files[0]; if (!f) return;
     const b64 = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(String(fr.result).split(',')[1]); fr.readAsDataURL(f); });
     try {
       const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
-      ta.value = (ta.value + ` Reference image: ${up.url}`).trim();
+      if (ta) ta.value = (ta.value + ` Reference image: ${up.url}`).trim();
       toast('Reference image attached — add instruction and press Send');
     } catch (err) { toast(err.message, true); }
   };
-  document.getElementById('chat-mic-btn').onclick = () => {
+  const atb = document.getElementById('chat-at-btn');
+  if (atb && ta) atb.onclick = () => { ta.value = ta.value + '@'; ta.focus(); ta.dispatchEvent(new Event('input')); };
+  const pbb = document.getElementById('chat-persona-btn');
+  if (pbb) pbb.onclick = (e) => {
+    const r = pbb.getBoundingClientRect();
+    showCtxMenu(r.left, r.top - 10, PERSONAS.map(([k, l]) => ({ label: `${l}${S.chatPersona === k ? '  ✓' : ''}`, action: () => { S.chatPersona = k; renderChatDock(); drawMessages(true); drawWelcomeSide(); } })));
+  };
+  const mb = document.getElementById('chat-mic-btn');
+  if (mb) mb.onclick = () => {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) { toast('Browser speech dictation unavailable — use Audio Studio (rail mic icon) to record line takes'); return; }
+    if (!SR) { if (window.__appActions) window.__appActions.openAudioStudio(''); toast('Recording voice in Audio Studio — or type in chat'); return; }
     const rec = new SR();
     rec.lang = 'en-US'; rec.interimResults = false;
     toast('Listening… speak your direction');
-    rec.onresult = (ev) => { ta.value = (ta.value + ' ' + ev.results[0][0].transcript).trim(); };
+    rec.onresult = (ev) => { if (ta) ta.value = (ta.value + ' ' + ev.results[0][0].transcript).trim(); };
     rec.onerror = () => toast('Speech capture error');
     rec.start();
   };
+  const hl = document.getElementById('chat-help-link');
+  if (hl) hl.onclick = () => window.__appActions.openHelp();
 
   drawCtxTray();
+  drawWelcomeSide();
   drawMessages(true);
+  setTimeout(() => window.dispatchEvent(new Event('resize')), 30);
+}
+
+function drawWelcomeSide() {
+  const box = document.getElementById('chat-welcome');
+  if (!box) return;
+  const show = S.tab === 'canvas' && !S.chatCollapsed && !S.hideStarters;
+  if (!show) { box.innerHTML = ''; return; }
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const thumbs = (S.sceneTiles || []).map(t => t.cover_asset).filter(Boolean);
+  const charThumb = ((S.bundle && S.bundle.characters) || []).map(c => c.sheet_path).find(Boolean) || '';
+  const t0 = thumbs[0] || '', t1 = thumbs[1] || thumbs[0] || '', t3 = thumbs[2] || thumbs[0] || '';
+  const card = (id, label, img) => `<button class="flick-starter" data-starter="${id}">${img ? `<img src="${esc(mediaUrl(img))}" alt="">` : `<span class="starter-dot"></span>`}<span>${esc(label)}</span></button>`;
+
+  box.innerHTML = `
+    <div class="flick-welcome">
+      <div class="filmstrip-art">
+        <svg width="118" height="46" viewBox="0 0 118 46" fill="none">
+          <rect x="1" y="4" width="116" height="38" rx="4" stroke="#e8e2d4" stroke-width="2.5" fill="#202020"/>
+          ${[0,1,2,3,4,5,6,7,8].map(i => `<rect x="${5+i*12.2}" y="7" width="5" height="3" fill="#e8e2d4"/><rect x="${5+i*12.2}" y="36" width="5" height="3" fill="#e8e2d4"/>`).join('')}
+          <rect x="8" y="13" width="30" height="20" fill="#2b2b2b"/><rect x="44" y="13" width="30" height="20" fill="#2b2b2b"/><rect x="80" y="13" width="30" height="20" fill="#2b2b2b"/>
+          <circle cx="21" cy="19" r="3" stroke="#eee" stroke-width="1.6"/><path d="M21 22v8m-4-6l4-2 4 2" stroke="#eee" stroke-width="1.5"/>
+          <path d="M54 20c3 7 10 6 11 0" stroke="#e2b35e" stroke-width="2"/>
+          <circle cx="95" cy="19" r="3" stroke="#eee" stroke-width="1.6"/><path d="M95 22v8m-4-6l4-2 4 2" stroke="#eee" stroke-width="1.5"/>
+        </svg>
+      </div>
+      <div class="flick-greet">${greeting}, Director</div>
+      <div class="flick-greet-sub">Here are a few things I can do for you</div>
+      <div class="flick-starters">
+        ${card('script', 'Script to film', t0)}
+        ${card('scratch', 'Scratch to film', t1)}
+        ${card('character', 'Character design', charThumb)}
+        ${card('inspo', 'Get inspiration', t3)}
+      </div>
+    </div>`;
+  box.querySelectorAll('[data-starter]').forEach(b => {
+    b.onclick = () => {
+      const k = b.dataset.starter;
+      if (k === 'character') { S.bibleTab = 'cast'; window.__appActions.switchTab('bibles'); return; }
+      if (k === 'inspo') { window.__appActions.openImageToPrompt(); return; }
+      const ta = document.getElementById('chat-textarea');
+      if (k === 'script') { sendChatText('Plan shots for this scene and make storyboard'); return; }
+      if (k === 'scratch' && ta) { ta.value = 'Write a scene about '; ta.focus(); toast('Finish the idea and press Enter'); }
+    };
+  });
 }
 
 function drawCtxTray() {
@@ -291,6 +419,8 @@ export async function sendChatFromInput() {
 }
 
 export async function sendChatText(text) {
+  S.hideStarters = true; S.showStarters = false;
+  if (S.tab === 'canvas') drawWelcomeSide();
   const nodeIds = S.canvasSel && S.canvasSel.size ? Array.from(S.canvasSel) : [];
   const ctxLabel = S.activeSceneId ? `Active scene canvas` : '';
   try {

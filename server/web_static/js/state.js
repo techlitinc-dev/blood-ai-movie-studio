@@ -23,9 +23,9 @@ export const S = {
   canvasSel: new Set(),
   canvasCam: { x: -60, y: -320, zoom: 0.78 },
   canvasTool: 'select',
-  linesMode: 'selected',
+  linesMode: 'none',
   inspTab: 'direction',
-  inspectorOpen: true,
+  inspectorOpen: false,
   locPlatesCache: {},
 
   bibleTab: 'cast',
@@ -51,7 +51,7 @@ export const S = {
   continuityReport: null,
 
   chatOpen: true,
-  chatCollapsed: true,
+  chatCollapsed: false,
   chats: [],
   activeChatId: null,
   chatMessages: [],
