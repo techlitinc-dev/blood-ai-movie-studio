@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+<defs>
+<filter id="grain" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0.9 0 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="grainw" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.75" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0.16 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="rough" x="-10%" y="-10%" width="120%" height="120%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.045" numOctaves="3" seed="7" result="t"/>
+  <feDisplacementMap in="SourceGraphic" in2="t" scale="10" xChannelSelector="R" yChannelSelector="G"/>
+</filter>
+<filter id="softblur" x="-20%" y="-20%" width="140%" height="140%">
+  <feGaussianBlur stdDeviation="10"/>
+</filter>
+<filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+  <feGaussianBlur stdDeviation="8" result="b"/>
+  <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+</filter>
+<pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+  <line x1="0" y1="0" x2="0" y2="8" stroke="#22201d" stroke-width="1.6" opacity="0.75"/>
+</pattern>
+<pattern id="crosshatch" width="9" height="9" patternUnits="userSpaceOnUse">
+  <path d="M0 9L9 0M-2 2L2 -2M7 11L11 7" stroke="#2b2a28" stroke-width="1.2" opacity="0.65"/>
+  <path d="M0 0L9 9" stroke="#2b2a28" stroke-width="0.8" opacity="0.45"/>
+</pattern>
+<pattern id="dots60" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="3.5" cy="3.5" r="2.1" fill="#141414"/>
+</pattern>
+<pattern id="dots30" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="4" cy="4" r="1.3" fill="#141414"/>
+</pattern>
+<pattern id="benday" width="12" height="12" patternUnits="userSpaceOnUse">
+  <circle cx="6" cy="6" r="4.1" fill="#e52521"/>
+</pattern>
+<pattern id="bluegrid" width="32" height="32" patternUnits="userSpaceOnUse">
+  <path d="M32 0H0V32" fill="none" stroke="#a9cdf0" stroke-width="0.7" opacity="0.28"/>
+  <path d="M16 0V32M0 16H32" fill="none" stroke="#a9cdf0" stroke-width="0.4" opacity="0.16"/>
+</pattern>
+<radialGradient id="vig" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#000000" stop-opacity="0"/><stop offset="0.65" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.5"/></radialGradient><linearGradient id="sky" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#aeb6b8"/><stop offset="100%" stop-color="#6e7a80"/></linearGradient><linearGradient id="fog" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#aeb6b8" stop-opacity="0"/><stop offset="55%" stop-color="#aeb6b8" stop-opacity="0.12"/><stop offset="100%" stop-color="#cfd6d8" stop-opacity="0.42"/></linearGradient></defs>
+
+<rect width="640" height="360" fill="url(#sky)"/>
+<!-- brutalist concrete monoliths -->
+<polygon points="40,40 210,40 210,360 40,360" fill="#3a4248"/>
+<polygon points="210,40 248,62 248,360 210,360" fill="#232a2f"/>
+<polygon points="272,86 432,86 432,360 272,360" fill="#6e7a80"/>
+<polygon points="432,86 470,70 470,360 432,360" fill="#4a545b"/>
+<polygon points="480,20 620,20 620,360 480,360" fill="#2c343b"/>
+<g fill="#1b2126" opacity="0.85">
+  <rect x="58" y="62" width="134" height="14"/><rect x="58" y="96" width="134" height="14"/><rect x="58" y="130" width="134" height="14"/>
+  <rect x="58" y="164" width="134" height="14"/><rect x="58" y="198" width="134" height="14"/><rect x="58" y="232" width="134" height="14"/>
+  <rect x="292" y="108" width="120" height="8"/><rect x="292" y="134" width="120" height="8"/><rect x="292" y="160" width="120" height="8"/>
+  <rect x="500" y="48" width="96" height="18"/><rect x="500" y="88" width="96" height="18"/><rect x="500" y="128" width="96" height="18"/>
+</g>
+<rect width="640" height="360" fill="url(#fog)"/>
+<!-- street lamp -->
+<line x1="240" y1="360" x2="240" y2="168" stroke="#121518" stroke-width="6"/>
+<path d="M240 170 Q240 152 262 152 H274" fill="none" stroke="#121518" stroke-width="5"/>
+<ellipse cx="276" cy="156" rx="14" ry="6" fill="#d8dedf" filter="url(#glow)"/>
+<!-- running/walking silhouette -->
+<g fill="#121518">
+  <circle cx="356" cy="264" r="10"/>
+  <path d="M344 278 L368 276 L376 320 L358 322 L350 298 L336 304 Z"/>
+  <path d="M348 318 L336 348 M366 320 L380 344" stroke="#121518" stroke-width="9" stroke-linecap="round"/>
+</g>
+<ellipse cx="358" cy="350" rx="42" ry="6" fill="#121518" opacity="0.35"/>
+
+<rect width="640" height="360" filter="url(#grain)" opacity="0.22"/>
+</svg>

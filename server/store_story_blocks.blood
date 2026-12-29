@@ -7,6 +7,13 @@ pub struct CreateBlockBody {
     pub level: i64 = 0,
     pub table_json: str = "",
     pub after_block_id: str = "",
+    pub scene_id: str = "",
+}
+
+@derive(sql.Row, std.Json)
+pub struct BlockSceneLink {
+    pub block_id: str = "",
+    pub scene_id: str = "",
 }
 
 @derive(std.Json)
@@ -54,6 +61,7 @@ pub struct StoryDocOut {
     pub blocks: Vec<StoryBlockRow>,
     pub script_docs: Vec<ScriptDocRow>,
     pub line_docs: Vec<LineDocRow>,
+    pub block_scenes: Vec<BlockSceneLink> = [],
 }
 
 @derive(std.Json)
@@ -213,11 +221,25 @@ pub fn story_doc_bundle_full(project_id: str) -> StoryDocOut needs { sql.Db, std
     let blocks = list_story_blocks(project_id)?
     let script_docs = list_script_docs_rows(project_id)?
     let line_docs = q_all<LineDocRow>(sql"SELECT line_id, doc_id FROM script_line_docs WHERE line_id IN (SELECT id FROM script_lines WHERE project_id = ${project_id})")?
-    StoryDocOut { blocks, script_docs, line_docs }
+    let raw_links = q_all<BlockSceneLink>(sql"SELECT block_id, scene_id FROM story_block_scenes WHERE project_id = ${project_id}")?
+    let valid_bids: Map<str, bool> = Map.new<str, bool>()
+    for b in blocks { valid_bids.insert(b.id.clone(), true) }
+    let block_scenes: Vec<BlockSceneLink> = Vec.new()
+    for l in raw_links {
+        if valid_bids.contains(l.block_id.clone()) { block_scenes.push(l.clone()) }
+    }
+    StoryDocOut { blocks, script_docs, line_docs, block_scenes }
 }
 
 pub fn create_story_block_row(project_id: str, b: CreateBlockBody) -> StoryBlockRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
     if !valid_block_kind(b.kind) { fail api_err(422, "bad_block_kind", "Unknown story block kind: ${b.kind}") }
+    if !b.scene_id.is_empty() {
+        let sc_opt = q_opt<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE id = ${b.scene_id}")?
+        match sc_opt {
+            .Some(sc) => { if sc.project_id != project_id { fail api_err(400, "project_mismatch", "Scene does not belong to project") } },
+            .None => fail api_err(400, "invalid_scene", "Scene not found"),
+        }
+    }
     let cur = list_story_blocks(project_id)?
     let ids: Vec<str> = Vec.new()
     for c in cur { ids.push(c.id.clone()) }
@@ -228,6 +250,9 @@ pub fn create_story_block_row(project_id: str, b: CreateBlockBody) -> StoryBlock
     let now = now_ns()
     let qs: Vec<sql.Query> = Vec.new()
     qs.push(sql"INSERT INTO story_blocks(id, project_id, ord, kind, text, level, table_json, rev, created_ns) VALUES(${bid}, ${project_id}, 0, ${b.kind}, ${b.text}, ${lvl}, ${tj}, 1, ${now})")
+    if !b.scene_id.is_empty() {
+        qs.push(sql"INSERT OR REPLACE INTO story_block_scenes(block_id, project_id, scene_id) VALUES(${bid}, ${project_id}, ${b.scene_id})")
+    }
     for i in 0..ord_ids.len() {
         let oid = ord_ids[i].clone()
         let o = (i.to_i64() + 1) * 1000
@@ -257,7 +282,10 @@ pub fn patch_story_block_row(id: str, b: PatchBlockBody) -> StoryBlockRow needs 
 
 pub fn delete_story_block_row(id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let cur = get_story_block_row(id)?
-    let _ = q_exec(sql"DELETE FROM story_blocks WHERE id = ${id}")?
+    let qs: Vec<sql.Query> = Vec.new()
+    qs.push(sql"DELETE FROM story_blocks WHERE id = ${id}")
+    qs.push(sql"DELETE FROM story_block_scenes WHERE block_id = ${id}")
+    run_queries_tx(qs)?
     let steps: Vec<UndoStep> = Vec.new()
     steps.push(UndoStep { kind: "reinsert_row", table: "story_blocks", id: cur.id.clone(), data_json: jenc(cur), target_rev: 0 })
     let _ = save_undo_group(cur.project_id, "Delete story block", steps)?

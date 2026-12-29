@@ -5,7 +5,7 @@ import {
   CV, extraFor, nodeColor, isSectionCollapsed, isDarkHex, tintHex, takeForNode, genForNode,
   entityInfo, nodeDims, isDraftTake, nodePrompt, nodeDisplayTitle, shotForNode, sizeLabel,
   visibleNodesForRender, isGeomLocked, resolveImageSrc, resolveVideoSrc, resolveAudioInfo,
-  modelLabel, costLabel, runBatchAndSync, runBatch, toastWithUndo, getPrefs, undoCanvasLocal,
+  modelLabel, costLabel, genExactCostLabel, runBatchAndSync, runBatch, toastWithUndo, getPrefs, undoCanvasLocal,
   openColorRowAt, svgIconRaw, isMediaUrl,
 } from './cv_util.js';
 
@@ -86,12 +86,16 @@ function promptBlockHtml(n, promptText) {
 }
 
 function nodeTopToolbarHtml(n, titleText) {
-  const path = (takeForNode(n) && (takeForNode(n).asset_path || takeForNode(n).thumb_path)) || n.ref_id || n.body || '';
+  const isFav = Number(extraFor(n.id).favorite || 0) === 1;
+  const heartSvg = `<svg width="14" height="14" viewBox="0 0 24 24" fill="${isFav ? '#e5484d' : 'none'}" stroke="${isFav ? '#e5484d' : 'currentColor'}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20s-7-4.3-7-9.5A3.5 3.5 0 0 1 12 8a3.5 3.5 0 0 1 7 2.5C19 15.7 12 20 12 20z"/></svg>`;
+  const showFolder = !isAudioNodeKind(n, takeForNode(n)) && n.kind !== 'section' && n.kind !== 'text_label';
   return `<div class="cv-topbar-node" data-stop-drag="1">
+    <button type="button" class="cv-tb-btn cv-fav-btn ${isFav ? 'is-fav' : ''}" data-act="favorite" title="${isFav ? 'Remove from favorites' : 'Favorite'}">${heartSvg}</button>
     <span class="cv-tb-kind-ic">${icon(n.kind === 'gen_video' || n.kind === 'video_ref' ? 'video' : 'image', 14)}</span>
     <button type="button" class="cv-tb-title-btn" data-act="rename" title="Rename card">${esc(titleText.slice(0, 34))}</button>
     <span class="cv-tb-pencil" data-act="rename" title="Rename card">${PENCIL_IC}</span>
     <span class="cv-tb-flex"></span>
+    ${showFolder ? `<button type="button" class="cv-tb-btn" data-act="folder" title="Add to folder">${icon('folder', 14)}</button>` : ''}
     <button type="button" class="cv-tb-btn" data-act="download" title="Download">${DOWN_IC}</button>
     <button type="button" class="cv-tb-btn" data-act="fullscreen" title="Fullscreen view">${EXPAND_IC}</button>
     <button type="button" class="cv-tb-btn" data-act="dup" title="Duplicate (Ctrl+D)">${DUP_IC}</button>
@@ -146,14 +150,19 @@ function mediaCardHtml(n) {
       <div class="cv-fail-btns"><button type="button" class="cv-run-pill small" data-act="retry">Retry</button></div></div>
     </div>`;
   } else if (st.staged || (!st.hasImg && isImageNodeKind(n) && !t && !srcImg)) {
-    const kindTitle = isVid ? 'Video' : 'Image';
-    const cost = g && g.est_cost_cents ? costLabel(g.est_cost_cents, g.provider) : 'Free';
+    const kindTitle = isVid ? 'Video' : (n.title || 'Image');
+    const subTitle = isVid ? 'Ready to generate video' : (n.title && n.title.includes('Camera') ? 'Ready to change camera angle' : 'Ready to generate image');
+    const cost = g ? (isVid ? costLabel(g.est_cost_cents, g.provider) : genExactCostLabel(g)) : 'Free';
+    const canImgPanel = isImageNodeKind(n) && (!t || t.kind !== 'video');
     boxInner += `<div class="cv-staged-box ${srcImg ? 'over-img' : ''}">
       <div class="cv-staged-center">
         <div class="cv-staged-ic">${icon(isVid ? 'video' : 'image', 24)}</div>
-        <b>${kindTitle}</b>
-        <span>Ready to generate ${kindTitle.toLowerCase()}</span>
-        <button type="button" class="cv-run-pill" data-act="run-gen" data-gid="${esc(g ? g.id : '')}" data-stop-drag="1">${icon('play', 11)} <span>Run</span><em>${esc(cost)}</em></button>
+        <b>${esc(kindTitle)}</b>
+        <span>${esc(subTitle)}</span>
+        <div class="cv-staged-run-row">
+          <button type="button" class="cv-run-pill" data-act="run-gen" data-gid="${esc(g ? g.id : '')}" data-stop-drag="1">${icon('play', 11)} <span>Run</span><em>${esc(cost)}</em></button>
+          ${canImgPanel ? `<button type="button" class="cv-staged-set-btn" data-act="open-img-panel" title="Image generation settings" data-stop-drag="1">${icon('settings', 14)}</button>` : ''}
+        </div>
       </div>
     </div>`;
   } else if (!srcImg && isImageNodeKind(n) && (t && t.status === 'succeeded')) {
@@ -344,11 +353,11 @@ function nodeSig(n) {
   const sv = n.kind === 'shot_card' ? shotForNode(n) : null;
   const pe = n.kind === 'text_note' ? promptEdgeForNote(n) : null;
   return JSON.stringify([
-    n.kind, n.ref_id, n.parent_id, n.locked,
-    nodeColor(n.id), isSectionCollapsed(n.id),
+    n.kind, n.ref_id, n.parent_id, n.locked, n.title || '',
+    nodeColor(n.id), isSectionCollapsed(n.id), Number(extraFor(n.id).favorite || 0),
     t ? [t.id, t.status, t.asset_path, t.thumb_path, t.prompt, t.model, t.error, t.duration_ms, t.label, t.in_use] : '',
     te ? [te.width, te.height, te.is_draft] : '',
-    g ? [g.id, g.status, g.progress, g.error, g.model, g.prompt, g.est_cost_cents] : '',
+    g ? [g.id, g.status, g.progress, g.error, g.model, g.prompt, g.est_cost_cents, g.params_json || ''] : '',
     resolveImageSrc(n), isVideoNodeKind(n) ? resolveVideoSrc(n) : '',
     a ? [a.src, a.durationMs, a.asset ? a.asset.peaks_json : ''] : '',
     ent ? [ent.title, ent.img, ent.sub] : '',
@@ -384,23 +393,57 @@ function syncNodeTextFields(el, n) {
   if (ti && document.activeElement !== ti && ti.value !== (n.title || 'Section')) ti.value = n.title || 'Section';
 }
 
+function viewportCullNodes(vis) {
+  const shell = CV.shellEl || document.getElementById('canvas-shell');
+  if (!shell) return vis;
+  const cam = S.canvasCam || { x: 0, y: 0, zoom: 1 };
+  const z = cam.zoom || 1;
+  const vw = (shell.clientWidth || window.innerWidth || 1200) / z;
+  const vh = (shell.clientHeight || window.innerHeight || 800) / z;
+  const marginX = vw * 0.6, marginY = vh * 0.6;
+  const x0 = cam.x - marginX, y0 = cam.y - marginY;
+  const x1 = cam.x + vw + marginX, y1 = cam.y + vh + marginY;
+
+  const exemptIds = new Set();
+  const drag = CV.drag;
+  if (drag) {
+    if (Array.isArray(drag.ids)) for (const id of drag.ids) if (id) exemptIds.add(id);
+    for (const k of ['id', 'nodeId', 'primaryId']) {
+      if (typeof drag[k] === 'string' && drag[k]) exemptIds.add(drag[k]);
+    }
+  }
+  if (S.canvasSel && S.canvasSel.size <= 50) {
+    for (const id of S.canvasSel) exemptIds.add(id);
+  }
+  const activeEl = document.activeElement;
+
+  return vis.filter(n => {
+    if (exemptIds.has(n.id)) return true;
+    const el = CV.domNodes.get(n.id);
+    if (el && activeEl && el.contains(activeEl)) return true;
+    const w = Number(n.w) || 280;
+    const h = (n.kind === 'section' && isSectionCollapsed(n.id)) ? 48 : (Number(n.h) || 180);
+    return (n.x + w >= x0 && n.x <= x1 && n.y + h >= y0 && n.y <= y1);
+  });
+}
+
 export function syncNodesDom() {
   const world = document.getElementById('cv-world');
   if (!world) return;
-  const vis = visibleNodesForRender();
-  const visIds = new Set(vis.map(n => n.id));
+  const domVis = viewportCullNodes(visibleNodesForRender());
+  const domIds = new Set(domVis.map(n => n.id));
   const seenDom = new Set();
 
   // Remove stale nodes
   for (const [id, el] of CV.domNodes) {
-    if (!visIds.has(id) || !el.isConnected) {
+    if (!domIds.has(id) || !el.isConnected) {
       if (el.parentNode) el.parentNode.removeChild(el);
       CV.domNodes.delete(id);
     }
   }
 
   const ordered = [];
-  for (const n of vis) {
+  for (const n of domVis) {
     let el = CV.domNodes.get(n.id);
     if (!el || !el.isConnected) {
       el = document.createElement('div');
@@ -464,15 +507,15 @@ export function syncNodesDom() {
     if (world.children[i] !== el) world.insertBefore(el, world.children[i] || null);
   }
 
-  // Clean pooled video entries for nodes no longer present
+  // Clean pooled video entries for nodes no longer mounted
   for (const [id] of CV.videoPool) {
-    if (!visIds.has(id)) removeVideoEntry(id);
+    if (!domIds.has(id)) removeVideoEntry(id);
   }
   for (const [id, entry] of CV.audioPool) {
     if (!CV.nodes.has(id)) { try { entry.audio.pause(); } catch {} entry.audio.remove(); CV.audioPool.delete(id); }
   }
 
-  syncVideoPool(vis);
+  syncVideoPool(domVis);
   syncHandles();
   syncMediaPositions();
 }

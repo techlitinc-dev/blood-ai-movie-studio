@@ -1,0 +1,513 @@
+namespace server
+
+@derive(sql.Row, std.Json)
+pub struct CharacterRefRow {
+    pub id: str,
+    pub character_id: str,
+    pub project_id: str,
+    pub kind: str,
+    pub asset_path: str,
+    pub take_id: str,
+    pub label: str,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct PropStateRow {
+    pub id: str,
+    pub prop_id: str,
+    pub project_id: str,
+    pub name: str,
+    pub asset_path: str,
+    pub prompt: str,
+    pub created_ns: i64,
+}
+
+@derive(std.Json)
+pub struct CharRefCreateBody {
+    pub kind: str = "upload",
+    pub asset_path: str,
+    pub label: str = "",
+}
+
+@derive(std.Json)
+pub struct CharRefSelectBody {
+    pub ref_id: str,
+    pub target: str = "sheet",
+}
+
+@derive(std.Json)
+pub struct PropStateBody {
+    pub name: str,
+    pub asset_path: str = "",
+    pub prompt: str = "",
+}
+
+@derive(std.Json)
+pub struct PatchPropBody {
+    pub name: Option<str> = .None,
+    pub description: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct ImageAdjustBody {
+    pub node_id: str = "",
+    pub source_url: str = "",
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub brightness: f64 = 0.0,
+    pub contrast: f64 = 1.0,
+    pub saturation: f64 = 1.0,
+    pub gamma: f64 = 1.0,
+    pub warmth: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct ImageUpscaleBody {
+    pub node_id: str = "",
+    pub source_url: str = "",
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub scale: i64 = 2,
+}
+
+@derive(std.Json)
+pub struct ImageNodeOut {
+    pub node_id: str,
+    pub take_id: str,
+    pub asset_path: str,
+    pub width: i64,
+    pub height: i64,
+    pub cost_cents: i64 = 0,
+}
+
+pub fn get_prop_row_local(id: str) -> PropRow needs { sql.Db } fails { ApiError } {
+    q_one<PropRow>(sql"SELECT id, project_id, name, description, asset_path FROM props WHERE id = ${id}")?
+}
+
+pub fn add_character_ref_row(character_id: str, kind: str, asset_path: str, take_id: str, label: str) -> CharacterRefRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let c = get_character(character_id)?
+    let id = new_id("cr")
+    let now = now_ns()
+    let _ = q_exec(sql"INSERT INTO character_refs(id, character_id, project_id, kind, asset_path, take_id, label, created_ns) VALUES(${id}, ${character_id}, ${c.project_id}, ${kind}, ${asset_path}, ${take_id}, ${label}, ${now})")?
+    q_one<CharacterRefRow>(sql"SELECT id, character_id, project_id, kind, asset_path, take_id, label, created_ns FROM character_refs WHERE id = ${id}")?
+}
+
+pub fn list_character_refs_full(character_id: str) -> Vec<CharacterRefRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let existing = q_all<CharacterRefRow>(sql"SELECT id, character_id, project_id, kind, asset_path, take_id, label, created_ns FROM character_refs WHERE character_id = ${character_id} ORDER BY created_ns DESC")?
+    if existing.len() == 0 {
+        let c = get_character(character_id)?
+        if !c.sheet_path.is_empty() { let _ = add_character_ref_row(character_id, "character_sheet", c.sheet_path.clone(), "", "Turnaround sheet")? }
+        if !c.face_path.is_empty() { let _ = add_character_ref_row(character_id, "face_closeup", c.face_path.clone(), "", "Face close-up")? }
+        return q_all<CharacterRefRow>(sql"SELECT id, character_id, project_id, kind, asset_path, take_id, label, created_ns FROM character_refs WHERE character_id = ${character_id} ORDER BY created_ns DESC")?
+    }
+    existing
+}
+
+pub fn add_character_ref_full(character_id: str, body: CharRefCreateBody) -> CharacterRefRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if body.asset_path.trim().is_empty() { fail api_err(400, "no_asset_path", "Reference image path is required") }
+    let lbl = if body.label.is_empty() { "Reference image" } else { body.label.clone() }
+    let row = add_character_ref_row(character_id, body.kind, body.asset_path, "", lbl)?
+    let c = get_character(character_id)?
+    if body.kind == "character_sheet" && c.sheet_path.is_empty() {
+        let _ = q_exec(sql"UPDATE characters SET sheet_path = ${body.asset_path}, rev = rev + 1 WHERE id = ${character_id}")?
+    } else if body.kind == "face_closeup" && c.face_path.is_empty() {
+        let _ = q_exec(sql"UPDATE characters SET face_path = ${body.asset_path}, rev = rev + 1 WHERE id = ${character_id}")?
+    }
+    row
+}
+
+pub fn select_character_ref_full(character_id: str, body: CharRefSelectBody) -> CharacterRow needs { sql.Db } fails { ApiError } {
+    let r = q_one<CharacterRefRow>(sql"SELECT id, character_id, project_id, kind, asset_path, take_id, label, created_ns FROM character_refs WHERE id = ${body.ref_id} AND character_id = ${character_id}")?
+    if body.target == "sheet" {
+        let _ = q_exec(sql"UPDATE characters SET sheet_path = ${r.asset_path}, rev = rev + 1 WHERE id = ${character_id}")?
+    } else if body.target == "face" {
+        let _ = q_exec(sql"UPDATE characters SET face_path = ${r.asset_path}, rev = rev + 1 WHERE id = ${character_id}")?
+    } else {
+        fail api_err(400, "bad_ref_target", "target must be 'sheet' or 'face'")
+    }
+    get_character(character_id)?
+}
+
+pub fn list_prop_states_full(prop_id: str) -> Vec<PropStateRow> needs { sql.Db } fails { ApiError } {
+    let _ = get_prop_row_local(prop_id)?
+    q_all<PropStateRow>(sql"SELECT id, prop_id, project_id, name, asset_path, prompt, created_ns FROM prop_states WHERE prop_id = ${prop_id} ORDER BY created_ns DESC")?
+}
+
+pub fn add_prop_state_full(prop_id: str, body: PropStateBody) -> PropStateRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let p = get_prop_row_local(prop_id)?
+    if body.name.trim().is_empty() { fail api_err(400, "state_name", "Prop state name is required") }
+    let id = new_id("ps")
+    let now = now_ns()
+    let _ = q_exec(sql"INSERT INTO prop_states(id, prop_id, project_id, name, asset_path, prompt, created_ns) VALUES(${id}, ${prop_id}, ${p.project_id}, ${body.name}, ${body.asset_path}, ${body.prompt}, ${now})")?
+    q_one<PropStateRow>(sql"SELECT id, prop_id, project_id, name, asset_path, prompt, created_ns FROM prop_states WHERE id = ${id}")?
+}
+
+pub fn delete_prop_state_full(id: str) -> CountOnly needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"DELETE FROM prop_states WHERE id = ${id}")?
+    CountOnly { n: 1 }
+}
+
+pub fn patch_prop_full(id: str, body: PatchPropBody) -> PropRow needs { sql.Db } fails { ApiError } {
+    let cur = get_prop_row_local(id)?
+    let nm = (body.name ?? cur.name).clone()
+    let ds = (body.description ?? cur.description).clone()
+    let _ = q_exec(sql"UPDATE props SET name = ${nm}, description = ${ds} WHERE id = ${id}")?
+    get_prop_row_local(id)?
+}
+
+pub fn disk_path_to_media_url(disk: str) -> str {
+    if disk.starts_with("/media/") { return disk.clone() }
+    if disk.starts_with("data/media/") { return "/media/${disk[10..].clone()}" }
+    ""
+}
+
+pub fn resolve_still_image_disk(node_id: str, source_url: str, take_id: str) -> str needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    if !take_id.is_empty() {
+        let t_opt = q_opt<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE id = ${take_id}")?
+        match t_opt {
+            .Some(t) => {
+                let d = local_path_from_url(t.asset_path.clone())
+                if is_disk_image_file(d) { return d }
+            },
+            .None => (),
+        }
+    }
+    if !node_id.is_empty() {
+        let n_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${node_id}")?
+        match n_opt {
+            .Some(n) => {
+                let p = node_image_ref_for_gen(n, "")?
+                if !p.is_empty() && is_disk_image_file(p) { return p }
+            },
+            .None => (),
+        }
+    }
+    if !source_url.is_empty() {
+        if source_url.contains("..") { fail api_err(400, "bad_path", "Invalid media path") }
+        let d2 = local_path_from_url(source_url.clone())
+        if is_disk_image_file(d2) { return d2 }
+    }
+    ""
+}
+
+pub fn fmt_f64_3(v: f64) -> str {
+    let scaled = (v * 1000.0 + if v >= 0.0 { 0.5 } else { -0.5 }).to_i64()
+    let neg = scaled < 0
+    let a = if neg { -scaled } else { scaled }
+    let whole = a / 1000
+    let frac = a % 1000
+    let fs = if frac < 10 { "00${frac}" } else if frac < 100 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${fs}" } else { "${whole}.${fs}" }
+}
+
+priv fn clamp_f(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+pub fn convert_image_to_png(in_path: str, out_path: str, max_w: i64) -> () needs { std.sys.Process } fails { ApiError } {
+    let wstr = "${max_w}"
+    let args: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", in_path.clone(), "-frames:v", "1", "-vf", "scale='min(${wstr},iw)':-2", out_path.clone()] { args.push(a.clone()) }
+    run_cmd_args(args)?
+}
+
+priv fn insert_succeeded_image_take(project_id: str, label: str, asset_url: str, thumb_url: str, prompt: str, model: str, provider: str) -> TakeRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let t = TakeRow {
+        id: new_id("tk"), project_id: project_id.clone(), shot_id: "", kind: "frame", status: "succeeded",
+        label: label.clone(), asset_path: asset_url.clone(), thumb_path: thumb_url.clone(), prompt: prompt.clone(), negative_prompt: "",
+        seed: -1, model: model.clone(), provider: provider.clone(), cost_cents: 0, duration_ms: 3000, in_use: 0, error: "", created_ns: now_ns(),
+    }
+    let _ = q_exec(take_insert_q(t))?
+    let _ = q_exec(sql"UPDATE takes SET thumb_path = ${thumb_url} WHERE id = ${t.id}")?
+    get_take_by_id(t.id)?
+}
+
+priv fn place_image_node_next_to_source(cv_id: str, scene_id: str, source_node_id: str, take_id: str, title: str, prompt: str, w_px: i64, h_px: i64) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let nid = new_id("nd")
+    let nw: f64 = if w_px > 0 && h_px > 0 {
+        let ratio = w_px.to_f64() / h_px.to_f64()
+        if ratio > 0.5 && ratio < 4.0 { 380.0 } else { 320.0 }
+    } else { 360.0 }
+    let nh: f64 = if w_px > 0 && h_px > 0 { (nw * h_px.to_f64() / w_px.to_f64()).to_u64().to_f64() } else { 260.0 }
+    let tmp_x = 0.0
+    let tmp_y = 0.0
+    let tmp_parent = ""
+    let tmp_src_ok = false
+    if !source_node_id.is_empty() {
+        let sn_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${source_node_id}")?
+        match sn_opt {
+            .Some(sn) => {
+                tmp_x = sn.x + sn.w + 80.0
+                tmp_y = sn.y
+                tmp_parent = sn.parent_id.clone()
+                tmp_src_ok = true
+            },
+            .None => (),
+        }
+    }
+    if !tmp_src_ok {
+        let nodes = list_canvas_nodes(cv_id)?
+        for n in nodes {
+            if n.kind != "section" && n.y + n.h > tmp_y { tmp_y = n.y + n.h + 60.0 }
+        }
+    }
+    let ops: Vec<CanvasOpItem> = Vec.new()
+    ops.push(CanvasOpItem { op: "add", id: nid.clone(), kind: "gen_frame", ref_id: .Some(take_id.clone()), title: .Some(title.clone()), body: .Some(prompt.clone()), parent_id: tmp_parent.clone(), x: .Some(tmp_x), y: .Some(tmp_y), w: .Some(nw), h: .Some(nh + 90.0) })
+    if tmp_src_ok {
+        ops.push(CanvasOpItem { op: "edge_add", src_id: source_node_id.clone(), dst_id: nid.clone(), role: "lineage", label: "" })
+    }
+    let _ = apply_canvas_batch(cv_id, CanvasBatchBody { base_rev: -1, ops })?
+    nid
+}
+
+pub fn local_grade_or_upscale_to_node(project_id_in: str, scene_id_in: str, source_node_id: str, source_url: str, mode: str, body_adj: ImageAdjustBody, scale_in: i64) -> ImageNodeOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let disk = resolve_still_image_disk(source_node_id, source_url, "")?
+    if disk.is_empty() { fail api_err(404, "no_source_image", "Source image not found — pick an image node or upload an image first") }
+    let tmp_cv_id = ""
+    let tmp_scene = scene_id_in.clone()
+    let tmp_pid = project_id_in.clone()
+    if !source_node_id.is_empty() {
+        let sn_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${source_node_id}")?
+        match sn_opt {
+            .Some(sn) => {
+                tmp_cv_id = sn.canvas_id.clone()
+                if tmp_scene.is_empty() { tmp_scene = sn.scene_id.clone() }
+                if tmp_pid.is_empty() { tmp_pid = get_canvas_by_id(sn.canvas_id)?.project_id }
+            },
+            .None => (),
+        }
+    }
+    if tmp_scene.is_empty() && !tmp_pid.is_empty() {
+        let scs = list_all_scenes(tmp_pid)?
+        if scs.len() > 0 { tmp_scene = scs[0].id.clone() }
+    }
+    if tmp_cv_id.is_empty() && !tmp_scene.is_empty() { tmp_cv_id = get_canvas_by_scene(tmp_scene)?.id }
+    if tmp_pid.is_empty() && !tmp_scene.is_empty() { tmp_pid = get_scene(tmp_scene)?.project_id }
+    ensure_dir("data/media/edits")?
+    let tag = new_id(if mode == "adjust" { "adj" } else { "up" })
+    let out_disk = "data/media/edits/${tag}.png"
+    let model_lbl = if mode == "adjust" { "Local Color & Light" } else { "Local Lanczos Upscale" }
+    if mode == "adjust" {
+        let b = clamp_f(body_adj.brightness, -0.8, 0.8)
+        let c = clamp_f(body_adj.contrast, 0.2, 3.0)
+        let s = clamp_f(body_adj.saturation, 0.0, 3.0)
+        let g = clamp_f(body_adj.gamma, 0.2, 4.0)
+        let temp = clamp_f(6500.0 - body_adj.warmth * 2200.0, 2300.0, 10000.0).to_i64()
+        let vf = "eq=brightness=${fmt_f64_3(b)}:contrast=${fmt_f64_3(c)}:saturation=${fmt_f64_3(s)}:gamma=${fmt_f64_3(g)},colortemperature=temperature=${temp}"
+        let args: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", disk, "-vf", vf, "-frames:v", "1", "-pix_fmt", "rgba", out_disk.clone()] { args.push(a.clone()) }
+        run_cmd_args(args)?
+    } else {
+        let sc: i64 = if scale_in >= 4 { 4 } else { 2 }
+        let vf = "scale=iw*${sc}:ih*${sc}:flags=lanczos"
+        let args2: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", disk, "-vf", vf, "-frames:v", "1", out_disk.clone()] { args2.push(a.clone()) }
+        run_cmd_args(args2)?
+    }
+    if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "local_edit_failed", "Local image processing did not produce an output file") }
+    let pr = probe_media_info(out_disk)
+    let asset_url = "/media/edits/${tag}.png"
+    let prompt_txt = if mode == "adjust" { "Color & light adjustment (brightness ${fmt_f64_3(clamp_f(body_adj.brightness, -0.8, 0.8))}, contrast ${fmt_f64_3(clamp_f(body_adj.contrast, 0.2, 3.0))}, saturation ${fmt_f64_3(clamp_f(body_adj.saturation, 0.0, 3.0))})" } else { "Upscaled ${if scale_in >= 4 { "4x" } else { "2x" }} (Lanczos)" }
+    let title = if mode == "adjust" { "Adjusted image" } else { "Upscaled ${if scale_in >= 4 { "4x" } else { "2x" }}" }
+    let t = insert_succeeded_image_take(tmp_pid, title, asset_url, asset_url, prompt_txt, model_lbl, "local")?
+    let node_id = if !tmp_cv_id.is_empty() { place_image_node_next_to_source(tmp_cv_id, tmp_scene, source_node_id, t.id, title, prompt_txt, pr.0, pr.1)? } else { "" }
+    let te = TakeExtraRow { take_id: t.id.clone(), width: pr.0, height: pr.1, references_json: "[]", is_draft: 0, script_line_id: "", cost_micros: 0 }
+    upsert_take_extra(te)?
+    ImageNodeOut { node_id, take_id: t.id, asset_path: asset_url, width: pr.0, height: pr.1, cost_cents: 0 }
+}
+
+@derive(std.Json)
+pub struct AddToShotBody {
+    pub node_id: str = "",
+    pub source_url: str = "",
+    pub shot_id: str,
+    pub select_it: bool = true,
+    pub title: str = "",
+}
+
+pub fn add_image_to_shot_full(b: AddToShotBody) -> TakeRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let disk = resolve_still_image_disk(b.node_id, b.source_url, "")?
+    if disk.is_empty() { fail api_err(404, "no_source_image", "Image file not found for this node") }
+    let url = disk_path_to_media_url(disk)
+    if url.is_empty() { fail api_err(400, "not_media_asset", "Image must live under /media/") }
+    let s = get_shot(b.shot_id)?
+    let sc = get_scene(s.scene_id)?
+    let rows = q_all<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE shot_id = ${s.id} AND kind = 'frame' AND status = 'succeeded'")?
+    let letters = ["A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M", "N", "P", "R", "S", "T", "V", "W", "X", "Y", "Z"].to_vec()
+    let li = (rows[0].n % 22).to_u64()
+    let letter = letters[li].clone()
+    let lbl = "S${sc.scene_num}.${s.shot_number} · ${letter}"
+    let t = TakeRow {
+        id: new_id("tk"), project_id: s.project_id.clone(), shot_id: s.id.clone(), kind: "frame", status: "succeeded",
+        label: lbl, asset_path: url.clone(), thumb_path: url.clone(), prompt: if b.title.is_empty() { t_prompt_default(s) } else { b.title.clone() },
+        negative_prompt: "", seed: -1, model: "canvas-image", provider: "local", cost_cents: 0, duration_ms: s.duration_ms, in_use: 0, error: "", created_ns: now_ns(),
+    }
+    let _ = q_exec(take_insert_q(t.clone()))?
+    let pr = probe_media_info(disk)
+    let te = TakeExtraRow { take_id: t.id.clone(), width: pr.0, height: pr.1, references_json: "[]", is_draft: 0, script_line_id: "", cost_micros: 0 }
+    upsert_take_extra(te)?
+    if b.select_it {
+        let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${s.id} AND kind = 'frame'")?
+        let _ = q_exec(sql"UPDATE takes SET in_use = 1 WHERE id = ${t.id}")?
+        let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${t.id}, rev = rev + 1 WHERE id = ${s.id}")?
+    }
+    get_take_by_id(t.id)?
+}
+
+fn t_prompt_default(s: ShotRow) -> str {
+    if !s.prompt_override.is_empty() { return s.prompt_override.clone() }
+    s.description.clone()
+}
+
+fn cents_from_micros_rounded(micros: i64) -> i64 {
+    if micros <= 0 { return 0 }
+    let c = (micros + 5000) / 10000
+    if c < 1 { 1 } else { c }
+}
+
+fn extract_error_hint(raw_json: str, st: str) -> str {
+    let marker = "\"error\":"
+    let pos = raw_json.find(marker) ?? std.u64.MAX
+    if pos != std.u64.MAX {
+        let tail = raw_json[pos + marker.len()..].trim_start()
+        if tail.starts_with("\"") {
+            let body = tail[1..].clone()
+            let endq = body.find("\"") ?? std.u64.MAX
+            if endq > 0 && endq < 300 {
+                let msg = body[0..endq].clone()
+                if !msg.is_empty() { return "RunPod generation failed: ${msg}" }
+            }
+        }
+    }
+    "RunPod Public Endpoint job ended with status ${st}"
+}
+
+fn fallback_media_url_in_text(txt: str) -> str {
+    let needles = ["https://image.runpod.ai/", "https://cdn.runpod.ai/", "https://"].to_vec()
+    for nd in needles {
+        let p = txt.find(nd) ?? std.u64.MAX
+        if p != std.u64.MAX {
+            let tail = txt[p..].clone()
+            let endq = tail.find("\"") ?? std.u64.MAX
+            if endq != std.u64.MAX && endq > 8 { return tail[0..endq].clone() }
+        }
+    }
+    ""
+}
+
+pub fn step_runpod_public_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let keys = load_gen_keys()?
+    if keys.runpod_key.is_empty() {
+        fail api_err(400, "runpod_key_missing", "RunPod API key is not configured — add it in Settings to generate with RunPod Public Endpoints")
+    }
+    let p = jdec<StageItemIn>(g.params_json)?
+
+    if g.status == "queued" {
+        let refs = resolve_refs_for_gen(g)?
+        if !public_model_supports_t2i(g.model) && refs.len() == 0 {
+            fail api_err(400, "no_ref_image", "Model ${g.model} requires at least one reference image — attach a reference image or pick a text-to-image model")
+        }
+        let uris: Vec<str> = Vec.new()
+        let roles: Vec<str> = Vec.new()
+        let paths: Vec<str> = Vec.new()
+        for i in 0..refs.len() {
+            let r = refs[i]
+            let bytes = prepare_ref_jpeg_bytes(r.path.clone(), "rpub_${g.id}_${i}")?
+            uris.push("data:image/jpeg;base64,${b64_encode(bytes.view_of())}")
+            roles.push(r.role.clone())
+            paths.push(r.path.clone())
+        }
+        let proj_style_p = get_project(g.project_id)?.style_prompt
+        let full_prompt = compose_public_send_prompt(g.prompt, p, proj_style_p, roles.view_of())
+        let neg = if !p.negative_prompt.is_empty() { p.negative_prompt.clone() } else { g.negative_prompt.clone() }
+        let body_json = build_public_image_input(g.model, full_prompt, neg, g.seed, g.width, g.height, p.aspect_ratio, p.resolution, p.format, p.strength, uris.view_of())
+        let job_id = runpod_pub_submit(g.model, body_json, keys.runpod_key)?
+        let prov_json = "{\"endpoint\":${std.json.encode(g.model)},\"mode\":${std.json.encode(if p.edit_mode.is_empty() { "public_t2i" } else { p.edit_mode })},\"ref_count\":${refs.len()}}"
+        let ref_paths_j = jenc(paths)
+        let tid = g.take_id.clone()
+        let _ = q_exec(sql"UPDATE takes SET meta_json = ${prov_json} WHERE id = ${tid}")?
+        let now = now_ns()
+        let _ = q_exec(sql"UPDATE generations SET status = 'running', provider_job_id = ${job_id}, progress = 12, ref_paths_json = ${ref_paths_j}, updated_ns = ${now} WHERE id = ${g.id}")?
+        return
+    }
+
+    if g.status == "running" {
+        let (reply, raw_txt) = runpod_pub_poll(g.model, g.provider_job_id.clone(), keys.runpod_key)?
+        let st = reply.status.clone()
+        if st == "COMPLETED" {
+            let out_o = reply.output ?? PubOutputPayload {}
+            let url_a = if !out_o.image_url.is_empty() { out_o.image_url.clone() } else { out_o.result.clone() }
+            let url = if !url_a.is_empty() { url_a } else { fallback_media_url_in_text(raw_txt) }
+            if url.is_empty() { fail api_err(502, "runpod_no_images", "RunPod Public Endpoint completed without an image URL in output") }
+            let bytes: Vec<u8> = if url.starts_with("data:") {
+                let ci = url.find(",") ?? std.u64.MAX
+                if ci == std.u64.MAX { fail api_err(502, "runpod_bad_data_uri", "Malformed data URI from RunPod") }
+                b64_decode(url[ci + 1..].clone())?
+            } else { download_url_bytes(url)? }
+            ensure_dir("data/media/tmp")?
+            let raw_disk = "data/media/tmp/rpub_raw_${g.id}.bin"
+            write_file_bytes(raw_disk, bytes)?
+            let is_png = public_fmt_token(p.format) == "png" || p.edit_mode == "remove_bg" || p.edit_mode == "inpaint"
+            let ext = if is_png { "png" } else { "jpg" }
+            let final_disk = "data/media/rpub_${g.id}.${ext}"
+
+            if p.edit_mode == "remove_bg" {
+                let args: Vec<str> = Vec.new()
+                for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_disk.clone(), "-vf", "chromakey=0x00FF00:0.14:0.06,format=rgba", "-frames:v", "1", final_disk.clone()] { args.push(a.clone()) }
+                run_cmd_args(args)?
+            } else if p.edit_mode == "inpaint" {
+                let tmp_orig = resolve_still_image_disk(p.source_node_id.clone(), "", p.source_take_id.clone())?
+                if tmp_orig.is_empty() {
+                    let saved = jdec<Vec<str>>(g.ref_paths_json) catch { _ => Vec.new() }
+                    if saved.len() > 0 { tmp_orig = saved[0].clone() }
+                }
+                if tmp_orig.is_empty() || !(std.sys.Fs.exists(p.mask_path.clone()) ?? false) {
+                    fail api_err(502, "inpaint_blend_failed", "Could not locate original image or inpaint mask for masked blend")
+                }
+                let pr_o = probe_media_info(tmp_orig.clone())
+                if pr_o.0 <= 0 || pr_o.1 <= 0 { fail api_err(502, "inpaint_probe_failed", "Could not probe original image dimensions for inpaint") }
+                let ow = pr_o.0
+                let oh = pr_o.1
+                let fc = "[0:v]format=gbrp[base];[1:v]scale=${ow}:${oh},format=gbrp[ed];[2:v]scale=${ow}:${oh},format=gbrp[msk];[base][ed][msk]maskedmerge,format=rgba[out]"
+                let args: Vec<str> = Vec.new()
+                for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", tmp_orig, "-i", raw_disk.clone(), "-i", p.mask_path.clone(), "-filter_complex", fc, "-map", "[out]", "-frames:v", "1", final_disk.clone()] { args.push(a.clone()) }
+                run_cmd_args(args)?
+            } else {
+                let args: Vec<str> = Vec.new()
+                if is_png {
+                    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_disk.clone(), "-frames:v", "1", final_disk.clone()] { args.push(a.clone()) }
+                } else {
+                    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_disk.clone(), "-frames:v", "1", "-vf", "format=rgb24", "-q:v", "2", final_disk.clone()] { args.push(a.clone()) }
+                }
+                run_cmd_args(args)?
+            }
+            let _ = remove_quiet(raw_disk.clone())
+            if !(std.sys.Fs.exists(final_disk) ?? false) { fail api_err(502, "runpod_ingest", "Downloaded RunPod image could not be converted to ${ext}") }
+            let thumb_disk = "data/media/rpub_${g.id}_thumb.jpg"
+            convert_image_to_jpg(final_disk, thumb_disk, 480)?
+            let out_path_url = "/media/rpub_${g.id}.${ext}"
+            let thumb_url = "/media/rpub_${g.id}_thumb.jpg"
+            let est_micros = public_image_cost_micros(g.model, g.width, g.height, p.resolution)
+            let actual_micros: i64 = match out_o.cost {
+                .Some(c) => {
+                    let cm = cost_micros_from_usd(c)
+                    if cm > 0 { cm } else { est_micros }
+                },
+                .None => est_micros,
+            }
+            let cost_c = cents_from_micros_rounded(actual_micros)
+            finalize_gen_success(g.id, out_path_url, thumb_url, g.duration_ms, cost_c)?
+            let tid_u = g.take_id.clone()
+            let _ = q_exec(sql"UPDATE take_extras SET cost_micros = ${actual_micros} WHERE take_id = ${tid_u}")?
+        } else if st == "FAILED" || st == "CANCELLED" || st == "TIMED_OUT" {
+            fail api_err(502, "runpod_failed", extract_error_hint(raw_txt, st))
+        } else if st == "IN_PROGRESS" || st == "RUNNING" || st == "RUNNING_SYNC" {
+            let _ = q_exec(sql"UPDATE generations SET progress = 60, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+        } else {
+            let _ = q_exec(sql"UPDATE generations SET progress = 15, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+        }
+    }
+}

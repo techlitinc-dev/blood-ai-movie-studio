@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+<defs>
+<filter id="grain" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0.9 0 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="grainw" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.75" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0.16 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="rough" x="-10%" y="-10%" width="120%" height="120%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.045" numOctaves="3" seed="7" result="t"/>
+  <feDisplacementMap in="SourceGraphic" in2="t" scale="10" xChannelSelector="R" yChannelSelector="G"/>
+</filter>
+<filter id="softblur" x="-20%" y="-20%" width="140%" height="140%">
+  <feGaussianBlur stdDeviation="10"/>
+</filter>
+<filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+  <feGaussianBlur stdDeviation="8" result="b"/>
+  <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+</filter>
+<pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+  <line x1="0" y1="0" x2="0" y2="8" stroke="#22201d" stroke-width="1.6" opacity="0.75"/>
+</pattern>
+<pattern id="crosshatch" width="9" height="9" patternUnits="userSpaceOnUse">
+  <path d="M0 9L9 0M-2 2L2 -2M7 11L11 7" stroke="#2b2a28" stroke-width="1.2" opacity="0.65"/>
+  <path d="M0 0L9 9" stroke="#2b2a28" stroke-width="0.8" opacity="0.45"/>
+</pattern>
+<pattern id="dots60" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="3.5" cy="3.5" r="2.1" fill="#141414"/>
+</pattern>
+<pattern id="dots30" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="4" cy="4" r="1.3" fill="#141414"/>
+</pattern>
+<pattern id="benday" width="12" height="12" patternUnits="userSpaceOnUse">
+  <circle cx="6" cy="6" r="4.1" fill="#e52521"/>
+</pattern>
+<pattern id="bluegrid" width="32" height="32" patternUnits="userSpaceOnUse">
+  <path d="M32 0H0V32" fill="none" stroke="#a9cdf0" stroke-width="0.7" opacity="0.28"/>
+  <path d="M16 0V32M0 16H32" fill="none" stroke="#a9cdf0" stroke-width="0.4" opacity="0.16"/>
+</pattern>
+<radialGradient id="vig" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#000000" stop-opacity="0"/><stop offset="0.65" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.5"/></radialGradient><radialGradient id="candle" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#e8cfa0" stop-opacity="0.55"/><stop offset="0.45" stop-color="#b5793b" stop-opacity="0.28"/><stop offset="1" stop-color="#23160e" stop-opacity="0"/></radialGradient></defs>
+
+<rect width="640" height="360" fill="#23160e"/>
+<ellipse cx="376" cy="178" rx="180" ry="150" fill="url(#candle)"/>
+<!-- rich crimson drapery -->
+<path d="M0 360 Q60 210 186 196 L244 360 Z" fill="#7d2b1d"/>
+<path d="M40 360 Q96 234 186 210" stroke="#b0432b" stroke-width="10" fill="none" opacity="0.6"/>
+<!-- chiaroscuro bust -->
+<path d="M326 92 Q394 64 434 116 Q452 164 428 210 L442 244 L404 258 Q360 264 336 236 L324 180 Z" fill="#5c381e"/>
+<path d="M368 90 Q420 96 430 138 L418 178 Q404 202 376 200 Q352 188 354 152 Z" fill="#e8cfa0"/>
+<path d="M368 90 Q410 90 428 122 Q396 112 376 126 L362 160 L354 134 Z" fill="#b5793b"/>
+<path d="M322 244 Q394 226 454 260 L492 360 L274 360 Z" fill="#3a2414"/>
+<path d="M352 250 Q400 242 434 262 L416 304 L362 294 Z" fill="#e8cfa0" opacity="0.85"/>
+<!-- lit hand + candle -->
+<ellipse cx="494" cy="230" rx="20" ry="30" fill="#e8cfa0" transform="rotate(-18 494 230)"/>
+<rect x="506" y="166" width="14" height="46" rx="3" fill="#e8cfa0"/>
+<ellipse cx="513" cy="156" rx="7" ry="14" fill="#ffcf6b" filter="url(#glow)"/>
+<circle cx="513" cy="158" r="3.5" fill="#fff8dc"/>
+<!-- craquelure -->
+<g stroke="#1a0f08" stroke-width="0.8" fill="none" opacity="0.35">
+  <path d="M120 20 L150 68 L132 112 L178 160 M320 40 L344 88 L326 130 M470 60 L446 104 L484 146"/>
+</g>
+
+
+</svg>

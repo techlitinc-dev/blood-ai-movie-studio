@@ -228,10 +228,32 @@ export function parseScreenplayPaste(text) {
   return out;
 }
 
+const lineLookupByData = new WeakMap();
+
+export function rebuildLineLookupCache(data) {
+  if (!Array.isArray(data)) return null;
+  const m = new Map();
+  for (const entry of data) {
+    for (const l of (entry.lines || [])) m.set(l.id, { line: l, entry });
+  }
+  lineLookupByData.set(data, m);
+  return m;
+}
+
 export function findLineInData(data, lid) {
+  if (!data || !lid) return null;
+  let m = lineLookupByData.get(data);
+  if (m && m.has(lid)) {
+    const hit = m.get(lid);
+    if (hit && hit.line && hit.entry && hit.entry.lines && hit.entry.lines.includes(hit.line)) return hit;
+  }
   for (const entry of (data || [])) {
     const l = (entry.lines || []).find(x => x.id === lid);
-    if (l) return { line: l, entry };
+    if (l) {
+      if (!m) { m = rebuildLineLookupCache(data); }
+      m.set(l.id, { line: l, entry });
+      return { line: l, entry };
+    }
   }
   return null;
 }

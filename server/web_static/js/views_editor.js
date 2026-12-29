@@ -172,7 +172,7 @@ function drawTracks() {
   let rulerHtml = '';
   for (let ms = 0; ms < dur; ms += 1000) {
     const major = ms % 5000 === 0;
-    rulerHtml += `<div style="position:absolute;left:${ms * z}px;top:0;bottom:0;border-left:1px solid rgba(255,255,255,${major ? '0.22' : '0.07'});padding-left:4px;font-size:9px;color:${major ? '#b6bdc9' : 'transparent'};padding-top:5px" class="mono">${fmtTimecode(ms)}</div>`;
+    rulerHtml += `<div style="position:absolute;left:${ms * z}px;top:0;bottom:0;border-left:1px solid rgba(20,20,20,${major ? '0.18' : '0.07'});padding-left:4px;font-size:9px;color:${major ? '#6a6e77' : 'transparent'};padding-top:5px" class="mono">${fmtTimecode(ms)}</div>`;
   }
   document.getElementById('tl-ruler').innerHTML = rulerHtml;
 
@@ -180,12 +180,12 @@ function drawTracks() {
   tracksEl.innerHTML = tracks.map(([tk, label]) => {
     const clips = (S.timeline.clips || []).filter(c => c.track === tk);
     return `<div class="timeline-track" data-track="${tk}" style="min-height:${tk === 'main' ? 66 : 50}px">
-      <div style="position:sticky;left:0;width:0;z-index:4"><div style="position:absolute;left:6px;top:4px;font-size:9px;color:var(--text-2);pointer-events:none;white-space:nowrap;background:rgba(10,12,16,0.75);padding:1px 5px;border-radius:4px">${label}</div></div>
+      <div style="position:sticky;left:0;width:0;z-index:4"><div style="position:absolute;left:6px;top:4px;font-size:9px;color:var(--text-2);pointer-events:none;white-space:nowrap;background:rgba(255,255,255,0.94);color:#3c3f46;padding:1px 5px;border-radius:4px">${label}</div></div>
       ${clips.map(c => {
         const x = c.start_ms * z, w = Math.max(4, c.duration_ms * z);
         const sel = S.tlSelectedClip === c.id;
         const isVid = c.kind === 'video' || (c.asset_path || '').endsWith('.mp4');
-        const bg = tk === 'main' ? (isVid ? 'linear-gradient(135deg,#20382f,#182b25)' : 'linear-gradient(135deg,#332a1b,#221d14)') : tk === 'title' ? 'linear-gradient(135deg,#2b2340,#1d172b)' : 'linear-gradient(135deg,#153234,#102224)';
+        const bg = tk === 'main' ? (isVid ? 'linear-gradient(135deg,#e3f2ec,#d3ebe1)' : 'linear-gradient(135deg,#fbf0d8,#f3e3bf)') : tk === 'title' ? 'linear-gradient(135deg,#eee8fa,#e3daf6)' : 'linear-gradient(135deg,#e0f3f4,#d1ebee)';
         return `<div class="tl-clip ${tk === 'main' ? 'main' : 'audio'} trim-l trim-r ${sel ? 'selected' : ''}" data-clip="${esc(c.id)}" style="position:absolute;left:${x}px;width:${w}px;top:${tk === 'main' ? 18 : 4}px;height:${tk === 'main' ? 44 : 42}px;background:${bg};border-color:${sel ? 'var(--gold)' : undefined};box-shadow:${sel ? '0 0 0 1px var(--gold)' : 'none'};cursor:grab">
           <div class="ed-clip-label">${esc(c.title || (c.kind === 'title' ? 'Title' : 'Shot clip'))}</div>
           <div class="ed-clip-meta">${fmtDur(c.duration_ms)}${c.scale_to !== c.scale_from ? ' · zoom' : ''}</div>

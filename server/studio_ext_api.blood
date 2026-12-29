@@ -1,0 +1,56 @@
+namespace server
+
+pub fn dispatch_studio_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 466 {
+        return ok_json(episodes_list_full(param_or(req, 0))?)
+    }
+    if rid == 467 {
+        let b = req_json<EpisodeCreateBody>(req)?
+        return created_json(episode_create_full(param_or(req, 0), b)?)
+    }
+    if rid == 468 {
+        let b = req_json<EpisodePatchBody>(req)?
+        return ok_json(episode_patch_full(param_or(req, 0), b)?)
+    }
+    if rid == 469 {
+        let target = query_param(req, "move_to_episode_id")
+        return ok_json(episode_delete_full(param_or(req, 0), target)?)
+    }
+    if rid == 470 {
+        return ok_json(scenes_index_full(param_or(req, 0), query_param(req, "episode_id"), query_param(req, "act_id"))?)
+    }
+    if rid == 471 {
+        let start = query_i64(req, "start_index", 0)
+        let lim = query_i64(req, "limit", 40)
+        return ok_json(script_window_full(param_or(req, 0), start, lim, query_param(req, "episode_id"), query_param(req, "act_id"), query_param(req, "q"))?)
+    }
+    if rid == 472 {
+        let pg = query_i64(req, "page", 1)
+        let psz = query_i64(req, "page_size", 25)
+        return ok_json(storyboard_page_full(param_or(req, 0), pg, psz, query_param(req, "episode_id"), query_param(req, "act_id"), query_param(req, "status"), query_param(req, "q"))?)
+    }
+    if rid == 473 {
+        let pg = query_i64(req, "page", 1)
+        let lim = query_i64(req, "limit", 50)
+        let oi_raw = query_param(req, "only_issues")
+        let only_issues = oi_raw == "1" || oi_raw == "true"
+        return ok_json(scene_manager_full(param_or(req, 0), pg, lim, query_param(req, "q"), query_param(req, "status"), query_param(req, "episode_id"), query_param(req, "act_id"), query_param(req, "sort"), only_issues)?)
+    }
+    if rid == 474 {
+        let b = req_json<SceneBulkBody>(req)?
+        return ok_json(scenes_bulk_manage_full(param_or(req, 0), b)?)
+    }
+    if rid == 475 {
+        let b = req_json<BlockSceneLinkBody>(req)?
+        return ok_json(block_scene_link_full(param_or(req, 0), b)?)
+    }
+    if rid == 476 {
+        let b = req_json<SeriesMetaBody>(req)?
+        return ok_json(series_patch_full(param_or(req, 0), b)?)
+    }
+    if rid == 477 {
+        let b = req_json<CreateSceneBody>(req)?
+        return created_json(episode_add_scene_full(param_or(req, 0), b)?)
+    }
+    fail api_err(404, "no_route", "Unknown studio route")
+}

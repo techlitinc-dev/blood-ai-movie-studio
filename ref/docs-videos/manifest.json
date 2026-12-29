@@ -1,0 +1,451 @@
+{
+  "source": "https://flick.art/docs (Videos sidebar group)",
+  "downloaded_at": "2026-12-29",
+  "unique_image_urls": 18,
+  "unique_image_files": 18,
+  "distinct_image_contents_by_sha256": 17,
+  "img_tag_occurrences": 19,
+  "pages": {
+    "video": {
+      "title": "Generate Video",
+      "url": "https://flick.art/docs/video",
+      "headings": [
+        "Generate Video",
+        "Before you generate",
+        "Generate a video from an image",
+        "Choose a model",
+        "Set duration, resolution, and aspect ratio",
+        "Write a motion prompt",
+        "Other ways to make a video",
+        "Motion Reference",
+        "Edit Video",
+        "Review the result",
+        "If something looks wrong",
+        "Next step"
+      ],
+      "images": [
+        {
+          "url": "https://flick.art/docs/assets/441f458484bc8105.png",
+          "alt": "The + menu on the canvas. Generate Video adds a video node whose panel has Frame to Video and Omni Reference at the top.",
+          "local_file": "video-01.png",
+          "bytes": 81822,
+          "sha256": "3a7a127529318417481b16d5f49214310b99a128c1018aec6d3289152c82357e",
+          "width": 560,
+          "height": 640,
+          "format": "PNG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/441f458484bc81d6.png",
+          "alt": "An image node selected on the canvas with its Video submenu open: Generate Video, Character Dialogue, and Motion Reference.",
+          "local_file": "video-02.png",
+          "bytes": 680714,
+          "sha256": "a528b441cbeb2e668a6f29b3507cb1e16750eacf79be91f3e19f096e21cafa8a",
+          "width": 1560,
+          "height": 780,
+          "format": "PNG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/441f458484bc81be.png",
+          "alt": "The settings panel under a new Image to Video node, on Frame to Video, with the source image as Start Frame and an empty End Frame. The Run button at the bottom right shows the credit cost for the current settings.",
+          "local_file": "video-03.png",
+          "bytes": 456158,
+          "sha256": "44ebc84edfbbf3b62e71c44af272a2b4ce04abadd3bec2a9b604cf30c5cdf702",
+          "width": 1210,
+          "height": 780,
+          "format": "PNG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/441f458484bc814f.png",
+          "alt": "The Model dropdown open on a Frame to Video panel, with each model's credit cost on the right.",
+          "local_file": "video-04.png",
+          "bytes": 104007,
+          "sha256": "fdb79406f146d7118afc3a02df9e0c848c00b66208e5836bacd5a519684b6780",
+          "width": 1060,
+          "height": 1020,
+          "format": "PNG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/a4636260daff40e2.jpg",
+          "alt": "The start frame: Cole from behind in the kitchen, from the Flick residency film Xenogenesis. One character, one room, the fridge as the obvious target of the action.",
+          "local_file": "video-05.jpg",
+          "bytes": 62383,
+          "sha256": "85c128be7fd700341196e8d9f75de7819d80d93f3421508897fb0868e6b1a99b",
+          "width": 1920,
+          "height": 1080,
+          "format": "JPEG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/441f458484bc814f.png",
+          "alt": "The Omni Reference panel with one image and one video attached, and a prompt that mentions both with @.",
+          "local_file": "video-04.png",
+          "bytes": 104007,
+          "sha256": "fdb79406f146d7118afc3a02df9e0c848c00b66208e5836bacd5a519684b6780",
+          "width": 1060,
+          "height": 1020,
+          "format": "PNG",
+          "frames": 1
+        }
+      ],
+      "videos": [
+        {
+          "src": "https://prod-files-secure.s3.us-west-2.amazonaws.com/b80f4584-84bc-81ea-b3ab-00036b65e5c6/98fdc48c-d4f0-4dd8-b945-df38086aa168/kitchen-best.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=ASIAZI2LB4664E3M36O7%2F20261229%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261229T024308Z&X-Amz-Expires=3600&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEAIaCXVzLXdlc3QtMiJGMEQCIHs2KcigdDxnT2QjcbFKeeKBYzRNB8KXfxWDzJlrNT3WAiAI3KaFBs1semdZzqlDiJqkEN6FxB0F0BF7z3BloljnZiqXBAjK%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F8BEAAaDDYzNzQyMzE4MzgwNSIMcZpZuoL4FJ3cW8x%2BKusD6AzGYbpaYtzAuD52o0GqLnh6fBBoS8k4bcR%2F0P1ME5JyhP2JO0fTi4P8ymILgz2NQNGhOp9n17RJZd9chqErfybY8RIOyndG9uPQNUKmUC8Hw3TZPBZdneLKnW6enqVFwkyZrLK1wxKzcMlC7DHIsLl6RE27HzEri0%2FH0vTaOaK79pN7zW0dbR6LaAdEZVz8QrZj0hzBsNDdy7dohvjYudz0KlpgJongdhRvKac3MuyByFCYPwbO0iZCiZ7wEFKyD5pHCbLyBHMJjZbVp4bhRrAXIuXc3MX%2BCsKGxz5%2Bn9wfDsO5uljKVT8G2a7aukMYhltMLIM1J%2FAFRKF1hqVlex3G%2BWYORjYWciIi7gKK6HIDIONdzZYlJuKgoxVxc5ZVMlJWsao1YHSYPQmc4f2Q8yaYvqxcal8FbLyi0Eij%2B2DmReS4QEyZxj2T4V9Ax9I39kx%2F8Eg8VTrI7JzzLCVfOi0TmlRWynCxCfkrtDuCBWsADHjkh01xJuiIPEzoJyFk0te0fPwkDCNPfdBud%2Bl14yg4B%2BK%2B32utNQKvOCBMRi5FcECDQa%2BswbhSjFSNqqzPwBBWOILFq%2BZsNBUPRTi5QFO9EkuDYGbEHMsJdkidLg9k38ktw4Dfd8Dl%2FGJY7Fq%2BUFV40HN0MnA7GDEw25XM2QY6lwGljorwRxUKKfyHKyPuf%2BlSYIS395ElozpxW8rehjVOoNFW7%2B%2Fn9xB1KeSluHHCGgRiLbVA8f6%2BanZvXd3eHpvxhsPCuSZjOD150OztLkk9XYI%2FCX1K2xdzubx%2B5M2k8jp8BmZwMUhbYSz7m1hV8k9aRqyoBPyai8OPr9Hh%2FobbFRWxn9jEKPjovsiMr8kjBGY6hVs3Enlw&X-Amz-Signature=3883004c9de25e7c499520f0d8bf2f8dff738e49b5a3f57295609d6487c17f59&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject&x-notion-signing-id=f87a82768176b6f8&x-notion-source=api",
+          "download_error": "HTTP 403 Forbidden (expired Notion S3 pre-signed URL)"
+        },
+        {
+          "src": "https://prod-files-secure.s3.us-west-2.amazonaws.com/b80f4584-84bc-81ea-b3ab-00036b65e5c6/12dd570e-c825-4e9f-83c5-5cbf69b4f9ca/kitchen-take-rejected.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=ASIAZI2LB4664E3M36O7%2F20261229%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261229T024308Z&X-Amz-Expires=3600&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEAIaCXVzLXdlc3QtMiJGMEQCIHs2KcigdDxnT2QjcbFKeeKBYzRNB8KXfxWDzJlrNT3WAiAI3KaFBs1semdZzqlDiJqkEN6FxB0F0BF7z3BloljnZiqXBAjK%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F8BEAAaDDYzNzQyMzE4MzgwNSIMcZpZuoL4FJ3cW8x%2BKusD6AzGYbpaYtzAuD52o0GqLnh6fBBoS8k4bcR%2F0P1ME5JyhP2JO0fTi4P8ymILgz2NQNGhOp9n17RJZd9chqErfybY8RIOyndG9uPQNUKmUC8Hw3TZPBZdneLKnW6enqVFwkyZrLK1wxKzcMlC7DHIsLl6RE27HzEri0%2FH0vTaOaK79pN7zW0dbR6LaAdEZVz8QrZj0hzBsNDdy7dohvjYudz0KlpgJongdhRvKac3MuyByFCYPwbO0iZCiZ7wEFKyD5pHCbLyBHMJjZbVp4bhRrAXIuXc3MX%2BCsKGxz5%2Bn9wfDsO5uljKVT8G2a7aukMYhltMLIM1J%2FAFRKF1hqVlex3G%2BWYORjYWciIi7gKK6HIDIONdzZYlJuKgoxVxc5ZVMlJWsao1YHSYPQmc4f2Q8yaYvqxcal8FbLyi0Eij%2B2DmReS4QEyZxj2T4V9Ax9I39kx%2F8Eg8VTrI7JzzLCVfOi0TmlRWynCxCfkrtDuCBWsADHjkh01xJuiIPEzoJyFk0te0fPwkDCNPfdBud%2Bl14yg4B%2BK%2B32utNQKvOCBMRi5FcECDQa%2BswbhSjFSNqqzPwBBWOILFq%2BZsNBUPRTi5QFO9EkuDYGbEHMsJdkidLg9k38ktw4Dfd8Dl%2FGJY7Fq%2BUFV40HN0MnA7GDEw25XM2QY6lwGljorwRxUKKfyHKyPuf%2BlSYIS395ElozpxW8rehjVOoNFW7%2B%2Fn9xB1KeSluHHCGgRiLbVA8f6%2BanZvXd3eHpvxhsPCuSZjOD150OztLkk9XYI%2FCX1K2xdzubx%2B5M2k8jp8BmZwMUhbYSz7m1hV8k9aRqyoBPyai8OPr9Hh%2FobbFRWxn9jEKPjovsiMr8kjBGY6hVs3Enlw&X-Amz-Signature=812e35c4afcbbbcdf3decdf37e85ebb8ff1b948c6705076d78061df517367368&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject&x-notion-signing-id=c31877f31ff73d28&x-notion-source=api",
+          "download_error": "HTTP 403 Forbidden (expired Notion S3 pre-signed URL)"
+        }
+      ],
+      "iframes": []
+    },
+    "extend-video": {
+      "title": "Extend a clip",
+      "url": "https://flick.art/docs/extend-video",
+      "headings": [
+        "Extend a clip",
+        "Before you start",
+        "Extend a clip",
+        "Review the result",
+        "If something looks wrong",
+        "Next"
+      ],
+      "images": [
+        {
+          "url": "https://flick.art/docs/assets/441f458484bc81bc.png",
+          "alt": "A video node's Video menu with Extend Video and the other video actions.",
+          "local_file": "extend-video-01.png",
+          "bytes": 646779,
+          "sha256": "0d1a8d3d72948e6717373a733bcee27108ea6d8c334e0fb166d156155596fb0b",
+          "width": 2002,
+          "height": 950,
+          "format": "PNG",
+          "frames": 1
+        }
+      ],
+      "videos": [],
+      "iframes": []
+    },
+    "trim-on-canvas": {
+      "title": "Trim a clip on the canvas",
+      "url": "https://flick.art/docs/trim-on-canvas",
+      "headings": [
+        "Trim a clip on the canvas",
+        "Trim a clip",
+        "Keyboard",
+        "If something looks wrong",
+        "Next"
+      ],
+      "images": [
+        {
+          "url": "https://flick.art/docs/assets/1e130ce58f894334.png",
+          "alt": "The trim editor: the clip above, its clip duration, a filmstrip with a grip at each end, and Cancel and Save as new clip.",
+          "local_file": "trim-on-canvas-01.png",
+          "bytes": 1032524,
+          "sha256": "0245981405d1f2d4b417ba3cd7ea17e9ea69d3edee25bdb11e5dd95a72720460",
+          "width": 1760,
+          "height": 1364,
+          "format": "PNG",
+          "frames": 1
+        }
+      ],
+      "videos": [],
+      "iframes": []
+    },
+    "direct-one-clear-action": {
+      "title": "Direct one clear action",
+      "url": "https://flick.art/docs/direct-one-clear-action",
+      "headings": [
+        "Direct one clear action",
+        "What you will learn",
+        "Before you start",
+        "Step 1: Separate the subject from the camera",
+        "Step 2: Write the prompt in three sentences",
+        "Step 3: Choose the shortest duration that holds the action",
+        "Step 4: Run the three-take exercise once",
+        "Step 5: When words are not enough, show the move",
+        "Where AI gets it wrong, and why this helps",
+        "Review the result",
+        "If something looks wrong",
+        "Next"
+      ],
+      "images": [
+        {
+          "url": "https://flick.art/docs/assets/441f458484bc8183.png",
+          "alt": "The Frame to Video panel with a three-sentence prompt (the action, the camera, what stays the same), a still in Start Frame, duration set to 5s, and the cost on Run.",
+          "local_file": "direct-one-clear-action-01.png",
+          "bytes": 65820,
+          "sha256": "b3a19183e62f49a73406588c7068932c6cf29bc220c80c2c2aaef23dbc03d4ab",
+          "width": 1044,
+          "height": 620,
+          "format": "PNG",
+          "frames": 1
+        }
+      ],
+      "videos": [
+        {
+          "src": "https://prod-files-secure.s3.us-west-2.amazonaws.com/b80f4584-84bc-81ea-b3ab-00036b65e5c6/ac6d5987-f211-4680-bb24-fee4ba31ff96/kitchen-take-a.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=ASIAZI2LB466WVIVEV4Z%2F20261229%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261229T024309Z&X-Amz-Expires=3600&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEAEaCXVzLXdlc3QtMiJGMEQCIBF78jbbltB5j7cYLbIjMUyvw4Irf0JZDams5gsqfU%2BpAiAPxdJMNmJ6OkaeIfq8fNfzBkMP4QrbmAaJJZqcpx9A8yqXBAjJ%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F8BEAAaDDYzNzQyMzE4MzgwNSIMARCe8wMoZn4W9nOWKusD9JWg9uSeLdbeZjT%2FCubMltYHJcLr41b4yWe8AWX2GKQoy9jjfgGYy%2FH%2B1xfG%2F1d8IREugNtbZpKf%2BnI9Y1m0xm5vo7cZqD9f7RqZH9OQjDAdEgBkZKqrP%2FZAl7GmybaispBmhT%2Buum1Bw4ushraH%2B2S3SH129MZ0dLjmWTZYFlu6tSt7sJLN4aS0eNRTz2nlZYAJEzXK6hIB1u7PlQ79Jo2%2BiZOH%2BKXySLTbA2tObeIPYJP4MaEjfeTLdDxIDc0qKx%2FM9A1NsN1NzHHwW6rmOiXKZmGVgF3BWvRZ5%2BRfefoYp9YQoNWyIer3HpqOWXfa2raqW5Er3BBztowdi%2FNLN2iIs9mnJ6clzJhhtbyGZeGchf98Mk0k0d%2FwD0LeeE%2FOfjf9GO8Ekm8P%2FWLBYBFCNa8riAzRAc%2Bw%2F7MLYA3LRpcg21ePvUVBKkzxwf%2BzNCb0Uhf2nYi9NGa%2BcL5yioTeAu4JHq%2BbJnh3KXCLypM9LrM%2By%2BWrFf1prms07U2czAhP3FovbVB%2F2XPq3w9j1rqwOhCxnWgaPABCylz3rRuCRFGlJ0rr8IYEzdEFtQTtCLpS0k3GBtIUuRzjRGmjpwvmmab3dlkah5GJXRrofRYgnfK93D8IdCIy6C1FLJHJxALNe075XjBh%2B%2Bq8DFQwyoLM2QY6lwFQEoSY7lPnFwBrAFS1YTVofVuggH%2Bln2hleDYyZsyz3RYHhkMmOd%2FImcQHslRU7fhBDYg5d0p%2BE1sbU64In7r2bkx%2FTq0DWDhKBupKEZMLa4KOtbnJ1%2Fo8kPYFuN2pHRxt%2B5B5i6jeSBS0ghVChaScY7MXHSulM1Mp%2BdNlwsfCiw%2FA0%2FTF0u4AO7uFUXtTNrYW9e78A%2FW4&X-Amz-Signature=a2f6613a12408ae17fd0356919db8b1c15e49e5ed2af75990e6032498f05e98a&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject&x-notion-signing-id=5b20e8a1b0f17db7&x-notion-source=api",
+          "download_error": "HTTP 403 Forbidden (expired Notion S3 pre-signed URL)"
+        },
+        {
+          "src": "https://prod-files-secure.s3.us-west-2.amazonaws.com/b80f4584-84bc-81ea-b3ab-00036b65e5c6/68ad0233-9856-45fa-8fad-be0fe7e32d9e/kitchen-take-b.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=ASIAZI2LB466WVIVEV4Z%2F20261229%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261229T024309Z&X-Amz-Expires=3600&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEAEaCXVzLXdlc3QtMiJGMEQCIBF78jbbltB5j7cYLbIjMUyvw4Irf0JZDams5gsqfU%2BpAiAPxdJMNmJ6OkaeIfq8fNfzBkMP4QrbmAaJJZqcpx9A8yqXBAjJ%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F8BEAAaDDYzNzQyMzE4MzgwNSIMARCe8wMoZn4W9nOWKusD9JWg9uSeLdbeZjT%2FCubMltYHJcLr41b4yWe8AWX2GKQoy9jjfgGYy%2FH%2B1xfG%2F1d8IREugNtbZpKf%2BnI9Y1m0xm5vo7cZqD9f7RqZH9OQjDAdEgBkZKqrP%2FZAl7GmybaispBmhT%2Buum1Bw4ushraH%2B2S3SH129MZ0dLjmWTZYFlu6tSt7sJLN4aS0eNRTz2nlZYAJEzXK6hIB1u7PlQ79Jo2%2BiZOH%2BKXySLTbA2tObeIPYJP4MaEjfeTLdDxIDc0qKx%2FM9A1NsN1NzHHwW6rmOiXKZmGVgF3BWvRZ5%2BRfefoYp9YQoNWyIer3HpqOWXfa2raqW5Er3BBztowdi%2FNLN2iIs9mnJ6clzJhhtbyGZeGchf98Mk0k0d%2FwD0LeeE%2FOfjf9GO8Ekm8P%2FWLBYBFCNa8riAzRAc%2Bw%2F7MLYA3LRpcg21ePvUVBKkzxwf%2BzNCb0Uhf2nYi9NGa%2BcL5yioTeAu4JHq%2BbJnh3KXCLypM9LrM%2By%2BWrFf1prms07U2czAhP3FovbVB%2F2XPq3w9j1rqwOhCxnWgaPABCylz3rRuCRFGlJ0rr8IYEzdEFtQTtCLpS0k3GBtIUuRzjRGmjpwvmmab3dlkah5GJXRrofRYgnfK93D8IdCIy6C1FLJHJxALNe075XjBh%2B%2Bq8DFQwyoLM2QY6lwFQEoSY7lPnFwBrAFS1YTVofVuggH%2Bln2hleDYyZsyz3RYHhkMmOd%2FImcQHslRU7fhBDYg5d0p%2BE1sbU64In7r2bkx%2FTq0DWDhKBupKEZMLa4KOtbnJ1%2Fo8kPYFuN2pHRxt%2B5B5i6jeSBS0ghVChaScY7MXHSulM1Mp%2BdNlwsfCiw%2FA0%2FTF0u4AO7uFUXtTNrYW9e78A%2FW4&X-Amz-Signature=42bd4b76224d2d620295cf6ca264e7796959aae65ddce6951d033b555ce866d0&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject&x-notion-signing-id=577e04bb80cf6850&x-notion-source=api",
+          "download_error": "HTTP 403 Forbidden (expired Notion S3 pre-signed URL)"
+        },
+        {
+          "src": "https://prod-files-secure.s3.us-west-2.amazonaws.com/b80f4584-84bc-81ea-b3ab-00036b65e5c6/9aab1330-ee7e-493d-ba43-60d039b1d295/kitchen-take-c.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=ASIAZI2LB466WVIVEV4Z%2F20261229%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261229T024309Z&X-Amz-Expires=3600&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEAEaCXVzLXdlc3QtMiJGMEQCIBF78jbbltB5j7cYLbIjMUyvw4Irf0JZDams5gsqfU%2BpAiAPxdJMNmJ6OkaeIfq8fNfzBkMP4QrbmAaJJZqcpx9A8yqXBAjJ%2F%2F%2F%2F%2F%2F%2F%2F%2F%2F8BEAAaDDYzNzQyMzE4MzgwNSIMARCe8wMoZn4W9nOWKusD9JWg9uSeLdbeZjT%2FCubMltYHJcLr41b4yWe8AWX2GKQoy9jjfgGYy%2FH%2B1xfG%2F1d8IREugNtbZpKf%2BnI9Y1m0xm5vo7cZqD9f7RqZH9OQjDAdEgBkZKqrP%2FZAl7GmybaispBmhT%2Buum1Bw4ushraH%2B2S3SH129MZ0dLjmWTZYFlu6tSt7sJLN4aS0eNRTz2nlZYAJEzXK6hIB1u7PlQ79Jo2%2BiZOH%2BKXySLTbA2tObeIPYJP4MaEjfeTLdDxIDc0qKx%2FM9A1NsN1NzHHwW6rmOiXKZmGVgF3BWvRZ5%2BRfefoYp9YQoNWyIer3HpqOWXfa2raqW5Er3BBztowdi%2FNLN2iIs9mnJ6clzJhhtbyGZeGchf98Mk0k0d%2FwD0LeeE%2FOfjf9GO8Ekm8P%2FWLBYBFCNa8riAzRAc%2Bw%2F7MLYA3LRpcg21ePvUVBKkzxwf%2BzNCb0Uhf2nYi9NGa%2BcL5yioTeAu4JHq%2BbJnh3KXCLypM9LrM%2By%2BWrFf1prms07U2czAhP3FovbVB%2F2XPq3w9j1rqwOhCxnWgaPABCylz3rRuCRFGlJ0rr8IYEzdEFtQTtCLpS0k3GBtIUuRzjRGmjpwvmmab3dlkah5GJXRrofRYgnfK93D8IdCIy6C1FLJHJxALNe075XjBh%2B%2Bq8DFQwyoLM2QY6lwFQEoSY7lPnFwBrAFS1YTVofVuggH%2Bln2hleDYyZsyz3RYHhkMmOd%2FImcQHslRU7fhBDYg5d0p%2BE1sbU64In7r2bkx%2FTq0DWDhKBupKEZMLa4KOtbnJ1%2Fo8kPYFuN2pHRxt%2B5B5i6jeSBS0ghVChaScY7MXHSulM1Mp%2BdNlwsfCiw%2FA0%2FTF0u4AO7uFUXtTNrYW9e78A%2FW4&X-Amz-Signature=e9acb594f48d0f7729389e7bd47bf2d6d62b06c6d1a955ffa1cf790c81565eb6&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject&x-notion-signing-id=769731aedf5cc59f&x-notion-source=api",
+          "download_error": "HTTP 403 Forbidden (expired Notion S3 pre-signed URL)"
+        }
+      ],
+      "iframes": []
+    },
+    "omni-reference": {
+      "title": "Omni Reference",
+      "url": "https://flick.art/docs/omni-reference",
+      "headings": [
+        "Omni Reference",
+        "Before you start",
+        "Steps",
+        "The 3D Stage route",
+        "Best practices",
+        "Review the result",
+        "If something looks wrong",
+        "Next"
+      ],
+      "images": [
+        {
+          "url": "https://flick.art/docs/assets/441f458484bc8172.png",
+          "alt": "The Omni Reference panel on Seedance 2.5 with one image and one video attached. The prompt mentions both by name with @, and each row shows how many references are attached out of the model's limit.",
+          "local_file": "omni-reference-01.png",
+          "bytes": 108234,
+          "sha256": "a834d5f2eeba49797da52add1c5d0df5da15b5422676fb5f69286f75239e776a",
+          "width": 1060,
+          "height": 860,
+          "format": "PNG",
+          "frames": 1
+        }
+      ],
+      "videos": [],
+      "iframes": []
+    },
+    "generate-emotion": {
+      "title": "Generate Emotion",
+      "url": "https://flick.art/docs/generate-emotion",
+      "headings": [
+        "Generate Emotion",
+        "Before you start",
+        "Steps",
+        "Use it in a video",
+        "Best practices",
+        "Review the result",
+        "If something looks wrong",
+        "Next"
+      ],
+      "images": [
+        {
+          "url": "https://flick.art/docs/assets/441f458484bc8167.png",
+          "alt": "The + toolbar: Generate Emotion, below Generate Music.",
+          "local_file": "generate-emotion-01.png",
+          "bytes": 81822,
+          "sha256": "3a7a127529318417481b16d5f49214310b99a128c1018aec6d3289152c82357e",
+          "width": 560,
+          "height": 640,
+          "format": "PNG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/890b0d0b19b04595.png",
+          "alt": "Performance offers Upload, Select from Canvas and Record live.",
+          "local_file": "generate-emotion-02.png",
+          "bytes": 69587,
+          "sha256": "87d5e6194c5c858c92e839cb4f8ce9eb548df150b71d01053478097c49d6f8f7",
+          "width": 1104,
+          "height": 656,
+          "format": "PNG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/37a0f9a487664445.png",
+          "alt": "A laughing performance with 58% sadness and 13% joy mixed in.",
+          "local_file": "generate-emotion-03.png",
+          "bytes": 300055,
+          "sha256": "712ef454210425bfd6cb9b0dbe6518c8fa1e5f0cefba66c788e3392d4ebd6d33",
+          "width": 1088,
+          "height": 588,
+          "format": "PNG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/c459eaf7c5b04011.png",
+          "alt": "The clay video and its first frame, beside the card, named after the uploaded video.",
+          "local_file": "generate-emotion-04.png",
+          "bytes": 429766,
+          "sha256": "4f74a43cd10dd1c90c9309c2dcf7815f1794ff6ff06caa674427a0c614be05dc",
+          "width": 1504,
+          "height": 808,
+          "format": "PNG",
+          "frames": 1
+        }
+      ],
+      "videos": [],
+      "iframes": []
+    },
+    "seedance-prompts": {
+      "title": "Seedance Performance Guide",
+      "url": "https://flick.art/docs/seedance-prompts",
+      "headings": [
+        "Seedance Performance Guide",
+        "Core rule",
+        "One short shot = one primary performance beat",
+        "Write actions in the order they happen",
+        "Separate character action from camera action",
+        "Use time windows when timing matters",
+        "Break voice performance into controllable dimensions",
+        "Related guides"
+      ],
+      "images": [
+        {
+          "url": "https://flick.art/docs/assets/444f458484bc8188.png",
+          "alt": "Image to Video on Seedance 2.5 with the prompt in two layers: what the character does, then what the camera does.",
+          "local_file": "seedance-prompts-01.png",
+          "bytes": 70632,
+          "sha256": "cea9dfb18f6dd840e899605ebf9c15b87ac2b4bb6de9097a46c8031147b5fc56",
+          "width": 1056,
+          "height": 624,
+          "format": "PNG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/41df458484bc8108.png",
+          "alt": "The full-screen panel for the clip above: Reference To Video, Seedance 2.5 Draft, and the full prompt with its character reference, ordered actions, dialogue and camera lines.",
+          "local_file": "seedance-prompts-02.png",
+          "bytes": 154829,
+          "sha256": "7b69412e7bc2f2f5e47b54ef3b15cf7eef7ad881f84b45e5e4e6f6004c6c3cde",
+          "width": 436,
+          "height": 1620,
+          "format": "PNG",
+          "frames": 1
+        }
+      ],
+      "videos": [
+        {
+          "src": "https://prod-files-secure.s3.us-west-2.amazonaws.com/b80f4584-84bc-81ea-b3ab-00036b65e5c6/1675e521-6973-42e2-b1c2-df7ae70bfb2b/seedance-first-then.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=ASIAZI2LB46666ETZ34G%2F20261229%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261229T024312Z&X-Amz-Expires=3600&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEAEaCXVzLXdlc3QtMiJHMEUCIAVY1xVFS61FfBdOBxNUwj7mbzaNvcXzfWv4lqkrCKqsAiEAtx%2BfbH7UALbt5EF%2B56X7Q7F135F37qQu3h0%2F3QdjEXgqlwQIyf%2F%2F%2F%2F%2F%2F%2F%2F%2F%2FARAAGgw2Mzc0MjMxODM4MDUiDILjrSJBAiHThgUd%2BSrrA%2BuOqE%2Fv7n4xv9EaN2YHyZZXZM2NOcZXQTNNzIQVdIBLy0aLaKac84bPdvJWh2D8wsUxADc6pg0XXgvF%2B24E%2BGW0klnPKDFeLCaKt8y9P1mccqJcy4FZd2CMb%2BqAJthuwnEQNSO7N5%2F3q40s6AWDjHnouSm%2BGmYZrH%2FT0bcfPW4RAC37UpkPTsWuc0X%2F9cAQSDzPYlmclKQPJuexBjb%2FMefqN%2Bn%2Bbv%2F9u0dDjAnKOEpgDBWw7YDoPFAJSGAG1s6OMRbd60c6wDZDjXc48Gcq6YxxYCODB9JRx2qhgYIfTHgwoqa7hVg%2BXlGtS9l2qoTDWxfmTU4rsDjrZa4Wl%2FHW9BzPxmP4r2cvU4yqWk5VhWvcjhQnjXKwgqZ2hegFAYyh0fw3t9zeJM6wtpTEQY5bMEOxwqguNE3OgScdzvgF%2FOrwG59pOwl96OHIbIHEUOii%2F68zNgwvpG0nVB7qT%2F3Zr8vsxSkvCy1wKIM6%2Fe73nAlYS2bmKXWaaYlhL0L%2Bf%2B6yVF0mFG0HPm8k7Vc%2FREcWez21OrcCp8pT%2B6pzHo1fyHFNXqqtA%2FbDXJRn1kb4EX1K4bFQy7LNLGC4zlDd0BZj9reJ%2Btt2kGHuhyqLmYvzkefwbfl%2FhG67TtF4mDJvzf9Ivp0sPWvTG8HB0jLfMMqCzNkGOpYB%2FsFaIG9yPRuG8kdTXUbKJg9wyGg69givUJ7leQ5fu3H33NRcqpT3VAgDSGaeEmut1Enak24TAGnnSmeVj6C91yzRnkHYGllFPz0u9VMzA7WpIQt68PtmmjN%2BsVW6ZHLR8tdDtmhYOsm5UDBLr3%2FR8p2OCFOVHdxxWb2bfV597fmFnEVf6epmp9d2PXLSaB3%2FFnsAVysR&X-Amz-Signature=11373eb4d9f48c2c342caf516cd70f0a895890bceeb8b6fd66729bb857584e1d&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject&x-notion-signing-id=00c4029c00f04fbf&x-notion-source=api",
+          "download_error": "HTTP 403 Forbidden (expired Notion S3 pre-signed URL)"
+        },
+        {
+          "src": "https://prod-files-secure.s3.us-west-2.amazonaws.com/b80f4584-84bc-81ea-b3ab-00036b65e5c6/c3008cf9-e7de-46f9-a8a3-5eb7469545aa/seedance-camera-pullback.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=ASIAZI2LB46666ETZ34G%2F20261229%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261229T024312Z&X-Amz-Expires=3600&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEAEaCXVzLXdlc3QtMiJHMEUCIAVY1xVFS61FfBdOBxNUwj7mbzaNvcXzfWv4lqkrCKqsAiEAtx%2BfbH7UALbt5EF%2B56X7Q7F135F37qQu3h0%2F3QdjEXgqlwQIyf%2F%2F%2F%2F%2F%2F%2F%2F%2F%2FARAAGgw2Mzc0MjMxODM4MDUiDILjrSJBAiHThgUd%2BSrrA%2BuOqE%2Fv7n4xv9EaN2YHyZZXZM2NOcZXQTNNzIQVdIBLy0aLaKac84bPdvJWh2D8wsUxADc6pg0XXgvF%2B24E%2BGW0klnPKDFeLCaKt8y9P1mccqJcy4FZd2CMb%2BqAJthuwnEQNSO7N5%2F3q40s6AWDjHnouSm%2BGmYZrH%2FT0bcfPW4RAC37UpkPTsWuc0X%2F9cAQSDzPYlmclKQPJuexBjb%2FMefqN%2Bn%2Bbv%2F9u0dDjAnKOEpgDBWw7YDoPFAJSGAG1s6OMRbd60c6wDZDjXc48Gcq6YxxYCODB9JRx2qhgYIfTHgwoqa7hVg%2BXlGtS9l2qoTDWxfmTU4rsDjrZa4Wl%2FHW9BzPxmP4r2cvU4yqWk5VhWvcjhQnjXKwgqZ2hegFAYyh0fw3t9zeJM6wtpTEQY5bMEOxwqguNE3OgScdzvgF%2FOrwG59pOwl96OHIbIHEUOii%2F68zNgwvpG0nVB7qT%2F3Zr8vsxSkvCy1wKIM6%2Fe73nAlYS2bmKXWaaYlhL0L%2Bf%2B6yVF0mFG0HPm8k7Vc%2FREcWez21OrcCp8pT%2B6pzHo1fyHFNXqqtA%2FbDXJRn1kb4EX1K4bFQy7LNLGC4zlDd0BZj9reJ%2Btt2kGHuhyqLmYvzkefwbfl%2FhG67TtF4mDJvzf9Ivp0sPWvTG8HB0jLfMMqCzNkGOpYB%2FsFaIG9yPRuG8kdTXUbKJg9wyGg69givUJ7leQ5fu3H33NRcqpT3VAgDSGaeEmut1Enak24TAGnnSmeVj6C91yzRnkHYGllFPz0u9VMzA7WpIQt68PtmmjN%2BsVW6ZHLR8tdDtmhYOsm5UDBLr3%2FR8p2OCFOVHdxxWb2bfV597fmFnEVf6epmp9d2PXLSaB3%2FFnsAVysR&X-Amz-Signature=8d85015da2fff45d795ea0f48df2041af4193c42bf42bf5c2c2e9e21f3d6a2c5&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject&x-notion-signing-id=6350b9f5a4e40392&x-notion-source=api",
+          "download_error": "HTTP 403 Forbidden (expired Notion S3 pre-signed URL)"
+        }
+      ],
+      "iframes": []
+    },
+    "blender-to-ai-clip": {
+      "title": "Blender to AI clip",
+      "url": "https://flick.art/docs/blender-to-ai-clip",
+      "headings": [
+        "Blender to AI clip",
+        "What you'll make",
+        "1. Prepare your Blender reference",
+        "2. Create the look of your first frame",
+        "3. Generate your clip in Flick",
+        "4. Check your result",
+        "If something looks wrong"
+      ],
+      "images": [
+        {
+          "url": "https://flick.art/docs/assets/38df458484bc8087.gif",
+          "alt": "A canvas titled blender to live action with a toolbar and a grey 3D mannequin video crouching, with a menu of Image, Audio, Video and Add to Timeline.",
+          "local_file": "blender-to-ai-clip-01.gif",
+          "bytes": 68710670,
+          "sha256": "6f9ca5a9a3220455d97ecabeec72ad595728bce2bb3b8e31ea66dafa274d68c9",
+          "width": 1920,
+          "height": 1080,
+          "format": "GIF",
+          "frames": 125,
+          "total_gif_frames": 125,
+          "extracted_frames": [
+            "gif-frames/blender-to-ai-clip-01_frame000.png",
+            "gif-frames/blender-to-ai-clip-01_frame015.png",
+            "gif-frames/blender-to-ai-clip-01_frame024.png",
+            "gif-frames/blender-to-ai-clip-01_frame030.png",
+            "gif-frames/blender-to-ai-clip-01_frame040.png",
+            "gif-frames/blender-to-ai-clip-01_frame045.png",
+            "gif-frames/blender-to-ai-clip-01_frame054.png",
+            "gif-frames/blender-to-ai-clip-01_frame060.png",
+            "gif-frames/blender-to-ai-clip-01_frame071.png",
+            "gif-frames/blender-to-ai-clip-01_frame075.png",
+            "gif-frames/blender-to-ai-clip-01_frame090.png",
+            "gif-frames/blender-to-ai-clip-01_frame105.png",
+            "gif-frames/blender-to-ai-clip-01_frame120.png",
+            "gif-frames/blender-to-ai-clip-01_frame124.png"
+          ],
+          "contact_sheet": "blender-gif-contact-sheet.jpg"
+        },
+        {
+          "url": "https://flick.art/docs/assets/38df458484bc80a5.png",
+          "alt": "A grey 3D mannequin crouching in a pose beside a photo of a caped warrior kneeling on a frozen lake in a blizzard, labeled Man on Frozen Lake, Blizzard.",
+          "local_file": "blender-to-ai-clip-02.png",
+          "bytes": 402232,
+          "sha256": "3259fba843b2fd5ba84492df7269e73e5720d515aedb22f567622a2c496080fe",
+          "width": 1366,
+          "height": 422,
+          "format": "PNG",
+          "frames": 1
+        },
+        {
+          "url": "https://flick.art/docs/assets/38df458484bc8013.png",
+          "alt": "The Omni Reference panel with Seedance 2.0, 1080p, 5s, one image and one video reference, a prompt about ice breaking, and a 680 credit run button.",
+          "local_file": "blender-to-ai-clip-03.png",
+          "bytes": 474613,
+          "sha256": "d646483e8080ed9b0b9db9c5c66405bc1b84138ad872c6217372216dd15eb33f",
+          "width": 1390,
+          "height": 1195,
+          "format": "PNG",
+          "frames": 1
+        }
+      ],
+      "videos": [
+        {
+          "src": "https://prod-files-secure.s3.us-west-2.amazonaws.com/b80f4584-84bc-81ea-b3ab-00036b65e5c6/2ba7205f-4988-4b73-868c-d95d24e14904/010.mp4?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Content-Sha256=UNSIGNED-PAYLOAD&X-Amz-Credential=ASIAZI2LB4665SXXEYJK%2F20261229%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261229T024312Z&X-Amz-Expires=3600&X-Amz-Security-Token=IQoJb3JpZ2luX2VjEAEaCXVzLXdlc3QtMiJHMEUCIHTapnVCR1kbSv745ZYid8rvAfiii3%2FpiWvo9HGCa8B%2FAiEAoAk5H%2FWpOJ2qXV44FSKDIVvSbNWBUlU%2BX%2BOTCKM81ssqlwQIyf%2F%2F%2F%2F%2F%2F%2F%2F%2F%2FARAAGgw2Mzc0MjMxODM4MDUiDEl0eClLMeSb4faepyrrA6UA3HJ8YwsSbNXfXG7umNXGZwr%2FxVTnQcUnQGizxsxmq1V6sNhOthMbq23Zx8xjn3v1XQGQGsVTUNyYyZIiw9HcXWwSwaM4ft6ejRQFlrvCxqaESLamFdcB6dbYeFmhGc6Oi9Uzz4KL7BCm%2FrfzZhSNF3TF%2FPxgCy3IM3KXGMjUYHHD2KWpAtQPLoM5KZsBiarmnOPiqyyfzhgZMlmIErZ2mLo3PKbdWIKEm%2Bh1SC194rCUyM7%2FP4c8f7r2yfA2y8mCvX1oCzK1BQaRhHqrGt2uNM2SeBYxTNCtKuWnM1Y020Rdm2Yow94yB4tY8qQLYy8WrLWPFzV1F83GBQf0GkiUZNK39Cm2Zg2onYo41VXkRopupnQow3KA92%2BvniXqiCTRXdfIWLrEXD6nLVi8sgeCsnCgGDBnh4NpjHRpj07jNrWfHkV0lmQ1NEftY3Y2QTztR2ixtChvkTm%2BV%2BAzjYGei1WkY8nm21JNWxd%2FlswD0JJpgFTkoiqKNLh1zjMAzWUSqYv4ZvZdklQeIFOstKYhzoRSMaY96oqdYGCG7UHRqORZyxsvtBNPPmy3W1qZY5vNIIXHKvUab5VY%2Fg279WpuW9mVZ%2F8jCUo5tYX9NZ4S7hO724PMn8Mcqj345VplQnxS7BTXZVZWqpjKMKmHzNkGOpYB7F4IM4sWWF47eqAKMmjM4vwTzTuEVlGplPbysgjrKlZO3bdzpvBs0J0U%2FuR82EObwDexRoB8aQeFebBhztOq63ZXbbveQDGqIwwvAuMzpzLGMlzjHt57V5Tbf9wscrsNhzdfdMF2ls1%2FXCddbdkubk3vkLdYZCterO8ytEMFnqZc0TFs4SgP6%2BZfjX3sGD3a8KkGZPWB&X-Amz-Signature=ebffcde49075f6525c838e325648493943b3f8f4cee82edce5a77bb073ab7563&X-Amz-SignedHeaders=host&x-amz-checksum-mode=ENABLED&x-id=GetObject&x-notion-signing-id=c6a9b9fccbd984a9&x-notion-source=api",
+          "download_error": "HTTP 403 Forbidden (expired Notion S3 pre-signed URL)"
+        }
+      ],
+      "iframes": []
+    },
+    "seedance-action-guide": {
+      "title": "Seedance Action Guide",
+      "url": "https://flick.art/docs/seedance-action-guide",
+      "headings": [
+        "Seedance Action Guide",
+        "Core rule",
+        "Define what each reference controls (With reference video)",
+        "One short shot = one clear exchange",
+        "Keep camera action separate",
+        "Stage multiple opponents in sequence",
+        "Make weapon paths and body contact clear",
+        "Match sound to the action"
+      ],
+      "images": [],
+      "videos": [],
+      "iframes": []
+    },
+    "control-video-sound": {
+      "title": "Control the sound in a generated clip",
+      "url": "https://flick.art/docs/control-video-sound",
+      "headings": [
+        "Control the sound in a generated clip",
+        "Turn the model's sound off",
+        "I asked for no dialogue and the characters still talk",
+        "Replace or remove the sound afterwards",
+        "The sound in the clip was flagged",
+        "Next"
+      ],
+      "images": [],
+      "videos": [],
+      "iframes": []
+    }
+  }
+}

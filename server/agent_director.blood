@@ -299,7 +299,7 @@ fn run_director_intent(project_id: str, persona: str, text: str, ctx: ChatUserCt
         return TurnOut { text: "Auto-assembled a ${total_d / 1000}s scene cut (${tl.clips.len()} clips across tracks) using In-use video takes, frames or sketches and any linked dialogue audio. Open the Video Editor to trim and export it.", meta: mut_m }
     }
 
-    creative_answer_turn(project_id, persona.clone(), text.clone(), scene_id.clone(), meta)?
+    creative_answer_turn(project_id, persona.clone(), text.clone(), scene_id.clone(), meta, ctx.node_ids)?
 }
 
 priv fn default_suggestions() -> Vec<str> {

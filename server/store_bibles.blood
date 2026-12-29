@@ -67,6 +67,7 @@ pub struct StyleSaveBody {
     pub prompt: str,
     pub negative_prompt: str = "",
     pub ref_path: str = "",
+    pub ref_paths: Vec<str> = [],
     pub apply_to_project: bool = false,
 }
 
@@ -187,22 +188,37 @@ pub fn update_prop_asset(id: str, asset_path: str) -> () needs { sql.Db } fails 
 }
 
 pub fn list_styles(project_id: str) -> Vec<StyleRow> needs { sql.Db } fails { ApiError } {
-    q_all<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns FROM styles WHERE project_id = ${project_id} ORDER BY created_ns DESC")?
+    q_all<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns, ref_paths_json FROM styles WHERE project_id = ${project_id} ORDER BY created_ns DESC")?
 }
 
 pub fn save_style_full(project_id: str, body: StyleSaveBody) -> StyleRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let id = new_id("st")
     let now = now_ns()
-    let _ = q_exec(sql"INSERT INTO styles(id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns) VALUES(${id}, ${project_id}, ${body.name}, ${body.category}, ${body.prompt}, ${body.negative_prompt}, ${body.ref_path}, 1, ${now})")?
+    let rp_main: str = if !body.ref_path.is_empty() { body.ref_path.clone() } else if body.ref_paths.len() > 0 { body.ref_paths[0].clone() } else { "" }
+    let rps: Vec<str> = if body.ref_paths.len() > 0 { body.ref_paths.clone() } else if !rp_main.is_empty() { [rp_main.clone()].to_vec() } else { Vec.new() }
+    let rps_j = jenc(rps)
+    let _ = q_exec(sql"INSERT INTO styles(id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns, ref_paths_json) VALUES(${id}, ${project_id}, ${body.name}, ${body.category}, ${body.prompt}, ${body.negative_prompt}, ${rp_main}, 1, ${now}, ${rps_j})")?
     if body.apply_to_project {
         let _ = q_exec(sql"UPDATE projects SET style_name = ${body.name}, style_prompt = ${body.prompt}, style_negative = ${body.negative_prompt}, rev = rev + 1 WHERE id = ${project_id}")?
-    }
-    q_one<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns FROM styles WHERE id = ${id}")?
+        put_kv("active_style_${project_id}", id)? }
+
+    q_one<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns, ref_paths_json FROM styles WHERE id = ${id}")?
 }
 
 pub fn apply_style_to_project(style_id: str) -> ProjectRow needs { sql.Db } fails { ApiError } {
-    let st = q_one<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns FROM styles WHERE id = ${style_id}")?
+    let st = q_one<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns, ref_paths_json FROM styles WHERE id = ${style_id}")?
     let pid = st.project_id.clone()
     let _ = q_exec(sql"UPDATE projects SET style_name = ${st.name}, style_prompt = ${st.prompt}, style_negative = ${st.negative_prompt}, rev = rev + 1 WHERE id = ${pid}")?
+    put_kv("active_style_${pid}", st.id.clone())?
     get_project(pid)?
+}
+
+pub fn clear_project_style_full(project_id: str) -> ProjectRow needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"UPDATE projects SET style_name = '', style_prompt = '', style_negative = '', rev = rev + 1 WHERE id = ${project_id}")?
+    put_kv("active_style_${project_id}", "")?
+    get_project(project_id)?
+}
+
+pub fn delete_style_full(style_id: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"DELETE FROM styles WHERE id = ${style_id}")?
 }

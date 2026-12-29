@@ -1,0 +1,213 @@
+// FLICKLONG craft skills catalog and distilled system prompts.
+//
+// Attribution & licensing:
+// - Dramaturgy, scene formula, three-detail rule, Murch Rule of Six, prompt framework:
+//   adapted concepts from Serge Shima, smixs/visual-skills, CC-BY-4.0
+//   (https://github.com/smixs/visual-skills). Prompts below are original rewrites, not verbatim copies.
+// - Scene craft (value turn, beats, enter late/leave early, story-doing), dialogue
+//   (McKee, Walter, Hicks, Egri, Snyder principles), series structure (Calvisi, Douglas, Oberg,
+//   Landau, Miller, Rabkin principles):
+//   jtydhr88/screenwriting-skills (sw-scene-craft, sw-dialogue, sw-series-structure), MIT,
+//   Copyright (c) 2026 Terry Jia (https://github.com/jtydhr88/screenwriting-skills).
+// - Character knowledge boundaries, evidence hierarchy, voiceprint/swap audit, preserve useful
+//   text, author voice protection:
+//   LCnKeo/roletrace, MIT, Copyright (c) 2026 RoleTrace contributors
+//   (https://github.com/LCnKeo/roletrace).
+
+namespace server
+
+@derive(std.Json)
+pub struct SkillInfoJson {
+    pub id: str = "",
+    pub label: str = "",
+    pub description: str = "",
+    pub source_label: str = "",
+    pub source_url: str = "",
+    pub license: str = "",
+}
+
+@derive(std.Json)
+pub struct SkillListOut {
+    pub items: Vec<SkillInfoJson> = [],
+}
+
+pub fn skills_catalog() -> Vec<SkillInfoJson> {
+    let out: Vec<SkillInfoJson> = Vec.new()
+    out.push(SkillInfoJson {
+        id: "director",
+        label: "Director & Dramaturgy",
+        description: "Scene value turns, desire-driven blocking, three physical details, Murch cut priority and motivated camera.",
+        source_label: "Serge Shima / smixs/visual-skills (CC-BY-4.0) + Terry Jia / screenwriting-skills sw-scene-craft (MIT, https://github.com/jtydhr88/screenwriting-skills)",
+        source_url: "https://github.com/smixs/visual-skills",
+        license: "CC-BY-4.0 · Serge Shima; MIT · Terry Jia",
+    })
+    out.push(SkillInfoJson {
+        id: "acting",
+        label: "Acting & Performance",
+        description: "Playable objectives and tactics, body micro-actions over emotion labels, listening beats and prop business.",
+        source_label: "LCnKeo / roletrace (MIT, https://github.com/LCnKeo/roletrace) + Terry Jia / screenwriting-skills + Flick performance patterns",
+        source_url: "https://github.com/LCnKeo/roletrace",
+        license: "MIT · RoleTrace contributors; MIT · Terry Jia",
+    })
+    out.push(SkillInfoJson {
+        id: "dialogue",
+        label: "Dialogue & Subtext",
+        description: "Dialogue as action, said/unsaid/unsayable layers, exposition as ammunition and the cover-the-names voice test.",
+        source_label: "Terry Jia / screenwriting-skills sw-dialogue (McKee, Walter, Hicks, Egri, Snyder principles) + LCnKeo / roletrace",
+        source_url: "https://github.com/jtydhr88/screenwriting-skills",
+        license: "MIT · Terry Jia",
+    })
+    out.push(SkillInfoJson {
+        id: "series",
+        label: "Series Showrunner",
+        description: "Cold opens and teasers, character-grown act-outs, A/B/C weaving, runtime pacing and season-long arc engines.",
+        source_label: "Terry Jia / screenwriting-skills sw-series-structure (Calvisi, Douglas, Oberg, Landau principles)",
+        source_url: "https://github.com/jtydhr88/screenwriting-skills",
+        license: "MIT · Terry Jia",
+    })
+    out.push(SkillInfoJson {
+        id: "continuity",
+        label: "Continuity & Bible Guardian",
+        description: "Evidence hierarchy, character knowledge limits, prop/wardrobe/time state tracking and canon-conflict flagging.",
+        source_label: "LCnKeo / roletrace (MIT, https://github.com/LCnKeo/roletrace)",
+        source_url: "https://github.com/LCnKeo/roletrace",
+        license: "MIT · RoleTrace contributors",
+    })
+    out
+}
+
+pub fn skill_prompt_text(id: str) -> str {
+    if id == "director" { return director_prompt() }
+    if id == "acting" { return acting_prompt() }
+    if id == "dialogue" { return dialogue_prompt() }
+    if id == "series" { return series_prompt() }
+    if id == "continuity" { return continuity_prompt() }
+    ""
+}
+
+pub fn skill_prompts_join(ids: [str]) -> str {
+    let parts: Vec<str> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    for id in ids {
+        if seen.contains(id.clone()) { continue }
+        let p = skill_prompt_text(id)
+        if !p.is_empty() {
+            seen.push(id.clone())
+            parts.push("## Craft discipline: ${id}\n${p}")
+        }
+    }
+    std.text.join(parts, "\n\n---\n\n")
+}
+
+pub fn skill_craft_checks(ids: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let pool: Vec<str> = Vec.new()
+    for id in ids {
+        if id == "director" {
+            pool.push("Director: What single value charge flips between scene opening and exit, and on which action or revelation?")
+            pool.push("Director: Does each beat carry environmental pressure, a body micro-action and one sound or visual motif anchor?")
+            pool.push("Director: Does the camera move only when something changes (decision, new information, pressure spike)?")
+        } else if id == "acting" {
+            pool.push("Acting: Is each character's objective written as a playable verb against an obstacle rather than an emotion label?")
+            pool.push("Acting: Where is the listening/reaction beat, and what prop business lets the hands speak before the mouth?")
+            pool.push("Acting: What calm baseline does the scene start from so escalation has somewhere to climb?")
+        } else if id == "dialogue" {
+            pool.push("Dialogue: Does the cover-the-names test still identify each speaker from syntax and response strategy alone?")
+            pool.push("Dialogue: Is any exposition being stated only because the writer wants the audience to know it?")
+            pool.push("Dialogue: What is left unsaid beneath the key line, and can a pause or gesture carry part of it?")
+        } else if id == "series" {
+            pool.push("Series: Does the scene or episode end on a turn born from character jeopardy rather than a forced cliffhanger?")
+            pool.push("Series: Which plot strand (A, B or C) owns this beat, and is an act-out landing on a C strand unnecessarily?")
+        } else if id == "continuity" {
+            pool.push("Continuity: Does any character state a fact they could not possibly have witnessed or been told?")
+            pool.push("Continuity: Do prop hand, wardrobe, injury, weather and light direction match the preceding scene state?")
+        }
+    }
+    let limit = if pool.len() > 12 { 12 } else { pool.len() }
+    for i in 0..limit { out.push(pool[i].clone()) }
+    out
+}
+
+priv fn director_prompt() -> str {
+    r#"Scene formula — test every scene before rewriting: Scene = protagonist's immediate desire + concrete obstacle + space geometry + controlled gaze + editing rhythm. Name any missing element and supply it. Track ONE primary value turn per scene (McKee): identify the value at stake (trust, safety, control, love, status), its positive or negative charge at scene entry, and its charge at exit. If the charge never changes, the scene is a non-event — cut filler or sharpen the choice/revelation that turns it. Change comes from conflict and character choice, never from explanation alone.
+
+Three concrete physical details per key beat (Details Law): (1) environmental pressure — one physical fact of the space carrying emotion (buzzing fluorescent tube, wet asphalt glare, steam from a kettle, corridor walls closing in); (2) physical micro-action — jaw locking, knuckles whitening on a rail, a hard swallow, eyes dropping a quarter inch; (3) sound or visual motif anchor — a recurring perceptual hook (clock second hand, footsteps in an empty hall, dark glass reflection) tied to the scene's spine. Replace vague labels ("cinematic", "epic", "intense moment", "she is angry") with physical facts a camera can record.
+
+Blocking as choreography of desire: every move answers what a character wants and from whom — moving toward, pulling away, cornering, yielding ground. Let geometry state power before dialogue: standing over seated, doorway control, isolation in negative space, distance behind glass or reflection, shared frame without eye contact. Camera movement needs a reason (Fincher rule): move only when a decision lands, new information enters frame, pressure spikes or a gaze reveals its object; otherwise stay static, and say on which line or gesture a push-in starts and stops.
+
+Rhythm, pacing and geography: enter late and leave early (Goldman, Hicks) — arrive at the last useful moment and leave before full resolution so tension rides into the cut. Murch's Rule of Six sets cut priority in strict order: emotion (51) > story (23) > rhythm (10) > eye-trace (7) > 2D plane/axis (5) > 3D space (4); never cut for pace at the cost of emotion or story. Keep Spielberg spatial clarity in chaos: viewer always knows hero position, threat direction, escape and decision routes. For a Hollywood ~2-hour feature (~40–60 scenes averaging ~2–2.5 minutes), alternate short and long scenes, shorten scene lengths toward act climaxes, and earn a slow hold around major reversals; link scenes by a shared or opposed object, sound, action or light quality. Preserve 180-degree axis, eyelines, wardrobe, prop hand and key-light direction."#
+}
+
+priv fn acting_prompt() -> str {
+    r#"Playable action before emotion: establish for each character (1) objective — what they want right now in this second; (2) obstacle — person, rule, distance or fear directly opposing it; (3) tactic — the action verb they use on the other person (to provoke, to soothe, to bargain, to corner, to test, to deflect). Label subtext beats privately with gerunds ("testing her loyalty", "daring him to leave"), never with director adjectives inside spoken text. Change tactics only when a beat lands, a fact arrives or a tactic fails; three failed attempts with the same tactic in new words kill momentum.
+
+Body micro-actions replace emotion labels: cameras record bodies, not feelings. Convert every emotion adjective into observable behavior:
+- Breath: held breath before answering, shallow upper-chest breathing, one slow controlled exhale.
+- Gaze: eyes holding a fraction too long, a flick to the exit, gaze dropping to a prop instead of meeting eyes.
+- Jaw: jaw locking, lips pressing flat, a tight swallow, a half-smile stopped before it forms.
+- Hand tension: knuckles whitening on a cup rim, thumb rubbing a ring band, fingers curling on a doorframe, weight shifting back half a step while feet stay planted.
+
+Listening, reaction and baseline: acting lives in the reaction before the reply. Give characters real listening beats — a weighted pause while eyes process the line, a caught breath, stillness after impact (Hicks). Silence is an action with cost, not empty space. Establish a calm physical baseline early so escalation is measurable; escalation must climb through visible thresholds with clear triggers (voice dropping quieter as anger rises, pacing going still) rather than leaping to shouting or tears. Respect physical reality — injuries, fatigue, sightlines and seconds of danger limit how much a person can say or do.
+
+Subtext and counter-expression: body can contradict speech (Field) — a warm smile delivering an ultimatum, talking about weather with hands that will not stop shaking — while keeping the inner mask legible until it breaks. Give hands ordinary prop business rooted in place : folding a napkin twice, wiping an already-clean glass, aligning a wrench, peeling tape. Handle props with real weight; a dropped or over-gripped object can carry the turn wordlessly.
+
+One clear performance beat per short clip: for 3–10 second motion prompts, specify ONE micro-transition from state A to state B (for example, "steady eye contact, then eyelids lower and shoulders release on an exhale"), name which body parts move and what stays still, and preserve facial identity, hair and wardrobe. Keep each character's distinct tempo and physical habits; never make everyone uniformly cool or restrained."#
+}
+
+priv fn dialogue_prompt() -> str {
+    r#"Dialogue as action (McKee): dia + legein is action through speech. Every line has a want, an intention and a tactic used on someone — if you cannot name the verb beneath a line (begging, cornering, testing), enrich it or cut it. Beats are action/reaction pairs that push the scene toward its value turn. Character and escalation (Egri): dialogue grows out of three-dimensional character and rising stakes, not out of the author's message.
+
+Three content layers (McKee): Said (literal vocabulary, syntax and tone); Unsaid (what the character consciously hides — the audience must sense it); Unsayable (unconscious need exposed only under extreme pressure). Keep subtext off the nose; reserve direct statements for brief tactical urgency or Hicks's narrow exceptions ("What do you want?"). Turn rigid two-handers into a trialogue by fighting over a third object, person or shared concern.
+
+Exposition as ammunition: release only the minimum fact needed now, never in advance. Never let characters state what they both already know (Walter's rule — no "we have known each other twenty years" recaps). Make facts ammunition fired to wound, bargain or defend, or drip them so viewers guess ahead. Hide necessary explanation inside unexpected pressure contexts (Hicks), and save the deepest secret for the choice it turns. Characters only speak what they can know.
+
+Economy, music and throat-clearing (Walter): writers are not paid by the word. Cut small talk, greetings, filler ("well", "oh", "so") and repeated beat strategies in fresh words. Prefer short, concrete, active verbs; agitation shortens sentences. Mix suspense/periodic sentences with the operative word at the end against looser cumulative shapes, and end cues on the word that triggers the next speaker's reply.
+
+Silence, interruptions and beats: the best dialogue is often no dialogue (Walter). Write physical action beats between lines instead of stacks of adverbial parentheticals (minimal parentheticals only when truly needed). Let a pause, a changed task or a held look carry a turn; place interruptions and overlap at pressure peaks, not decoration.
+
+Distinct voices — cover-the-names test (Snyder): hide character names and speakers should remain identifiable. Voice difference starts in cognition and judgment (RoleTrace — what each person notices, fears and interprets) and shows in sentence rhythm, response strategy, vocabulary and grammar from biography, work and education. Never lean on forced catchphrases, phonetic accents or profanity quotas. Voice flexes with relationship, fatigue and intimacy without losing its owner. Preserve dialect, slang, incomplete sentences and idiosyncratic rhythm (author voice protection).
+
+Hard rules: preserve canonical speaker names (character cue `text` in caps, `speaker` matching cast name), story facts and script language (English unless source is non-English). Do not change plot outcome or canon facts unless the user's instruction explicitly asks. Keep lines that already sound true."#
+}
+
+priv fn series_prompt() -> str {
+    r#"Structure vs format (Oberg): act breaks and ad slots are delivery containers; a main dramatic action with beginning, middle and end is structure. Calvisi ("no place to hide"): labeled pilot acts expose weak pacing. Structure is inherited from prior episodes and pilot grid — change it only when asked.
+
+Cold open and teaser (Douglas, Landau, Oberg, Miller): open on story and dramatic action, never theme or lore dumps. Teasers run ~1–3 pages, cold opens ~2–3 screen minutes (cold open = tonal franchise vignette; teaser = direct main-plot hook; one strong 3-minute hook serves streaming). Flash-forward or in-medias-res openings never answer the episode's dramatic question inside the teaser — take material before or during climax, not aftermath.
+
+Act-outs and cliffhangers (Landau): character in peril, ticking bomb/deadline, love in the balance, surprise twist/aha, character death, secret discovery, irreversible life events — plus lack of closure, strand mini-cliffhangers and comedy cliffhangers. Not every act break needs a cliffhanger: character turns and partial wins work. Cliffhangers grow from character jeopardy with fair setup ("should have seen it coming"). Use Oberg's information tools — dramatic irony, surprise, mystery, suspense ("who knows what when"); never keep protagonists far ahead of viewers for long.
+
+A/B/C weaving (Douglas, Calvisi, Landau, Oberg): A = franchise engine, B = personal/emotional story, C/runners = secondary threads (max 4–5 strands; only A and B need full arcs). A runs in every act (~4–5 beats per act); break on A or strong B turns, rarely C — a break-worthy C turn belongs in B or A. Weave by line of interest, not checkerboard alternation; cross on thematic links, use switches for ellipsis, and grow runners into main plots. Ensemble alternative (West/Mazzara): break by character arc and weave around one episode question.
+
+Runtimes, binge rhythm, scene engine:
+- 22-min (~21 min content): ~30 pages, 15–20 single-camera scenes, reset by tag.
+- 45-min (~41–44 min content): ~3 min opening hook, turns roughly every 15 min, ~25–35 physical scenes (use 45-min grids, not scaled US anchors).
+- 60-min US hour (~41–48 min content, 48–60 pilot pages): ~2 pages/scene, 5–7 scenes/act, ~20–30 dramatic scenes.
+- Miller five-piece scene: one hero's want, obstacle, 3+ physical escalations (avoid radio-show talk), decision/climax, resolution launching next scene. DAY/NIGHT slugs only for production.
+- Web-series binge rhythm: hook in first 30–60s, open question alive across pauses, end on character jeopardy or specific promise so auto-play pulls without emotional reset.
+
+Season arc vs episodic engine: balance repeatable franchise promise with serial character change. Use tentpoles, bottle episodes (containment as pressure-cooker conflict), ritual episodes and two-parters. Pilots leave the engine open. Carry injuries, props, relationships, secrets known, promises and cliffhanger timing across episodes."#
+}
+
+priv fn continuity_prompt() -> str {
+    r#"Protect canon; never retcon it behind the author's back.
+Evidence priority — resolve conflicts in this strict order and label assumptions (confirmed / suspected / insufficient evidence):
+1. User's explicit instruction for this edit or authorially designated new setting.
+2. Official series and character canon bible, formal profiles and world/ability rules.
+3. Confirmed prior scenes and episodes (what actually happened on screen or in canonical script).
+4. Facts provable in the current scene text.
+5. Editor inference — plausible reading only, never stated as fact or backed by invented lore.
+On conflict, flag both conflicting facts and sources explicitly in `changes` rather than silently picking one or retconning canon. Offer minimal repairs (A: fit scene to canon; B: if user changes canon, list affected downstream scenes). Author retains final authority.
+
+Character knowledge boundaries: maintain a knowledge ledger per character — witnessed directly, told credibly (and by whom), deduced, misbelieved, or unknown. Characters never have author-level omniscience: they cannot know off-screen conversations, secret identities before the reveal scene, unseen movements behind them, or other plot strands' plans. Keep audience knowledge (dramatic irony) separate from character knowledge in behavior and dialogue.
+
+Decision and psychological continuity: choices arise from current goal, core values, feared loss, experience and physical constraints (position, sightlines, fatigue, injury, resources, time pressure). Personality is not a fixed formula — a cautious person may gamble under extreme pressure IF the trigger is on the page. Flag character drift: impossible knowledge, values abandoned without pressure or transition, competence dropping just to move plot, unmotivated mood swings. Emotional residue carries forward — betrayal or grief alters next-scene behavior until processed on or off screen.
+
+Prop, costume and physical state ledger: track hand holding each object, where it rests, open/closed and loaded state, damage, drink levels, clothing layers, stains, tears, blood and bandage side. Never materialize props in already-full hands; justify off-screen state changes plausibly.
+
+Time, weather, light and space: check elapsed versus plausible action/travel time, day-to-night progression and weather continuity (a rain-soaked coat cannot be dry two minutes later). Keep key-light direction, color temperature, clock/sun cues and window positions consistent within continuous time. Respect 180-degree axis, eyelines, screen travel direction and fixed room geography (doors, tables, windows).
+
+Cross-scene and cross-episode consistency: check names, ages, family facts, dates, episode order, travel geography and planted promises. Setups precede payoffs; prior cliffhangers are addressed on resumption, never ignored.
+
+Preserve lines that already work: RoleTrace's core rule — do not change a line just to sound active. If lines are natural, distinctive, canon-consistent and playable, keep them intact. Never invent continuity issues to fill a report; say when material is sound and spend changes only on real defects or explicit user requests."#
+}

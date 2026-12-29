@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+<defs>
+<filter id="grain" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0.9 0 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="grainw" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.75" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0.16 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="rough" x="-10%" y="-10%" width="120%" height="120%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.045" numOctaves="3" seed="7" result="t"/>
+  <feDisplacementMap in="SourceGraphic" in2="t" scale="10" xChannelSelector="R" yChannelSelector="G"/>
+</filter>
+<filter id="softblur" x="-20%" y="-20%" width="140%" height="140%">
+  <feGaussianBlur stdDeviation="10"/>
+</filter>
+<filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+  <feGaussianBlur stdDeviation="8" result="b"/>
+  <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+</filter>
+<pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+  <line x1="0" y1="0" x2="0" y2="8" stroke="#22201d" stroke-width="1.6" opacity="0.75"/>
+</pattern>
+<pattern id="crosshatch" width="9" height="9" patternUnits="userSpaceOnUse">
+  <path d="M0 9L9 0M-2 2L2 -2M7 11L11 7" stroke="#2b2a28" stroke-width="1.2" opacity="0.65"/>
+  <path d="M0 0L9 9" stroke="#2b2a28" stroke-width="0.8" opacity="0.45"/>
+</pattern>
+<pattern id="dots60" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="3.5" cy="3.5" r="2.1" fill="#141414"/>
+</pattern>
+<pattern id="dots30" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="4" cy="4" r="1.3" fill="#141414"/>
+</pattern>
+<pattern id="benday" width="12" height="12" patternUnits="userSpaceOnUse">
+  <circle cx="6" cy="6" r="4.1" fill="#e52521"/>
+</pattern>
+<pattern id="bluegrid" width="32" height="32" patternUnits="userSpaceOnUse">
+  <path d="M32 0H0V32" fill="none" stroke="#a9cdf0" stroke-width="0.7" opacity="0.28"/>
+  <path d="M16 0V32M0 16H32" fill="none" stroke="#a9cdf0" stroke-width="0.4" opacity="0.16"/>
+</pattern>
+<radialGradient id="vig" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#000000" stop-opacity="0"/><stop offset="0.65" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.5"/></radialGradient><linearGradient id="studio" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#e8dfd1"/><stop offset="100%" stop-color="#cbbba3"/></linearGradient><radialGradient id="claybody" cx="36%" cy="30%" r="72%"><stop offset="0" stop-color="#ee946f"/><stop offset="0.6" stop-color="#d97757"/><stop offset="1" stop-color="#a84c33"/></radialGradient><radialGradient id="clayball" cx="34%" cy="28%" r="75%"><stop offset="0" stop-color="#ffe2ad"/><stop offset="0.6" stop-color="#f2c48d"/><stop offset="1" stop-color="#c48f56"/></radialGradient></defs>
+
+<rect width="640" height="360" fill="url(#studio)"/>
+<ellipse cx="322" cy="304" rx="210" ry="28" fill="#3b302b" opacity="0.28" filter="url(#softblur)"/>
+<!-- clay podium -->
+<path d="M188 254 Q188 238 210 238 H430 Q452 238 452 254 L444 310 Q442 322 422 322 H218 Q198 322 196 310 Z" fill="#6d8f71"/>
+<!-- clay blob character -->
+<path d="M262 238 Q244 158 280 126 Q320 96 362 126 Q398 158 380 238 Q320 252 262 238 Z" fill="url(#claybody)"/>
+<!-- fingerprint texture subtle rings -->
+<g fill="none" stroke="#b55a3d" stroke-width="1.4" opacity="0.28">
+  <ellipse cx="286" cy="180" rx="14" ry="10"/><ellipse cx="286" cy="180" rx="20" ry="15"/><ellipse cx="352" cy="198" rx="14" ry="10"/>
+</g>
+<!-- googly eyes -->
+<circle cx="298" cy="158" r="20" fill="#fbf7f0"/><circle cx="346" cy="158" r="20" fill="#fbf7f0"/>
+<circle cx="303" cy="162" r="9" fill="#2b2420"/><circle cx="341" cy="162" r="9" fill="#2b2420"/>
+<circle cx="306" cy="158" r="3" fill="#fff"/><circle cx="344" cy="158" r="3" fill="#fff"/>
+<path d="M306 198 Q322 214 340 196" fill="none" stroke="#3b302b" stroke-width="6" stroke-linecap="round"/>
+<ellipse cx="278" cy="186" rx="12" ry="7" fill="#e0574a" opacity="0.45"/><ellipse cx="364" cy="186" rx="12" ry="7" fill="#e0574a" opacity="0.45"/>
+<!-- clay props -->
+<circle cx="152" cy="290" r="34" fill="url(#clayball)"/>
+<polygon points="468,316 498,246 528,316" fill="#f2c48d" stroke-linejoin="round"/>
+
+
+</svg>

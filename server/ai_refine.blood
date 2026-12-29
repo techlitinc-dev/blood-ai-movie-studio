@@ -1,0 +1,1403 @@
+namespace server
+
+@derive(std.Json)
+struct RefineRefIn {
+    pub node_id: str = "",
+    pub path: str = "",
+    pub role: str = "reference",
+}
+
+@derive(std.Json)
+struct PromptRefineBody {
+    pub project_id: str = "",
+    pub kind: str = "image",
+    pub prompt: str = "",
+    pub negative_prompt: str = "",
+    pub model: str = "",
+    pub edit_mode: str = "",
+    pub aspect_ratio: str = "",
+    pub scene_id: str = "",
+    pub source_node_id: str = "",
+    pub refs: Vec<RefineRefIn> = [],
+    pub extra_context: str = "",
+    pub creativity: f64 = 0.7,
+    pub use_local: bool = false,
+}
+
+@derive(std.Json)
+struct PromptRefineOut {
+    pub mode: str = "local",
+    pub model_used: str = "",
+    pub prompt: str = "",
+    pub negative_prompt: str = "",
+    pub changes: Vec<str> = [],
+    pub note: str = "",
+    pub used_refs: i64 = 0,
+    pub used_characters: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct StoryRefineBody {
+    pub project_id: str = "",
+    pub scope: str = "scene",
+    pub scene_id: str = "",
+    pub block_id: str = "",
+    pub line_ids: Vec<str> = [],
+    pub instruction: str = "",
+    pub skills: Vec<str> = [],
+    pub use_local: bool = false,
+}
+
+@derive(std.Json)
+struct StoryRefineLine {
+    pub kind: str = "action",
+    pub speaker: str = "",
+    pub text: str = "",
+    pub delivery: str = "",
+}
+
+@derive(std.Json)
+struct StoryRefineOut {
+    pub mode: str = "local",
+    pub model_used: str = "",
+    pub scope: str = "scene",
+    pub scene_id: str = "",
+    pub block_id: str = "",
+    pub summary: str = "",
+    pub changes: Vec<str> = [],
+    pub original_text: str = "",
+    pub refined_text: str = "",
+    pub lines: Vec<StoryRefineLine> = [],
+    pub skills_used: Vec<str> = [],
+    pub note: str = "",
+}
+
+@derive(std.Json)
+struct ApplyStoryRefineBody {
+    pub project_id: str = "",
+    pub scope: str = "scene",
+    pub scene_id: str = "",
+    pub block_id: str = "",
+    pub refined_text: str = "",
+    pub lines: Vec<StoryRefineLine> = [],
+    pub line_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct ApplyStoryRefineOut {
+    pub updated: i64 = 0,
+    pub op_group_id: str = "",
+    pub scene_id: str = "",
+    pub block_id: str = "",
+}
+
+@derive(std.Json)
+struct RefineLlmReq {
+    pub model: str = "",
+    pub messages: Vec<LlmMsg> = [],
+    pub temperature: f64 = 0.7,
+}
+
+@derive(std.Json)
+struct PrLlmJson {
+    pub prompt: str = "",
+    pub negative_prompt: str = "",
+    pub changes: Vec<str> = [],
+    pub note: str = "",
+}
+
+@derive(std.Json)
+struct StoryLlmOut {
+    pub summary: str = "",
+    pub changes: Vec<str> = [],
+    pub text: str = "",
+    pub refined_text: str = "",
+    pub lines: Vec<StoryRefineLine> = [],
+}
+
+@derive(std.Json)
+struct TopErrMsg {
+    pub message: str = "",
+}
+
+@derive(sql.Row)
+struct SeriesMetaSlim {
+    pub project_id: str,
+    pub project_kind: str,
+    pub target_runtime_minutes: i64,
+}
+
+@derive(sql.Row)
+struct EpIdSlim {
+    pub episode_id: str,
+}
+
+@derive(sql.Row)
+struct EpBriefSlim {
+    pub episode_num: i64,
+    pub title: str,
+    pub logline: str,
+}
+
+@derive(sql.Row)
+struct ScenePidSlim {
+    pub project_id: str,
+}
+
+@derive(sql.Row)
+struct DocIdSlim {
+    pub id: str,
+}
+
+pub fn dispatch_ai_refine_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 460 {
+        let skill_items: Vec<SkillInfoJson> = skills_catalog()
+        let out: SkillListOut = SkillListOut { items: skill_items }
+        return ok_json(out)
+    }
+    if rid == 461 {
+        return ok_json(refine_prompt_impl(req_json<PromptRefineBody>(req)?)?)
+    }
+    if rid == 462 {
+        return ok_json(refine_story_impl(req_json<StoryRefineBody>(req)?)?)
+    }
+    if rid == 463 {
+        return ok_json(apply_story_refine_impl(req_json<ApplyStoryRefineBody>(req)?)?)
+    }
+    fail api_err(404, "no_route", "Unknown AI route")
+}
+
+priv fn clip_txt(s: str, max_b: u64) -> str {
+    let t = s.trim()
+    if t.len() <= max_b { return t.clone() }
+    t[0..t.floor_char_boundary(max_b)].clone()
+}
+
+priv fn str_in_list(arr: [str], target: str) -> bool {
+    for x in arr {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn stable_hash_mod(s: str, m: u64) -> u64 {
+    if m == 0 { return 0 }
+    let h: u64 = 14695981
+    for i in 0..s.len() {
+        h = (h * 131 + s.byte(i).to_u64()) % m
+    }
+    h
+}
+
+priv fn collapse_ws_line(s: str) -> str {
+    let b = s.trim()
+    let out = std.bytes.Bytes.new()
+    let last_space = false
+    for i in 0..b.len() {
+        let ch = b.byte(i)
+        if ch == 32u8 || ch == 9u8 {
+            if !last_space { out.push_byte(32u8) }
+            last_space = true
+        } else {
+            out.push_byte(ch)
+            last_space = false
+        }
+    }
+    out.to_str() ?? b.clone()
+}
+
+priv fn tidy_multiline(s: str) -> str {
+    let norm = s.replace("\r\n", "\n").replace("\r", "\n")
+    let parts: Vec<str> = Vec.new()
+    let ln_vec = norm.lines()
+    for ln in ln_vec { parts.push(collapse_ws_line(ln)) }
+    let joined = std.text.join(parts, "\n")
+    let trimmed = joined.trim()
+    trimmed.clone()
+}
+
+priv fn extract_json_obj(raw: str) -> str {
+    let clean = raw.replace("```json", "").replace("```JSON", "").replace("```", "")
+    let start_b = clean.find("{") ?? std.u64.MAX
+    if start_b == std.u64.MAX { return "" }
+    let end_b: u64 = 0
+    let found_end = false
+    for i in 0..clean.len() {
+        if clean.byte(i) == 125u8 {
+            end_b = i
+            found_end = true
+        }
+    }
+    if !found_end || end_b <= start_b { return "" }
+    clean[start_b..end_b + 1].clone()
+}
+
+priv fn llm_endpoint_url(base_in: str) -> str {
+    let base_src = if base_in.trim().is_empty() { "https://api.openai.com/v1" } else { base_in.trim() }
+    let url2 = base_src.replace("/chat/completions", "")
+    let base_clean = if url2.ends_with("/") { url2[..url2.len() - 1].clone() } else { url2 }
+    "${base_clean}/chat/completions"
+}
+
+priv fn client_err_desc(e: http.ClientError) -> str {
+    match e {
+        .Request { url, kind } => "${url} — ${std.text.show(kind)}",
+        .Response { status, kind, .. } => "HTTP ${status} — ${std.text.show(kind)}",
+    }
+}
+
+priv fn call_refine_llm(sys_prompt: str, user_prompt: str, temp_in: f64, keys: GenKeys) -> str needs { http.Client } fails { ApiError } {
+    let temp = if temp_in < 0.2 { 0.2 } else if temp_in > 1.2 { 1.2 } else { temp_in }
+    let msgs: Vec<LlmMsg> = Vec.new()
+    msgs.push(LlmMsg { role: "system", content: sys_prompt.clone() })
+    msgs.push(LlmMsg { role: "user", content: user_prompt.clone() })
+    let body_json = jenc(RefineLlmReq { model: keys.llm_model.clone(), messages: msgs, temperature: temp })
+    let url = llm_endpoint_url(keys.llm_base)
+    let b = http.ClientRequest.post(url).with_json_body(body_json).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 90_000, idle_ms: 45_000 }).with_max_response_bytes(16 * 1024 * 1024)
+    let req = try { b.with_bearer(keys.llm_key)? } catch { _ => fail api_err(400, "header", "Invalid LLM API key header") }
+    let resp = try { http.Client.execute(req)? } catch { e => fail api_err(502, "llm_refine_failed", "LLM endpoint unreachable (${url}): ${client_err_desc(e)}") }
+    if resp.status < 200 || resp.status >= 300 {
+        let txt = try { resp.text()? } catch { _ => "" }
+        let env = try { std.json.decode<OaErrEnvelope>(txt)? } catch { _ => OaErrEnvelope {} }
+        let top = try { std.json.decode<TopErrMsg>(txt)? } catch { _ => TopErrMsg {} }
+        let mut_msg = env.error.message.clone()
+        if mut_msg.is_empty() && !top.message.is_empty() { mut_msg = top.message.clone() }
+        if mut_msg.is_empty() && !txt.trim().is_empty() { mut_msg = clip_txt(txt, 300) }
+        if mut_msg.is_empty() { mut_msg = "no upstream error message" }
+        fail api_err(502, "llm_refine_failed", "LLM refine failed: HTTP ${resp.status} — ${mut_msg}")
+    }
+    let parsed = try { resp.json<LlmChatResp>()? } catch { _ => fail api_err(502, "llm_refine_invalid", "LLM response JSON format unexpected") }
+    if parsed.choices.len() == 0 { return "" }
+    parsed.choices[0].message.content.clone()
+}
+
+priv fn get_node_opt(id: str) -> Option<NodeRow> needs { sql.Db } {
+    q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${id}") catch { _ => .None }
+}
+
+priv fn get_scene_opt(id: str) -> Option<SceneRow> needs { sql.Db } {
+    q_opt<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE id = ${id}") catch { _ => .None }
+}
+
+priv fn newest_project_opt() -> Option<ProjectRow> needs { sql.Db } {
+    q_opt<ProjectRow>(sql"SELECT id, name, logline, genre, aspect_ratio, fps, style_name, style_prompt, style_negative, lens_kit, world_summary, palette, memory_text, approval_mode, daily_cap_cents, spent_cents, active_act_id, active_scene_id, provider, image_model, video_model, rev, created_ns FROM projects ORDER BY created_ns DESC, id DESC LIMIT 1") catch { _ => .None }
+}
+
+priv fn model_max_refs_for(model: str) -> i64 {
+    if model == "minimax-h3-image" { return 16 }
+    if is_public_image_slug(model) {
+        let pm = public_model_max_refs(model)
+        if pm > 0 { return pm }
+    }
+    10
+}
+
+priv fn model_grammar_rules(model: str, kind: str, edit_mode: str) -> str {
+    if kind == "video" {
+        let extra = if model == "minimax-h3-image" || model.contains("h3") {
+            "Include positive, concrete sound cues (ambient room tone, footsteps, wind or object sound) in the motion prompt because H3 generates synchronized sound; phrase sound positively."
+        } else if model == "studio_animatic" {
+            "This target is Studio Motion Clip (local Ken-Burns MP4 from one still frame): describe the local camera move honestly (slow pan, push-in/zoom or lateral drift on one frame) and never promise full character re-animation."
+        } else {
+            "Keep motion physically plausible for a single short clip; sound cues optional and concise."
+        }
+        return "VIDEO MOTION PROMPT RULES: Write EXACTLY 3 sentences (total 45–90 words): sentence 1 = subject's specific physical action and pace words (e.g. unhurried, deliberate, sudden, slow, continuous); sentence 2 = ONE camera move only (or explicit locked static camera) with its reason; sentence 3 = what stays unchanged (identity, wardrobe, composition, lighting direction). Do NOT write long action lists, multiple sequential cuts or scene montages. ${extra}"
+    }
+    if model == "minimax-h3-image" {
+        let edit_note = if !edit_mode.trim().is_empty() {
+            "Edit mode is active: <Picture 1> is the base/edit target image. State explicitly what changes and preserve <Picture 1>'s composition, framing and unmentioned elements (e.g. \"<Picture 1>'s composition and pose are preserved\")."
+        } else {
+            "When references are present, <Picture 1> is the primary reference and later tags <Picture 2>, <Picture 3>... map in exact reference order; bind each tag to a clear subject, style or detail role and state what is preserved (face identity, outfit, composition, palette)."
+        }
+        return "MODEL RULES — MiniMax H3 Image: Write a finished plain-English description of the final picture (not meta commentary or tags list): one clear focal point, concrete materials, surface textures and directional lighting. Reference tokens MUST use exact angle-bracket form <Picture 1>, <Picture 2>, etc. ${edit_note} NEVER output a negative prompt: negative_prompt MUST be the empty string \"\". Phrase exclusions positively (\"clean uncluttered background\", \"clear smooth sky\") and never write \"no X\" negative strings."
+    }
+    let m = core.low(model)
+    if m.contains("flux") {
+        return "MODEL RULES — FLUX (RunPod Public): Use detailed, cohesive natural-language prose (60–130 words), describing subject, action, environment, lighting quality, materials and photographic lens feel (descriptive '50mm feel' or 'shallow depth of field' rather than fake EXIF stacks). Integrate references naturally by their order."
+    }
+    if m.contains("qwen") {
+        return "MODEL RULES — Qwen Image (RunPod Public): Be explicit about spatial placement (left/right third, foreground, background, relative scale) and physical layout. For ANY text visible in the image, put the exact wording inside double quotes with position, size and font style (for example: the sign on the left reads \"FERRY\"). If editing, state what changes and what stays unchanged."
+    }
+    if m.contains("seedream") || m.contains("banana") || m.contains("kontext") || !edit_mode.trim().is_empty() {
+        return "MODEL RULES — Edit / Multi-reference model: Write crisp, direct instructions naming precisely WHAT CHANGES and WHAT STAYS UNCHANGED. Explicitly preserve facial identity, face likeness, outfit/wardrobe, body proportions and unmentioned background details when editing people. Ground each reference by its numbered role. Keep phrasing positive rather than stacking negatives."
+    }
+    if m.contains("z-image") {
+        return "MODEL RULES — Z-Image Turbo: Direct, crisp detail in tight sentences (40–90 words); concrete subject, materials, lighting direction and color accents without filler adjectives or repetition."
+    }
+    if m.contains("p-image") {
+        return "MODEL RULES — P-Image: Clear structure of subject, environment, lighting and aspect framing; concise vivid language."
+    }
+    "MODEL RULES — General image prompt: Clear subject and focal action, environment context, framing and lens feel, directional lighting, concrete material textures, palette and mood; positive phrasing."
+}
+
+priv struct RefCtxItem {
+    pub role: str,
+    pub title: str,
+    pub note_text: str,
+}
+
+priv struct PromptCtx {
+    pub context_block: str,
+    pub refs: Vec<RefCtxItem>,
+    pub used_characters: Vec<str>,
+    pub palette: str,
+    pub style_name: str,
+    pub style_prompt: str,
+    pub style_negative: str,
+    pub lens_kit: str,
+    pub aspect_ratio: str,
+    pub time_of_day: str,
+    pub weather: str,
+    pub mood: str,
+}
+
+priv fn assemble_prompt_ctx(body: PromptRefineBody) -> PromptCtx needs { sql.Db } fails { ApiError } {
+    let mut_pid = body.project_id.trim().clone()
+    let mut_scene_id = body.scene_id.trim().clone()
+
+    let src_node: Option<NodeRow> = if !body.source_node_id.is_empty() { get_node_opt(body.source_node_id) } else { .None }
+    match src_node {
+        .Some(sn) => {
+            if mut_scene_id.is_empty() { mut_scene_id = sn.scene_id.clone() }
+        }
+        .None => (),
+    }
+    let sc: Option<SceneRow> = if !mut_scene_id.is_empty() { get_scene_opt(mut_scene_id) } else { .None }
+    let scene_pid_rows: Vec<ScenePidSlim> = q_all<ScenePidSlim>(sql"SELECT project_id FROM scenes WHERE id = ${mut_scene_id}") catch { _ => Vec.new() }
+    if mut_pid.is_empty() && scene_pid_rows.len() > 0 { mut_pid = scene_pid_rows[0].project_id.clone() }
+    let pr_opt: Option<ProjectRow> = if !mut_pid.is_empty() {
+        q_opt<ProjectRow>(sql"SELECT id, name, logline, genre, aspect_ratio, fps, style_name, style_prompt, style_negative, lens_kit, world_summary, palette, memory_text, approval_mode, daily_cap_cents, spent_cents, active_act_id, active_scene_id, provider, image_model, video_model, rev, created_ns FROM projects WHERE id = ${mut_pid}")?
+    } else {
+        newest_project_opt()
+    }
+    let style_name = ""
+    let style_prompt = ""
+    let style_negative = ""
+    let palette = ""
+    let lens_kit = ""
+    let aspect_ratio = body.aspect_ratio.clone()
+    let world_summary = ""
+    let memory_text = ""
+    let proj_name = ""
+    match pr_opt {
+        .Some(p) => {
+            mut_pid = p.id.clone()
+            style_name = p.style_name.clone()
+            style_prompt = p.style_prompt.clone()
+            style_negative = p.style_negative.clone()
+            palette = p.palette.clone()
+            lens_kit = p.lens_kit.clone()
+            if aspect_ratio.trim().is_empty() { aspect_ratio = p.aspect_ratio.clone() }
+            world_summary = clip_txt(p.world_summary, 600)
+            memory_text = clip_txt(p.memory_text, 1200)
+            proj_name = p.name.clone()
+        }
+        .None => (),
+    }
+
+    let heading = ""
+    let time_of_day = ""
+    let weather = ""
+    let mood = ""
+    let location_name = ""
+    let synopsis = ""
+    let scene_lines: Vec<ScriptLineRow> = Vec.new()
+    match sc {
+        .Some(s) => {
+            heading = s.heading.clone()
+            time_of_day = s.time_of_day.clone()
+            weather = s.weather.clone()
+            mood = s.mood.clone()
+            location_name = s.location_name.clone()
+            synopsis = s.synopsis.clone()
+            scene_lines = list_scene_lines(s.id)?
+        }
+        .None => (),
+    }
+
+    let low_prompt = core.low(body.prompt)
+    let speaker_names: Vec<str> = Vec.new()
+    let scene_dialogue_buf = std.bytes.Bytes.new()
+    for l in scene_lines {
+        if l.kind != "scene" {
+            scene_dialogue_buf.push_str(l.text.clone())
+            scene_dialogue_buf.push_str("\n")
+            if l.kind == "character" {
+                let sp = if l.speaker.trim().is_empty() { l.text.trim().clone() } else { l.speaker.trim().clone() }
+                if !sp.is_empty() && !speaker_names.contains(sp.clone()) { speaker_names.push(sp) }
+            }
+        }
+    }
+    let low_scene_txt = core.low(scene_dialogue_buf.to_str() ?? "")
+
+    let chars = if !mut_pid.is_empty() { list_characters(mut_pid)? } else { Vec.new() }
+    let char_lines: Vec<str> = Vec.new()
+    let used_characters: Vec<str> = Vec.new()
+    for c in chars {
+        if char_lines.len() >= 8 { break }
+        let nm = c.name.trim()
+        if nm.is_empty() { continue }
+        let low_nm = core.low(nm)
+        let in_prompt = low_prompt.contains(low_nm)
+        let in_scene = speaker_names.contains(nm.clone()) || speaker_names.contains(core.up(nm).clone()) || low_scene_txt.contains(low_nm)
+        if in_prompt || in_scene {
+            let canon = clip_txt(c.canonical_block, 300)
+            let app = clip_txt(c.appearance, 200)
+            char_lines.push("- ${nm} (role ${c.role_tier}): appearance=${app}; canon=${canon}")
+            if !used_characters.contains(nm.clone()) { used_characters.push(nm.clone()) }
+        }
+    }
+
+    let locs = if !mut_pid.is_empty() { list_locations(mut_pid)? } else { Vec.new() }
+    let loc_lines: Vec<str> = Vec.new()
+    let low_loc = core.low(location_name)
+    for lc in locs {
+        if loc_lines.len() >= 3 { break }
+        let lname_low = core.low(lc.name)
+        let match_loc = (!low_loc.is_empty() && lname_low == low_loc) || (!lname_low.is_empty() && low_prompt.contains(lname_low))
+        if match_loc {
+            loc_lines.push("- ${lc.name} palette=${lc.palette} canon=${clip_txt(lc.canonical_block, 300)}")
+        }
+    }
+
+    let merged_refs: Vec<RefineRefIn> = Vec.new()
+    let seen_node_ids: Vec<str> = Vec.new()
+    for r in body.refs {
+        merged_refs.push(r.clone())
+        if !r.node_id.is_empty() { seen_node_ids.push(r.node_id.clone()) }
+    }
+    if !body.source_node_id.is_empty() {
+        let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${body.source_node_id} ORDER BY id ASC")?
+        for e in edges {
+            if e.src_id.is_empty() || str_in_list(seen_node_ids.view_of(), e.src_id) { continue }
+            seen_node_ids.push(e.src_id.clone())
+            let rl = if e.role.trim().is_empty() { "reference" } else { e.role.trim() }
+            merged_refs.push(RefineRefIn { node_id: e.src_id.clone(), path: "", role: rl.clone() })
+        }
+    }
+    let max_refs = model_max_refs_for(body.model)
+    let ref_items: Vec<RefCtxItem> = Vec.new()
+    let ref_ctx_lines: Vec<str> = Vec.new()
+    let ref_limit = if merged_refs.len().to_i64() < max_refs { merged_refs.len() } else { max_refs.to_u64() }
+    for i in 0..ref_limit {
+        let r = merged_refs[i]
+        let title = ""
+        let kind = ""
+        let nbody = ""
+        if !r.node_id.is_empty() {
+            let n_opt = get_node_opt(r.node_id)
+            match n_opt {
+                .Some(n) => {
+                    title = n.title.clone()
+                    kind = n.kind.clone()
+                    nbody = n.body.clone()
+                }
+                .None => (),
+            }
+        }
+        let rl = if r.role.trim().is_empty() { "reference" } else { r.role.trim() }
+        let note_txt = ""
+        if !nbody.trim().is_empty() {
+            let btrim = nbody.trim()
+            if kind.contains("text") || kind.contains("note") || (!btrim.starts_with("/media/") && !btrim.starts_with("http://") && !btrim.starts_with("https://")) {
+                note_txt = clip_txt(btrim, 400)
+            }
+        }
+        ref_items.push(RefCtxItem { role: rl.clone(), title: title.clone(), note_text: note_txt.clone() })
+        let tn = if title.is_empty() { "(untitled reference)" } else { title.clone() }
+        let sep_n = if note_txt.is_empty() { "" } else { " note: " }
+        ref_ctx_lines.push("Reference ${i + 1} [role: ${rl}] title='${tn}' kind=${kind}${sep_n}${note_txt}")
+    }
+
+    let ctx_buf = std.bytes.Bytes.new()
+    ctx_buf.push_str("Project: ${proj_name} (id ${mut_pid})\n")
+    ctx_buf.push_str("Style: ${style_name} — ${clip_txt(style_prompt, 400)}\n")
+    ctx_buf.push_str("Lens/look kit: ${lens_kit}; Palette: ${palette}; Aspect ratio: ${aspect_ratio}\n")
+    if !world_summary.is_empty() { ctx_buf.push_str("World summary: ${world_summary}\n") }
+    if !memory_text.is_empty() { ctx_buf.push_str("Project memory/canon rules: ${memory_text}\n") }
+    if !heading.is_empty() {
+        ctx_buf.push_str("Scene: ${heading} | location=${location_name} | time_of_day=${time_of_day} | weather=${weather} | mood=${mood}\n")
+        if !synopsis.is_empty() { ctx_buf.push_str("Scene synopsis: ${clip_txt(synopsis, 400)}\n") }
+    }
+    if char_lines.len() > 0 {
+        ctx_buf.push_str("Matching character canon & appearance:\n${std.text.join(char_lines, "\n")}\n")
+    }
+    if loc_lines.len() > 0 {
+        ctx_buf.push_str("Location canon:\n${std.text.join(loc_lines, "\n")}\n")
+    }
+    if ref_ctx_lines.len() > 0 {
+        ctx_buf.push_str("Attached references (numbered in order):\n${std.text.join(ref_ctx_lines, "\n")}\n")
+    }
+    if !body.edit_mode.trim().is_empty() {
+        ctx_buf.push_str("Edit mode: ${body.edit_mode}\n")
+    }
+    if !body.extra_context.trim().is_empty() {
+        ctx_buf.push_str("Additional user context: ${clip_txt(body.extra_context, 1200)}\n")
+    }
+
+    PromptCtx {
+        context_block: clip_txt(ctx_buf.to_str() ?? "", 9000),
+        refs: ref_items,
+        used_characters,
+        palette,
+        style_name,
+        style_prompt,
+        style_negative,
+        lens_kit,
+        aspect_ratio,
+        time_of_day,
+        weather,
+        mood,
+    }
+}
+
+priv fn h3_ref_appendix(refs: [RefCtxItem], edit_mode: str) -> str {
+    if refs.len() == 0 { return "" }
+    let parts: Vec<str> = Vec.new()
+    for i in 0..refs.len() {
+        let r = refs[i]
+        let n = i.to_i64() + 1
+        let tag = "<Picture ${n}>"
+        let tn = if r.title.is_empty() { "reference ${n}" } else { r.title.clone() }
+        if i == 0 && !edit_mode.trim().is_empty() {
+            parts.push("${tag} is the base edit target (${tn}); <Picture 1>'s composition, pose and unmentioned details are preserved.")
+        } else if i == 0 {
+            parts.push("${tag} provides the primary ${r.role} anchor ('${tn}').")
+        } else {
+            parts.push("${tag} supplies the ${r.role} reference ('${tn}'), integrated consistently with its role.")
+        }
+    }
+    "Reference mapping: ${std.text.join(parts, " ")}"
+}
+
+priv fn refine_prompt_ai(body: PromptRefineBody, ctx: PromptCtx, keys: GenKeys) -> PromptRefineOut needs { http.Client } fails { ApiError } {
+    let is_h3 = body.model == "minimax-h3-image"
+    let grammar = model_grammar_rules(body.model, body.kind, body.edit_mode)
+    let sys_prompt = "You are FLICKLONG's visual prompt refinement agent for an AI film studio. Improve the user's generation prompt using project style canon, scene context, character canon and attached references. Never change the user's core creative intent; remove contradictions, add concrete visible detail, and obey the target model's prompt grammar strictly.\n\n${grammar}\n\nReturn ONLY a JSON object (no markdown fences unless needed) of shape {\"prompt\":\"...\",\"negative_prompt\":\"...\",\"changes\":[\"short bullet explaining a concrete change\",...]} . For video kind, keep negative_prompt short or empty and always format prompt as 3 motion sentences. For minimax-h3-image always return negative_prompt as \"\"."
+    let user_prompt = "Target kind: ${body.kind}\nTarget model: ${body.model}\nEdit mode: ${body.edit_mode}\nAspect ratio: ${body.aspect_ratio}\nUser creativity preference: ${body.creativity}\n\n--- Studio context ---\n${ctx.context_block}\n\n--- Current prompt ---\n${body.prompt}\n\n--- Current negative prompt ---\n${body.negative_prompt}\n\n--- Task ---\nRefine the prompt for this exact model. Return the JSON object now."
+    let content = call_refine_llm(sys_prompt, user_prompt, body.creativity, keys)?
+    let obj_str = extract_json_obj(content)
+    let decoded: Option<PrLlmJson> = if !obj_str.is_empty() {
+        try { .Some(std.json.decode<PrLlmJson>(obj_str)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+    let prompt_out = ""
+    let neg_out = body.negative_prompt.clone()
+    let changes: Vec<str> = Vec.new()
+    let note = ""
+    match decoded {
+        .Some(d) => {
+            if !d.prompt.trim().is_empty() {
+                prompt_out = d.prompt.trim().clone()
+                changes = d.changes.clone()
+                if !d.negative_prompt.trim().is_empty() { neg_out = d.negative_prompt.trim().clone() }
+                note = if d.note.trim().is_empty() { "AI prompt refinement tailored to ${body.model}." } else { d.note.trim().clone() }
+            }
+        }
+        .None => (),
+    }
+    if prompt_out.is_empty() {
+        let raw_trim = content.trim()
+        if raw_trim.is_empty() {
+            fail api_err(502, "llm_refine_invalid", "LLM refine failed: model returned empty content")
+        }
+        prompt_out = raw_trim.clone()
+        note = "LLM returned plain-text output instead of JSON; used trimmed LLM text as prompt."
+        changes = ["Used direct LLM text output (JSON envelope absent)"]
+    }
+    if is_h3 {
+        neg_out = ""
+        if ctx.refs.len() > 0 && !prompt_out.contains("<Picture 1>") {
+            prompt_out = "${prompt_out} ${h3_ref_appendix(ctx.refs.view_of(), body.edit_mode)}"
+            changes.push("Appended <Picture N> reference role legend required by H3")
+        }
+    } else if is_public_image_slug(body.model) && !public_model_supports_negative(body.model) {
+        neg_out = ""
+    }
+    if changes.len() == 0 {
+        changes.push("Applied ${body.model} prompt grammar and studio canon context".clone())
+    }
+    PromptRefineOut {
+        mode: "ai",
+        model_used: keys.llm_model.clone(),
+        prompt: prompt_out,
+        negative_prompt: neg_out,
+        changes,
+        note,
+        used_refs: ctx.refs.len().to_i64(),
+        used_characters: ctx.used_characters.clone(),
+    }
+}
+
+priv fn local_lighting_clause(tod: str, weather: str, mood: str) -> str {
+    let t = core.low(tod)
+    let w = core.low(weather)
+    let m = core.low(mood)
+    if w.contains("rain") || w.contains("storm") {
+        return "motivated overcast light filtered through rain, wet-surface speculars and soft cool shadow wrap, with warm practical accents where motivated"
+    }
+    if t.contains("night") {
+        return "low-key night lighting with a single motivated practical key (window spill, sodium streetlight or lamp pool), deep controlled shadow falloff and cool ambient fill"
+    }
+    if t.contains("dusk") || t.contains("sunset") || t.contains("golden") {
+        return "low warm horizon key light raking across surfaces, cool blue sky fill in shadow and long soft shadow edges"
+    }
+    if t.contains("dawn") {
+        return "soft pre-sunrise cool skylight with a faint warm horizon rim and delicate low-contrast gradients"
+    }
+    if m.contains("tense") || m.contains("dread") || m.contains("noir") || m.contains("grim") {
+        return "directional hard side key light with crisp shadow geometry, narrow falloff and controlled negative fill"
+    }
+    "soft directional daylight from one clear window or sky direction, natural skin rendering and clean shadow roll-off"
+}
+
+priv fn refine_prompt_local(body: PromptRefineBody, ctx: PromptCtx) -> PromptRefineOut {
+    let is_h3 = body.model == "minimax-h3-image"
+    let is_video = body.kind == "video"
+    let core_raw = if body.prompt.trim().is_empty() { "Single dramatic subject in a readable cinematic frame" } else { body.prompt.trim() }
+    let core_clean = if core_raw.ends_with(".") { core_raw[..core_raw.len() - 1].clone() } else { core_raw }
+    let h = stable_hash_mod(body.prompt, 997)
+    let changes: Vec<str> = Vec.new()
+
+    let prompt_out = ""
+    let neg_out = body.negative_prompt.clone()
+
+    if is_video {
+        let paces = ["unhurried, deliberate", "measured, steadily building", "restrained, breath-held", "brisk, decisive"].to_vec()
+        let cams = [
+            "a single slow push-in that tightens as the action peaks",
+            "one steady lateral dolly move parallel to the subject",
+            "a locked-off static camera with subtle reframing only from subject movement",
+        ].to_vec()
+        let cam_idx = h % 3
+        let pace_idx = h % 4
+        let cam_choice = cams[cam_idx].clone()
+        let pace_choice = paces[pace_idx].clone()
+        let cam_text = if body.model == "studio_animatic" {
+            "The local motion clip applies a gentle slow zoom and lateral pan on one rendered frame (local Ken-Burns motion only, no character re-animation)"
+        } else {
+            "The camera executes ${cam_choice}".clone()
+        }
+        let sound_tail = if body.model == "minimax-h3-image" || body.model.contains("h3") {
+            ", with clear positive sound cues of soft room tone and natural physical action sound"
+        } else {
+            ""
+        }
+        prompt_out = "${core_clean} unfolds with ${pace_choice} pace and one clear physical intention. ${cam_text}. Character identity, wardrobe, lighting direction and background layout stay unchanged${sound_tail}."
+        changes.push("Formatted 3-sentence motion prompt (action+pace, single camera move, preserved elements)")
+        if body.model == "studio_animatic" {
+            changes.push("Described local Ken-Burns camera motion honestly for studio_animatic")
+        }
+        if sound_tail.len() > 0 { changes.push("Added positive H3 sound cues without negative strings") }
+    } else {
+        let aspect = if ctx.aspect_ratio.trim().is_empty() { "2.39:1" } else { ctx.aspect_ratio.trim() }
+        let light = local_lighting_clause(ctx.time_of_day, ctx.weather, ctx.mood)
+        let pal = if ctx.palette.trim().is_empty() { "muted teal shadows, warm amber highlights and neutral skin tones" } else { ctx.palette.trim() }
+        let finishes = [
+            "tactile micro-texture in worn fabric weave, skin pores and matte surfaces, with faint airborne dust catching light",
+            "tactile material contrast between brushed worn metal, porous stone and soft atmospheric haze in the far plane",
+            "tactile natural surfaces with fine grain, subtle moisture sheen and layered atmospheric depth separating foreground from background",
+        ].to_vec()
+        let finish_txt = finishes[h % 3]
+        let lens_part = if ctx.lens_kit.trim().is_empty() { "natural 50mm-feel perspective with gentle shallow depth falloff on the focal plane" } else { "lens character inspired by ${ctx.lens_kit.trim()}" }
+
+        let ref_clauses: Vec<str> = Vec.new()
+        for i in 0..ctx.refs.len() {
+            let r = ctx.refs[i]
+            let n = i.to_i64() + 1
+            let tn = if r.title.is_empty() { "reference ${n}" } else { r.title.clone() }
+            if is_h3 {
+                let tag = "<Picture ${n}>"
+                if i == 0 && !body.edit_mode.trim().is_empty() {
+                    ref_clauses.push("${tag} is the base image — <Picture 1>'s composition and pose are preserved, applying only the requested edit; '${tn}'.")
+                } else {
+                    ref_clauses.push("${tag} supplies the ${r.role} reference ('${tn}') with faithful identity and defining features.")
+                }
+            } else {
+                ref_clauses.push("Reference ${n} (${r.role}, '${tn}'): preserve its defining ${r.role} characteristics faithfully.")
+            }
+            if !r.note_text.is_empty() {
+                ref_clauses.push("Reference note ${n}: ${r.note_text}")
+            }
+        }
+
+        let parts: Vec<str> = Vec.new()
+        if !body.edit_mode.trim().is_empty() {
+            parts.push("Edit instruction (${body.edit_mode}): apply only the requested change below and preserve all unmentioned elements, facial identity, outfit and framing —")
+        }
+        parts.push("${core_clean}.")
+        parts.push("One clear focal point composed for ${aspect} framing with deliberate negative space and readable depth layers.")
+        parts.push("Lighting: ${light}.")
+        parts.push("Color palette: ${pal}.")
+        parts.push("Detail and lens feel: ${finish_txt}; ${lens_part}.")
+        if !ctx.style_name.trim().is_empty() || !ctx.style_prompt.trim().is_empty() {
+            parts.push("Style canon (${ctx.style_name}): ${ctx.style_prompt.trim()}.")
+        }
+        parts.push("Film finish: subtle 35mm film grain, gentle highlight halation and a filmic contrast curve with clean uncluttered background separation where unmentioned.")
+        if ref_clauses.len() > 0 {
+            parts.push(std.text.join(ref_clauses, " "))
+        }
+        prompt_out = std.text.join(parts, " ")
+
+        changes.push("Preserved user's subject core and added single-focal-point composition for ${aspect}".clone())
+        changes.push("Added scene-matched lighting layer (time=${ctx.time_of_day}, weather=${ctx.weather}, mood=${ctx.mood})".clone())
+        changes.push("Added project palette harmony, material micro-textures and lens/grain finish")
+        if ref_clauses.len() > 0 {
+            if is_h3 {
+                changes.push("Appended <Picture N> reference bindings with explicit preservation language")
+            } else {
+                changes.push("Appended ${ctx.refs.len().to_i64()} numbered reference role clause(s) and note text".clone())
+            }
+        }
+        if !is_h3 && ctx.style_negative.trim().is_empty() == false {
+            if neg_out.trim().is_empty() {
+                neg_out = ctx.style_negative.trim().clone()
+            }
+        }
+    }
+
+    if is_h3 { neg_out = "" }
+    PromptRefineOut {
+        mode: "local",
+        model_used: "local-craft-v1",
+        prompt: prompt_out,
+        negative_prompt: neg_out,
+        changes,
+        note: "Local template craft expansion (no LLM configured) — rule-based detail layering, not generative AI. Add an OpenAI/OpenRouter-compatible LLM key in Settings for AI agent refinement.",
+        used_refs: ctx.refs.len().to_i64(),
+        used_characters: ctx.used_characters.clone(),
+    }
+}
+
+priv fn refine_prompt_impl(body: PromptRefineBody) -> PromptRefineOut needs { sql.Db, http.Client } fails { ApiError } {
+    let keys = load_gen_keys()?
+    if keys.llm_mode == "ai_only" && keys.llm_key.trim().is_empty() {
+        fail api_err(400, "llm_key_required", "LLM mode is AI only — add an LLM API key in Settings or change LLM mode to Auto / Local only")
+    }
+    let ctx = assemble_prompt_ctx(body.clone())?
+    if !body.use_local && keys.llm_mode != "local_only" && !keys.llm_key.trim().is_empty() {
+        return refine_prompt_ai(body, ctx, keys)?
+    }
+    refine_prompt_local(body, ctx)
+}
+
+priv fn valid_story_kind(k: str) -> bool {
+    k == "action" || k == "character" || k == "dialogue" || k == "parenthetical" || k == "transition"
+}
+
+priv fn canonical_speaker(raw: str, known: [str]) -> str {
+    let low = core.low(raw.trim())
+    for k in known {
+        if core.low(k) == low && !k.trim().is_empty() { return k.trim().clone() }
+    }
+    raw.trim().clone()
+}
+
+priv fn script_rows_to_refine_lines(rows: [ScriptLineRow]) -> Vec<StoryRefineLine> {
+    let out: Vec<StoryRefineLine> = Vec.new()
+    for l in rows {
+        if l.kind == "scene" { continue }
+        let k = if valid_story_kind(l.kind) { l.kind.clone() } else { "action" }
+        let sp = l.speaker.trim().clone()
+        let tx = if k == "character" {
+            let src = if l.text.trim().is_empty() { sp.clone() } else { l.text.trim().clone() }
+            core.up(src)
+        } else {
+            l.text.clone()
+        }
+        let sp_out = if k == "character" || k == "dialogue" { sp } else { "" }
+        out.push(StoryRefineLine { kind: k, speaker: sp_out, text: tx, delivery: l.delivery.clone() })
+    }
+    out
+}
+
+priv fn format_refined_lines(lines: [StoryRefineLine]) -> str {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let k = l.kind.clone()
+        if i > 0 {
+            let pk = lines[i - 1].kind.clone()
+            let tight = (pk == "character" && (k == "dialogue" || k == "parenthetical")) || (pk == "parenthetical" && k == "dialogue") || (pk == "dialogue" && k == "dialogue")
+            buf.push_str(if tight { "\n" } else { "\n\n" })
+        }
+        if k == "character" {
+            let raw_nm = if l.text.trim().is_empty() { l.speaker.clone() } else { l.text.clone() }
+            buf.push_str(core.up(raw_nm.trim()))
+            if !l.delivery.trim().is_empty() { buf.push_str("  (${l.delivery.trim()})") }
+        } else if k == "parenthetical" {
+            let t = l.text.trim()
+            if t.starts_with("(") { buf.push_str(t) } else { buf.push_str("(${t})") }
+        } else {
+            buf.push_str(l.text.trim())
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+priv struct StoryTarget {
+    pub is_block: bool,
+    pub scope: str,
+    pub project_id: str,
+    pub scene_id: str,
+    pub block_id: str,
+    pub heading: str,
+    pub orig_block_text: str,
+    pub orig_lines: Vec<ScriptLineRow>,
+    pub body_lines: Vec<ScriptLineRow>,
+    pub original_text: str,
+}
+
+priv fn resolve_story_target(body: StoryRefineBody) -> StoryTarget needs { sql.Db } fails { ApiError } {
+    let is_block = body.scope == "block" || (!body.block_id.is_empty() && body.scope != "scene" && body.scope != "lines")
+    if is_block {
+        if body.block_id.trim().is_empty() { fail api_err(400, "block_required", "block_id is required for block refine scope") }
+        let b = get_story_block_row(body.block_id)?
+        if !body.project_id.is_empty() && body.project_id != b.project_id {
+            fail api_err(400, "project_mismatch", "Story block does not belong to project_id")
+        }
+        return StoryTarget {
+            is_block: true,
+            scope: "block",
+            project_id: b.project_id.clone(),
+            scene_id: "",
+            block_id: b.id.clone(),
+            heading: "",
+            orig_block_text: b.text.clone(),
+            orig_lines: Vec.new(),
+            body_lines: Vec.new(),
+            original_text: b.text.clone(),
+        }
+    }
+    let sid = body.scene_id.trim().clone()
+    if sid.is_empty() && body.line_ids.len() > 0 {
+        let ln = get_line(body.line_ids[0])?
+        sid = ln.scene_id.clone()
+    }
+    if sid.is_empty() { fail api_err(400, "scene_required", "scene_id is required for scene or lines refine") }
+    let sc = get_scene(sid)?
+    if !body.project_id.is_empty() && body.project_id != sc.project_id {
+        fail api_err(400, "project_mismatch", "Scene does not belong to project_id")
+    }
+    let all_lines = list_scene_lines(sid)?
+    let orig_body: Vec<ScriptLineRow> = Vec.new()
+    let target_body: Vec<ScriptLineRow> = Vec.new()
+    for l in all_lines {
+        if l.kind == "scene" { continue }
+        orig_body.push(l.clone())
+        let keep = if body.scope == "lines" && body.line_ids.len() > 0 { str_in_list(body.line_ids.view_of(), l.id) } else { true }
+        if keep { target_body.push(l.clone()) }
+    }
+    let ref_lines = script_rows_to_refine_lines(target_body.view_of())
+    StoryTarget {
+        is_block: false,
+        scope: if body.scope == "lines" { "lines" } else { "scene" },
+        project_id: sc.project_id.clone(),
+        scene_id: sc.id.clone(),
+        block_id: "",
+        heading: sc.heading.clone(),
+        orig_block_text: "",
+        orig_lines: orig_body,
+        body_lines: target_body,
+        original_text: format_refined_lines(ref_lines.view_of()),
+    }
+}
+
+priv fn story_series_meta(pid: str) -> (str, i64) needs { sql.Db } {
+    let rows: Vec<SeriesMetaSlim> = q_all<SeriesMetaSlim>(sql"SELECT project_id, project_kind, target_runtime_minutes FROM project_series_meta WHERE project_id = ${pid}") catch { _ => Vec.new() }
+    if rows.len() > 0 { return (rows[0].project_kind.clone(), rows[0].target_runtime_minutes) }
+    ("feature", 120)
+}
+
+priv fn build_story_context(t: StoryTarget) -> str needs { sql.Db } fails { ApiError } {
+    let p = get_project(t.project_id)?
+    let (proj_kind, target_min) = story_series_meta(t.project_id)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("Project title: ${p.name}\nFormat: ${proj_kind} (target runtime ${target_min} min), genre=${p.genre}, style=${p.style_name}\n")
+    buf.push_str("Logline: ${clip_txt(p.logline, 400)}\n")
+    if !p.world_summary.trim().is_empty() { buf.push_str("World summary: ${clip_txt(p.world_summary, 700)}\n") }
+    if !p.memory_text.trim().is_empty() { buf.push_str("Project memory: ${clip_txt(p.memory_text, 1500)}\n") }
+    buf.push_str("Style prompt: ${clip_txt(p.style_prompt, 300)}\n")
+
+    if !t.scene_id.is_empty() {
+        let ep_links: Vec<EpIdSlim> = q_all<EpIdSlim>(sql"SELECT episode_id FROM scene_episodes WHERE scene_id = ${t.scene_id}") catch { _ => Vec.new() }
+        if ep_links.len() > 0 {
+            let eid = ep_links[0].episode_id.clone()
+            let eps: Vec<EpBriefSlim> = q_all<EpBriefSlim>(sql"SELECT episode_num, title, logline FROM episodes WHERE id = ${eid}") catch { _ => Vec.new() }
+            if eps.len() > 0 {
+                buf.push_str("Episode ${eps[0].episode_num}: ${eps[0].title} — ${clip_txt(eps[0].logline, 300)}\n")
+            }
+        }
+    }
+
+    let chars = list_characters(t.project_id)?
+    let cbuf = std.bytes.Bytes.new()
+    let c_lim = if chars.len() > 40 { 40 } else { chars.len() }
+    for i in 0..c_lim {
+        let c = chars[i]
+        cbuf.push_str("- ${c.name} (tier=${c.role_tier}): canon=${clip_txt(c.canonical_block, 250)}; appearance=${clip_txt(c.appearance, 140)}; personality=${clip_txt(c.personality, 200)}\n")
+    }
+    let cs = cbuf.to_str() ?? ""
+    if !cs.is_empty() { buf.push_str("Character canon:\n${cs}") }
+
+    let locs = list_locations(t.project_id)?
+    let lbuf = std.bytes.Bytes.new()
+    let l_lim = if locs.len() > 20 { 20 } else { locs.len() }
+    for i in 0..l_lim {
+        let lc = locs[i]
+        lbuf.push_str("- ${lc.name}: ${clip_txt(lc.canonical_block, 200)}\n")
+    }
+    let ls = lbuf.to_str() ?? ""
+    if !ls.is_empty() { buf.push_str("Location canon:\n${ls}") }
+
+    if !t.scene_id.is_empty() {
+        let scenes = list_all_scenes(t.project_id)?
+        let idx: i64 = -1
+        for i in 0..scenes.len() {
+            if scenes[i].id == t.scene_id { idx = i.to_i64() }
+        }
+        if idx > 0 {
+            let prev = scenes[(idx - 1).to_u64()]
+            let plines = list_scene_lines(prev.id)?
+            let non_sc: Vec<ScriptLineRow> = Vec.new()
+            for pl in plines { if pl.kind != "scene" { non_sc.push(pl.clone()) } }
+            let start_tail = if non_sc.len() > 6 { non_sc.len() - 6 } else { 0 }
+            let tail_slice = non_sc.slice(start_tail, non_sc.len())
+            let tail_ref = script_rows_to_refine_lines(tail_slice.view_of())
+            buf.push_str("Previous scene (${prev.heading}, synopsis: ${clip_txt(prev.synopsis, 250)}) last lines:\n${format_refined_lines(tail_ref.view_of())}\n")
+        }
+        if idx >= 0 && (idx + 1).to_u64() < scenes.len() {
+            let nxt = scenes[(idx + 1).to_u64()]
+            buf.push_str("Next scene (${nxt.heading}, synopsis: ${clip_txt(nxt.synopsis, 300)}) — preserve continuity leading into this.\n")
+        }
+        buf.push_str("Current scene heading (handled separately — NEVER output scene kind lines): ${t.heading}\n")
+    }
+    clip_txt(buf.to_str() ?? "", 10500)
+}
+
+priv fn selected_skill_ids(body_skills: [str], proj_kind: str, scope: str) -> Vec<str> {
+    let valid: Vec<str> = ["director", "acting", "dialogue", "series", "continuity"].to_vec()
+    let out: Vec<str> = Vec.new()
+    for s in body_skills {
+        if str_in_list(valid.view_of(), s) && !out.contains(s.clone()) { out.push(s.clone()) }
+    }
+    if out.len() == 0 {
+        out.push("director")
+        out.push("acting")
+        out.push("dialogue")
+    }
+    if proj_kind == "series" && scope == "scene" && !out.contains("series") {
+        out.push("series")
+    }
+    out
+}
+
+priv fn normalize_llm_story_lines(raw_lines: [StoryRefineLine], orig_body: [ScriptLineRow], cast_names: [str]) -> Vec<StoryRefineLine> {
+    let known: Vec<str> = Vec.new()
+    for cn in cast_names { known.push(cn.clone()) }
+    let last_speaker = ""
+    for l in orig_body {
+        if l.kind == "character" {
+            let sp = if l.speaker.trim().is_empty() { l.text.trim().clone() } else { l.speaker.trim().clone() }
+            let can = canonical_speaker(sp, cast_names)
+            if last_speaker.is_empty() { last_speaker = can.clone() }
+            known.push(can)
+        }
+    }
+    let out: Vec<StoryRefineLine> = Vec.new()
+    for item in raw_lines {
+        if out.len() >= 200 { break }
+        let k_raw = item.kind.trim()
+        if k_raw == "scene" || k_raw == "act" { continue }
+        let t = collapse_ws_line(item.text)
+        if t.is_empty() { continue }
+        if k_raw == "character" {
+            let base = if item.speaker.trim().is_empty() { t.clone() } else { item.speaker.trim().clone() }
+            let sp = canonical_speaker(base, known.view_of())
+            if sp.is_empty() { continue }
+            last_speaker = sp.clone()
+            let cue_text = core.up(sp.clone())
+            out.push(StoryRefineLine { kind: "character", speaker: sp, text: cue_text, delivery: item.delivery.trim().clone() })
+        } else if k_raw == "dialogue" {
+            let sp_raw = if item.speaker.trim().is_empty() { last_speaker.clone() } else { item.speaker.trim().clone() }
+            let sp = canonical_speaker(sp_raw, known.view_of())
+            if sp.is_empty() {
+                out.push(StoryRefineLine { kind: "action", speaker: "", text: t, delivery: "" })
+            } else {
+                out.push(StoryRefineLine { kind: "dialogue", speaker: sp, text: t, delivery: item.delivery.trim().clone() })
+            }
+        } else {
+            let k = if valid_story_kind(k_raw) { k_raw.clone() } else { "action" }
+            out.push(StoryRefineLine { kind: k, speaker: "", text: t, delivery: "" })
+        }
+    }
+    out
+}
+
+priv fn refine_story_local(t: StoryTarget, skills_used: [str]) -> StoryRefineOut needs { sql.Db } {
+    let chars: Vec<CharacterRow> = list_characters(t.project_id) catch { _ => Vec.new() }
+    let cast_names: Vec<str> = Vec.new()
+    for c in chars { cast_names.push(c.name.clone()) }
+    let checks = skill_craft_checks(skills_used)
+    let check_lim = 5
+    if checks.len() < check_lim { check_lim = checks.len() }
+
+    let changes: Vec<str> = Vec.new()
+    if t.is_block {
+        let tidied = tidy_multiline(t.orig_block_text)
+        if tidied != t.orig_block_text { changes.push("Normalized whitespace and line breaks without changing wording") }
+        else { changes.push("Block text already clean — wording preserved verbatim") }
+        for i in 0..check_lim { changes.push("Craft check: ${checks[i]}") }
+        return StoryRefineOut {
+            mode: "local",
+            model_used: "local-craft-v1",
+            scope: "block",
+            scene_id: "",
+            block_id: t.block_id.clone(),
+            summary: "Local formatting & speaker-name tidy (LLM not configured — no AI story rewrite performed)",
+            changes,
+            original_text: t.orig_block_text.clone(),
+            refined_text: tidied,
+            lines: Vec.new(),
+            skills_used: skills_used.to_vec(),
+            note: "Offline local tidy only — spacing/whitespace cleanup, zero plot or prose rewriting. Add an OpenAI/OpenRouter-compatible LLM key in Settings (and uncheck Local tidy) for generative AI story refinement.",
+        }
+    }
+
+    let out_lines: Vec<StoryRefineLine> = Vec.new()
+    let fixes: i64 = 0
+    let last_speaker: str = ""
+    for row in t.body_lines {
+        let orig_sp: str = row.speaker.clone()
+        let orig_tx: str = row.text.clone()
+        let orig_k: str = row.kind.clone()
+        let k: str = if orig_k == "character" || orig_k == "dialogue" || orig_k == "parenthetical" || orig_k == "transition" { orig_k.clone() } else if orig_k == "note" || orig_k == "shot" { orig_k.clone() } else { "action" }
+        let sp: str = orig_sp.clone()
+        let tx: str = orig_tx.clone()
+        let dlv = row.delivery.trim().clone()
+        if k == "character" {
+            let raw_nm = if tx.trim().is_empty() { sp.trim() } else { tx.trim() }
+            let canon = canonical_speaker(raw_nm, cast_names.view_of())
+            sp = canon.clone()
+            tx = core.up(canon)
+            last_speaker = sp.clone()
+        } else if k == "dialogue" {
+            if sp.trim().is_empty() { sp = last_speaker.clone() }
+            tx = collapse_ws_line(tx)
+        } else if k == "parenthetical" {
+            let pt = tx.trim().clone()
+            if pt.starts_with("(") { pt = pt[1..].trim().clone() }
+            if pt.ends_with(")") && pt.len() > 0 {
+                let inner_end = pt.len() - 1
+                pt = pt[0..inner_end].trim().clone()
+            }
+            tx = pt
+        } else {
+            sp = ""
+            tx = collapse_ws_line(tx)
+        }
+        if sp != orig_sp || tx != orig_tx { fixes += 1 }
+        out_lines.push(StoryRefineLine { kind: k, speaker: sp, text: tx, delivery: dlv })
+    }
+    let refined = format_refined_lines(out_lines.view_of())
+    if fixes > 0 {
+        changes.push("Applied ${fixes} formatting / speaker-casing / speaker-field fixes (no plot or dialogue invented)".clone())
+    } else {
+        changes.push("0 formatting fixes needed — speaker casing and spacing already clean; text preserved verbatim")
+    }
+    for i in 0..check_lim { changes.push("Craft check: ${checks[i]}") }
+    StoryRefineOut {
+        mode: "local",
+        model_used: "local-craft-v1",
+        scope: t.scope.clone(),
+        scene_id: t.scene_id.clone(),
+        block_id: "",
+        summary: "Local formatting & speaker-name tidy (LLM not configured — no AI story rewrite performed)",
+        changes,
+        original_text: t.original_text.clone(),
+        refined_text: refined,
+        lines: out_lines,
+        skills_used: skills_used.to_vec(),
+        note: "Offline local formatting tidy (not an AI rewrite) — canonical speaker casing, dialogue speaker fill and spacing only; no plot or dialogue invented. Add an OpenAI/OpenRouter-compatible LLM key in Settings (and uncheck Local tidy) for generative AI story refinement.",
+    }
+}
+
+priv fn refine_story_impl(body: StoryRefineBody) -> StoryRefineOut needs { sql.Db, http.Client } fails { ApiError } {
+    let t = resolve_story_target(body.clone())?
+    let (proj_kind, _) = story_series_meta(t.project_id)
+    let skills_used = selected_skill_ids(body.skills.view_of(), proj_kind, t.scope)
+    let skills_joined = std.text.join(skills_used, ", ")
+    let keys = load_gen_keys()?
+    if keys.llm_mode == "ai_only" && keys.llm_key.trim().is_empty() {
+        fail api_err(400, "llm_key_required", "LLM mode is AI only — add an LLM API key in Settings or change LLM mode to Auto / Local only")
+    }
+    if body.use_local || keys.llm_mode == "local_only" || keys.llm_key.trim().is_empty() {
+        return refine_story_local(t, skills_used.view_of())
+    }
+
+    let skills_block = skill_prompts_join(skills_used.view_of())
+    let contract = if t.is_block {
+        "Return ONLY JSON of exact shape {\"summary\":\"short summary of edit\",\"changes\":[\"concrete change 1\",\"concrete change 2\"],\"text\":\"the full refined block text\"}. Never wrap in prose commentary."
+    } else {
+        r#"Return ONLY JSON of exact shape {"summary":"short summary","changes":["concrete change 1","concrete change 2"],"lines":[{"kind":"action","speaker":"","text":"...","delivery":""}]}.
+HARD OUTPUT & STORAGE CONVENTION (FLICKLONG Fountain storage):
+- `kind` MUST be ONLY one of: action, character, dialogue, parenthetical, transition. NEVER emit `scene` or `act` heading rows (the scene heading is stored separately).
+- A speaker cue is its OWN row: {"kind":"character","text":"MAYA","speaker":"Maya"} where `text` is the UPPERCASE speaker name and `speaker` is the speaker name.
+- Every spoken line goes in a FOLLOWING row: {"kind":"dialogue","text":"Spoken words here.","speaker":"Maya"} with `speaker` matching the preceding character speaker. Spoken words NEVER go inside the `character` row's text.
+- Parentheticals use {"kind":"parenthetical","text":"quietly","speaker":""} and optional `delivery` on dialogue rows holds delivery tone when useful.
+- Return the COMPLETE refined scene (or the complete replacement for the selected lines), NOT a diff, NOT line numbers, and at most 200 lines.
+ONE-SHOT EXAMPLE of valid `lines` array:
+[{"kind":"character","text":"MAYA","speaker":"Maya"},{"kind":"dialogue","speaker":"Maya","text":"You kept the ferry running all night.","delivery":"low"},{"kind":"parenthetical","text":"she looks at the winch","speaker":""},{"kind":"dialogue","speaker":"Maya","text":"Then let me pay for it.","delivery":""},{"kind":"action","text":"Tom's hand stops on the winch handle. Rain needles the open doorway.","delivery":""}]"#
+    }
+    let rules = "HARD PRESERVATION RULES: Do NOT change story outcome, plot events, relationships or canon facts unless the user's explicit instruction below asks for it. Preserve existing speaker names (canonical casing from the cast bible) unless a merge/split requires one of the existing scene names. Keep the script language of the original (English unless original is non-English). Only rewrite what needs improvement; keep lines that already work. Do NOT add author-level omniscience to characters — they only know what they witnessed or were told."
+    let sys_prompt = "You are FLICKLONG's story refinement agent combining the assigned craft skills below.\n\n${skills_block}\n\n${contract}\n\n${rules}"
+    let instruction = if body.instruction.trim().is_empty() { "Strengthen craft, playable subtext, specificity and scene turn while honoring the selected skills and preserving story facts." } else { body.instruction.trim() }
+    let ctx = build_story_context(t)?
+    let target_label = if t.is_block { "TARGET STORY BLOCK TEXT:" } else if t.scope == "lines" { "TARGET SCRIPT LINES (replace this exact selection with your lines array):" } else { "TARGET SCENE SCRIPT BODY (character cues, parentheticals, dialogue, action):" }
+    let user_prompt = "Craft context:\n${ctx}\n\nUser direction / instruction:\n${instruction}\n\n${target_label}\n${clip_txt(t.original_text, 18000)}\n\nOutput the JSON now."
+
+    let content = call_refine_llm(sys_prompt, user_prompt, 0.6, keys)?
+    let obj_str = extract_json_obj(content)
+    let parsed: Option<StoryLlmOut> = if !obj_str.is_empty() {
+        try { .Some(std.json.decode<StoryLlmOut>(obj_str)?) } catch { _ => .None }
+    } else {
+        .None
+    }
+
+    if t.is_block {
+        let refined = ""
+        let summary = "AI story block refinement"
+        let changes: Vec<str> = Vec.new()
+        match parsed {
+            .Some(p) => {
+                if !p.text.trim().is_empty() { refined = p.text.trim().clone() }
+                if refined.is_empty() && !p.refined_text.trim().is_empty() { refined = p.refined_text.trim().clone() }
+                if !p.summary.trim().is_empty() { summary = p.summary.trim().clone() }
+                changes = p.changes.clone()
+            }
+            .None => (),
+        }
+        if refined.is_empty() {
+            refined = content.trim().clone()
+            if refined.is_empty() {
+                fail api_err(502, "llm_refine_invalid", "LLM block refine returned empty text; refusing empty result")
+            }
+            if changes.len() == 0 { changes.push("Used raw LLM text output (JSON envelope not parsed)") }
+        }
+        return StoryRefineOut {
+            mode: "ai",
+            model_used: keys.llm_model.clone(),
+            scope: "block",
+            scene_id: "",
+            block_id: t.block_id.clone(),
+            summary,
+            changes,
+            original_text: t.original_text.clone(),
+            refined_text: refined,
+            lines: Vec.new(),
+            skills_used,
+            note: "AI refinement by ${keys.llm_model} with skills: ${skills_joined}".clone(),
+        }
+    }
+
+    let cast_rows = list_characters(t.project_id)?
+    let cn_strs: Vec<str> = Vec.new()
+    for c in cast_rows { cn_strs.push(c.name.clone()) }
+    let raw_llm_lines: Vec<StoryRefineLine> = match parsed {
+        .Some(p) => p.lines.clone(),
+        .None => Vec.new(),
+    }
+    let valid_lines = normalize_llm_story_lines(raw_llm_lines.view_of(), t.orig_lines.view_of(), cn_strs.view_of())
+    if valid_lines.len() == 0 {
+        fail api_err(502, "llm_refine_invalid", "LLM returned 0 valid script lines; refusing to overwrite scene script")
+    }
+    let refined_text = format_refined_lines(valid_lines.view_of())
+    let summary = "AI scene script refinement"
+    let changes: Vec<str> = Vec.new()
+    match parsed {
+        .Some(p) => {
+            if !p.summary.trim().is_empty() { summary = p.summary.trim().clone() }
+            changes = p.changes.clone()
+        }
+        .None => (),
+    }
+    if changes.len() == 0 { changes.push("Rebuilt scene lines in FLICKLONG Fountain convention") }
+    StoryRefineOut {
+        mode: "ai",
+        model_used: keys.llm_model.clone(),
+        scope: t.scope.clone(),
+        scene_id: t.scene_id.clone(),
+        block_id: "",
+        summary,
+        changes,
+        original_text: t.original_text.clone(),
+        refined_text,
+        lines: valid_lines,
+        skills_used,
+        note: "AI refinement by ${keys.llm_model} with skills: ${skills_joined}. Preview text is built server-side 1:1 from `lines`.".clone(),
+    }
+}
+
+priv fn normalize_apply_lines(items: [StoryRefineLine]) -> Vec<StoryRefineLine> {
+    let out: Vec<StoryRefineLine> = Vec.new()
+    let last_speaker = ""
+    for item in items {
+        if out.len() >= 400 { break }
+        let kr = item.kind.trim()
+        if kr == "scene" || kr == "act" { continue }
+        let t = collapse_ws_line(item.text)
+        if t.is_empty() { continue }
+        if kr == "character" {
+            let sp = if item.speaker.trim().is_empty() { t.clone() } else { item.speaker.trim().clone() }
+            last_speaker = sp.clone()
+            let cue_text = core.up(sp.clone())
+            out.push(StoryRefineLine { kind: "character", speaker: sp, text: cue_text, delivery: item.delivery.trim().clone() })
+        } else if kr == "dialogue" {
+            let sp = if item.speaker.trim().is_empty() { last_speaker.clone() } else { item.speaker.trim().clone() }
+            out.push(StoryRefineLine { kind: "dialogue", speaker: sp, text: t, delivery: item.delivery.trim().clone() })
+        } else if kr == "parenthetical" || kr == "transition" || kr == "action" || kr == "note" || kr == "shot" {
+            out.push(StoryRefineLine { kind: kr, speaker: "", text: t, delivery: item.delivery.trim().clone() })
+        } else {
+            out.push(StoryRefineLine { kind: "action", speaker: "", text: t, delivery: "" })
+        }
+    }
+    out
+}
+
+priv fn scene_doc_id_for_lines(orig_rows: [ScriptLineRow], project_id: str) -> str needs { sql.Db } {
+    for r in orig_rows {
+        let rows: Vec<LineDocRow> = q_all<LineDocRow>(sql"SELECT line_id, doc_id FROM script_line_docs WHERE line_id = ${r.id}") catch { _ => Vec.new() }
+        if rows.len() > 0 && !rows[0].doc_id.is_empty() { return rows[0].doc_id.clone() }
+    }
+    let docs: Vec<DocIdSlim> = q_all<DocIdSlim>(sql"SELECT id FROM script_docs WHERE project_id = ${project_id} ORDER BY ord ASC LIMIT 1") catch { _ => Vec.new() }
+    if docs.len() > 0 { return docs[0].id.clone() }
+    ""
+}
+
+priv fn apply_story_refine_impl(body: ApplyStoryRefineBody) -> ApplyStoryRefineOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let is_block = body.scope == "block" || (!body.block_id.is_empty() && body.scope != "scene" && body.scope != "lines")
+    if is_block {
+        if body.block_id.trim().is_empty() { fail api_err(400, "block_required", "block_id required to apply block refine") }
+        let orig = get_story_block_row(body.block_id)?
+        if !body.project_id.is_empty() && body.project_id != orig.project_id {
+            fail api_err(400, "project_mismatch", "Story block does not belong to project_id")
+        }
+        let txt = body.refined_text.clone()
+        let qs: Vec<sql.Query> = Vec.new()
+        qs.push(sql"UPDATE story_blocks SET text = ${txt}, rev = rev + 1 WHERE id = ${orig.id}")
+        run_queries_tx(qs)?
+        let steps: Vec<UndoStep> = Vec.new()
+        steps.push(UndoStep { kind: "restore", table: "story_blocks", id: orig.id.clone(), data_json: jenc(orig), target_rev: orig.rev + 1 })
+        let gid = save_undo_group(orig.project_id.clone(), "AI refine block", steps)?
+        return ApplyStoryRefineOut { updated: 1, op_group_id: gid, scene_id: "", block_id: orig.id.clone() }
+    }
+
+    if body.scene_id.trim().is_empty() { fail api_err(400, "scene_required", "scene_id required to apply scene refine") }
+    let sc = get_scene(body.scene_id)?
+    if !body.project_id.is_empty() && body.project_id != sc.project_id {
+        fail api_err(400, "project_mismatch", "Scene does not belong to project_id")
+    }
+    let clean_lines = normalize_apply_lines(body.lines.view_of())
+
+    if body.scope == "lines" {
+        let qs: Vec<sql.Query> = Vec.new()
+        let steps: Vec<UndoStep> = Vec.new()
+        let updated: i64 = 0
+        if body.line_ids.len() > 0 {
+            let pair_lim = if body.line_ids.len() < body.lines.len() { body.line_ids.len() } else { body.lines.len() }
+            for i in 0..pair_lim {
+                let lid = body.line_ids[i].clone()
+                let orig = get_line(lid)?
+                if orig.scene_id != sc.id || orig.kind == "scene" { continue }
+                let one_nl: Vec<StoryRefineLine> = Vec.new()
+                one_nl.push(body.lines[i].clone())
+                let nl = normalize_apply_lines(one_nl.view_of())
+                let chosen = if nl.len() > 0 { nl[0].clone() } else { StoryRefineLine { kind: "action", speaker: "", text: body.lines[i].text.trim().clone(), delivery: body.lines[i].delivery.clone() } }
+                let k = chosen.kind.clone()
+                let tx = chosen.text.clone()
+                let sp = chosen.speaker.clone()
+                let dlv = chosen.delivery.clone()
+                qs.push(sql"UPDATE script_lines SET kind = ${k}, text = ${tx}, speaker = ${sp}, delivery = ${dlv}, rev = rev + 1 WHERE id = ${lid}")
+                steps.push(UndoStep { kind: "restore", table: "script_lines", id: lid, data_json: jenc(orig), target_rev: orig.rev + 1 })
+                updated += 1
+            }
+        } else {
+            let existing = list_scene_lines(sc.id)?
+            let non_sc: Vec<ScriptLineRow> = Vec.new()
+            for e in existing { if e.kind != "scene" { non_sc.push(e.clone()) } }
+            let pair_lim = if non_sc.len() < clean_lines.len() { non_sc.len() } else { clean_lines.len() }
+            for i in 0..pair_lim {
+                let orig = non_sc[i]
+                let lid = orig.id.clone()
+                let k = clean_lines[i].kind.clone()
+                let tx = clean_lines[i].text.clone()
+                let sp = clean_lines[i].speaker.clone()
+                let dlv = clean_lines[i].delivery.clone()
+                qs.push(sql"UPDATE script_lines SET kind = ${k}, text = ${tx}, speaker = ${sp}, delivery = ${dlv}, rev = rev + 1 WHERE id = ${lid}")
+                steps.push(UndoStep { kind: "restore", table: "script_lines", id: lid, data_json: jenc(orig), target_rev: orig.rev + 1 })
+                updated += 1
+            }
+        }
+        if updated == 0 { fail api_err(400, "lines_required", "No matching lines to patch for scope 'lines'") }
+        run_queries_tx(qs)?
+        let gid = save_undo_group(sc.project_id.clone(), "AI scene refine", steps)?
+        return ApplyStoryRefineOut { updated, op_group_id: gid, scene_id: sc.id.clone(), block_id: "" }
+    }
+
+    if clean_lines.len() == 0 {
+        fail api_err(400, "lines_required", "Scene apply requires a non-empty validated `lines` array (use block scope for free text)")
+    }
+
+    let all_scene_lines = list_scene_lines(sc.id)?
+    let orig_rows: Vec<ScriptLineRow> = Vec.new()
+    let heading_slo: i64 = 0
+    for l in all_scene_lines {
+        if l.kind == "scene" {
+            heading_slo = l.scene_line_ord
+        } else {
+            orig_rows.push(l.clone())
+        }
+    }
+    let doc_id = scene_doc_id_for_lines(orig_rows.view_of(), sc.project_id)
+
+    let steps: Vec<UndoStep> = Vec.new()
+    for o in orig_rows {
+        steps.push(UndoStep { kind: "reinsert_row", table: "script_lines", id: o.id.clone(), data_json: jenc(o.clone()), target_rev: 0 })
+    }
+
+    let qs: Vec<sql.Query> = Vec.new()
+    qs.push(sql"DELETE FROM script_lines WHERE scene_id = ${sc.id} AND kind != 'scene'")
+
+    for k_idx in 0..clean_lines.len() {
+        let item = clean_lines[k_idx]
+        let lid = "${new_id("ln")}_${k_idx}"
+        let slo = heading_slo + (k_idx.to_i64() + 1) * 1000
+        let glo = slo + k_idx.to_i64()
+        let row = ScriptLineRow {
+            id: lid.clone(),
+            project_id: sc.project_id.clone(),
+            scene_id: sc.id.clone(),
+            act_id: sc.act_id.clone(),
+            line_ord: glo,
+            scene_line_ord: slo,
+            kind: item.kind.clone(),
+            speaker: item.speaker.clone(),
+            text: item.text.clone(),
+            delivery: item.delivery.clone(),
+            audio_path: "",
+            audio_duration_ms: 0,
+            rev: 1,
+        }
+        qs.push(line_row_insert_q(row))
+        if !doc_id.is_empty() {
+            qs.push(sql"INSERT OR REPLACE INTO script_line_docs(line_id, doc_id) VALUES(${lid}, ${doc_id})")
+        }
+        steps.push(UndoStep { kind: "delete_row", table: "script_lines", id: lid, data_json: "{}", target_rev: 1 })
+    }
+
+    run_queries_tx(qs)?
+    run_queries_tx(normalize_story_queries(sc.project_id)?)?
+    let gid = save_undo_group(sc.project_id.clone(), "AI scene refine", steps)?
+    ApplyStoryRefineOut { updated: clean_lines.len().to_i64(), op_group_id: gid, scene_id: sc.id.clone(), block_id: "" }
+}

@@ -110,7 +110,7 @@ pub fn duplicate_project_deep(pid: str) -> ProjectRow needs { sql.Db, std.sys.Cl
     let styles = list_styles(pid)?
     for st in styles {
         let nsid = new_id("st")
-        qs.push(sql"INSERT INTO styles(id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns) VALUES(${nsid}, ${new_pid}, ${st.name}, ${st.category}, ${st.prompt}, ${st.negative_prompt}, ${st.ref_path}, 1, ${st.created_ns})")
+        qs.push(sql"INSERT INTO styles(id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns, ref_paths_json) VALUES(${nsid}, ${new_pid}, ${st.name}, ${st.category}, ${st.prompt}, ${st.negative_prompt}, ${st.ref_path}, 1, ${st.created_ns}, ${st.ref_paths_json})")
     }
 
     let old_shots = list_project_shots(pid)?
@@ -121,7 +121,7 @@ pub fn duplicate_project_deep(pid: str) -> ProjectRow needs { sql.Db, std.sys.Cl
         let ntk = mp_get(tk_map, t.id, "")
         let shid = map_sh_id_shot(t.shot_id, sh_map)
         qs.push(build_take_copy_q(t, ntk, new_pid.clone(), shid))
-        qs.push(sql"INSERT INTO take_extras(take_id, width, height, references_json, is_draft, script_line_id) SELECT ${ntk}, width, height, references_json, is_draft, script_line_id FROM take_extras WHERE take_id = ${t.id}")
+        qs.push(sql"INSERT INTO take_extras(take_id, width, height, references_json, is_draft, script_line_id, cost_micros) SELECT ${ntk}, width, height, references_json, is_draft, script_line_id, cost_micros FROM take_extras WHERE take_id = ${t.id}")
     }
 
     for s in old_shots {

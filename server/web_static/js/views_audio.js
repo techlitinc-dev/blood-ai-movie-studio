@@ -137,14 +137,14 @@ async function mountAudioInto(listHost, mainHost, sceneId, preferredLineId, onRe
     const cv = document.getElementById('aw-canvas');
     if (!cv) return;
     const ctx = cv.getContext('2d');
-    ctx.fillStyle = '#0b0e15'; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.fillStyle = '#f4f2ed'; ctx.fillRect(0, 0, cv.width, cv.height);
     const n = (peaks || []).length || 80;
     const bw = cv.width / n;
     const maxP = Math.max(8, ...(peaks || [100]));
     for (let i = 0; i < n; i++) {
       const v = peaks && peaks[i] ? peaks[i] / maxP : 0.08 + ((i * 37) % 11) / 60;
       const h = Math.max(2, v * (cv.height - 12));
-      ctx.fillStyle = progress >= 0 && i / n <= progress ? '#e2b35e' : '#3f6d72';
+      ctx.fillStyle = progress >= 0 && i / n <= progress ? '#c98d2a' : '#3f6d72';
       ctx.fillRect(i * bw + 1, (cv.height - h) / 2, Math.max(1, bw - 2), h);
     }
   };
@@ -296,8 +296,8 @@ async function mountAudioInto(listHost, mainHost, sceneId, preferredLineId, onRe
         const cv = document.getElementById('aw-canvas');
         if (cv) {
           const ctx = cv.getContext('2d');
-          ctx.fillStyle = '#0b0e15'; ctx.fillRect(0, 0, cv.width, cv.height);
-          ctx.strokeStyle = peak > 95 ? '#ed6b6b' : '#e2b35e'; ctx.lineWidth = 2; ctx.beginPath();
+          ctx.fillStyle = '#f4f2ed'; ctx.fillRect(0, 0, cv.width, cv.height);
+          ctx.strokeStyle = peak > 95 ? '#c93838' : '#c98d2a'; ctx.lineWidth = 2; ctx.beginPath();
           for (let i = 0; i < buf.length; i++) {
             const x = (i / buf.length) * cv.width;
             const y = cv.height / 2 + ((buf[i] - 128) / 128) * (cv.height * 0.44);

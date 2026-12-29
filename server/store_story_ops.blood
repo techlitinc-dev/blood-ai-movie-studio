@@ -32,6 +32,7 @@ pub struct CreateSceneBody {
     pub mood: str = "",
     pub count: i64 = 1,
     pub lines: Vec<LineInput> = [],
+    pub episode_id: str = "",
 }
 
 @derive(std.Json)
@@ -291,6 +292,13 @@ pub fn line_row_insert_q(row: ScriptLineRow) -> sql.Query {
 pub fn create_scene_full(project_id: str, body: CreateSceneBody, initial_lines: Vec<LineInput>) -> SceneRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let act = get_act(body.act_id)?
     if act.project_id != project_id { fail api_err(400, "bad_act", "Act does not belong to project") }
+    if !body.episode_id.is_empty() {
+        let ep_opt = q_opt<EpisodeRow>(sql"SELECT id, project_id, season_num, episode_num, title, logline, status, target_minutes, act_id, ord, rev, created_ns FROM episodes WHERE id = ${body.episode_id}")?
+        match ep_opt {
+            .Some(ep) => { if ep.project_id != project_id { fail api_err(400, "invalid_episode", "Episode does not belong to project") } },
+            .None => fail api_err(400, "invalid_episode", "Episode not found"),
+        }
+    }
     let count = if body.count < 1 { 1 } else if body.count > 100 { 100 } else { body.count }
     let current = list_all_scenes(project_id)?
     let current_ids: Vec<str> = Vec.new()
@@ -310,6 +318,9 @@ pub fn create_scene_full(project_id: str, body: CreateSceneBody, initial_lines: 
         let mood = body.mood
         let int_ext = parts.0
         queries.push(sql"INSERT INTO scenes(id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev) VALUES(${sid}, ${project_id}, ${body.act_id}, 1, 1, ${heading_clean}, ${int_ext}, ${loc_name}, '', ${tod}, ${weather}, ${synopsis}, ${mood}, 'todo', '', 1)")
+        if !body.episode_id.is_empty() {
+            queries.push(sql"INSERT OR REPLACE INTO scene_episodes(scene_id, project_id, episode_id) VALUES(${sid}, ${project_id}, ${body.episode_id})")
+        }
         let cid = new_id("cv")
         queries.push(sql"INSERT INTO canvases(id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom) VALUES(${cid}, ${sid}, ${project_id}, 1, 0.0, 0.0, 0.85)")
     }

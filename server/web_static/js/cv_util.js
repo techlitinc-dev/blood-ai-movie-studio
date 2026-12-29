@@ -1,6 +1,7 @@
 import { api, esc, icon, toast, mediaUrl, SIZE_OPTS, labelFrom } from './api.js';
 import { S } from './state.js';
 import { openColorRow, closeColorRows, downloadUrl } from './ui_ext.js';
+import { modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros } from './cv_image_studio.js';
 
 if (!S.linesMode || (S.linesMode === 'none' && !S.__linesInit)) {
   S.linesMode = 'all';
@@ -113,7 +114,7 @@ function lsGet(key, def) {
 
 export function getPrefs() {
   return {
-    theme: lsGet('cvTheme', 'light') === 'dark' ? 'dark' : 'light',
+    theme: 'light',
     minimap: lsGet('cvMinimap', '1') !== '0',
     playHover: lsGet('cvPlayHover', '1') !== '0',
     scrollZoom: lsGet('cvScrollZoom', '0') === '1',
@@ -122,6 +123,7 @@ export function getPrefs() {
 }
 
 export function setPref(key, val) {
+  if (key === 'theme') val = 'light';
   const map = { theme: 'cvTheme', minimap: 'cvMinimap', playHover: 'cvPlayHover', scrollZoom: 'cvScrollZoom', tidyMode: 'cvTidyMode' };
   const k = map[key] || key;
   const v = typeof val === 'boolean' ? (val ? '1' : '0') : String(val);
@@ -366,6 +368,10 @@ export function pickModel(kind, preferredId = '', preferredProvider = '') {
   const avail = list.filter(m => m.available);
   let m = list.find(x => x.id === preferredId && x.available);
   if (!m && preferredProvider) m = avail.find(x => x.provider === preferredProvider);
+  if (!m && k === 'frame') {
+    m = list.find(x => x.id === 'black-forest-labs-flux-1-schnell' && x.available)
+      || list.find(x => x.id === 'studio_concept' && x.available) || null;
+  }
   if (!m) m = avail[0] || list[0] || null;
   if (m) return { model: m.id, provider: m.provider, info: m };
   const fallback = k === 'video' ? { model: 'studio_animatic', provider: 'local' } : { model: 'studio_concept', provider: 'local' };
@@ -384,16 +390,18 @@ export function modelOptionsHtml(kind, currentModel, opts = {}) {
     effective = avail ? avail.id : '';
   }
   const out = [];
-  if (chosen && chosenInfo && !chosenUsable) {
-    out.push(`<option value="${esc(chosen)}" disabled data-unavailable="1">${esc(chosenInfo.label)} — key not configured</option>`);
-  } else if (chosen && !chosenInfo) {
-    out.push(`<option value="${esc(chosen)}" selected>${esc(chosen)} (legacy)</option>`);
+  if (chosen && chosenInfo && !chosenUsable && chosen !== effective) {
+    const naTxt = chosenInfo.provider === 'runpod' ? ' (needs RunPod key)' : ' — key not configured';
+    out.push(`<option value="${esc(chosen)}" disabled data-unavailable="1" data-provider="${esc(chosenInfo.provider)}">${esc(chosenInfo.label + naTxt)}</option>`);
+  } else if (chosen && !chosenInfo && chosen !== effective) {
+    out.push(`<option value="${esc(chosen)}">${esc(chosen)} (legacy)</option>`);
   }
   for (const m of list) {
     const isEff = m.id === effective;
-    const cost = m.est_cost_cents > 0 ? ` · ~$${(m.est_cost_cents / 100).toFixed(2)}` : ' · Free';
-    const na = m.available ? '' : ' — key not configured';
-    out.push(`<option value="${esc(m.id)}" ${isEff ? 'selected' : ''} ${!m.available ? 'disabled' : ''}>${esc(m.label)}${esc(cost)}${esc(na)}</option>`);
+    const cost = kind === 'frame' ? ` · ${modelCostRangeLabel(m)}` : (m.est_cost_cents > 0 ? ` · ~$${(m.est_cost_cents / 100).toFixed(2)}` : ' · Free');
+    const na = m.available ? '' : (m.provider === 'runpod' ? ' (needs RunPod key)' : ' — key not configured');
+    const micros = kind === 'frame' ? estimateModelCostMicros(m, { resolution: '1k' }) : (m.est_cost_cents || 0) * 10000;
+    out.push(`<option value="${esc(m.id)}" data-cost="${m.est_cost_cents || 0}" data-provider="${esc(m.provider)}" data-micros="${micros}" ${isEff ? 'selected' : ''} ${!m.available ? 'disabled' : ''}>${esc(String(m.label).replace(/\s*\(RunPod Public\)\s*/g, '') + cost + na)}</option>`);
   }
   return out.join('');
 }
@@ -410,9 +418,39 @@ export const ASPECT_DIMS = {
 
 export const ASPECT_LIST = ['16:9', '9:16', '1:1', '21:9', '4:3', '3:4', '5:4'];
 
+export const PANEL_RATIO_DIMS = {
+  '1k': { '16:9': [1344, 768], '9:16': [768, 1152], '1:1': [1024, 1024], '21:9': [1536, 640], '4:3': [1024, 768], '3:4': [768, 1024], '5:4': [1280, 1024] },
+  '2k': { '16:9': [2048, 1152], '9:16': [1280, 1920], '1:1': [2048, 2048], '21:9': [2048, 896], '4:3': [2048, 1536], '3:4': [1536, 2048], '5:4': [2048, 1664] },
+};
+
+export function ratioDimsForResolution(ratio, resolution = '1k') {
+  const r = String(resolution || '1k').toLowerCase();
+  const table = r === '2k' ? PANEL_RATIO_DIMS['2k'] : PANEL_RATIO_DIMS['1k'];
+  if (table[ratio]) return table[ratio];
+  return (ASPECT_DIMS[ratio] || [1280, 720]).slice();
+}
+
 export function costLabel(cents, provider = '') {
-  if (!cents || cents <= 0 || provider === 'local') return 'Free';
+  if (provider === 'local') return 'Free';
+  if (!cents || cents <= 0) return provider === 'runpod' ? '~$0.01' : 'Free';
   return `$${(cents / 100).toFixed(2)}`;
+}
+
+export function exactModelCostLabel(m, opts = {}) {
+  if (!m) return 'Free';
+  return formatUsdMicros(estimateModelCostMicros(m, opts), m.provider);
+}
+
+export function genExactCostLabel(g, modelObj = null) {
+  if (!g) return 'Free';
+  if (g.provider === 'local') return 'Free';
+  let m = modelObj || (g.model ? modelInfo(g.model) : null);
+  if (m && (m.cost_usd_micros || m.price_per_mp_micros)) {
+    let resolution = '1k';
+    try { if (g.params_json) resolution = JSON.parse(g.params_json).resolution || '1k'; } catch {}
+    return formatUsdMicros(estimateModelCostMicros(m, { resolution, width: g.width || 0, height: g.height || 0 }), g.provider || m.provider);
+  }
+  return costLabel(g.est_cost_cents, g.provider);
 }
 
 export function fmtClock(ms) {
@@ -448,6 +486,26 @@ export function resolveImageSrc(n) {
   }
   const cand = looksLikeFilePath(n.ref_id) ? n.ref_id : (looksLikeFilePath(n.body) ? n.body : '');
   return cand ? mediaUrl(cand) : '';
+}
+
+export function imageUrlForNode(n) {
+  if (!n) return '';
+  const t = takeForNode(n);
+  if (t && t.kind === 'video' && !t.thumb_path) return '';
+  const ent = entityInfo(n);
+  if (ent && ent.img) return ent.img;
+  if (n.kind === 'shot_card') {
+    const sv = shotForNode(n);
+    if (sv) {
+      const f = sv.frame_asset || sv.sketch_asset || '';
+      if (f) return mediaUrl(f);
+    }
+  }
+  const s = resolveImageSrc(n);
+  if (s && !/\.(mp4|webm|mov)(\?|$)/i.test(s)) return s;
+  const cand = looksLikeFilePath(n.ref_id) ? n.ref_id : (looksLikeFilePath(n.body) ? n.body : '');
+  if (cand && !/\.(mp4|webm|mov|wav|mp3|m4a|ogg|aac)(\?|$)/i.test(cand)) return mediaUrl(cand);
+  return '';
 }
 
 export function resolveVideoSrc(n) {
@@ -960,4 +1018,43 @@ export function openShotDetailsSafe(shotId) {
 
 export function openPlanModalSafe(sceneId) {
   import('./views_storyboard.js').then(m => m.openPlanModal(sceneId || S.activeSceneId)).catch(e => toast(e.message, true));
+}
+
+export function imageNodeGroups() {
+  const sections = Array.from(CV.nodes.values()).filter(n => n.kind === 'section');
+  const secIds = new Set(sections.map(s => s.id));
+  const toItem = (n) => ({
+    key: n.id,
+    title: nodeDisplayTitle(n),
+    sub: nodePrompt(n).slice(0, 60) || n.kind.replace(/_/g, ' '),
+    img: imageUrlForNode(n),
+  });
+  const usable = (n) => {
+    if (!n || n.kind === 'section' || n.kind === 'text_note' || n.kind === 'text_label') return false;
+    if (n.kind === 'gen_video' || n.kind === 'video_ref' || n.kind === 'gen_audio' || n.kind === 'audio_ref') return false;
+    return !!imageUrlForNode(n);
+  };
+  const groups = [];
+  for (const sec of sections.slice().sort((a, b) => (a.y - b.y) || String(a.id).localeCompare(String(b.id)))) {
+    const items = Array.from(CV.nodes.values()).filter(n => n.parent_id === sec.id && usable(n)).map(toItem);
+    if (items.length) groups.push({ groupId: sec.id, name: sec.title || 'Section', items });
+  }
+  const loose = Array.from(CV.nodes.values()).filter(n => usable(n) && (!n.parent_id || !secIds.has(n.parent_id))).map(toItem);
+  if (loose.length) groups.unshift({ groupId: 'canvas-images', name: 'Canvas images', items: loose });
+  return groups;
+}
+
+export async function loadAssetImageItems() {
+  if (!S.projectId) return [];
+  try {
+    const r = await api(`/api/v1/assets?project_id=${encodeURIComponent(S.projectId)}`);
+    return ((r && r.items) || [])
+      .filter(a => a && a.asset_path && a.kind !== 'audio' && a.kind !== 'video' && !/\.(mp4|webm|mov|wav|mp3|m4a|ogg)(\?|$)/i.test(a.asset_path))
+      .map(a => ({
+        key: a.asset_path,
+        title: a.name || 'Asset',
+        sub: a.kind || 'image',
+        img: mediaUrl(a.thumb_path || a.asset_path),
+      }));
+  } catch { return []; }
 }

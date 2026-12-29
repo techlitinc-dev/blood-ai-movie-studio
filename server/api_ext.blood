@@ -2,6 +2,18 @@ namespace server
 
 pub fn route_ext(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } {
     let rid = req.route_id().to_i64()
+    if rid >= 456 && rid < 460 {
+        return dispatch_h3_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid >= 460 && rid < 466 {
+        return dispatch_ai_refine_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid >= 466 && rid < 478 {
+        return dispatch_studio_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid >= 440 {
+        return dispatch_images_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
     if rid < 330 {
         return dispatch_canvas_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
     }

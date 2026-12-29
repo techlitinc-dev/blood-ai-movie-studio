@@ -5,11 +5,14 @@ import {
   BLOCK_KINDS, BLOCK_DEFS, SLASH_ITEMS, LINE_LABELS, LINE_TYPE_MENU, LINE_TAB_ORDER, LINE_NEXT_KIND,
   linePlaceholder, defaultTableData, parseTableJson, tableJsonString, markdownTextToBlocks,
   matchMdShortcutPrefix, isSceneHeadingText, parseScreenplayPaste, findLineInData, nonSceneLines, computeNumberMarkers,
+  rebuildLineLookupCache,
 } from './story_blocks.js';
 import { openImportModal as openStoryImportModal } from './story_import.js';
 import {
   promptTextModal, openGlobalMemoryFallbackModal, openCharacterRenameModal, openCharacterMergeModal,
 } from './story_dialogs.js';
+import { openSceneInCanvas, openSceneInStoryboard, consumePendingJump, clearPendingJump } from './scene_links.js';
+import { openStoryRefineDialog } from './story_refine_ui.js';
 
 export function autoSize(ta) {
   if (!ta) return;
@@ -32,6 +35,20 @@ let docBundlePid = '';
 let docLoadSeq = 0;
 let storyLoadSeq = 0;
 let pageMode = 'script';
+let allSceneIndex = [];
+let allSceneIndexPid = '';
+const sceneNumLabelMap = new Map();
+const sceneGlobalIdxMap = new Map();
+const sceneWindow = { startIndex: 0, limit: 40, totalScenes: 0 };
+let storyEpisodeId = '';
+let episodesInfo = { items: [], project_kind: 'feature', target_runtime_minutes: 120, total_runtime_minutes: 0 };
+let episodesInfoPid = '';
+let outlineSearchQuery = '';
+let lastFocusLineId = '';
+let lastFocusBlockId = '';
+let lastFocusSceneId = '';
+let lastFocusTarget = null;
+const inFlightSaves = new Set();
 let floatMode = 'script';
 let fontPref = 'inter';
 try { const f = localStorage.getItem(FONT_KEY); if (f && FONT_MAP[f]) fontPref = f; } catch { /* ignore */ }
@@ -94,6 +111,7 @@ async function loadStoryDoc(force = false) {
       blocks: (r && r.blocks) || [],
       script_docs: (r && r.script_docs) || [],
       line_docs: (r && r.line_docs) || [],
+      block_scenes: (r && r.block_scenes) || [],
     };
     docBundlePid = pid;
     S.storyDoc = docBundle;
@@ -101,49 +119,146 @@ async function loadStoryDoc(force = false) {
   return docBundle;
 }
 
-export async function loadStoryData() {
-  const pid = S.projectId;
-  if (!pid) { S.storyData = []; return []; }
-  const seq = ++storyLoadSeq;
-  const actQ = S.activeActFilter ? `&act_id=${encodeURIComponent(S.activeActFilter)}` : '';
-  const rows = [];
-  let afterOrd = '';
-  for (let page = 0; page < 40; page++) {
-    const cursorQ = afterOrd ? `&after_ord=${encodeURIComponent(afterOrd)}` : '';
-    const res = await api(`/api/v1/projects/${pid}/scenes?limit=500${actQ}${cursorQ}`);
-    const items = (res.items || []).map(x => (x && x.row) || x).filter(Boolean);
-    rows.push(...items);
-    if (!res.has_more || !res.next_cursor || items.length === 0) break;
-    afterOrd = String(res.next_cursor);
+function trackInFlight(p) {
+  if (!p || typeof p.then !== 'function') return p;
+  inFlightSaves.add(p);
+  p.finally(() => inFlightSaves.delete(p)).catch(() => {});
+  return p;
+}
+
+async function flushAllDirtyStoryEdits() {
+  const ae = document.activeElement;
+  if (ae && typeof ae.blur === 'function' && (ae.closest('.story-root') || ae.closest('#floating-story'))) {
+    try { ae.blur(); } catch { /* ignore */ }
   }
-  const actOrder = new Map();
-  ((S.bundle && S.bundle.acts) || []).forEach((a, i) => { const r = a.row || a; actOrder.set(r.id, r.ord != null ? Number(r.ord) : i); });
-  rows.sort((a, b) => {
-    const aa = actOrder.has(a.act_id) ? actOrder.get(a.act_id) : 999;
-    const bb = actOrder.has(b.act_id) ? actOrder.get(b.act_id) : 999;
-    return (aa - bb) || (Number(a.ord) - Number(b.ord)) || String(a.id).localeCompare(String(b.id));
+  const tasks = [];
+  for (const id of Array.from(blockDirty.keys())) tasks.push(flushBlockSave(id));
+  for (const id of Array.from(lineDirty.keys())) tasks.push(flushLineSave(id));
+  for (const id of Array.from(sceneHeadingDirty.keys())) tasks.push(flushSceneHeading(id));
+  for (const id of Array.from(boxTitleDirty.keys())) tasks.push(flushBoxTitle(id));
+  if (tasks.length) await Promise.allSettled(tasks);
+  if (inFlightSaves.size) await Promise.allSettled(Array.from(inFlightSaves));
+}
+
+function sortSceneIndexRows(list) {
+  // Backend returns canonical film order (act ord, then scene ord); preserve it verbatim so window offsets match /script-window.
+  return list;
+}
+
+function rebuildSceneNumMaps() {
+  sceneNumLabelMap.clear();
+  sceneGlobalIdxMap.clear();
+  allSceneIndex.forEach((s, i) => {
+    sceneNumLabelMap.set(s.id, String(i + 1));
+    sceneGlobalIdxMap.set(s.id, i);
   });
-  const filtered = S.statusFilter ? rows.filter(s => s.status === S.statusFilter) : rows;
-  const details = [];
-  for (let i = 0; i < filtered.length; i += 12) {
-    const batch = filtered.slice(i, i + 12);
-    const res = await Promise.all(batch.map(sc => api(`/api/v1/scenes/${sc.id}`).catch(() => ({ scene: sc, lines: [], shots: [] }))));
-    for (let j = 0; j < res.length; j++) {
-      const d = res[j] || {};
-      details.push({ scene: d.scene || batch[j], lines: d.lines || [], shots: d.shots || [] });
-    }
+}
+
+async function fetchAllSceneIndex() {
+  const pid = S.projectId;
+  if (!pid) { allSceneIndex = []; rebuildSceneNumMaps(); return allSceneIndex; }
+  const res = await api(`/api/v1/projects/${pid}/scenes/index`);
+  const raw = Array.isArray(res) ? res : ((res && res.items) || []);
+  const list = raw.map(x => (x && x.row) || x).filter(Boolean);
+  sortSceneIndexRows(list);
+  allSceneIndex = list;
+  allSceneIndexPid = pid;
+  S.storySceneIndex = allSceneIndex;
+  rebuildSceneNumMaps();
+  return allSceneIndex;
+}
+
+function sceneNumLabelOf(sid, fallbackIdx) {
+  return sceneNumLabelMap.get(sid) || String(Number(fallbackIdx || 0) + 1);
+}
+
+function filteredSceneSequence(epId = storyEpisodeId, actId = S.activeActFilter) {
+  return allSceneIndex.filter(s => (!epId || s.episode_id === epId) && (!actId || s.act_id === actId));
+}
+
+export async function loadStoryData(opts = {}) {
+  const pid = S.projectId;
+  if (!pid) { S.storyData = []; allSceneIndex = []; rebuildSceneNumMaps(); return []; }
+  if (allSceneIndexPid !== pid) {
+    allSceneIndexPid = pid;
+    allSceneIndex = [];
+    sceneWindow.startIndex = 0;
+    sceneWindow.totalScenes = 0;
+    storyEpisodeId = '';
   }
-  if (seq === storyLoadSeq) {
-    S.storyData = details;
-    for (const d of details) {
-      const tile = (S.sceneTiles || []).find(t => ((t.row || t).id) === d.scene.id);
-      if (tile) { if (tile.row) tile.row = d.scene; }
-    }
+  if (opts.flushEdits) await flushAllDirtyStoryEdits();
+  const seq = ++storyLoadSeq;
+  const indexP = fetchAllSceneIndex().catch(() => allSceneIndex);
+  const epP = api(`/api/v1/projects/${pid}/episodes`).then(r => ({
+    items: (r && r.items) || [],
+    project_kind: (r && r.project_kind) || 'feature',
+    target_runtime_minutes: (r && r.target_runtime_minutes) || 120,
+    total_runtime_minutes: (r && r.total_runtime_minutes) || 0,
+  })).catch(() => episodesInfo);
+  const [ , epInfo ] = await Promise.all([indexP, epP]);
+  if (seq !== storyLoadSeq) return S.storyData || [];
+  episodesInfo = epInfo;
+  episodesInfoPid = pid;
+  if (!storyEpisodeId || !episodesInfo.items.some(e => e.id === storyEpisodeId)) {
+    if (storyEpisodeId && !episodesInfo.items.length && episodesInfo.project_kind !== 'series') storyEpisodeId = '';
   }
-  if (seq === storyLoadSeq || !docBundle || docBundlePid !== pid) {
+
+  const limit = Number(sceneWindow.limit) || 40;
+  sceneWindow.limit = limit;
+  let startIndex = Math.max(0, Number(sceneWindow.startIndex) || 0);
+  const buildWinUrl = start => {
+    const p = new URLSearchParams();
+    p.set('start_index', String(start));
+    p.set('limit', String(limit));
+    if (storyEpisodeId) p.set('episode_id', storyEpisodeId);
+    if (S.activeActFilter) p.set('act_id', S.activeActFilter);
+    return `/api/v1/projects/${pid}/script-window?${p.toString()}`;
+  };
+  let res = await api(buildWinUrl(startIndex));
+  if (seq !== storyLoadSeq) return S.storyData || [];
+  let totalScenes = Number(res && res.total_scenes != null ? res.total_scenes : 0) || 0;
+  const gotCount = (res && Array.isArray(res.scenes)) ? res.scenes.length : 0;
+  if (totalScenes > 0 && (startIndex >= totalScenes || (gotCount === 0 && startIndex > 0))) {
+    startIndex = Math.floor((totalScenes - 1) / limit) * limit;
+    res = await api(buildWinUrl(startIndex));
+    if (seq !== storyLoadSeq) return S.storyData || [];
+    totalScenes = Number(res && res.total_scenes != null ? res.total_scenes : 0) || 0;
+  } else if (totalScenes === 0) {
+    startIndex = 0;
+  }
+  sceneWindow.startIndex = Number(res && res.start_index != null ? res.start_index : startIndex) || 0;
+  if (totalScenes > 0 && sceneWindow.startIndex >= totalScenes) sceneWindow.startIndex = startIndex;
+  sceneWindow.totalScenes = totalScenes;
+
+  const scenesArr = (res && Array.isArray(res.scenes)) ? res.scenes : [];
+  const linesArr = (res && Array.isArray(res.lines)) ? res.lines : [];
+  const linesByScene = new Map();
+  for (const ln of linesArr) {
+    if (!ln || !ln.scene_id) continue;
+    if (!linesByScene.has(ln.scene_id)) linesByScene.set(ln.scene_id, []);
+    linesByScene.get(ln.scene_id).push(ln);
+  }
+  const canvasByScene = new Map();
+  for (const cl of ((res && res.canvas_links) || [])) {
+    if (cl && cl.scene_id) canvasByScene.set(cl.scene_id, cl.canvas_id || '');
+  }
+  let entries = scenesArr.map(sc => ({
+    scene: sc,
+    lines: linesByScene.get(sc.id) || [],
+    shots: [],
+    canvas_id: canvasByScene.get(sc.id) || '',
+  }));
+  if (S.statusFilter) entries = entries.filter(e => e.scene && e.scene.status === S.statusFilter);
+  S.storyData = entries;
+  rebuildLineLookupCache(S.storyData);
+  for (const d of entries) {
+    const tile = (S.sceneTiles || []).find(t => ((t.row || t).id) === d.scene.id);
+    if (tile && tile.row) tile.row = d.scene;
+  }
+  if (!docBundle || docBundlePid !== pid) {
     try { await loadStoryDoc(); } catch (e) { console.error('story-doc load failed', e); }
   }
-  return details;
+  return S.storyData;
 }
 
 function isTextInput(el) {
@@ -295,7 +410,43 @@ function tableHtml(b) {
   </div>`;
 }
 
-function sceneInBoxHtml(entry, boxLines, numLabel, docId) {
+let renderedNoteSceneIds = new Set();
+
+function blockSceneLinkMaps() {
+  const links = (docBundle && docBundle.block_scenes) || [];
+  const byBlock = new Map();
+  const byScene = new Map();
+  for (const lk of links) {
+    if (!lk || !lk.block_id || !lk.scene_id) continue;
+    byBlock.set(lk.block_id, lk.scene_id);
+    if (!byScene.has(lk.scene_id)) byScene.set(lk.scene_id, []);
+    byScene.get(lk.scene_id).push(lk.block_id);
+  }
+  return { byBlock, byScene };
+}
+
+function linkedSceneNotesHtml(entry, instKey) {
+  const sid = entry.scene.id;
+  if (renderedNoteSceneIds.has(sid)) return '';
+  renderedNoteSceneIds.add(sid);
+  const { byScene } = blockSceneLinkMaps();
+  const ids = byScene.get(sid) || [];
+  if (!ids.length) return '';
+  const allBlocks = blocksSorted();
+  const byId = new Map(allBlocks.map(b => [b.id, b]));
+  const notes = ids.map(id => byId.get(id)).filter(Boolean);
+  if (!notes.length) return '';
+  const nums = computeNumberMarkers(allBlocks);
+  return `<div class="st-sc-notes" data-sc-notes="${esc(sid)}">
+    <div class="st-sc-notes-head"><span>Scene notes</span><span class="st-sc-notes-hint">Linked to scene ${esc(sceneNumLabelMap.get(sid) || '')}</span></div>
+    ${notes.map(b => `<div class="st-sc-note-item" data-sc-note-item="${esc(b.id)}">
+      <div class="st-sc-note-tools"><button type="button" class="st-sc-note-unlink" data-blk-unlink-sc="${esc(b.id)}" title="Detach note from this scene">Unlink</button></div>
+      ${blockHtml(b, nums[b.id], instKey)}
+    </div>`).join('')}
+  </div>`;
+}
+
+function sceneInBoxHtml(entry, boxLines, numLabel, docId, instKey = 'full') {
   const sc = entry.scene;
   const sid = sc.id;
   const linesHtml = boxLines.map(ln => lineRowHtml(ln)).join('');
@@ -303,6 +454,12 @@ function sceneInBoxHtml(entry, boxLines, numLabel, docId) {
     <div class="st-scene-head" data-anchor-id="scene:${esc(sid)}">
       <span class="st-sc-num" title="Scene ${esc(numLabel)}">${esc(numLabel)}</span>
       <input type="text" class="st-sc-heading" data-sc-heading="${esc(sid)}" value="${esc(sc.heading || '')}" placeholder="INT. LOCATION - DAY" spellcheck="false">
+      <span class="st-sc-quick-group">
+        <button type="button" class="st-sc-quick st-sc-ai" data-sc-refine="${esc(sid)}" title="Refine this scene with AI">AI</button>
+        <button type="button" class="st-sc-quick" data-sc-jump-board="${esc(sid)}" title="Open in Storyboard">Board</button>
+        <button type="button" class="st-sc-quick" data-sc-jump-canvas="${esc(sid)}" title="Open on Scene Canvas">Canvas</button>
+        <button type="button" class="st-sc-quick" data-sc-note="${esc(sid)}" title="Attach a note to this scene">Note</button>
+      </span>
       <button type="button" class="st-sc-menu" data-exm-anchor="1" data-sc-menu="${esc(sid)}" title="Scene options">⋯</button>
     </div>
     <div class="st-lines">${linesHtml}</div>
@@ -311,6 +468,7 @@ function sceneInBoxHtml(entry, boxLines, numLabel, docId) {
       <button type="button" class="st-quiet-act" data-sc-addline="${esc(sid)}" data-doc-id="${esc(docId || '')}" data-add-kind="character">+ Character</button>
       <button type="button" class="st-quiet-act" data-sc-open="${esc(sid)}">Open canvas ↗</button>
     </div>
+    ${linkedSceneNotesHtml(entry, instKey)}
   </div>`;
 }
 
@@ -326,7 +484,7 @@ function scriptSectionHtml(doc, docIndex, data, instKey) {
       return docId && m === docId;
     });
     if (inBox.length > 0 || (allNs.length === 0 && docIndex === 0)) {
-      sceneBlocks.push(sceneInBoxHtml(entry, inBox, String(idx + 1), docId));
+      sceneBlocks.push(sceneInBoxHtml(entry, inBox, sceneNumLabelOf(entry.scene.id, idx), docId, instKey));
     }
   });
   const bodyInner = sceneBlocks.length ? sceneBlocks.join('') : `
@@ -366,15 +524,20 @@ function scriptBoxStackHtml(data, instKey) {
 }
 
 function documentHtml(instKey) {
+  renderedNoteSceneIds = new Set();
   const blocks = blocksSorted();
   const nums = computeNumberMarkers(blocks);
   const data = S.storyData || [];
+  const { byBlock } = blockSceneLinkMaps();
+  const windowSceneIds = new Set(data.map(e => e.scene && e.scene.id).filter(Boolean));
   const hasScriptBlock = blocks.some(b => b.kind === 'script');
   const hasMemBlock = blocks.some(b => b.kind === 'project_memory');
   let html = '';
   if (!hasMemBlock) html += memoryCardHtml();
   let si = 0;
   for (const b of blocks) {
+    const lsid = byBlock.get(b.id);
+    if (lsid && windowSceneIds.has(lsid)) continue;
     if (b.kind === 'script') {
       if (si === 0) html += scriptBoxStackHtml(data, instKey);
       else html += extraScriptAnchorHtml(b);
@@ -384,6 +547,26 @@ function documentHtml(instKey) {
     }
   }
   if (!hasScriptBlock) html += `<div class="st-noanchor-hint">Script anchor block was removed — screenplay still shown below. Undo to restore the block.</div>` + scriptBoxStackHtml(data, instKey);
+  const offWinLinked = blocks.filter(b => {
+    const lsid = byBlock.get(b.id);
+    return lsid && !windowSceneIds.has(lsid);
+  });
+  if (offWinLinked.length) {
+    html += `<div class="st-offwin-notes"><div class="st-sc-notes-head"><span>Notes linked to scenes outside this window</span></div>
+      ${offWinLinked.map(b => {
+        const sid = byBlock.get(b.id);
+        const sn = sceneNumLabelMap.get(sid) || '?';
+        return `<div class="st-sc-note-item" data-offwin-note="${esc(b.id)}">
+          <div class="st-sc-note-chipbar">
+            <span class="st-sc-link-chip">Scene ${esc(sn)}</span>
+            <button type="button" class="st-sc-note-jump" data-blk-jump-sc="${esc(sid)}">Open scene</button>
+            <button type="button" class="st-sc-note-unlink" data-blk-unlink-sc="${esc(b.id)}">Unlink</button>
+          </div>
+          ${blockHtml(b, nums[b.id], instKey)}
+        </div>`;
+      }).join('')}
+    </div>`;
+  }
   html += `<div class="st-doc-tail">
     <button type="button" class="st-quiet-act" data-tail-add="paragraph">${icon('plus', 11)} Add block at end</button>
   </div>`;
@@ -418,7 +601,7 @@ function outlineItems() {
       const sid = entry.scene.id;
       if (seenScenes.has(sid)) return;
       seenScenes.add(sid);
-      items.push({ type: 'scene', id: sid, label: entry.scene.heading || 'Scene', num: String(idx + 1), level: 1, anchorId: `scene:${sid}` });
+      items.push({ type: 'scene', id: sid, label: entry.scene.heading || 'Scene', num: sceneNumLabelOf(sid, idx), level: 1, anchorId: `scene:${sid}` });
     });
   };
   const hasScript = blocks.some(b => b.kind === 'script');
@@ -439,18 +622,92 @@ function railTicksHtml() {
   return items.map(it => `<button type="button" class="st-rail-tick t-${it.type} lvl-${it.level}" data-rail-anchor="${esc(it.anchorId)}" title="${esc(it.label)}"></button>`).join('');
 }
 
-function flyoutHtml() {
+function matchingSceneIndexEntries(query, limitN = 80) {
+  const q = String(query || '').trim().toLowerCase();
+  const out = [];
+  for (let i = 0; i < allSceneIndex.length; i++) {
+    const s = allSceneIndex[i];
+    const numStr = String(i + 1);
+    if (!q
+      || numStr.includes(q)
+      || String(s.scene_num || '') === q
+      || String(s.heading || '').toLowerCase().includes(q)
+      || String(s.location_name || '').toLowerCase().includes(q)
+      || String(s.synopsis || '').toLowerCase().includes(q)) {
+      out.push({ item: s, globalNum: numStr });
+      if (out.length >= limitN) break;
+    }
+  }
+  return out;
+}
+
+function flyoutRowsHtml(query) {
+  const q = String(query || '').trim();
+  if (q) {
+    const matches = matchingSceneIndexEntries(q, 80);
+    if (!matches.length) return `<div class="st-ol-empty">No scenes match “${esc(q)}”.</div>`;
+    return matches.map(({ item, globalNum }) => `<div class="st-ol-row ol-scene st-ol-srch-row" data-ol-search-sc="${esc(item.id)}" title="${esc((item.heading || '') + (item.location_name ? ' · ' + item.location_name : '') + (item.synopsis ? '\n' + item.synopsis : ''))}">
+      <span class="st-ol-num">#${esc(globalNum)}</span>
+      <span class="st-ol-text">${esc(item.heading || 'Untitled scene')}</span>
+      <span class="st-ol-status">${esc(item.status || '')}</span>
+    </div>`).join('');
+  }
   const items = outlineItems();
-  if (!items.length) return `<div class="st-ol-empty">No headings or scenes yet.</div>`;
-  return `<div class="st-ol-card-head"><span>Outline</span><span class="st-ol-hint">Drag to reorder</span><button type="button" class="st-ol-pin ${outlinePinned ? 'active' : ''}" data-ol-pin="1" title="Pin outline open">${outlinePinned ? 'Pinned' : 'Pin'}</button></div>
-    <div class="st-ol-list">
-      ${items.map(it => `<div class="st-ol-row ${it.active ? 'active' : ''} ol-${it.type} lvl-${it.level}" draggable="true" data-ol-type="${it.type}" data-ol-id="${esc(it.id)}" data-ol-anchor="${esc(it.anchorId)}" title="${esc(it.label)}">
-        <span class="st-ol-dash">—</span>
-        <span class="st-ol-num">${esc(it.num || '')}</span>
-        <span class="st-ol-text">${esc(it.label)}</span>
-        ${it.type === 'scene' ? '<span class="st-ol-grip">⠿</span>' : '<span class="st-ol-grip">⠿</span>'}
-      </div>`).join('')}
-    </div>`;
+  if (!items.length) return `<div class="st-ol-empty">No headings or scenes in this window.</div>`;
+  return items.map(it => `<div class="st-ol-row ${it.active ? 'active' : ''} ol-${it.type} lvl-${it.level}" draggable="true" data-ol-type="${it.type}" data-ol-id="${esc(it.id)}" data-ol-anchor="${esc(it.anchorId)}" title="${esc(it.label)}">
+    <span class="st-ol-dash">—</span>
+    <span class="st-ol-num">${esc(it.num || '')}</span>
+    <span class="st-ol-text">${esc(it.label)}</span>
+    <span class="st-ol-grip">⠿</span>
+  </div>`).join('');
+}
+
+function flyoutHtml() {
+  return `<div class="st-ol-card-head"><span>Outline</span><span class="st-ol-hint">${outlineSearchQuery.trim() ? 'Search results' : 'Window scenes · drag to reorder'}</span><button type="button" class="st-ol-pin ${outlinePinned ? 'active' : ''}" data-ol-pin="1" title="Pin outline open">${outlinePinned ? 'Pinned' : 'Pin'}</button></div>
+    <div class="st-ol-search-wrap"><input type="text" class="st-ol-search" data-ol-search placeholder="Jump to any scene (1–1000)…" value="${esc(outlineSearchQuery)}" autocomplete="off" spellcheck="false"></div>
+    <div class="st-ol-list" data-ol-list>${flyoutRowsHtml(outlineSearchQuery)}</div>`;
+}
+
+function projectKindLabel() {
+  const fresh = episodesInfoPid === S.projectId;
+  const k = (fresh && episodesInfo.project_kind) || (S.bundle && S.bundle.project_kind) || 'feature';
+  return k === 'series' ? 'series' : 'feature';
+}
+
+function episodeSelectHtml() {
+  const fresh = episodesInfoPid === S.projectId;
+  const items = (fresh && episodesInfo.items) ? episodesInfo.items : [];
+  const isSeries = projectKindLabel() === 'series';
+  if (!isSeries && !items.length) return '';
+  const cur = storyEpisodeId || '';
+  const opts = [`<option value="" ${cur ? '' : 'selected'}>All episodes</option>`]
+    .concat(items.map(e => `<option value="${esc(e.id)}" ${cur === e.id ? 'selected' : ''}>Ep ${esc(e.episode_num)} · ${esc(e.title || 'Untitled')}</option>`));
+  return `<select class="st-top-btn st-ep-select" data-story-ep-sel title="Filter Story script window by episode">${opts.join('')}</select>`;
+}
+
+function windowBarHtml() {
+  const total = Number(sceneWindow.totalScenes) || 0;
+  const start = Number(sceneWindow.startIndex) || 0;
+  const end = total > 0 ? Math.min(total, start + sceneWindow.limit) : 0;
+  const first = total > 0 ? start + 1 : 0;
+  const prevDis = start <= 0 ? 'disabled' : '';
+  const nextDis = start + sceneWindow.limit >= total ? 'disabled' : '';
+  return `<div class="st-window-bar" data-window-bar>
+    <div class="st-win-pager">
+      <span class="st-win-label" data-win-label>Scenes ${first}–${end} of ${total}</span>
+      <button type="button" class="st-top-btn st-win-btn" data-tact="win-prev" ${prevDis}>‹ Prev</button>
+      <button type="button" class="st-top-btn st-win-btn" data-tact="win-next" ${nextDis}>Next ›</button>
+      <select class="st-top-btn st-win-size-sel" data-story-win-size title="Scenes per window">${[20, 40, 80].map(n => `<option value="${n}" ${sceneWindow.limit === n ? 'selected' : ''}>${n} scenes</option>`).join('')}</select>
+      <button type="button" class="st-top-btn st-win-jump-btn" data-tact="win-jump" title="Jump to scene by number or heading text">Jump to scene</button>
+      ${storyEpisodeId ? `<span class="st-win-ep-chip">Episode filter <button type="button" class="st-win-ep-x" data-tact="win-clear-ep" title="Clear episode filter">×</button></span>` : ''}
+    </div>
+  </div>`;
+}
+
+function refreshWindowBar(root) {
+  if (!root) return;
+  const bar = root.querySelector('[data-window-bar]');
+  if (bar) bar.outerHTML = windowBarHtml();
 }
 
 // ---------------- Surfaces & mounting ----------------
@@ -467,14 +724,21 @@ export async function renderStoryView() {
     return;
   }
   outlinePinned = false;
+  outlineSearchQuery = '';
   closeSlashMenu();
   if (!S.storyData) await loadStoryData().catch(e => toast(e.message, true));
   try { await loadStoryDoc(true); } catch (e) { toast(e.message, true); }
+  const kindLabel = projectKindLabel() === 'series' ? 'Series' : 'Feature';
   host.innerHTML = `<div class="flick-light story-root st-font-${fontPref}" id="story-layout" data-inst="full" style="flex:1;min-height:0;overflow-y:auto;position:relative">
     <div class="st-topbar">
       ${modeSwitchHtml(pageMode)}
       <div class="st-top-actions">
-        <button type="button" class="st-top-btn" data-tact="add-scene" title="Add a new scene at the end">${icon('plus', 14)}<span>Add scene</span></button>
+        ${episodeSelectHtml()}
+        <button type="button" class="st-top-btn" data-tact="refine-ai" title="Refine story with AI agent and craft skills">✨ <span>Refine</span></button>
+        <button type="button" class="st-top-btn" data-tact="skills" title="Assign craft skills for AI story refinement">Skills</button>
+        <button type="button" class="st-top-btn" data-tact="format" title="Project format (Feature / Series) and episodes">${kindLabel}</button>
+        <button type="button" class="st-top-btn" data-tact="scene-manager" title="Open Scene Manager">Scenes</button>
+        <button type="button" class="st-top-btn" data-tact="add-scene" title="Add a new scene">${icon('plus', 14)}<span>Add scene</span></button>
         <button type="button" class="st-top-btn ${document.body.classList.contains('focus-mode') ? 'active' : ''}" data-tact="focus" title="Focus mode — Esc to exit">${icon('frame', 14)}<span>Focus mode</span></button>
         <button type="button" class="st-top-btn" data-tact="float" title="Open floating Story panel">${icon('panel', 14)}<span>Open floating panel</span></button>
         <button type="button" class="st-top-btn st-doc-menu-btn" data-exm-anchor="1" data-tact="docmenu" title="Document menu" aria-label="Document menu">${slidersSvg()}</button>
@@ -486,6 +750,7 @@ export async function renderStoryView() {
   const root = host.querySelector('.story-root');
   bindFullInstanceEvents(root);
   await renderFullMainArea(root);
+  recoverPendingStoryJump();
 }
 
 async function renderFullMainArea(root) {
@@ -497,7 +762,7 @@ async function renderFullMainArea(root) {
     await renderEmbeddedStoryboard(area.querySelector('[data-sb-mount]'), root, seq);
     return;
   }
-  area.innerHTML = `<div class="st-body-layout">
+  area.innerHTML = `${windowBarHtml()}<div class="st-body-layout">
     <aside class="st-outline-rail" data-outline-rail title="Outline — hover to expand, click a tick to jump">
       <div class="st-rail-ticks" data-rail-ticks>${railTicksHtml()}</div>
     </aside>
@@ -532,13 +797,14 @@ function renderDocBodyInRoot(root) {
   if (ticks) ticks.innerHTML = railTicksHtml();
   ensureDatalistAndAttach(root);
   const fly = root.querySelector('[data-outline-flyout]');
-  if (fly && !fly.classList.contains('hidden') && !outlineDrag) {
+  if (fly && !fly.classList.contains('hidden') && !outlineDrag && !fly.contains(document.activeElement)) {
     const wasPinned = outlinePinned;
     fly.innerHTML = flyoutHtml();
     if (wasPinned) fly.classList.remove('hidden');
     const rail = root.querySelector('[data-outline-rail]');
     if (rail) positionFlyout(root, rail, fly);
   }
+  refreshWindowBar(root);
   refreshActiveOutline(root);
 }
 
@@ -825,9 +1091,42 @@ function jumpToAnchor(root, anchorId) {
 }
 
 function bindFlyoutEvents(root, fly) {
+  if (!fly || fly.dataset.olBound) return;
+  fly.dataset.olBound = '1';
+  fly.addEventListener('input', e => {
+    if (!e.target || !e.target.hasAttribute('data-ol-search')) return;
+    outlineSearchQuery = e.target.value;
+    const list = fly.querySelector('[data-ol-list]');
+    if (list) list.innerHTML = flyoutRowsHtml(outlineSearchQuery);
+    const hint = fly.querySelector('.st-ol-hint');
+    if (hint) hint.textContent = outlineSearchQuery.trim() ? 'Search results' : 'Window scenes · drag to reorder';
+  });
+  fly.addEventListener('keydown', e => {
+    if (e.target && e.target.hasAttribute('data-ol-search') && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.target.value) {
+        e.target.value = '';
+        outlineSearchQuery = '';
+        const list = fly.querySelector('[data-ol-list]');
+        if (list) list.innerHTML = flyoutRowsHtml('');
+      } else {
+        fly.classList.add('hidden');
+        outlinePinned = false;
+      }
+    }
+  });
   fly.addEventListener('click', e => {
     const pin = e.target.closest('[data-ol-pin]');
-    if (pin) { outlinePinned = !outlinePinned; pin.classList.toggle('active', outlinePinned); return; }
+    if (pin) { outlinePinned = !outlinePinned; pin.classList.toggle('active', outlinePinned); pin.textContent = outlinePinned ? 'Pinned' : 'Pin'; return; }
+    const srch = e.target.closest('[data-ol-search-sc]');
+    if (srch) {
+      const sid = srch.dataset.olSearchSc;
+      outlineSearchQuery = '';
+      if (!outlinePinned) fly.classList.add('hidden');
+      jumpToSceneInWindow(sid, root, { flashOnlyIfOffWindow: false }).catch(err => toast(err.message, true));
+      return;
+    }
     const row = e.target.closest('[data-ol-anchor]');
     if (row) {
       jumpToAnchor(root, row.dataset.olAnchor);
@@ -876,7 +1175,11 @@ function bindFlyoutEvents(root, fly) {
 }
 
 async function reorderSceneByDrop(movingId, targetSceneId, before) {
-  const ids = (S.storyData || []).map(e => e.scene.id).filter(id => id !== movingId);
+  let allIds = allSceneIndex.map(s => s.id).filter(Boolean);
+  if (!allIds.length || !allIds.includes(movingId) || !allIds.includes(targetSceneId)) {
+    if (!allIds.length) allIds = (S.storyData || []).map(e => e.scene.id).filter(Boolean);
+  }
+  const ids = allIds.filter(id => id !== movingId);
   const tIdx = ids.indexOf(targetSceneId);
   if (tIdx < 0) return;
   const insertAt = before ? tIdx : tIdx + 1;
@@ -1386,12 +1689,42 @@ function openSceneMenu(anchorEl, sceneId, docId) {
   showAnchoredMenu(anchorEl, items, 'left');
 }
 
+async function ensureWindowIncludesScene(sceneId) {
+  if (!sceneId) return false;
+  await fetchAllSceneIndex().catch(() => null);
+  const seqList = filteredSceneSequence(storyEpisodeId, S.activeActFilter);
+  const idx = seqList.findIndex(s => s.id === sceneId);
+  if (idx < 0) return false;
+  sceneWindow.startIndex = Math.floor(idx / sceneWindow.limit) * sceneWindow.limit;
+  return true;
+}
+
+function rootOfActiveStory() {
+  return document.getElementById('story-layout') || document.querySelector('.story-root');
+}
+
+function scrollAndFlashNewScene(sceneId, rootEl) {
+  if (!sceneId) return;
+  setTimeout(() => {
+    const r = rootEl && rootEl.isConnected ? rootEl : rootOfActiveStory();
+    if (!r) return;
+    const cards = Array.from(r.querySelectorAll('[data-scene-block]'));
+    const el = cards.find(x => x.getAttribute('data-scene-block') === sceneId);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('st-flash');
+    setTimeout(() => el.classList.remove('st-flash'), 1800);
+  }, 80);
+}
+
 async function addSceneAfter(sceneId, docId = '') {
   const entry = (S.storyData || []).find(e => e.scene.id === sceneId);
   const actId = entry ? entry.scene.act_id : (((S.bundle.acts || [])[0] || {}).row || {}).id || '';
   const created = await api(`/api/v1/projects/${S.projectId}/scenes`, 'POST', { act_id: actId, heading: 'INT. NEW SCENE - DAY', after_scene_id: sceneId || '' });
   await api(`/api/v1/projects/${S.projectId}/lines`, 'POST', { scene_id: created.id, after_line_id: '', lines: [{ kind: 'action', text: '', speaker: '', delivery: '' }], doc_id: docId || '' });
+  await ensureWindowIncludesScene(created.id);
   await afterScreenplayStructureChange('', { type: 'scene', id: created.id, pos: 'end', select: true });
+  scrollAndFlashNewScene(created.id, rootOfActiveStory());
   dispatchCanvasRefresh();
 }
 
@@ -1402,8 +1735,375 @@ async function addFirstSceneForBox(docId, docIndex) {
   try {
     const created = await api(`/api/v1/projects/${S.projectId}/scenes`, 'POST', { act_id: actId, heading: 'INT. NEW SCENE - DAY', after_scene_id: lastScene ? lastScene.id : '' });
     await api(`/api/v1/projects/${S.projectId}/lines`, 'POST', { scene_id: created.id, after_line_id: '', lines: [{ kind: 'action', text: '', speaker: '', delivery: '' }], doc_id: docId || '' });
+    await ensureWindowIncludesScene(created.id);
     await afterScreenplayStructureChange('', { type: 'scene', id: created.id, pos: 'end', select: true });
   } catch (e) { toast(e.message, true); }
+}
+
+async function addSceneInCurrentEpisode(root) {
+  await flushAllDirtyStoryEdits();
+  const created = await api(`/api/v1/episodes/${storyEpisodeId}/scenes`, 'POST', { act_id: '', heading: 'INT. NEW SCENE - DAY' });
+  if (window.__appActions && window.__appActions.refreshBundle) {
+    try { await window.__appActions.refreshBundle(); } catch { /* ignore */ }
+  }
+  await fetchAllSceneIndex().catch(() => null);
+  const seqList = filteredSceneSequence(storyEpisodeId, S.activeActFilter);
+  const idx = seqList.findIndex(s => s.id === (created && created.id));
+  if (idx >= 0) sceneWindow.startIndex = Math.floor(idx / sceneWindow.limit) * sceneWindow.limit;
+  else sceneWindow.startIndex = Math.max(0, (sceneWindow.totalScenes || seqList.length) - sceneWindow.limit);
+  S.storyData = null;
+  await loadStoryData();
+  if (root && root.isConnected) {
+    await renderFullMainArea(root);
+    const sid = created && created.id;
+    if (sid) {
+      applyFocusSpec(root, { type: 'scene', id: sid, pos: 'end', select: true });
+      scrollAndFlashNewScene(sid, root);
+    }
+  }
+  dispatchCanvasRefresh();
+  toast('Scene added to episode');
+}
+
+function scrollAndFlashSceneInRoot(root, sceneId, lineId = '') {
+  if (!root || !sceneId) return false;
+  const scEl = qByData(root, '[data-scene-block]', 'data-scene-block', sceneId);
+  const lnEl = lineId ? qByData(root, '[data-line-id]', 'data-line-id', lineId) : null;
+  const target = lnEl || scEl;
+  if (!target) return false;
+  try { target.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch { target.scrollIntoView(); }
+  const card = scEl || target.closest('.st-scene') || target;
+  card.classList.remove('st-flash');
+  void card.offsetWidth;
+  card.classList.add('st-flash');
+  setTimeout(() => card.classList.remove('st-flash'), 1400);
+  return true;
+}
+
+async function jumpToSceneInWindow(sceneId, root = null, opts = {}) {
+  root = root || document.querySelector('#view .story-root');
+  if (!sceneId) return false;
+  if (!allSceneIndex.length || !allSceneIndex.some(s => s.id === sceneId)) {
+    await fetchAllSceneIndex().catch(() => null);
+  }
+  if (storyEpisodeId) {
+    const inEp = filteredSceneSequence(storyEpisodeId, '').some(s => s.id === sceneId);
+    if (!inEp) storyEpisodeId = '';
+  }
+  if (S.activeActFilter) {
+    const targetRow = allSceneIndex.find(s => s.id === sceneId);
+    if (targetRow && targetRow.act_id !== S.activeActFilter) {
+      S.activeActFilter = '';
+      const sel = document.getElementById('sc-act-filter');
+      if (sel) sel.value = '';
+    }
+  }
+  const seqList = filteredSceneSequence(storyEpisodeId, S.activeActFilter);
+  let idx = seqList.findIndex(s => s.id === sceneId);
+  if (idx < 0) {
+    idx = allSceneIndex.findIndex(s => s.id === sceneId);
+    if (idx >= 0) { storyEpisodeId = ''; S.activeActFilter = ''; }
+  }
+  if (idx < 0) { toast('Scene not found in this project', true); return false; }
+  const inSeqIdx = seqList.length ? seqList.findIndex(s => s.id === sceneId) : idx;
+  const relIdx = inSeqIdx >= 0 ? inSeqIdx : 0;
+  const startIndex = Math.floor(relIdx / sceneWindow.limit) * sceneWindow.limit;
+  await flushAllDirtyStoryEdits();
+  sceneWindow.startIndex = startIndex;
+  S.activeSceneId = sceneId;
+  const targetLineId = opts.lineId || '';
+  const onFloat = !!(root && root.id === 'floating-story');
+  const fullRoot = onFloat ? null : (root || document.querySelector('#view .story-root'));
+  if (onFloat) {
+    await loadStoryData();
+    if (root && root.isConnected) {
+      floatMode = 'script';
+      renderFloatingContent({ preserveScroll: false });
+      scrollAndFlashSceneInRoot(root, sceneId, targetLineId);
+    }
+    return true;
+  }
+  pageMode = 'script';
+  await loadStoryData();
+  const liveRoot = document.querySelector('#view .story-root') || fullRoot;
+  if (!liveRoot) return false;
+  if (opts.fullRender) {
+    await renderStoryView();
+    const r2 = document.querySelector('#view .story-root');
+    if (r2) setTimeout(() => scrollAndFlashSceneInRoot(r2, sceneId, targetLineId), 60);
+    return true;
+  }
+  await renderFullMainArea(liveRoot);
+  liveRoot.querySelectorAll('.st-mode-tab').forEach(t => t.classList.toggle('active', t.dataset.mode === 'script'));
+  const epSel = liveRoot.querySelector('[data-story-ep-sel]');
+  if (epSel) epSel.value = storyEpisodeId || '';
+  setTimeout(() => scrollAndFlashSceneInRoot(liveRoot, sceneId, targetLineId), 60);
+  return true;
+}
+
+let lastHandledStoryJumpKey = '';
+let lastHandledStoryJumpAt = 0;
+const storyJumpInFlightKeys = new Set();
+
+async function handleStoryJump(detail) {
+  const d = detail || {};
+  const sceneId = String(d.sceneId || '');
+  const lineId = String(d.lineId || '');
+  const ts = d.ts || 0;
+  const key = `${sceneId}:${lineId}:${ts}`;
+  if (!sceneId) return;
+  if (S.tab !== 'story') { clearPendingJump('flick:story-jump-pending', ts); return; }
+  if (storyJumpInFlightKeys.has(key)) return;
+  if (lastHandledStoryJumpKey === key) { clearPendingJump('flick:story-jump-pending', ts); return; }
+  if (!ts && lastHandledStoryJumpKey.startsWith(`${sceneId}:${lineId}:`) && Date.now() - lastHandledStoryJumpAt < 700) return;
+  storyJumpInFlightKeys.add(key);
+  try {
+    S.activeSceneId = sceneId;
+    await jumpToSceneInWindow(sceneId, document.querySelector('#view .story-root'), { lineId, fullRender: true });
+  } catch (e) {
+    toast(e.message || 'Could not jump to scene in Story', true);
+  } finally {
+    storyJumpInFlightKeys.delete(key);
+    lastHandledStoryJumpKey = key;
+    lastHandledStoryJumpAt = Date.now();
+    clearPendingJump('flick:story-jump-pending', ts);
+  }
+}
+
+function recoverPendingStoryJump() {
+  if (S.tab !== 'story') return;
+  const p = consumePendingJump('flick:story-jump-pending');
+  if (p && p.sceneId) handleStoryJump(p).catch(() => {});
+}
+
+function openStoryJumpDialog(root) {
+  const old = document.getElementById('st-jump-overlay');
+  if (old) old.remove();
+  const overlay = document.createElement('div');
+  overlay.id = 'st-jump-overlay';
+  overlay.className = 'st-lite-overlay';
+  overlay.innerHTML = `<div class="st-lite-card st-jump-card" role="dialog" aria-modal="true" aria-label="Jump to scene">
+    <div class="st-lite-head"><span>Jump to scene</span><button type="button" class="st-lite-x" data-st-jump-close aria-label="Close">×</button></div>
+    <div class="st-jump-body">
+      <input type="text" id="st-jump-q" data-st-jump-q placeholder="Scene number (e.g. 42) or heading, location, synopsis…" autocomplete="off" spellcheck="false">
+      <div class="st-jump-results" data-st-jump-results></div>
+    </div>
+  </div>`;
+  document.body.appendChild(overlay);
+  const close = () => { document.removeEventListener('keydown', onKey, true); overlay.remove(); };
+  const onKey = e => {
+    if (!overlay.isConnected) { document.removeEventListener('keydown', onKey, true); return; }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(); }
+  };
+  document.addEventListener('keydown', onKey, true);
+  overlay.addEventListener('mousedown', e => { if (e.target === overlay) close(); });
+  overlay.querySelector('[data-st-jump-close]').onclick = close;
+
+  const renderResults = q => {
+    const list = q.trim() ? matchingSceneIndexEntries(q, 80) : matchingSceneIndexEntries('', 80);
+    const box = overlay.querySelector('[data-st-jump-results]');
+    box.innerHTML = list.length ? list.map(({ item, globalNum }) => `<button type="button" class="st-jump-row" data-st-jump-sc="${esc(item.id)}">
+      <span class="st-jump-num">${esc(globalNum)}</span>
+      <span class="st-jump-hd">${esc(item.heading || 'Untitled scene')}</span>
+      <span class="st-jump-loc">${esc(item.location_name || item.status || '')}</span>
+    </button>`).join('') : `<div class="st-jump-empty">No matching scenes.</div>`;
+  };
+  const goTo = sid => {
+    close();
+    jumpToSceneInWindow(sid, root, { flashOnlyIfOffWindow: false }).catch(err => toast(err.message, true));
+  };
+  const inp = overlay.querySelector('#st-jump-q');
+  inp.addEventListener('input', () => renderResults(inp.value));
+  inp.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const first = overlay.querySelector('[data-st-jump-sc]');
+      if (first) goTo(first.dataset.stJumpSc);
+    }
+  });
+  overlay.addEventListener('click', e => {
+    const row = e.target.closest('[data-st-jump-sc]');
+    if (row) goTo(row.dataset.stJumpSc);
+  });
+  renderResults('');
+  setTimeout(() => { try { inp.focus(); } catch { /* ignore */ } }, 20);
+}
+
+function watchOverlayCloseAndRefresh(sel, cb) {
+  if (!document.querySelector(sel)) { cb(); return; }
+  const obs = new MutationObserver(() => {
+    if (!document.querySelector(sel)) { obs.disconnect(); cb(); }
+  });
+  obs.observe(document.body, { childList: true, subtree: true });
+  setTimeout(() => obs.disconnect(), 600000);
+}
+
+async function refreshFormatToolbarAfterClose(root) {
+  if (!root || !root.isConnected) return;
+  try {
+    const r = await api(`/api/v1/projects/${S.projectId}/episodes`);
+    episodesInfo = {
+      items: (r && r.items) || [],
+      project_kind: (r && r.project_kind) || 'feature',
+      target_runtime_minutes: (r && r.target_runtime_minutes) || 120,
+      total_runtime_minutes: (r && r.total_runtime_minutes) || 0,
+    };
+    episodesInfoPid = S.projectId;
+    if (S.bundle) S.bundle.project_kind = episodesInfo.project_kind;
+    if (storyEpisodeId && !episodesInfo.items.some(e => e.id === storyEpisodeId)) {
+      storyEpisodeId = '';
+      sceneWindow.startIndex = 0;
+      await loadStoryData();
+    } else {
+      await fetchAllSceneIndex().catch(() => null);
+    }
+  } catch { /* ignore */ }
+  const kindLabel = projectKindLabel() === 'series' ? 'Series' : 'Feature';
+  const fmtBtn = root.querySelector('[data-tact="format"]');
+  if (fmtBtn) fmtBtn.textContent = kindLabel;
+  const actions = root.querySelector('.st-top-actions');
+  if (actions) {
+    const oldSel = actions.querySelector('[data-story-ep-sel]');
+    const tmp = document.createElement('div');
+    tmp.innerHTML = episodeSelectHtml();
+    const newSel = tmp.firstElementChild;
+    if (oldSel) { if (newSel) oldSel.replaceWith(newSel); else oldSel.remove(); }
+    else if (newSel) actions.prepend(newSel);
+  }
+  if (pageMode === 'script') {
+    await loadStoryData().catch(() => {});
+    if (root.isConnected) await renderFullMainArea(root);
+  }
+}
+
+async function addLinkedSceneNote(sid, root) {
+  if (!sid) return;
+  await flushAllDirtyStoryEdits();
+  const created = await api(`/api/v1/projects/${S.projectId}/story-blocks`, 'POST', { kind: 'note', text: '', scene_id: sid, after_block_id: '' });
+  await loadStoryDoc(true);
+  if (docBundle && created && created.id) {
+    if (!Array.isArray(docBundle.block_scenes)) docBundle.block_scenes = [];
+    if (!docBundle.block_scenes.some(l => l.block_id === created.id && l.scene_id === sid)) {
+      docBundle.block_scenes.push({ block_id: created.id, scene_id: sid });
+    }
+  }
+  renderOpenStorySurfaces({ force: true, originRoot: root, focusSpec: { type: 'block', id: created.id, pos: 'end' }, focusRoot: root });
+  toast('Scene note added');
+}
+
+async function unlinkBlockFromScene(blockId, root) {
+  if (!blockId) return;
+  await flushAllDirtyStoryEdits();
+  await api(`/api/v1/story-blocks/${blockId}/scene-link`, 'POST', { scene_id: '' });
+  await loadStoryDoc(true);
+  if (docBundle && Array.isArray(docBundle.block_scenes)) {
+    docBundle.block_scenes = docBundle.block_scenes.filter(l => l.block_id !== blockId);
+  }
+  renderOpenStorySurfaces({ force: true, originRoot: root });
+  toast('Note unlinked from scene');
+}
+
+function openStoryRefineFromContext(opts = {}) {
+  const root = opts.root || document.querySelector('#view .story-root');
+  const firstEntry = (S.storyData || [])[0] || null;
+  const fallbackSceneId = lastFocusSceneId || (firstEntry ? firstEntry.scene.id : '');
+  const fallbackBlockId = lastFocusBlockId || (((blocksSorted().find(b => b.kind !== 'script' && b.kind !== 'project_memory') || {}).id) || '');
+  let scope = opts.scope || '';
+  let sceneId = opts.sceneId || '';
+  let blockId = opts.blockId || '';
+  let lineIds = Array.isArray(opts.lineIds) ? opts.lineIds.slice() : [];
+  if (!scope) {
+    if (lastFocusTarget && lastFocusTarget.type === 'line') {
+      scope = 'lines';
+      lineIds = [lastFocusTarget.id];
+      const f = findLineInData(S.storyData, lastFocusTarget.id);
+      sceneId = f ? f.line.scene_id : fallbackSceneId;
+    } else if (lastFocusTarget && lastFocusTarget.type === 'block') {
+      scope = 'block';
+      blockId = lastFocusTarget.id;
+    } else {
+      scope = 'scene';
+    }
+  }
+  if (!sceneId) sceneId = fallbackSceneId;
+  if (scope === 'scene' && !sceneId && firstEntry) sceneId = firstEntry.scene.id;
+  const sceneEntry = (S.storyData || []).find(e => e.scene.id === sceneId);
+  const sceneHeading = sceneEntry ? sceneEntry.scene.heading : ((allSceneIndex.find(s => s.id === sceneId) || {}).heading || '');
+  const snLabel = sceneNumLabelMap.get(sceneId) || '';
+  const sceneLabel = `Scene ${snLabel ? snLabel + ' — ' : ''}${sceneHeading || (sceneId ? 'selected scene' : 'none')}`;
+  const fallbackLineIds = sceneEntry ? nonSceneLines(sceneEntry).map(l => l.id) : [];
+  const blockObj = blockId ? findLocalBlock(blockId) : null;
+  openStoryRefineDialog({
+    scope,
+    sceneId,
+    blockId,
+    lineIds,
+    sceneLabel,
+    blockLabel: blockObj && blockObj.text ? blockObj.text.slice(0, 90) : '',
+    fallbackSceneId: sceneId || fallbackSceneId,
+    fallbackBlockId: blockId || fallbackBlockId,
+    fallbackLineIds: fallbackLineIds.length ? fallbackLineIds : ((sceneId && lineIds.length) ? lineIds.slice() : (lastFocusLineId ? [lastFocusLineId] : [])),
+    focusSkills: !!opts.focusSkills,
+    onApplied: async () => {
+      await Promise.allSettled([loadStoryData(), loadStoryDoc(true)]);
+      for (const item of allOpenStoryRoots()) {
+        if (!item.active) continue;
+        const pos = scrollPositions(item.root);
+        renderDocBodyInRoot(item.root);
+        restoreScrollPositions(item.root, pos);
+      }
+      if (root && root.isConnected) refreshWindowBar(root);
+      dispatchCanvasRefresh();
+    },
+  });
+}
+
+async function changeStoryWindowByPage(dir, root) {
+  await flushAllDirtyStoryEdits();
+  const cur = Number(sceneWindow.startIndex) || 0;
+  let next = cur;
+  if (dir < 0) next = Math.max(0, cur - sceneWindow.limit);
+  else {
+    const total = Number(sceneWindow.totalScenes) || 0;
+    if (cur + sceneWindow.limit >= total) return;
+    next = cur + sceneWindow.limit;
+  }
+  if (next === cur) return;
+  sceneWindow.startIndex = next;
+  await loadStoryData();
+  if (root && root.isConnected) {
+    await renderFullMainArea(root);
+    root.scrollTop = 0;
+  }
+}
+
+async function changeStoryWindowSize(newLimit, root) {
+  const lim = [20, 40, 80].includes(Number(newLimit)) ? Number(newLimit) : 40;
+  const firstEntry = (S.storyData || [])[0];
+  const firstSid = firstEntry ? firstEntry.scene.id : '';
+  const seqList = filteredSceneSequence(storyEpisodeId, S.activeActFilter);
+  await flushAllDirtyStoryEdits();
+  sceneWindow.limit = lim;
+  const idx = firstSid ? seqList.findIndex(s => s.id === firstSid) : 0;
+  sceneWindow.startIndex = idx >= 0 ? Math.floor(idx / lim) * lim : 0;
+  await loadStoryData();
+  if (root && root.isConnected) {
+    await renderFullMainArea(root);
+    root.scrollTop = 0;
+  }
+}
+
+async function changeStoryEpisode(epId, root) {
+  await flushAllDirtyStoryEdits();
+  storyEpisodeId = epId || '';
+  sceneWindow.startIndex = 0;
+  await loadStoryData();
+  if (root && root.isConnected) {
+    await renderFullMainArea(root);
+    const epSel = root.querySelector('[data-story-ep-sel]');
+    if (epSel) epSel.value = storyEpisodeId || '';
+    root.scrollTop = 0;
+  }
 }
 
 // ---------------- Debounced saves & flushes ----------------
@@ -1421,7 +2121,7 @@ async function flushBlockSave(id) {
   blockDirty.delete(id);
   const b = findLocalBlock(id);
   try {
-    const res = await api(`/api/v1/story-blocks/${id}`, 'PATCH', { text });
+    const res = await trackInFlight(api(`/api/v1/story-blocks/${id}`, 'PATCH', { text }));
     if (b && res && res.rev) { b.rev = res.rev; b.text = text; }
   } catch (e) { toast(e.message, true); }
 }
@@ -1445,7 +2145,7 @@ async function flushLineSave(id) {
   const body = { text: d.text, kind: d.kind };
   if (d.speaker !== undefined) body.speaker = d.speaker;
   try {
-    const res = await api(`/api/v1/script-lines/${id}`, 'PATCH', body);
+    const res = await trackInFlight(api(`/api/v1/script-lines/${id}`, 'PATCH', body));
     const row = res && res.updated ? res.updated : res;
     const found = findLineInData(S.storyData, id);
     if (found && row && row.rev) found.line.rev = row.rev;
@@ -1467,7 +2167,7 @@ async function flushSceneHeading(sid) {
   const heading = sceneHeadingDirty.get(sid);
   sceneHeadingDirty.delete(sid);
   try {
-    const upd = await api(`/api/v1/scenes/${sid}`, 'PATCH', { heading });
+    const upd = await trackInFlight(api(`/api/v1/scenes/${sid}`, 'PATCH', { heading }));
     const entry = (S.storyData || []).find(e => e.scene.id === sid);
     if (entry && upd) { entry.scene = Object.assign({}, entry.scene, upd); }
     const tile = (S.sceneTiles || []).find(t => (t.row || t).id === sid);
@@ -1493,7 +2193,7 @@ async function flushBoxTitle(docId) {
   boxTitleDirty.delete(docId);
   if (!title.trim()) return;
   try {
-    await api(`/api/v1/script-docs/${docId}`, 'PATCH', { title });
+    await trackInFlight(api(`/api/v1/script-docs/${docId}`, 'PATCH', { title }));
     const d = (docBundle && docBundle.script_docs || []).find(x => x.id === docId);
     if (d) d.title = title;
   } catch (e) { toast(e.message, true); }
@@ -1582,15 +2282,58 @@ async function handleRootClick(root, e) {
   if (tact && root.contains(tact)) {
     const k = tact.dataset.tact;
     if (k === 'add-scene') {
-      const data = S.storyData || [];
-      const lastSid = data.length ? data[data.length - 1].scene.id : '';
-      addSceneAfter(lastSid, '').catch(err => toast(err.message, true));
-    } else if (k === 'focus') toggleFocusMode();
+      if (storyEpisodeId && root.id !== 'floating-story') {
+        addSceneInCurrentEpisode(root).catch(err => toast(err.message, true));
+      } else {
+        const data = S.storyData || [];
+        const lastSid = data.length ? data[data.length - 1].scene.id : '';
+        addSceneAfter(lastSid, '').catch(err => toast(err.message, true));
+      }
+    } else if (k === 'refine-ai') openStoryRefineFromContext({ root });
+    else if (k === 'skills') openStoryRefineFromContext({ root, focusSkills: true });
+    else if (k === 'format') {
+      (async () => {
+        try {
+          const m = await import('./scene_manager.js');
+          if (typeof m.openEpisodesModal !== 'function') throw new Error('Episodes dialog is unavailable');
+          await m.openEpisodesModal();
+          watchOverlayCloseAndRefresh('#epm-overlay', () => { refreshFormatToolbarAfterClose(root).catch(() => {}); });
+        } catch (err) {
+          toast((err && err.message) || 'Could not open format & episodes dialog', true);
+        }
+      })();
+    } else if (k === 'scene-manager') {
+      (async () => {
+        try {
+          const m = await import('./scene_manager.js');
+          if (typeof m.openSceneManagerModal !== 'function') throw new Error('Scene Manager is unavailable');
+          await m.openSceneManagerModal();
+        } catch (err) {
+          toast((err && err.message) || 'Could not open Scene Manager', true);
+        }
+      })();
+    }
+    else if (k === 'win-prev') changeStoryWindowByPage(-1, root).catch(err => toast(err.message, true));
+    else if (k === 'win-next') changeStoryWindowByPage(1, root).catch(err => toast(err.message, true));
+    else if (k === 'win-jump') openStoryJumpDialog(root);
+    else if (k === 'win-clear-ep') changeStoryEpisode('', root).catch(err => toast(err.message, true));
+    else if (k === 'focus') toggleFocusMode();
     else if (k === 'float') toggleFloatingStory(true);
     else if (k === 'fs-close') toggleFloatingStory(false);
     else if (k === 'fs-open-tab') { if (window.__appActions && window.__appActions.switchTab) window.__appActions.switchTab('story'); }
     else if (k === 'fs-reload') refreshFloatingStory().catch(() => {});
     else if (k === 'docmenu') openDocumentMenu(tact);
+    return;
+  }
+
+  const blkJumpSc = e.target.closest('[data-blk-jump-sc]');
+  if (blkJumpSc) {
+    jumpToSceneInWindow(blkJumpSc.dataset.blkJumpSc, root).catch(err => toast(err.message, true));
+    return;
+  }
+  const blkUnlinkSc = e.target.closest('[data-blk-unlink-sc]');
+  if (blkUnlinkSc) {
+    unlinkBlockFromScene(blkUnlinkSc.dataset.blkUnlinkSc, root).catch(err => toast(err.message, true));
     return;
   }
 
@@ -1673,6 +2416,31 @@ async function handleRootClick(root, e) {
       showAnchoredMenu(boxAct, boxMenuItems(boxAct, docId, idx, root), 'left');
       return;
     }
+  }
+
+  const scRefineBtn = e.target.closest('[data-sc-refine]');
+  if (scRefineBtn) {
+    e.stopPropagation();
+    openStoryRefineFromContext({ root, scope: 'scene', sceneId: scRefineBtn.dataset.scRefine });
+    return;
+  }
+  const scJumpBoard = e.target.closest('[data-sc-jump-board]');
+  if (scJumpBoard) {
+    e.stopPropagation();
+    openSceneInStoryboard(scJumpBoard.dataset.scJumpBoard).catch(err => toast(err.message, true));
+    return;
+  }
+  const scJumpCanvas = e.target.closest('[data-sc-jump-canvas]');
+  if (scJumpCanvas) {
+    e.stopPropagation();
+    openSceneInCanvas(scJumpCanvas.dataset.scJumpCanvas);
+    return;
+  }
+  const scNoteBtn = e.target.closest('[data-sc-note]');
+  if (scNoteBtn) {
+    e.stopPropagation();
+    addLinkedSceneNote(scNoteBtn.dataset.scNote, root).catch(err => toast(err.message, true));
+    return;
   }
 
   const scMenu = e.target.closest('[data-sc-menu]');
@@ -1819,6 +2587,14 @@ function handleRootInput(root, e) {
 
 function handleRootChange(root, e) {
   const t = e.target;
+  if (t.hasAttribute && t.hasAttribute('data-story-ep-sel')) {
+    changeStoryEpisode(t.value || '', root).catch(err => toast(err.message, true));
+    return;
+  }
+  if (t.hasAttribute && t.hasAttribute('data-story-win-size')) {
+    changeStoryWindowSize(Number(t.value) || 40, root).catch(err => toast(err.message, true));
+    return;
+  }
   if (t.dataset && t.dataset.tblHeader) {
     const b = findLocalBlock(t.dataset.tblHeader);
     if (!b) return;
@@ -1831,6 +2607,23 @@ function handleRootChange(root, e) {
 }
 
 function handleFocusIn(root, e) {
+  const t = e.target;
+  if (t && t.dataset) {
+    const scEl = t.closest ? t.closest('[data-scene-block]') : null;
+    if (scEl && scEl.dataset.sceneBlock) lastFocusSceneId = scEl.dataset.sceneBlock;
+    if (t.dataset.lineTa) {
+      lastFocusLineId = t.dataset.lineTa;
+      if (scEl) lastFocusSceneId = scEl.dataset.sceneBlock;
+      lastFocusTarget = { type: 'line', id: t.dataset.lineTa };
+    } else if (t.dataset.blkTa) {
+      lastFocusBlockId = t.dataset.blkTa;
+      if (scEl) lastFocusSceneId = scEl.dataset.sceneBlock;
+      lastFocusTarget = { type: 'block', id: t.dataset.blkTa };
+    } else if (t.dataset.scHeading) {
+      lastFocusSceneId = t.dataset.scHeading;
+      lastFocusTarget = { type: 'scene', id: t.dataset.scHeading };
+    }
+  }
   const lineRow = e.target && e.target.closest ? e.target.closest('.st-line, .st-scene') : null;
   if (lineRow && root.contains(lineRow)) {
     const sc = lineRow.closest('.st-scene') || lineRow;
@@ -1957,6 +2750,7 @@ async function rerenderSingleBlockDom(b, root, focusSpec) {
 }
 
 function handleRootKeydown(root, e) {
+  if (e.defaultPrevented) return;
   const t = e.target;
   if (!t) return;
   const isCtrlEnter = (e.ctrlKey || e.metaKey) && e.key === 'Enter';
@@ -2576,6 +3370,11 @@ function initGlobalStoryListeners() {
   });
 
   window.addEventListener('flick:open-story-import', () => { openImportModal(); });
+
+  window.addEventListener('flick:story-jump', e => {
+    const d = (e && e.detail) || {};
+    handleStoryJump(d).catch(() => {});
+  });
 
   window.addEventListener('flick:escape', () => {
     closeSlashMenu();

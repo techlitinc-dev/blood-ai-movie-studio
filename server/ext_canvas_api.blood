@@ -160,7 +160,7 @@ pub fn dispatch_canvas_ext(rid: i64, mut req: http.Request) -> http.Response nee
         qs.push(node_insert_q(sec_row.clone()))
         let col = b.color.clone()
         let cid0 = sec_id.clone()
-        qs.push(sql"INSERT INTO node_extras(node_id, color, collapsed) VALUES(${cid0}, ${col}, 0) ON CONFLICT(node_id) DO UPDATE SET color = ${col}")
+        qs.push(sql"INSERT INTO node_extras(node_id, color, collapsed, favorite) VALUES(${cid0}, ${col}, 0, 0) ON CONFLICT(node_id) DO UPDATE SET color = ${col}")
         for n in members {
             if n.kind == "section" { continue }
             if b.node_ids.len() > 0 && !b.node_ids.contains(n.id.clone()) { continue }

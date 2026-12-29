@@ -1,6 +1,7 @@
 import { api, esc, icon, toast, openModal, closeModal, mediaUrl, readFileAsB64, SIZE_OPTS, ANGLE_OPTS, labelFrom } from './api.js';
 import { S } from './state.js';
 import { stageItemsModal } from './views_storyboard.js';
+import { modelInfo } from './cv_util.js';
 
 const STYLE_PRESETS = [
   { name: '1970s Sodium Noir', colors: ['#161d24', '#c98a3d', '#2c4a52', '#e2b35e', '#0e1218'], prompt: '1970s 35mm film grain, sodium tungsten practicals against cool moonlight, muted teal and ochre palette, halation, natural skin texture, textured blacks' },
@@ -112,9 +113,12 @@ export async function openCharacterDetailModal(charId) {
         <div style="display:flex;gap:7px;margin-top:10px;flex-wrap:wrap">
           <button class="btn sm primary" id="cd-gen-sheet">Generate turnaround</button>
           <button class="btn sm" id="cd-gen-face">Face close-up</button>
+          <button class="btn sm" id="cd-gen-expr">Expression sheet</button>
           <label class="btn sm ghost" style="cursor:pointer">Upload portrait<input type="file" id="cd-upload" accept="image/*" style="display:none"></label>
+          <label class="btn sm ghost" style="cursor:pointer">Upload sheet<input type="file" id="cd-upload-sheet" accept="image/*" style="display:none"></label>
         </div>
         ${c.face_path ? `<div class="muted" style="font-size:11px;margin-top:10px">Face reference:</div><img src="${esc(mediaUrl(c.face_path))}?t=${Date.now()}" style="height:96px;border-radius:8px;border:1px solid var(--line);margin-top:5px">` : ''}
+        <div class="cs-char-refs-box" id="char-ref-gallery"><div class="muted" style="font-size:11px">Loading reference gallery…</div></div>
       </div>
       <div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px">
@@ -138,6 +142,40 @@ export async function openCharacterDetailModal(charId) {
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${costumes.map(cs => `<span class="chip" title="${esc(cs.prompt)}">${esc(cs.name)}</span>`).join('') || '<span class="muted" style="font-size:11px">No costumes yet</span>'}</div>
     </div>`;
   openModal(`Character Bible — ${c.name}`, renderBody(), `<button class="btn ghost" id="cd-close">Close</button><button class="btn primary" id="cd-save">Save bible</button>`, 'xl');
+  const reloadGallery = async () => {
+    const host = document.getElementById('char-ref-gallery');
+    if (!host) return;
+    let refs = [];
+    try { refs = await api(`/api/v1/characters/${charId}/refs`); } catch {}
+    if (!Array.isArray(refs)) refs = (refs && refs.items) || [];
+    host.innerHTML = `<div class="cs-char-refs-head"><b>Reference gallery (${refs.length})</b></div>
+      ${refs.length ? `<div class="cs-char-refs-grid">${refs.map(r => `<div class="cs-char-ref-card">
+        ${r.asset_path ? `<img src="${esc(mediaUrl(r.asset_path))}" alt="" loading="lazy">` : ''}
+        <div class="cs-char-ref-meta">
+          <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(r.label || '')}">${esc(r.label || 'Reference')}</div>
+          <div class="cs-char-ref-kind">${esc(r.kind || 'ref')}</div>
+          <div class="cs-char-ref-btns">
+            <button type="button" class="btn" data-crefsel="${esc(r.id)}" data-target="sheet">Set as sheet</button>
+            <button type="button" class="btn" data-crefsel="${esc(r.id)}" data-target="face">Set as face</button>
+          </div>
+        </div>
+      </div>`).join('')}</div>` : '<div class="muted" style="font-size:11px">No saved references yet — upload or generate sheets to build the gallery.</div>'}`;
+    host.querySelectorAll('[data-crefsel]').forEach(b => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          await api(`/api/v1/characters/${charId}/refs/select`, 'POST', { ref_id: b.dataset.crefsel, target: b.dataset.target });
+          await refreshBundleLocal();
+          const fresh = (S.bundle && S.bundle.characters || []).find(x => x.id === charId);
+          if (fresh) c = fresh;
+          toast(b.dataset.target === 'sheet' ? 'Character sheet updated' : 'Face reference updated');
+          closeModal(); openCharacterDetailModal(charId);
+        } catch (e) { b.disabled = false; toast(e.message, true); }
+      };
+    });
+  };
+  setTimeout(() => reloadGallery(), 0);
+
   const bind = () => {
     document.getElementById('cd-close').onclick = closeModal;
     document.getElementById('cd-save').onclick = async () => {
@@ -155,16 +193,34 @@ export async function openCharacterDetailModal(charId) {
       closeModal();
       await stageItemsModal([{ kind: 'face_closeup', target_id: c.id }], 'Generate face close-up');
     };
+    document.getElementById('cd-gen-expr').onclick = async () => {
+      closeModal();
+      await stageItemsModal([{ kind: 'expression_sheet', target_id: c.id, prompt: '' }], 'Generate expression sheet');
+    };
     document.getElementById('cd-upload').onchange = async (e) => {
       const f = e.target.files[0];
       if (!f) return;
       try {
         const b64 = await readFileAsB64(f);
         const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
-        await api(`/api/v1/characters/${charId}/paths`, 'POST', { sheet_path: up.url, face_path: up.url });
+        await api(`/api/v1/characters/${charId}/paths`, 'POST', { face_path: up.url });
         c = await api(`/api/v1/projects/${S.projectId}/characters`).then(list => list.find(x => x.id === charId) || c);
         await refreshBundleLocal();
         toast('Portrait uploaded to character bible');
+        closeModal(); openCharacterDetailModal(charId);
+      } catch (err) { toast(err.message, true); }
+    };
+    const upSheet = document.getElementById('cd-upload-sheet');
+    if (upSheet) upSheet.onchange = async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      try {
+        const b64 = await readFileAsB64(f);
+        const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
+        await api(`/api/v1/characters/${charId}/paths`, 'POST', { sheet_path: up.url });
+        c = await api(`/api/v1/projects/${S.projectId}/characters`).then(list => list.find(x => x.id === charId) || c);
+        await refreshBundleLocal();
+        toast('Turnaround sheet uploaded');
         closeModal(); openCharacterDetailModal(charId);
       } catch (err) { toast(err.message, true); }
     };
@@ -334,18 +390,68 @@ async function renderLocationsTab(m) {
   };
 }
 
-function renderPropsTab(m) {
+async function renderPropsTab(m) {
   const props = (S.bundle && S.bundle.props) || [];
+  const statesByProp = {};
+  await Promise.all(props.map(async pr => {
+    try {
+      const r = await api(`/api/v1/props/${pr.id}/states`);
+      statesByProp[pr.id] = Array.isArray(r) ? r : ((r && r.items) || []);
+    } catch { statesByProp[pr.id] = []; }
+  }));
   m.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center"><div><h2 class="section-title">Props & Hero Objects</h2><div class="section-sub">Hero props with product-sheet views so close-ups match the story.</div></div><button class="btn primary" id="prop-add">${icon('plus', 13)} Add prop</button></div>
-    <div class="card-grid">${props.map(p => `
+    <div style="display:flex;justify-content:space-between;align-items:center"><div><h2 class="section-title">Props & Hero Objects</h2><div class="section-sub">Hero props with product-sheet views and named state variations (open, closed, broken, wet…).</div></div><button class="btn primary" id="prop-add">${icon('plus', 13)} Add prop</button></div>
+    <div class="card-grid">${props.map(p => {
+      const sts = statesByProp[p.id] || [];
+      const canGenState = !!(p.asset_path && modelInfo('p-image-edit') && modelInfo('p-image-edit').available);
+      return `
       <div class="char-card">
         <div class="prop-thumb">${p.asset_path ? `<img src="${esc(mediaUrl(p.asset_path))}" loading="lazy">` : `<span class="muted">No prop sheet</span>`}</div>
         <div class="char-body"><div class="char-name">${esc(p.name)}</div><div class="muted" style="font-size:12px;margin-top:6px;line-height:1.45">${esc(p.description)}</div>
-          <div style="margin-top:10px;display:flex;gap:6px"><button class="btn sm ${p.asset_path ? '' : 'primary'}" data-prop-gen="${esc(p.id)}">${p.asset_path ? 'Regenerate sheet' : 'Generate prop sheet'}</button></div>
+          <div style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn sm ${p.asset_path ? '' : 'primary'}" data-prop-gen="${esc(p.id)}">${p.asset_path ? 'Regenerate sheet' : 'Generate prop sheet'}</button>
+            <button class="btn sm ghost" data-prop-edit="${esc(p.id)}">Edit</button>
+          </div>
+          <div class="cs-prop-states">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+              <b style="font-size:11px">Prop states (${sts.length})</b>
+              <button class="btn sm" data-prop-addstate="${esc(p.id)}" style="font-size:10.5px;padding:2px 7px">+ Add state</button>
+            </div>
+            ${sts.length ? `<div class="cs-prop-states-list">${sts.map(st => `<div class="cs-prop-state-chip" title="${esc(st.prompt || st.name)}">
+              ${st.asset_path ? `<img src="${esc(mediaUrl(st.asset_path))}" alt="" loading="lazy">` : `<div style="height:44px;display:flex;align-items:center;justify-content:center;color:#999">${icon('frame', 16)}</div>`}
+              <button type="button" class="cs-prop-state-x" data-prop-delstate="${esc(st.id)}" data-prop-id="${esc(p.id)}" title="Delete state">×</button>
+              <span>${esc(st.name)}</span>
+            </div>`).join('')}</div>` : '<div class="muted" style="font-size:10.5px;margin-top:4px">No states added yet.</div>'}
+          </div>
         </div>
-      </div>`).join('')}</div>`;
+      </div>`;
+    }).join('')}</div>`;
   m.querySelectorAll('[data-prop-gen]').forEach(b => { b.onclick = () => { const p = props.find(x => x.id === b.dataset.propGen); stageItemsModal([{ kind: 'prop_sheet', target_id: p.id, prompt: p.description }], 'Generate prop sheet'); }; });
+  m.querySelectorAll('[data-prop-edit]').forEach(b => {
+    b.onclick = () => {
+      const p = props.find(x => x.id === b.dataset.propEdit);
+      if (!p) return;
+      openModal(`Edit prop — ${p.name}`, `<label class="field-label">Description</label><textarea class="txt" id="pe-desc" style="width:100%;min-height:110px">${esc(p.description || '')}</textarea>`, `<button class="btn ghost" data-modal-close="1">Cancel</button><button class="btn primary" id="pe-save">Save</button>`);
+      document.getElementById('pe-save').onclick = async () => {
+        try {
+          await api(`/api/v1/props/${p.id}`, 'PATCH', { description: document.getElementById('pe-desc').value });
+          closeModal(); await refreshBundleLocal(); renderPropsTab(m); toast('Prop updated');
+        } catch (e) { toast(e.message, true); }
+      };
+    };
+  });
+  m.querySelectorAll('[data-prop-delstate]').forEach(b => {
+    b.onclick = async () => {
+      try {
+        await api(`/api/v1/prop-states/${b.dataset.propDelstate}`, 'DELETE');
+        renderPropsTab(m);
+        toast('Prop state deleted');
+      } catch (e) { toast(e.message, true); }
+    };
+  });
+  m.querySelectorAll('[data-prop-addstate]').forEach(b => {
+    b.onclick = () => openAddPropStateModal(props.find(x => x.id === b.dataset.propAddstate), m);
+  });
   document.getElementById('prop-add').onclick = () => {
     openModal('Add hero prop', `<input class="inp" id="np-n" style="width:100%" placeholder="Prop name"><textarea class="txt" id="np-d" style="width:100%;margin-top:8px" placeholder="Materials, markings, wear, dimensions…"></textarea>`, `<button class="btn primary" id="np-ok">Create</button>`);
     document.getElementById('np-ok').onclick = async () => {
@@ -355,13 +461,96 @@ function renderPropsTab(m) {
   };
 }
 
+function openAddPropStateModal(p, m) {
+  if (!p) return;
+  const canGen = !!(p.asset_path && modelInfo('p-image-edit')?.available);
+  openModal(`Add state — ${p.name}`, `
+    <label class="field-label">State name</label><input class="inp" id="ps-name" placeholder="e.g. Sheathed, Bloodied, Open" style="width:100%">
+    <label class="field-label">Prompt / appearance note</label><input class="inp" id="ps-prompt" placeholder="Description of this state…" style="width:100%">
+    <label class="field-label">Upload state image</label>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <label class="btn sm" style="cursor:pointer">Choose image<input type="file" id="ps-file" accept="image/*" style="display:none"></label>
+      <span class="muted" id="ps-file-name" style="font-size:11px">No file chosen</span>
+    </div>
+    <div class="muted" id="ps-status" style="font-size:11px;margin-top:10px">Upload a reference image offline, or generate a variation on RunPod Public Endpoints from the base prop sheet.</div>
+  `, `
+    ${canGen ? `<button class="btn" id="ps-gen">Generate state</button>` : ''}
+    <button class="btn ghost" data-modal-close="1">Cancel</button>
+    <button class="btn primary" id="ps-save">Save state</button>
+  `);
+  const fEl = document.getElementById('ps-file');
+  fEl.onchange = () => {
+    document.getElementById('ps-file-name').textContent = fEl.files && fEl.files[0] ? fEl.files[0].name : 'No file chosen';
+  };
+  document.getElementById('ps-save').onclick = async () => {
+    const name = (document.getElementById('ps-name').value || '').trim();
+    const promptTxt = document.getElementById('ps-prompt').value || '';
+    if (!name) { toast('Enter a state name', true); return; }
+    const f = fEl.files && fEl.files[0];
+    if (!f) { toast('Choose an image file for the state, or use Generate state', true); return; }
+    try {
+      const b64 = await readFileAsB64(f);
+      const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
+      await api(`/api/v1/props/${p.id}/states`, 'POST', { name, asset_path: up.url, prompt: promptTxt });
+      closeModal(); renderPropsTab(m); toast('Prop state added');
+    } catch (e) { toast(e.message, true, 5000); }
+  };
+  const genBtn = document.getElementById('ps-gen');
+  if (genBtn) genBtn.onclick = async () => {
+    const name = (document.getElementById('ps-name').value || '').trim();
+    const promptTxt = document.getElementById('ps-prompt').value || '';
+    if (!name) { toast('Enter a state name first', true); return; }
+    genBtn.disabled = true;
+    const status = document.getElementById('ps-status');
+    try {
+      status.textContent = 'Staging prop state edit on RunPod Public Endpoints…';
+      const stageRes = await api('/api/v1/images/stage-edit', 'POST', {
+        project_id: S.projectId, scene_id: S.activeSceneId || '', source_url: p.asset_path,
+        edit_mode: 'edit', model: 'p-image-edit', provider: 'runpod', format: 'png', resolution: '1k', count: 1,
+        prompt: `${p.name}, ${name}${promptTxt ? ', ' + promptTxt : ''} — keep prop identity, proportions and markings consistent`,
+      });
+      const gid = stageRes.gen_ids && stageRes.gen_ids[0];
+      if (stageRes.approval_id) {
+        status.textContent = 'Staged for approval — approve in Approvals, then re-open and attach the result image.';
+        toast('Prop state edit staged for approval');
+        closeModal(); renderPropsTab(m);
+        return;
+      }
+      let assetPath = '';
+      for (let i = 0; i < 25; i++) {
+        await new Promise(r => setTimeout(r, 2000));
+        if (!status.isConnected) return;
+        status.textContent = `Rendering prop state (${i + 1}/25)…`;
+        const gens = await api(`/api/v1/projects/${S.projectId}/generations`).catch(() => []);
+        const list = Array.isArray(gens) ? gens : (gens.items || []);
+        const g = list.find(x => x.id === gid);
+        if (g && g.status === 'failed') throw new Error(g.error || 'Prop state generation failed');
+        if (g && g.status === 'succeeded') {
+          const takes = await api(`/api/v1/projects/${S.projectId}/assets`).catch(() => []);
+          const tl = Array.isArray(takes) ? takes : (takes.items || []);
+          const tk = tl.find(x => x.id === g.take_id);
+          assetPath = tk ? (tk.asset_path || tk.thumb_path) : '';
+          if (assetPath) break;
+        }
+      }
+      if (!assetPath) throw new Error('Timed out waiting for render — find the finished card on canvas and upload it as a state.');
+      await api(`/api/v1/props/${p.id}/states`, 'POST', { name, asset_path: assetPath, prompt: promptTxt });
+      closeModal(); renderPropsTab(m); toast('Generated prop state added');
+    } catch (e) {
+      genBtn.disabled = false;
+      status.textContent = e.message || 'Generation failed';
+      toast(e.message, true, 5000);
+    }
+  };
+}
+
 async function renderStylesTab(m) {
   const p = S.bundle.project;
   S.styles = await api(`/api/v1/projects/${S.projectId}/styles`).catch(() => []);
   m.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:10px">
       <div><h2 class="section-title">Visual Style Bible</h2><div class="section-sub">Stock, grain, palette, lens kit and light quality applied to every compiled prompt.</div></div>
-      <div style="display:flex;gap:7px"><button class="btn" id="st-save-preset">Save current as preset</button><button class="btn primary" id="st-save">Apply style to project</button></div>
+      <div style="display:flex;gap:7px;flex-wrap:wrap"><button class="btn" id="st-clear">Clear style</button><button class="btn" id="st-save-preset">Save current as preset</button><button class="btn primary" id="st-save">Apply style to project</button></div>
     </div>
     <div class="card-grid" style="grid-template-columns:repeat(auto-fill,minmax(200px,1fr));margin-bottom:24px">
       ${STYLE_PRESETS.map((sp, i) => `<div class="style-swatch-card ${p.style_name === sp.name ? 'active' : ''}" data-sp="${i}">
@@ -404,6 +593,15 @@ async function renderStylesTab(m) {
   };
   document.getElementById('st-save').onclick = () => doSave(false);
   document.getElementById('st-save-preset').onclick = () => doSave(true);
+  document.getElementById('st-clear').onclick = async () => {
+    try {
+      await api(`/api/v1/projects/${S.projectId}/clear-style`, 'POST', {});
+      await refreshBundleLocal();
+      window.dispatchEvent(new CustomEvent('flick:style-changed'));
+      toast('Style cleared — No style pinned');
+      renderStylesTab(m);
+    } catch (e) { toast(e.message, true); }
+  };
   m.querySelectorAll('[data-apply-st]').forEach(b => {
     b.onclick = async () => { await api(`/api/v1/styles/${b.dataset.applySt}/apply`, 'POST', {}); await refreshBundleLocal(); toast('Style preset applied'); renderStylesTab(m); };
   });

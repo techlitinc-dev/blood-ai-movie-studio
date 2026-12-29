@@ -9,6 +9,9 @@ pub struct PatchGenBody {
     pub width: Option<i64> = .None,
     pub height: Option<i64> = .None,
     pub seed: Option<i64> = .None,
+    pub aspect_ratio: Option<str> = .None,
+    pub resolution: Option<str> = .None,
+    pub format: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -34,6 +37,7 @@ pub struct QuoteItem {
     pub provider: str,
     pub cost_cents: i64,
     pub eta_ms: i64,
+    pub cost_usd_micros: i64 = 0,
 }
 
 @derive(std.Json)
@@ -53,6 +57,8 @@ pub struct NoteGenBody {
     pub height: i64 = 0,
     pub motion_prompt: str = "",
     pub prompt: str = "",
+    pub resolution: str = "1k",
+    pub format: str = "png",
 }
 
 @derive(std.Json)
@@ -142,12 +148,17 @@ pub fn dispatch_gen_ext(rid: i64, mut req: http.Request) -> http.Response needs 
         let out_q: Vec<QuoteItem> = Vec.new()
         for it in b.items {
             let prov = resolve_quote_provider(it, proj, keys, catalog.view_of())
-            let model = if !it.model.is_empty() { it.model.clone() } else if prov == "openai" { keys.openai_model.clone() } else if prov == "gemini" { keys.gemini_model.clone() } else { default_model_quote(prov, it.kind) }
+            let model = if !it.model.is_empty() { it.model.clone() } else { default_model_quote(prov, it.kind) }
             let dur = if it.shot_id.is_empty() { 5000 } else { get_shot(it.shot_id)?.duration_ms }
-            let cost = estimate_item_cost_for(prov, model, it.kind, dur)
+            let proj_ar = if it.aspect_ratio.is_empty() { proj.aspect_ratio.clone() } else { it.aspect_ratio.clone() }
+            let dims_q = public_dims_for_aspect(proj_ar, it.resolution)
+            let wq = if it.width > 0 { it.width } else { dims_q.0 }
+            let hq = if it.height > 0 { it.height } else { dims_q.1 }
+            let mic = if it.kind == "video" { estimate_item_cost_for(prov, model, it.kind, dur) * 10000 } else { image_cost_micros_for(prov, model, wq, hq, it.resolution) }
+            let cost = cost_cents_ceil_micros(mic)
             let eta: i64 = 8000
             for m in catalog { if m.id == model { eta = m.eta_ms } }
-            out_q.push(QuoteItem { model, provider: prov, cost_cents: cost, eta_ms: eta })
+            out_q.push(QuoteItem { model, provider: prov, cost_cents: cost, eta_ms: eta, cost_usd_micros: mic })
         }
         return ok_json(QuoteOut { items: out_q })
     }
@@ -166,7 +177,7 @@ pub fn dispatch_gen_ext(rid: i64, mut req: http.Request) -> http.Response needs 
         let item = StageItemIn {
             kind: kind_v.clone(), shot_id: "", scene_id: scene_id.clone(), prompt: ptxt.clone(),
             motion_prompt: if kind_v == "video" { ptxt.clone() } else { "" },
-            model: b.model.clone(), provider: b.provider.clone(), place_node: true, width: w, height: h, source_node_id: note.id.clone(),
+            model: b.model.clone(), provider: b.provider.clone(), place_node: true, width: w, height: h, source_node_id: note.id.clone(), resolution: b.resolution.clone(), format: b.format.clone(),
         }
         let res = stage_items_full(real_pid, [item], "")?
         if note.canvas_id != "" { sync_linked_note_prompts(note.canvas_id)? }
@@ -222,7 +233,7 @@ fn resolve_quote_provider(it: StageItemIn, proj: ProjectRow, keys: GenKeys, cata
 }
 
 fn default_model_quote(provider: str, kind: str) -> str {
-    if provider == "runpod" { return if kind == "video" { "wan22-i2v" } else { "flux1-dev" } }
+    if provider == "runpod" { return if kind == "video" { "wan22-i2v" } else { "black-forest-labs-flux-1-schnell" } }
     if provider == "openai" { return "gpt-image-1" }
     if provider == "gemini" { return "gemini-2.5-flash-image" }
     if provider == "bfl" { return "bfl-flux-pro" }

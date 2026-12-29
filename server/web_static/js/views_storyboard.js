@@ -10,6 +10,8 @@ import {
 } from './sb_stage.js';
 import { renderEntityBarsHtml, bindEntityBars, sceneIdForRefs } from './sb_entities.js';
 import { openLargeShot, closeLargeShot, configureLargeShot, isLargeShotOpen } from './sb_large_shot.js';
+import { openSceneInStory, openSceneInCanvas, consumePendingJump, clearPendingJump } from './scene_links.js';
+import { openSceneManagerModal } from './scene_manager.js';
 
 export { stageItemsModal, renderApprovalDecisionUI };
 
@@ -36,6 +38,40 @@ let sbLastFocusShotId = null;
 let lastDragEndAt = 0;
 const textPatchMap = new Map();
 const lastSentText = new Map();
+
+// Server-paged Storyboard state for large (>50 scene) projects
+let sbAllSceneIndex = [];
+let sbSceneIndexPid = null;
+let sbSceneIndexAt = 0;
+let sbSceneIndexDirty = false;
+let sbIndexPromise = null;
+const sbSceneNumMap = new Map();
+const sbSceneEpisodeMap = new Map();
+let sbEpisodeId = '';
+let sbPage = 1;
+let sbPageSize = 25;
+let sbTotalScenes = 0;
+let sbTotalPages = 1;
+let sbPageStartIndex = 0;
+let sbPageTotalShots = 0;
+let sbEpisodes = [];
+let sbProjectKind = 'feature';
+let sbEpisodesAt = 0;
+let sbForcePaged = false;
+let sbLastPaged = false;
+let sbDataPid = null;
+let sbLoadSeq = 0;
+let sbPagerLastHtml = '';
+let sbSearchTimer = null;
+let sbJumpBound = false;
+let lastSbJumpKey = '';
+let sbJumpInFlightKey = '';
+
+function isSbPaged() {
+  if (sbForcePaged || (typeof window !== 'undefined' && window.__sbForcePaged === true)) return true;
+  if (typeof window !== 'undefined' && window.__sbForcePaged === false) return false;
+  return Array.isArray(sbAllSceneIndex) && sbAllSceneIndex.length > 50;
+}
 
 configureLargeShot({
   onClose: () => {
@@ -121,14 +157,128 @@ async function ensureSceneLinesMeta() {
   return sbMetaPromise;
 }
 
-export async function loadStoryboardData() {
+async function ensureSceneIndex(pid, force = false) {
+  if (!force && !sbSceneIndexDirty && sbSceneIndexPid === pid && Date.now() - sbSceneIndexAt < 30000 && sbAllSceneIndex.length) return sbAllSceneIndex;
+  if (sbIndexPromise && sbSceneIndexPid === pid) return sbIndexPromise;
+  sbSceneIndexPid = pid;
+  sbIndexPromise = (async () => {
+    try {
+      const res = await api(`/api/v1/projects/${pid}/scenes/index`);
+      if (S.projectId !== pid) return sbAllSceneIndex;
+      const items = (res && Array.isArray(res.items) ? res.items : []).map(it => (it && it.row) || it).filter(it => it && it.id);
+      items.sort((a, b) => {
+        const ao = Number(a.ord) || 0, bo = Number(b.ord) || 0;
+        if (ao !== bo) return ao - bo;
+        const an = Number(a.scene_num) || 0, bn = Number(b.scene_num) || 0;
+        if (an !== bn) return an - bn;
+        return String(a.id).localeCompare(String(b.id));
+      });
+      sbAllSceneIndex = items;
+      sbSceneNumMap.clear();
+      sbSceneEpisodeMap.clear();
+      items.forEach((it, i) => {
+        sbSceneNumMap.set(it.id, i + 1);
+        sbSceneEpisodeMap.set(it.id, it.episode_id || '');
+      });
+      sbSceneIndexAt = Date.now();
+      sbSceneIndexDirty = false;
+    } catch {
+      if (!sbAllSceneIndex.length && Array.isArray(S.sceneTiles)) {
+        sbAllSceneIndex = S.sceneTiles.map(t => (t && t.row) || t).filter(Boolean);
+      }
+    }
+    try {
+      const epRes = await api(`/api/v1/projects/${pid}/episodes`);
+      if (S.projectId !== pid) return sbAllSceneIndex;
+      sbEpisodes = epRes && Array.isArray(epRes.items) ? epRes.items : (Array.isArray(epRes) ? epRes : []);
+      if (epRes && epRes.project_kind) sbProjectKind = epRes.project_kind;
+      sbEpisodesAt = Date.now();
+    } catch {}
+    return sbAllSceneIndex;
+  })().finally(() => { sbIndexPromise = null; });
+  return sbIndexPromise;
+}
+
+function normalizeShotViews(list) {
+  return (Array.isArray(list) ? list : []).map(sv => {
+    const row = sv && (sv.row || sv);
+    return sv && sv.row ? sv : Object.assign({ row: sv }, sv);
+  }).filter(sv => sv.row && sv.row.id).sort((a, b) => (Number(a.row.film_ord) || 0) - (Number(b.row.film_ord) || 0));
+}
+
+export async function loadStoryboardData(opts = {}) {
+  const o = opts || {};
   const pid = S.projectId;
   if (!pid) {
     S.sbShots = [];
     S.sbScenes = [];
+    sbLastPaged = false;
+    sbTotalScenes = 0;
+    sbTotalPages = 1;
     return { shots: [], scenes: [] };
   }
 
+  if (sbDataPid !== pid) {
+    sbDataPid = pid;
+    sbPage = 1;
+    sbEpisodeId = '';
+    sbAllSceneIndex = [];
+    sbSceneNumMap.clear();
+    sbSceneEpisodeMap.clear();
+    sbSceneIndexPid = null;
+    sbSceneIndexDirty = true;
+  }
+  if (o.invalidateIndex) sbSceneIndexDirty = true;
+  await ensureSceneIndex(pid, !!o.forceIndex).catch(() => {});
+
+  const paged = isSbPaged();
+  sbLastPaged = paged;
+  if (paged) {
+    if (!sbEpisodes.length || sbEpisodesAt === 0 || Date.now() - sbEpisodesAt > 30000) {
+      try {
+        const epRes = await api(`/api/v1/projects/${pid}/episodes`);
+        if (S.projectId !== pid) return { shots: S.sbShots, scenes: S.sbScenes };
+        sbEpisodes = epRes && Array.isArray(epRes.items) ? epRes.items : (Array.isArray(epRes) ? epRes : []);
+        if (epRes && epRes.project_kind) sbProjectKind = epRes.project_kind;
+        sbEpisodesAt = Date.now();
+      } catch {}
+    }
+    const fetchPage = async () => {
+      const q = new URLSearchParams({
+        page: String(sbPage),
+        page_size: String(sbPageSize),
+        episode_id: sbEpisodeId || '',
+        act_id: sbActFilter || S.activeActFilter || '',
+        status: S.statusFilter || '',
+        q: sbSearch || '',
+      });
+      return api(`/api/v1/projects/${pid}/storyboard/page?${q.toString()}`);
+    };
+    const seq = ++sbLoadSeq;
+    let res = await fetchPage();
+    if (seq !== sbLoadSeq || S.projectId !== pid) return { shots: S.sbShots, scenes: S.sbScenes, stale: true };
+    if (res && Number(res.total_pages) >= 1 && sbPage > Number(res.total_pages)) {
+      sbPage = Number(res.total_pages);
+      res = await fetchPage();
+      if (seq !== sbLoadSeq || S.projectId !== pid) return { shots: S.sbShots, scenes: S.sbScenes, stale: true };
+    }
+    S.sbShots = normalizeShotViews(res && res.shots);
+    S.sbScenes = ((res && Array.isArray(res.scenes) ? res.scenes : []) || []).map(t => (t && t.row) || t).filter(Boolean);
+    // Never overwrite global S.sceneTiles with the current page subset — Canvas uses S.sceneTiles globally.
+    S.sbLoadedOnce = true;
+    sbLastLoadAt = Date.now();
+    sbTotalScenes = Number(res && res.total_scenes) || 0;
+    sbTotalPages = Math.max(1, Number(res && res.total_pages) || 1);
+    sbPageStartIndex = Number(res && res.start_scene_index) || 0;
+    sbPageTotalShots = Number(res && res.total_shots) || 0;
+    if (res && res.page && Number(res.page) >= 1) sbPage = Number(res.page);
+    projectCastNames = new Set((((S.bundle && S.bundle.characters) || []).map(c => String(c.name || '').trim().toLowerCase()).filter(Boolean)));
+    if (sbMetaPid !== pid) { scriptLineCount = 0; }
+    loadAllGensCache();
+    return { shots: S.sbShots, scenes: S.sbScenes };
+  }
+
+  sbLoadSeq++;
   const shotMap = new Map();
   let afterOrd = '';
   for (let p = 0; p < 60; p++) {
@@ -181,15 +331,19 @@ export async function loadStoryboardData() {
   if (tiles.length || !S.sceneTiles || !S.sceneTiles.length) S.sceneTiles = tiles;
   S.sbLoadedOnce = true;
   sbLastLoadAt = Date.now();
+  sbTotalScenes = scenes.length;
+  sbTotalPages = 1;
+  sbPageStartIndex = 0;
+  sbPageTotalShots = shots.length;
   loadAllGensCache();
   ensureSceneLinesMeta().then(() => {
-    if (!(S.sbShots || []).length && activeSbRoot && activeSbRoot.isConnected) renderTableArea();
+    if (!sbLastPaged && !(S.sbShots || []).length && activeSbRoot && activeSbRoot.isConnected) renderTableArea();
   }).catch(() => {});
   return { shots: S.sbShots, scenes: S.sbScenes };
 }
 
 function orderedScenes() {
-  const src = (S.sbScenes && S.sbScenes.length ? S.sbScenes : (S.sceneTiles || []).map(t => t.row || t)) || [];
+  const src = sbLastPaged ? (S.sbScenes || []) : (S.sbScenes && S.sbScenes.length ? S.sbScenes : (S.sceneTiles || []).map(t => t.row || t)) || [];
   return src.map(t => t.row || t).filter(Boolean).sort((a, b) => {
     const ao = Number(a.ord), bo = Number(b.ord);
     if (!Number.isNaN(ao) && !Number.isNaN(bo) && ao !== bo) return ao - bo;
@@ -221,9 +375,11 @@ function allShotsOrdered() {
 
 function sceneNumOf(sc) {
   if (!sc || !sc.id) return sc && sc.scene_num !== undefined && sc.scene_num !== null ? sc.scene_num : 1;
+  if (sbLastPaged && sbSceneNumMap.has(sc.id)) return sbSceneNumMap.get(sc.id);
   const list = orderedScenes();
   const idx = list.findIndex(s => s.id === sc.id);
-  return idx >= 0 ? idx + 1 : (sc.scene_num || 1);
+  if (idx >= 0) return sbLastPaged ? (sbPageStartIndex || 0) + idx + 1 : idx + 1;
+  return sc.scene_num || 1;
 }
 
 function shotNumLabel(sv, idxInScene, sc) {
@@ -255,6 +411,7 @@ function entityFilterMatch(sv, sc, f) {
 
 function passesFilters(sv, sc) {
   const r = sv.row;
+  if (!sbLastPaged && sbEpisodeId && sc && sbSceneEpisodeMap.has(sc.id) && sbSceneEpisodeMap.get(sc.id) !== sbEpisodeId) return false;
   const actF = sbActFilter || S.activeActFilter;
   if (actF && r.act_id !== actF) return false;
   if (S.statusFilter && r.status !== S.statusFilter) return false;
@@ -267,9 +424,9 @@ function passesFilters(sv, sc) {
     const locNm = ((sc && sc.location_name) || '').toLowerCase();
     if (locNm !== String(S.locFilter).toLowerCase() && !(r.description || '').toLowerCase().includes(String(S.locFilter).toLowerCase())) return false;
   }
-  if (sbSearch.trim()) {
+  if (sbSearch.trim() && !sbLastPaged) {
     const q = sbSearch.trim().toLowerCase();
-    const locTxt = sc ? `${sc.location_name || ''} ${sc.heading || ''}` : '';
+    const locTxt = sc ? `${sc.location_name || ''} ${sc.heading || ''} ${sc.synopsis || ''}` : '';
     const txt = `${r.description || ''} ${r.dialogue || ''} ${r.sound || ''} ${r.subject || ''} ${r.action || ''} ${labelFrom(SIZE_OPTS, r.size) || ''} ${locTxt}`.toLowerCase();
     if (!txt.includes(q)) return false;
   }
@@ -326,7 +483,8 @@ function toolbarHtml(scenesCount, shotsCount) {
     <div class="sb-seg" title="Picture column source">
       ${['frame', 'sketch', 'video'].map(m => `<button type="button" class="${picMode === m ? 'active' : ''}" data-picmode="${m}">${m === 'frame' ? 'Frame' : m === 'sketch' ? 'Sketch' : 'Video'}</button>`).join('')}
     </div>
-    <input type="text" class="inp sb-search-inp" id="sb-search-inp" placeholder="Filter shots…" value="${esc(sbSearch)}" title="Search description, dialogue, sound or size">
+    <input type="text" class="inp sb-search-inp" id="sb-search-inp" placeholder="${isSbPaged() ? 'Search all scenes & shots…' : 'Filter shots…'}" value="${esc(sbSearch)}" title="Search description, dialogue, sound or size">
+    <button type="button" class="btn ghost sm" id="sb-manage-scenes-btn" data-sb-open-manager title="Manage scenes, episodes and bulk status">Scenes</button>
     <button type="button" class="btn sm" id="sb-plan-top-btn" title="Plan shots across all script scenes">${icon('spark', 12)} Plan shots</button>
     <button type="button" class="btn ghost sm" id="sb-export-top-btn" title="Export visible shots as CSV">${icon('download', 13)}</button>
     <button type="button" class="btn ghost sm" id="sb-refresh-btn" title="Refresh storyboard">${icon('undo', 13)}</button>
@@ -344,6 +502,10 @@ function activeFilterStripHtml() {
   }
   if (S.locFilter) pills.push({ key: 'sloc', label: `Location filter: ${S.locFilter}` });
   if (S.statusFilter) pills.push({ key: 'status', label: `Status: ${(STATUS_META[S.statusFilter] || {}).label || S.statusFilter}` });
+  if (sbEpisodeId) {
+    const ep = (sbEpisodes || []).find(e => e.id === sbEpisodeId);
+    pills.push({ key: 'ep', label: `Episode: ${ep ? 'Ep ' + ep.episode_num + (ep.title ? ' ' + ep.title : '') : 'Filtered'}` });
+  }
   const actF = sbActFilter || S.activeActFilter;
   if (actF) {
     const a = actRows().find(x => x.id === actF);
@@ -358,23 +520,52 @@ function activeFilterStripHtml() {
 }
 
 function isFilteringActive() {
-  return !!(sbEntityFilter || S.charFilter || S.locFilter || S.statusFilter || sbSearch.trim() || sbActFilter || S.activeActFilter);
+  return !!(sbEntityFilter || S.charFilter || S.locFilter || S.statusFilter || sbSearch.trim() || sbActFilter || S.activeActFilter || sbEpisodeId);
+}
+
+function sbPagedEmptyHtml(scenes) {
+  const filtered = isFilteringActive() || !!sbSearch.trim() || !!sbEpisodeId;
+  let title = 'No shots on this page match the current filters';
+  let sub = `${scenes.length} scene${scenes.length === 1 ? '' : 's'} on this page · try another page or clear filters.`;
+  if (!scenes.length) {
+    title = filtered ? 'No scenes match the current filter' : 'No scenes in this view yet';
+    sub = filtered ? 'The server-wide scene search found no matching scene heading, location or shot text.' : 'Write scenes in Story or add scenes from Scene Manager.';
+  }
+  return `<div class="sb-table-scroll" style="display:flex;align-items:center;justify-content:center">
+    <div style="text-align:center;padding:40px">
+      <div style="font-size:16px;color:#333;margin-bottom:8px">${esc(title)}</div>
+      <div class="muted" style="font-size:12.5px;margin-bottom:16px">${esc(sub)}</div>
+      ${filtered ? `<button type="button" class="btn sm" data-clear-f="all" style="margin-right:8px">Clear all filters</button>` : ''}
+      <button type="button" class="btn ghost sm" data-sb-open-manager>Manage scenes</button>
+    </div>
+  </div>`;
 }
 
 function tableHtml() {
-  const scenes = orderedScenes().filter(sc => !(sbActFilter || S.activeActFilter) || sc.act_id === (sbActFilter || S.activeActFilter));
-  const scMap = sceneMapById();
-  const visible = allShotsOrdered().filter(sv => passesFilters(sv, scMap[sv.row.scene_id]));
+  const ordScenes = orderedScenes();
+  const actF = sbActFilter || S.activeActFilter;
+  const scenes = ordScenes.filter(sc => !actF || sc.act_id === actF);
+  const scMap = {};
+  ordScenes.forEach(s => { scMap[s.id] = s; });
+  const ordShots = allShotsOrdered();
+  const shotsByScene = new Map();
+  ordShots.forEach(sv => {
+    const sid = sv.row.scene_id;
+    if (!shotsByScene.has(sid)) shotsByScene.set(sid, []);
+    shotsByScene.get(sid).push(sv);
+  });
+  const visible = ordShots.filter(sv => passesFilters(sv, scMap[sv.row.scene_id]));
+  const visibleSceneIds = new Set(visible.map(sv => sv.row.scene_id));
   const totalShots = (S.sbShots || []).length;
-  const visScenes = scenes.filter(sc => visible.some(sv => sv.row.scene_id === sc.id));
+  const visScenes = scenes.filter(sc => visibleSceneIds.has(sc.id));
 
-  const topCount = document.getElementById('sb-top-count');
-  if (topCount && activeSbRoot && activeSbRoot.contains(topCount)) {
+  const topCount = activeSbRoot && activeSbRoot.querySelector('#sb-top-count');
+  if (topCount && activeSbRoot.contains(topCount)) {
     const nSc = isFilteringActive() ? visScenes.length : scenes.length;
-    topCount.textContent = `${visible.length} shot${visible.length === 1 ? '' : 's'}${scenes.length ? ` · ${nSc} scene${nSc === 1 ? '' : 's'}` : ''}`;
+    topCount.textContent = `${visible.length} shot${visible.length === 1 ? '' : 's'}${scenes.length || sbLastPaged ? ` · ${nSc} scene${nSc === 1 ? '' : 's'}` : ''}`;
   }
 
-  if (totalShots === 0) return emptyStateHtml(scenes);
+  if (totalShots === 0) return sbLastPaged ? sbPagedEmptyHtml(scenes) : emptyStateHtml(scenes);
   if (visible.length === 0) {
     return `<div class="sb-table-scroll" style="display:flex;align-items:center;justify-content:center">
       <div style="text-align:center;padding:40px">
@@ -407,9 +598,9 @@ function tableHtml() {
   </tr></thead>`;
 
   let rowsHtml = '';
-  const orderedScList = (isFilteringActive() ? scenes.filter(sc => visible.some(sv => sv.row.scene_id === sc.id)) : scenes);
+  const orderedScList = isFilteringActive() ? scenes.filter(sc => visibleSceneIds.has(sc.id)) : scenes;
   orderedScList.forEach(sc => {
-    const allScShots = allShotsOrdered().filter(sv => sv.row.scene_id === sc.id);
+    const allScShots = shotsByScene.get(sc.id) || [];
     const shots = allScShots.filter(sv => passesFilters(sv, sc));
     if (!shots.length && isFilteringActive()) return;
     const scN = sceneNumOf(sc);
@@ -422,6 +613,8 @@ function tableHtml() {
             <span class="sb-scene-chev ${collapsed ? 'closed' : ''}">${icon('chevD', 15)}</span>
             <span class="sb-scene-tag">SCENE ${esc(String(scN))}</span>
             <span class="sb-scene-heading">${esc(sc.heading || sc.location_name || 'Untitled scene')}</span>
+            <button type="button" class="sb-scene-mini-btn sb-sc-link-btn" data-sc-story="${esc(sc.id)}" title="Open linked script scene in Story">Script</button>
+            <button type="button" class="sb-scene-mini-btn sb-sc-link-btn" data-sc-canvas="${esc(sc.id)}" title="Open this scene on its Scene Canvas">Canvas</button>
           </div>
           <div class="sb-scene-hdr-right">
             <span class="sb-scene-count">${nLabel}</span>
@@ -590,9 +783,76 @@ function renderTableArea(opts = {}) {
       }, 30);
     }
   }
+  renderPagerArea();
   syncSelectAllCheckbox();
   renderBulkBar();
   renderFilterStrip();
+}
+
+function fmtNum(n) {
+  return (Number(n) || 0).toLocaleString('en-US');
+}
+
+function pagerHtml() {
+  const eps = sbEpisodes || [];
+  const showEpSel = eps.length > 0 || sbProjectKind === 'series' || (S.bundle && S.bundle.project_kind === 'series');
+  const from = sbTotalScenes > 0 ? (sbPageStartIndex || 0) + 1 : 0;
+  const to = sbTotalScenes > 0 ? Math.min(sbTotalScenes, (sbPageStartIndex || 0) + (S.sbScenes || []).length) : 0;
+  const rangeTxt = from > 0 ? `${fmtNum(from)}–${fmtNum(to)}` : '0';
+  const epOpts = showEpSel ? `<label class="sb-pager-lbl">Episode
+      <select class="sel sb-pager-sel" id="sb-ep-select">
+        <option value="" ${!sbEpisodeId ? 'selected' : ''}>All episodes</option>
+        ${eps.map(ep => `<option value="${esc(ep.id)}" ${sbEpisodeId === ep.id ? 'selected' : ''}>Ep ${esc(String(ep.episode_num))}${ep.title ? ': ' + esc(ep.title) : ''}</option>`).join('')}
+      </select></label>` : '';
+  const totalNote = sbAllSceneIndex.length > 50 || (sbAllSceneIndex.length > 0 && sbAllSceneIndex.length !== sbTotalScenes)
+    ? `<span class="sb-pager-note">${fmtNum(sbAllSceneIndex.length)} scenes total</span>` : '';
+  return `<div class="sb-pager-bar" id="sb-pager-bar">
+    ${epOpts}
+    <span class="sb-pager-info" id="sb-pager-label">Scenes ${rangeTxt} of ${fmtNum(sbTotalScenes)} · Page ${sbPage} of ${sbTotalPages}</span>
+    ${totalNote}
+    <button type="button" class="btn ghost sm" data-sb-page="prev" ${sbPage <= 1 ? 'disabled' : ''}>‹ Prev</button>
+    <button type="button" class="btn ghost sm" data-sb-page="next" ${sbPage >= sbTotalPages ? 'disabled' : ''}>Next ›</button>
+    <input type="number" class="inp sb-pager-num" id="sb-page-num" min="1" max="${sbTotalPages}" value="${sbPage}" title="Page number">
+    <button type="button" class="btn ghost sm" id="sb-page-go">Go</button>
+    <select class="sel sb-pager-sel" id="sb-page-size" title="Scenes per page">
+      ${[10, 25, 50, 100].map(n => `<option value="${n}" ${sbPageSize === n ? 'selected' : ''}>${n} / page</option>`).join('')}
+    </select>
+    <button type="button" class="btn sm" data-sb-open-manager>Manage scenes</button>
+  </div>`;
+}
+
+function renderPagerArea() {
+  if (!activeSbRoot || !activeSbRoot.isConnected) return;
+  const mount = activeSbRoot.querySelector('#sb-pager-mount');
+  if (!mount) return;
+  if (!sbLastPaged) {
+    if (mount.innerHTML) mount.innerHTML = '';
+    mount.style.display = 'none';
+    sbPagerLastHtml = '';
+    return;
+  }
+  mount.style.display = '';
+  const html = pagerHtml();
+  if (sbPagerLastHtml !== html) {
+    mount.innerHTML = html;
+    sbPagerLastHtml = html;
+  }
+}
+
+async function goSbPage(targetPage) {
+  const maxP = Math.max(1, sbTotalPages || 1);
+  let next = parseInt(targetPage, 10);
+  if (!Number.isFinite(next) || next < 1) next = 1;
+  if (next > maxP) next = maxP;
+  const pn = activeSbRoot && activeSbRoot.querySelector('#sb-page-num');
+  if (pn && next === sbPage) pn.value = String(sbPage);
+  if (next === sbPage) return;
+  sbPage = next;
+  try {
+    await loadStoryboardData({ quiet: true });
+    if (!activeSbRoot || !activeSbRoot.isConnected) return;
+    renderTableArea({ preserveScroll: false });
+  } catch (e) { toast(e.message || 'Could not load page', true); }
 }
 
 function renderFilterStrip() {
@@ -665,6 +925,13 @@ export async function renderStoryboardView(targetEl = null) {
   const viewEl = document.getElementById('view');
   if (viewEl && host !== viewEl) viewEl.classList.remove('flick-light', 'sb-page', 'sb-embedded');
 
+  const storedEp = consumeStoredSbEpisodeFilter();
+  if (storedEp !== null && storedEp !== sbEpisodeId) {
+    sbEpisodeId = storedEp;
+    sbPage = 1;
+    S.sbLoadedOnce = false;
+  }
+
   if (sbTimer) { clearInterval(sbTimer); sbTimer = null; }
   activeSbRoot = host;
   activeSbRoot.classList.add('flick-light', 'sb-page');
@@ -673,7 +940,8 @@ export async function renderStoryboardView(targetEl = null) {
   bindRootDelegates(activeSbRoot);
   ensureViewObserver();
 
-  const hasCache = !!(S.sbLoadedOnce && Array.isArray(S.sbShots) && (S.sbShots.length || S.sbScenes.length));
+  const wantPaged = isSbPaged();
+  const hasCache = !!(S.sbLoadedOnce && Array.isArray(S.sbShots) && (S.sbShots.length || S.sbScenes.length) && wantPaged === sbLastPaged);
   if (!hasCache) {
     activeSbRoot.innerHTML = `${standaloneMode ? toolbarHtml(0, 0) : ''}<div class="sb-empty-state"><span class="muted">Loading shot table…</span></div>`;
     try {
@@ -684,7 +952,7 @@ export async function renderStoryboardView(targetEl = null) {
     }
     if (activeSbRoot !== host || !host.isConnected) return;
   } else if (Date.now() - sbLastLoadAt > 4000) {
-    loadStoryboardData().then(() => {
+    loadStoryboardData({ quiet: true }).then(() => {
       if (activeSbRoot === host && host.isConnected) {
         safeBackgroundTableRender();
         renderEntityBarsArea();
@@ -693,6 +961,7 @@ export async function renderStoryboardView(targetEl = null) {
   }
 
   drawShellAndTable(host);
+  checkPendingSbJump();
 
   sbTimer = setInterval(async () => {
     if (!activeSbRoot || activeSbRoot !== host || !host.isConnected) {
@@ -708,16 +977,18 @@ export async function renderStoryboardView(targetEl = null) {
     if (isLargeShotOpen() || document.hidden) return;
     const activeGens = (S.gens || []).some(g => ['queued', 'running', 'submitted'].includes(g.status));
     if (activeGens && Date.now() - sbLastLoadAt > 3500) {
-      await loadStoryboardData().catch(() => {});
+      await loadStoryboardData({ quiet: true }).catch(() => {});
       safeBackgroundTableRender();
     }
   }, 3500);
 }
 
 function drawShellAndTable(host) {
+  sbPagerLastHtml = '';
   host.innerHTML = `${toolbarHtml(null, 0)}
     <div class="sb-ent-wrap" id="sb-ent-wrap"></div>
     <div class="sb-filter-strip" id="sb-filter-strip" style="display:none"></div>
+    <div id="sb-pager-mount" class="sb-pager-mount"></div>
     <div id="sb-table-mount" style="flex:1;min-height:0;display:flex;flex-direction:column"></div>
     <div id="sb-bulk-mount"></div>`;
   host.dataset.sbMounted = '1';
@@ -788,10 +1059,28 @@ function onRootClick(e) {
     return;
   }
 
+  if (t.closest('[data-sb-open-manager]')) { openSceneManagerModal(); return; }
+  const pgBtn = t.closest('[data-sb-page]');
+  if (pgBtn) {
+    if (!pgBtn.disabled) goSbPage(pgBtn.dataset.sbPage === 'prev' ? sbPage - 1 : sbPage + 1);
+    return;
+  }
+  if (t.closest('#sb-page-go')) {
+    const pn = activeSbRoot.querySelector('#sb-page-num');
+    goSbPage(pn ? pn.value : sbPage);
+    return;
+  }
+
   if (t.closest('#sb-plan-top-btn')) { openPlanAllModal(); return; }
   if (t.closest('#sb-export-top-btn')) { exportShotsCsv(visibleShotIds()); return; }
   if (t.closest('#sb-refresh-btn')) {
-    loadStoryboardData().then(() => { renderEntityBarsArea(); renderTableArea({ force: true }); toast('Storyboard refreshed'); }).catch(err => toast(err.message, true));
+    const wasPaged = sbLastPaged;
+    loadStoryboardData({ invalidateIndex: true }).then(() => {
+      if (!activeSbRoot || !activeSbRoot.isConnected) return;
+      if (wasPaged !== sbLastPaged) drawShellAndTable(activeSbRoot);
+      else { renderEntityBarsArea(); renderTableArea({ force: true }); }
+      toast('Storyboard refreshed');
+    }).catch(err => toast(err.message, true));
     return;
   }
 
@@ -799,23 +1088,40 @@ function onRootClick(e) {
   if (emptyBtn) { handleEmptyAction(emptyBtn.dataset.emptyAct, emptyBtn); return; }
   if (t.closest('#sb-empty-plan-opts')) { openPlanAllModal({ mode: 'append', make_frames: false }); return; }
 
-  const scTog = t.closest('[data-sc-toggle]');
-  if (scTog) {
-    const sid = scTog.dataset.scToggle;
-    if (collapsedScenes.has(sid)) collapsedScenes.delete(sid); else collapsedScenes.add(sid);
-    renderTableArea();
+  // Scene header action buttons run BEFORE [data-sc-toggle] so clicks inside .sb-scene-hdr-left never collapse the scene.
+  const scStory = t.closest('[data-sc-story]');
+  if (scStory) {
+    e.stopPropagation();
+    e.preventDefault();
+    openSceneInStory(scStory.dataset.scStory);
+    return;
+  }
+  const scCanvasBtn = t.closest('[data-sc-canvas]');
+  if (scCanvasBtn) {
+    e.stopPropagation();
+    e.preventDefault();
+    openSceneInCanvas(scCanvasBtn.dataset.scCanvas);
     return;
   }
   const scPlan = t.closest('[data-sc-plan]');
-  if (scPlan) { openPlanModal(scPlan.dataset.scPlan); return; }
+  if (scPlan) { e.stopPropagation(); openPlanModal(scPlan.dataset.scPlan); return; }
   const scBoard = t.closest('[data-sc-board]');
   if (scBoard) {
+    e.stopPropagation();
     makeSceneStoryboard(scBoard.dataset.scBoard);
     return;
   }
   const scMenu = t.closest('[data-sc-menu]');
   if (scMenu) {
+    e.stopPropagation();
     openSceneMenu(e.clientX, e.clientY, scMenu.dataset.scMenu);
+    return;
+  }
+  const scTog = t.closest('[data-sc-toggle]');
+  if (scTog) {
+    const sid = scTog.dataset.scToggle;
+    if (collapsedScenes.has(sid)) collapsedScenes.delete(sid); else collapsedScenes.add(sid);
+    renderTableArea();
     return;
   }
   const addBtn = t.closest('[data-add-shot]');
@@ -864,17 +1170,30 @@ function onRootClick(e) {
 
 function clearFilterByKey(key) {
   if (key === 'all') {
-    sbEntityFilter = null; sbSearch = ''; sbActFilter = '';
+    sbEntityFilter = null; sbSearch = ''; sbActFilter = ''; sbEpisodeId = '';
     S.charFilter = ''; S.locFilter = ''; S.statusFilter = ''; S.activeActFilter = '';
+    clearTimeout(sbSearchTimer);
     const si = activeSbRoot && activeSbRoot.querySelector('#sb-search-inp');
     if (si) si.value = '';
     const asel = activeSbRoot && activeSbRoot.querySelector('#sb-act-select');
     if (asel) asel.value = '';
+    const epSel = activeSbRoot && activeSbRoot.querySelector('#sb-ep-select');
+    if (epSel) epSel.value = '';
   } else if (key === 'entity') sbEntityFilter = null;
+  else if (key === 'ep') { sbEpisodeId = ''; const epSel = activeSbRoot && activeSbRoot.querySelector('#sb-ep-select'); if (epSel) epSel.value = ''; }
   else if (key === 'schar') S.charFilter = '';
   else if (key === 'sloc') S.locFilter = '';
   else if (key === 'status') S.statusFilter = '';
   else if (key === 'act') { sbActFilter = ''; S.activeActFilter = ''; const asel = activeSbRoot.querySelector('#sb-act-select'); if (asel) asel.value = ''; }
+  if (sbLastPaged && key !== 'entity' && key !== 'schar' && key !== 'sloc') {
+    sbPage = 1;
+    loadStoryboardData({ quiet: true }).then(() => {
+      if (!activeSbRoot || !activeSbRoot.isConnected) return;
+      renderEntityBarsArea();
+      renderTableArea();
+    }).catch(err => toast(err.message, true));
+    return;
+  }
   renderEntityBarsArea();
   renderTableArea();
 }
@@ -895,7 +1214,30 @@ function onRootChange(e) {
   }
   if (t.id === 'sb-act-select') {
     sbActFilter = t.value;
-    renderTableArea();
+    if (sbLastPaged) {
+      sbPage = 1;
+      loadStoryboardData({ quiet: true }).then(() => {
+        if (activeSbRoot && activeSbRoot.isConnected) renderTableArea({ preserveScroll: false });
+      }).catch(err => toast(err.message, true));
+    } else renderTableArea();
+    return;
+  }
+  if (t.id === 'sb-ep-select') {
+    sbEpisodeId = t.value;
+    sbPage = 1;
+    try { sessionStorage.removeItem('flick:sb-ep-filter'); } catch {}
+    loadStoryboardData({ quiet: true }).then(() => {
+      if (activeSbRoot && activeSbRoot.isConnected) renderTableArea({ preserveScroll: false });
+    }).catch(err => toast(err.message, true));
+    return;
+  }
+  if (t.id === 'sb-page-size') {
+    const n = parseInt(t.value, 10);
+    sbPageSize = [10, 25, 50, 100].includes(n) ? n : 25;
+    sbPage = 1;
+    loadStoryboardData({ quiet: true }).then(() => {
+      if (activeSbRoot && activeSbRoot.isConnected) renderTableArea({ preserveScroll: false });
+    }).catch(err => toast(err.message, true));
     return;
   }
   if (t.id === 'sb-empty-sc-sel') {
@@ -934,8 +1276,19 @@ function onRootInput(e) {
   if (!t || !activeSbRoot || !activeSbRoot.contains(t)) return;
   if (t.id === 'sb-search-inp') {
     sbSearch = t.value;
-    clearTimeout(t._sbDeb);
-    t._sbDeb = setTimeout(() => { renderTableArea(); }, 140);
+    if (sbLastPaged) {
+      clearTimeout(sbSearchTimer);
+      clearTimeout(t._sbDeb);
+      t._sbDeb = setTimeout(() => {
+        sbPage = 1;
+        loadStoryboardData({ quiet: true }).then(() => {
+          if (activeSbRoot && activeSbRoot.isConnected) renderTableArea({ preserveScroll: true });
+        }).catch(err => toast(err.message, true));
+      }, 250);
+    } else {
+      clearTimeout(t._sbDeb);
+      t._sbDeb = setTimeout(() => { renderTableArea(); }, 140);
+    }
     return;
   }
   if (t.classList.contains('sb-auto-ta')) autoSizeTa(t);
@@ -947,6 +1300,11 @@ function onRootInput(e) {
 function onRootKeydown(e) {
   const t = e.target;
   if (!t || !activeSbRoot || !activeSbRoot.contains(t)) return;
+  if (t.id === 'sb-page-num' && e.key === 'Enter') {
+    e.preventDefault();
+    goSbPage(t.value);
+    return;
+  }
   if (t.dataset && t.dataset.field === 'sound' && e.key === 'Enter') {
     e.preventDefault();
     scheduleTextPatch(t.dataset.shot, 'sound', t.value, true);
@@ -957,7 +1315,7 @@ function onRootKeydown(e) {
 function safeBackgroundTableRender() {
   if (!activeSbRoot || !activeSbRoot.isConnected) return;
   const ae = document.activeElement;
-  if (ae && activeSbRoot.contains(ae) && ae.closest && ae.closest('tbody')) {
+  if (ae && activeSbRoot.contains(ae) && ((ae.closest && ae.closest('tbody')) || ae.id === 'sb-page-num' || ae.id === 'sb-search-inp')) {
     sbDeferredRedraw = true;
     return;
   }
@@ -1713,3 +2071,145 @@ function openPlanAllModal(preset = null) {
     }
   };
 }
+
+
+/* ============================ Cross-view scene jump & episode filter ============================ */
+
+function consumeStoredSbEpisodeFilter() {
+  try {
+    const v = sessionStorage.getItem('flick:sb-ep-filter');
+    if (v !== null) { sessionStorage.removeItem('flick:sb-ep-filter'); return v; }
+  } catch {}
+  return null;
+}
+
+function checkPendingSbJump() {
+  const pending = consumePendingJump('flick:sb-jump-pending');
+  if (pending && pending.sceneId) handleSbJump(pending).catch(() => {});
+}
+
+async function applySbEpisodeFilter(epId) {
+  try { sessionStorage.removeItem('flick:sb-ep-filter'); } catch {}
+  const id = epId || '';
+  const changed = sbEpisodeId !== id;
+  sbEpisodeId = id;
+  if (changed) sbPage = 1;
+  if (!activeSbRoot || !activeSbRoot.isConnected) return;
+  if (isSbPaged() || sbLastPaged) {
+    if (changed || sbLastPaged !== isSbPaged()) await loadStoryboardData({ quiet: true }).catch(() => {});
+  }
+  renderEntityBarsArea();
+  renderTableArea({ preserveScroll: false });
+}
+
+async function handleSbJump(detail) {
+  const d = detail || {};
+  const sceneId = d.sceneId ? String(d.sceneId) : '';
+  const shotId = d.shotId ? String(d.shotId) : '';
+  const ts = d.ts || '';
+  if (!sceneId) return;
+  const key = `${sceneId}:${shotId}:${ts}`;
+  clearPendingJump('flick:sb-jump-pending', ts);
+  if (key === lastSbJumpKey || key === sbJumpInFlightKey) return;
+  sbJumpInFlightKey = key;
+  try {
+    if ((S.tab !== 'storyboard' || !activeSbRoot || !activeSbRoot.isConnected) && window.__appActions && window.__appActions.switchTab) {
+      await window.__appActions.switchTab('storyboard');
+    }
+    if (!activeSbRoot || !activeSbRoot.isConnected) {
+      const viewHost = document.getElementById('view');
+      if (S.tab === 'storyboard' && viewHost) await renderStoryboardView(viewHost);
+    }
+    if (!activeSbRoot || !activeSbRoot.isConnected) return;
+
+    if (S.projectId && (sbSceneIndexPid !== S.projectId || !sbAllSceneIndex.some(x => x.id === sceneId))) {
+      await ensureSceneIndex(S.projectId, true).catch(() => {});
+    }
+
+    sbEpisodeId = '';
+    sbActFilter = '';
+    sbSearch = '';
+    sbEntityFilter = null;
+    S.statusFilter = '';
+    S.activeActFilter = '';
+    S.locFilter = '';
+    clearTimeout(sbSearchTimer);
+
+    const si = activeSbRoot.querySelector('#sb-search-inp');
+    if (si) si.value = '';
+    const asel = activeSbRoot.querySelector('#sb-act-select');
+    if (asel) asel.value = '';
+    const epSel = activeSbRoot.querySelector('#sb-ep-select');
+    if (epSel) epSel.value = '';
+    const scopeAct = document.getElementById('sc-act-filter');
+    if (scopeAct) scopeAct.value = '';
+    const scopeLoc = document.getElementById('sc-loc-filter');
+    if (scopeLoc) scopeLoc.value = '';
+    document.querySelectorAll('#scopebar [data-stf].active').forEach(b => b.classList.remove('active'));
+
+    S.activeSceneId = sceneId;
+    collapsedScenes.delete(sceneId);
+
+    if (isSbPaged()) {
+      const idx = sbAllSceneIndex.findIndex(x => x.id === sceneId);
+      sbPage = Math.floor(Math.max(0, idx) / sbPageSize) + 1;
+      await loadStoryboardData({ quiet: true });
+      if (activeSbRoot && activeSbRoot.isConnected) drawShellAndTable(activeSbRoot);
+    } else {
+      sbLastPaged = false;
+      if (!(S.sbScenes || []).some(s => s.id === sceneId)) await loadStoryboardData({ quiet: true });
+      if (!activeSbRoot || !activeSbRoot.isConnected) return;
+      renderEntityBarsArea();
+      renderTableArea({ preserveScroll: true });
+    }
+
+    clearPendingJump('flick:sb-jump-pending', ts);
+    const rootNow = activeSbRoot;
+    setTimeout(() => {
+      if (!rootNow || !rootNow.isConnected || rootNow !== activeSbRoot) return;
+      let target = null;
+      if (shotId) {
+        const rows = Array.from(rootNow.querySelectorAll('tr.sb-shot-row[data-shot-row]'));
+        target = rows.find(el => el.getAttribute('data-shot-row') === shotId || el.dataset.shotRow === shotId) || null;
+      }
+      if (!target) {
+        const hdrs = Array.from(rootNow.querySelectorAll('tr.sb-scene-hdr[data-scene-hdr]'));
+        target = hdrs.find(el => el.getAttribute('data-scene-hdr') === sceneId || el.dataset.sceneHdr === sceneId) || null;
+      }
+      if (target) {
+        try { target.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch { try { target.scrollIntoView(); } catch {} }
+        target.classList.remove('sb-flash-target');
+        try { void target.offsetWidth; } catch {}
+        target.classList.add('sb-flash-target');
+        setTimeout(() => { try { target.classList.remove('sb-flash-target'); } catch {} }, 1800);
+      }
+    }, 80);
+  } catch (e) {
+    toast(e.message || 'Could not open scene in Storyboard', true);
+  } finally {
+    sbJumpInFlightKey = '';
+    lastSbJumpKey = key;
+    setTimeout(() => { if (lastSbJumpKey === key) lastSbJumpKey = ''; }, 1500);
+  }
+}
+
+function bindSbGlobalListeners() {
+  if (sbJumpBound || typeof window === 'undefined') return;
+  sbJumpBound = true;
+  window.addEventListener('flick:sb-jump', (e) => {
+    const d = (e && e.detail) || {};
+    if (d.sceneId) handleSbJump(d).catch(() => {});
+  });
+  window.addEventListener('flick:sb-episode-filter', (e) => {
+    const epId = (e && e.detail && e.detail.episodeId !== undefined) ? e.detail.episodeId : '';
+    applySbEpisodeFilter(epId).catch(() => {});
+  });
+  window.addEventListener('flick:sb-index-dirty', () => {
+    sbSceneIndexDirty = true;
+    sbEpisodesAt = 0;
+    sbSceneIndexAt = 0;
+  });
+  window.__sbSetForcePaged = (v) => { sbForcePaged = !!v; };
+}
+
+bindSbGlobalListeners();

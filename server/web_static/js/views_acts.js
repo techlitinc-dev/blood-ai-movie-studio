@@ -38,7 +38,7 @@ export async function renderStudioHome() {
           const r = sp.row || sp;
           const act = r.id === S.projectId;
           return `<div class="film-card ${act ? 'active' : ''}" data-film="${esc(r.id)}">
-            <div class="film-poster">${sp.cover_asset ? `<img src="${esc(mediaUrl(sp.cover_asset))}" loading="lazy">` : `<div style="padding:28px 20px"><div style="font-family:var(--font-serif);font-size:22px;color:#e2b35e">${esc(r.name)}</div></div>`}<div style="position:absolute;inset:0;background:linear-gradient(180deg,transparent 45%,rgba(8,10,15,0.92))"></div><div style="position:absolute;left:14px;bottom:12px;right:14px;font-family:var(--font-serif);font-size:19px;font-weight:600;color:#f6efe0">${esc(r.name)}</div>${act ? `<span class="badge gold" style="position:absolute;top:10px;right:10px">Active project</span>` : ''}</div>
+            <div class="film-poster">${sp.cover_asset ? `<img src="${esc(mediaUrl(sp.cover_asset))}" loading="lazy">` : `<div style="padding:28px 20px"><div style="font-family:var(--font-serif);font-size:22px;color:#8f6110">${esc(r.name)}</div></div>`}<div style="position:absolute;inset:0;background:linear-gradient(180deg,transparent 40%,rgba(255,253,248,0.92))"></div><div style="position:absolute;left:14px;bottom:12px;right:14px;font-family:var(--font-serif);font-size:19px;font-weight:600;color:#17181a">${esc(r.name)}</div>${act ? `<span class="badge gold" style="position:absolute;top:10px;right:10px">Active project</span>` : ''}</div>
             <div style="padding:12px 14px;display:flex;justify-content:space-between;font-size:11.5px" class="muted"><span>${sp.act_count || 0} acts · ${sp.scene_count || 0} scenes · ${sp.shot_count || 0} shots</span><span style="color:var(--teal)">${esc(r.genre || '')}</span></div>
           </div>`;
         }).join('')}
@@ -100,7 +100,7 @@ export async function renderActBoard() {
               <div class="tile-cover">
                 ${t.cover_asset ? `<img src="${esc(mediaUrl(t.cover_asset))}" loading="lazy">` : ''}
                 <div class="tile-cover-shade"></div>
-                <div class="tile-badges"><span class="badge gold">Sc ${s.scene_num}</span><span class="badge" style="background:rgba(10,12,16,0.7);color:${stCol}">● ${esc((s.status || 'todo').replace('_', ' '))}</span></div>
+                <div class="tile-badges"><span class="badge gold">Sc ${s.scene_num}</span><span class="badge" style="background:rgba(255,255,255,0.92);color:#1d1d1b">● ${esc((s.status || 'todo').replace('_', ' '))}</span></div>
               </div>
               <div class="tile-body">
                 <div class="tile-heading">${esc(s.heading)}</div>
@@ -141,7 +141,15 @@ export const NEW_STYLE_PRESETS = [
 ];
 
 export function openCreateProjectModal() {
-  openModal('New Feature Film', `
+  openModal('New Feature Film or Web Series', `
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;padding:10px 12px;background:var(--bg-2);border:1px solid var(--line);border-radius:10px">
+      <div class="seg-control" id="npj-pkind" style="margin:0">
+        <button type="button" class="seg-btn active" data-pk="feature">Feature film</button>
+        <button type="button" class="seg-btn" data-pk="series">Web series (episodes)</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px"><label class="field-label" style="margin:0">Target runtime (min)</label><input type="number" class="inp" id="npj-target-min" min="5" max="600" value="120" style="width:82px"></div>
+      <div id="npj-eps-wrap" style="display:none;align-items:center;gap:6px"><label class="field-label" style="margin:0">Initial episodes</label><input type="number" class="inp" id="npj-ep-count" min="1" max="200" value="8" style="width:76px"></div>
+    </div>
     <label class="field-label">Film title</label>
     <input class="inp" id="npj-name" style="width:100%" placeholder="The Lighthouse at the End of Winter" value="">
     <label class="field-label">Logline</label>
@@ -166,7 +174,16 @@ export function openCreateProjectModal() {
     </div>
   `, `<button class="btn ghost" id="npj-cancel">Cancel</button><button class="btn primary" id="npj-create">Create Film & Open Canvas</button>`, 'wide');
 
-  let am = 'preset3', styleIdx = 0;
+  let am = 'preset3', styleIdx = 0, pk = 'feature';
+  document.querySelectorAll('[data-pk]').forEach(b => {
+    b.onclick = () => {
+      pk = b.dataset.pk;
+      document.querySelectorAll('[data-pk]').forEach(x => x.classList.toggle('active', x === b));
+      document.getElementById('npj-eps-wrap').style.display = pk === 'series' ? 'flex' : 'none';
+      document.getElementById('npj-target-min').value = pk === 'series' ? '45' : '120';
+      document.getElementById('npj-create').textContent = pk === 'series' ? 'Create Series & Open' : 'Create Film & Open Canvas';
+    };
+  });
   const renderActDetail = () => {
     const box = document.getElementById('npj-actdetail');
     if (am === 'preset3') box.innerHTML = `<div class="muted" style="font-size:12px">Act I — Setup & Inciting Incident · Act II — Confrontation & Reversal · Act III — Resolution</div>`;
@@ -193,10 +210,19 @@ export function openCreateProjectModal() {
         aspect_ratio: document.getElementById('npj-ar').value, fps: parseInt(document.getElementById('npj-fps').value, 10),
         style_name: sp.name, style_prompt: sp.prompt, act_mode: am, act_count, act_titles,
       });
+      const targetMin = Math.max(1, parseInt(document.getElementById('npj-target-min').value || '120', 10) || 120);
+      let epCount = 0;
+      if (pk === 'series') {
+        epCount = Math.min(200, Math.max(1, parseInt(document.getElementById('npj-ep-count').value || '8', 10) || 8));
+        await api(`/api/v1/projects/${row.id}/series`, 'PATCH', { project_kind: 'series', target_runtime_minutes: targetMin });
+        for (let i = 2; i <= epCount; i += 1) {
+          await api(`/api/v1/projects/${row.id}/episodes`, 'POST', { episode_num: i, title: `Episode ${i}`, target_minutes: 45 });
+        }
+      }
       closeModal();
       await window.__appActions.switchProject(row.id);
-      openAddSceneModal('', `Create first scene in ${name}`);
-      toast(`Film "${name}" created`);
+      openAddSceneModal('', pk === 'series' ? `Create scene in Episode 1 of ${name}` : `Create first scene in ${name}`);
+      toast(pk === 'series' ? `Series "${name}" created with ${epCount} episode(s)` : `Film "${name}" created`);
     } catch (e) { toast(e.message, true, 5000); }
   };
 }

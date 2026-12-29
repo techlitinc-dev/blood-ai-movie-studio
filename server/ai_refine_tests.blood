@@ -1,0 +1,307 @@
+namespace server
+
+priv fn ai_t_body(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn test_line_row(id_s: str, pid: str, sid: str, aid: str, slo: i64, k: str, sp: str, tx: str) -> ScriptLineRow {
+    ScriptLineRow { id: id_s.clone(), project_id: pid.clone(), scene_id: sid.clone(), act_id: aid.clone(), line_ord: slo, scene_line_ord: slo, kind: k.clone(), speaker: sp.clone(), text: tx.clone(), delivery: "", audio_path: "", audio_duration_ms: 0, rev: 1 }
+}
+
+test "Skills catalog exposes exact five skills with attribution and HTTP 460 serves them" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let items = skills_catalog()
+        assert items.len() == 5
+        assert items[0].id == "director" && items[0].label == "Director & Dramaturgy"
+        assert items[1].id == "acting" && items[1].label == "Acting & Performance"
+        assert items[2].id == "dialogue" && items[2].label == "Dialogue & Subtext"
+        assert items[3].id == "series" && items[3].label == "Series Showrunner"
+        assert items[4].id == "continuity" && items[4].label == "Continuity & Bible Guardian"
+        for it in items {
+            assert !it.source_label.is_empty() && !it.source_url.starts_with("https://github.com/") == false
+            assert !it.license.is_empty()
+            let sp = skill_prompt_text(it.id)
+            assert sp.len() > 1200 && sp.len() < 3600
+        }
+        assert skill_prompt_text("unknown-skill").is_empty()
+        assert !skill_prompts_join(["director", "dialogue"]).is_empty()
+        assert skill_craft_checks(["director", "dialogue"]).len() > 0
+
+        let hr = http.call(.Get, "/api/v1/skills", "", "")
+        assert hr.status == 200u16
+        let decoded = jdec<SkillListOut>(ai_t_body(hr))?
+        assert decoded.items.len() == 5 && decoded.items[2].id == "dialogue"
+    }
+}
+
+test "Local H3 prompt refine layers references with Picture tags and empty negative prompt" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "H3 Refine Film", act_mode: "preset3" })?
+        let _ = create_character_full(p.id, CharacterBody { name: "Maya", appearance: "short dark bob, yellow oilskin coat", canonical_block: "Ferry engineer, stubborn and precise" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. FERRY CABIN - NIGHT", weather: "rain", mood: "tense" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let qs: Vec<sql.Query> = Vec.new()
+        qs.push(sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES('nd_pr_img_ref', ${cv.id}, ${sc.id}, 'image_ref', '', '', 0.0, 0.0, 320.0, 240.0, 0, 'Maya face sheet', '', 1)")
+        qs.push(sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES('nd_pr_note_ref', ${cv.id}, ${sc.id}, 'note', '', '', 400.0, 0.0, 280.0, 200.0, 0, 'Lighting note', 'Cold sodium work light from cabin ceiling and blue harbor spill through wet glass', 1)")
+        qs.push(sql"INSERT INTO canvas_edges(id, canvas_id, src_id, dst_id, role, label) VALUES('edge_pr_1', ${cv.id}, 'nd_pr_note_ref', 'nd_pr_src_node', 'lighting', '')")
+        run_queries_tx(qs)?
+
+        let b = PromptRefineBody {
+            project_id: p.id.clone(),
+            kind: "image",
+            prompt: "Maya at the ferry winch in heavy rain",
+            negative_prompt: "no text",
+            model: "minimax-h3-image",
+            edit_mode: "edit",
+            scene_id: sc.id.clone(),
+            source_node_id: "nd_pr_src_node",
+            refs: [RefineRefIn { node_id: "nd_pr_img_ref", path: "", role: "character_identity" }].to_vec(),
+            use_local: true,
+        }
+        let hr = http.call(.Post, "/api/v1/prompts/refine", "Content-Type: application/json", jenc(b))
+        assert hr.status == 200u16
+        let out = jdec<PromptRefineOut>(ai_t_body(hr))?
+        assert out.mode == "local" && out.model_used == "local-craft-v1"
+        assert out.prompt.contains("<Picture 1>") && out.prompt.contains("<Picture 2>")
+        assert out.prompt.contains("<Picture 1>'s composition and pose are preserved")
+        assert out.prompt.contains("Cold sodium work light")
+        assert out.negative_prompt == ""
+        assert out.used_refs == 2
+        assert out.used_characters.contains("Maya")
+        assert out.note.contains("not generative AI")
+
+        let b2 = PromptRefineBody {
+            kind: "video",
+            prompt: "Maya pulls the lever",
+            model: "studio_animatic",
+            scene_id: sc.id.clone(),
+            use_local: true,
+        }
+        let hr2 = http.call(.Post, "/api/v1/prompts/refine", "Content-Type: application/json", jenc(b2))
+        assert hr2.status == 200u16
+        let out2 = jdec<PromptRefineOut>(ai_t_body(hr2))?
+        assert out2.mode == "local" && out2.prompt.contains("Ken-Burns")
+    }
+}
+
+test "Stubbed AI prompt refine returns LLM text with bearer auth and never fakes local on 502" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        save_gen_keys(GenKeys { llm_key: "sk-test", llm_base: "http://stub-llm.local/v1/", llm_model: "kimi-test" })?
+        let reply = r#"{"choices":[{"message":{"content":"{\"prompt\":\"Refined H3 prompt text\",\"changes\":[\"added lighting\"]}"}}]}"#
+        http.ClientStubCtrl.on(.Post, .Url { url: "http://stub-llm.local/v1/chat/completions" }, 200, reply)
+
+        let b = PromptRefineBody {
+            model: "minimax-h3-image",
+            prompt: "boat in fog",
+            use_local: false,
+        }
+        let hr = http.call(.Post, "/api/v1/prompts/refine", "Content-Type: application/json", jenc(b))
+        assert hr.status == 200u16
+        let out = jdec<PromptRefineOut>(ai_t_body(hr))?
+        assert out.mode == "ai" && out.model_used == "kimi-test"
+        assert out.prompt == "Refined H3 prompt text"
+        assert out.negative_prompt == ""
+        assert out.changes.len() == 1 && out.changes[0] == "added lighting"
+
+        let reqs = http.ClientStubCtrl.requests()
+        let saw_auth = false
+        let saw_url = false
+        for rq in reqs {
+            if rq.url == "http://stub-llm.local/v1/chat/completions" {
+                saw_url = true
+                if (rq.headers.get("Authorization") ?? "") == "Bearer sk-test" { saw_auth = true }
+            }
+        }
+        assert saw_url && saw_auth
+
+        http.ClientStubCtrl.on(.Post, .Url { url: "http://stub-llm-fail.local/v1/chat/completions" }, 502, r#"{"error":{"message":"upstream quota exceeded"}}"#)
+        save_gen_keys(GenKeys { llm_key: "sk-test", llm_base: "http://stub-llm-fail.local/v1", llm_model: "kimi-test" })?
+        let hr_err = http.call(.Post, "/api/v1/prompts/refine", "Content-Type: application/json", jenc(b))
+        assert hr_err.status == 502u16
+        let eb = ai_t_body(hr_err)
+        assert eb.contains("llm_refine_failed") && eb.contains("upstream quota exceeded")
+    }
+}
+
+test "AI story scene refine validates FLICKLONG lines, applies undoably and preserves doc box and heading" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Story Refine Film", act_mode: "preset3" })?
+        let _ = create_character_full(p.id, CharacterBody { name: "Maya", role_tier: "lead", appearance: "dark bob" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. FERRY CABIN - NIGHT" }, Vec.new())?
+
+        run_queries_tx([
+            line_row_insert_q(test_line_row("ln_orig_h", p.id.clone(), sc.id.clone(), sc.act_id.clone(), 1000, "scene", "", "INT. FERRY CABIN - NIGHT")),
+            line_row_insert_q(test_line_row("ln_orig_1", p.id.clone(), sc.id.clone(), sc.act_id.clone(), 2000, "character", "Maya", "MAYA")),
+            line_row_insert_q(test_line_row("ln_orig_2", p.id.clone(), sc.id.clone(), sc.act_id.clone(), 3000, "dialogue", "Maya", "We should have left an hour ago.")),
+            line_row_insert_q(test_line_row("ln_orig_3", p.id.clone(), sc.id.clone(), sc.act_id.clone(), 4000, "action", "", "The cabin light flickers above the winch.")),
+            sql"INSERT INTO script_docs(id, project_id, title, ord, rev, created_ns) VALUES('sd_refine_1', ${p.id}, 'Script A', 1000, 1, 1)",
+            sql"INSERT INTO script_line_docs(line_id, doc_id) VALUES('ln_orig_1', 'sd_refine_1')",
+            sql"INSERT INTO script_line_docs(line_id, doc_id) VALUES('ln_orig_2', 'sd_refine_1')",
+            sql"INSERT INTO script_line_docs(line_id, doc_id) VALUES('ln_orig_3', 'sd_refine_1')"
+        ].to_vec())?
+
+        save_gen_keys(GenKeys { llm_key: "sk-test", llm_base: "http://stub-llm.local/v1", llm_model: "kimi-test" })?
+        let reply = r#"{"choices":[{"message":{"content":"{\"summary\":\"Sharper subtext on departure\",\"changes\":[\"shortened line\"],\"lines\":[{\"kind\":\"character\",\"text\":\"maya\",\"speaker\":\"maya\"},{\"kind\":\"dialogue\",\"text\":\"The ferry leaves in five minutes.\",\"speaker\":\"\"},{\"kind\":\"action\",\"text\":\"Rain hammers the cabin glass.\"}]}"}}]}"#
+        http.ClientStubCtrl.on(.Post, .Url { url: "http://stub-llm.local/v1/chat/completions" }, 200, reply)
+
+        let rb = StoryRefineBody { project_id: p.id.clone(), scope: "scene", scene_id: sc.id.clone(), instruction: "Add urgency", skills: ["director", "dialogue"].to_vec() }
+        let rr = http.call(.Post, "/api/v1/story/refine", "Content-Type: application/json", jenc(rb))
+        assert rr.status == 200u16
+        let r_out = jdec<StoryRefineOut>(ai_t_body(rr))?
+        assert r_out.mode == "ai" && r_out.lines.len() == 3
+        assert r_out.lines[0].kind == "character" && r_out.lines[0].text == "MAYA" && r_out.lines[0].speaker == "Maya"
+        assert r_out.lines[1].kind == "dialogue" && r_out.lines[1].speaker == "Maya"
+        assert r_out.refined_text.contains("The ferry leaves in five minutes.") && !r_out.refined_text.contains("INT. FERRY CABIN")
+
+        let ab = ApplyStoryRefineBody { project_id: p.id.clone(), scope: "scene", scene_id: sc.id.clone(), refined_text: r_out.refined_text.clone(), lines: r_out.lines.clone() }
+        let ar = http.call(.Post, "/api/v1/story/apply-refine", "Content-Type: application/json", jenc(ab))
+        assert ar.status == 200u16
+        let a_out = jdec<ApplyStoryRefineOut>(ai_t_body(ar))?
+        assert a_out.updated == 3 && !a_out.op_group_id.is_empty() && a_out.scene_id == sc.id
+
+        let after_lines = list_scene_lines(sc.id)?
+        assert after_lines.len() == 4
+        assert after_lines[0].id == "ln_orig_h" && after_lines[0].kind == "scene"
+        assert after_lines[1].text == "MAYA" && after_lines[1].id != "ln_orig_1"
+        assert after_lines[2].text == "The ferry leaves in five minutes."
+        assert after_lines[3].text == "Rain hammers the cabin glass."
+        let new_doc_row = q_one<LineDocRow>(sql"SELECT line_id, doc_id FROM script_line_docs WHERE line_id = ${after_lines[2].id}")?
+        assert new_doc_row.doc_id == "sd_refine_1"
+
+        let u_res = apply_undo_group(a_out.op_group_id)?
+        assert u_res.reverted == 6 && u_res.skipped == 0
+
+        let restored = list_scene_lines(sc.id)?
+        assert restored.len() == 4
+        assert restored[0].id == "ln_orig_h"
+        assert restored[1].id == "ln_orig_1" && restored[1].text == "MAYA" && restored[1].rev == 1 && restored[1].scene_line_ord == 2000
+        assert restored[2].id == "ln_orig_2" && restored[2].text == "We should have left an hour ago." && restored[2].speaker == "Maya"
+        assert restored[3].id == "ln_orig_3" && restored[3].text == "The cabin light flickers above the winch."
+        let old_doc_row = q_one<LineDocRow>(sql"SELECT line_id, doc_id FROM script_line_docs WHERE line_id = 'ln_orig_2'")?
+        assert old_doc_row.doc_id == "sd_refine_1"
+
+        let bad_apply = http.call(.Post, "/api/v1/story/apply-refine", "Content-Type: application/json", jenc(ApplyStoryRefineBody { project_id: p.id.clone(), scope: "scene", scene_id: sc.id.clone(), lines: [] }))
+        assert bad_apply.status == 400u16
+    }
+}
+
+test "Local story refine tidies speaker casing honestly; block and lines apply roundtrip undo" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Local Tidy Film", act_mode: "preset3" })?
+        let _ = create_character_full(p.id, CharacterBody { name: "Maya", role_tier: "lead" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. PIER - DUSK" }, Vec.new())?
+
+        run_queries_tx([
+            line_row_insert_q(ScriptLineRow { id: "ln_t_c", project_id: p.id.clone(), scene_id: sc.id.clone(), act_id: sc.act_id.clone(), line_ord: 1000, scene_line_ord: 1000, kind: "character", speaker: "maya", text: "maya", delivery: "", audio_path: "", audio_duration_ms: 0, rev: 1 }),
+            line_row_insert_q(ScriptLineRow { id: "ln_t_d", project_id: p.id.clone(), scene_id: sc.id.clone(), act_id: sc.act_id.clone(), line_ord: 2000, scene_line_ord: 2000, kind: "dialogue", speaker: "", text: "The tide  is turning.", delivery: "", audio_path: "", audio_duration_ms: 0, rev: 1 }),
+            line_row_insert_q(ScriptLineRow { id: "ln_t_p", project_id: p.id.clone(), scene_id: sc.id.clone(), act_id: sc.act_id.clone(), line_ord: 3000, scene_line_ord: 3000, kind: "parenthetical", speaker: "", text: "softly", delivery: "", audio_path: "", audio_duration_ms: 0, rev: 1 })
+        ].to_vec())?
+
+        let rb = StoryRefineBody { project_id: p.id.clone(), scope: "scene", scene_id: sc.id.clone(), skills: ["acting", "dialogue"].to_vec(), use_local: true }
+        let rr = http.call(.Post, "/api/v1/story/refine", "Content-Type: application/json", jenc(rb))
+        assert rr.status == 200u16
+        let out = jdec<StoryRefineOut>(ai_t_body(rr))?
+        assert out.mode == "local" && out.lines.len() == 3
+        assert out.lines[0].speaker == "Maya" && out.lines[0].text == "MAYA"
+        assert out.lines[1].speaker == "Maya" && out.lines[1].text == "The tide is turning."
+        assert out.summary.contains("no AI story rewrite performed")
+        assert out.changes.len() >= 2 && out.changes[1].starts_with("Craft check: ")
+
+        // Subset lines apply patches in place and restores via undo
+        let sub_body = ApplyStoryRefineBody { project_id: p.id.clone(), scope: "lines", scene_id: sc.id.clone(), line_ids: ["ln_t_d"].to_vec(), lines: [StoryRefineLine { kind: "dialogue", speaker: "Maya", text: "Tide is turning now." }].to_vec() }
+        let sr = http.call(.Post, "/api/v1/story/apply-refine", "Content-Type: application/json", jenc(sub_body))
+        assert sr.status == 200u16
+        let s_out = jdec<ApplyStoryRefineOut>(ai_t_body(sr))?
+        assert s_out.updated == 1
+        assert get_line("ln_t_d")?.text == "Tide is turning now."
+        assert get_line("ln_t_c")?.text == "maya"
+        let us = apply_undo_group(s_out.op_group_id)?
+        assert us.reverted == 1
+        assert get_line("ln_t_d")?.text == "The tide  is turning."
+
+        // Block apply and undo restore exact text
+        let blk = create_story_block_row(p.id, CreateBlockBody { kind: "paragraph", text: "Maya looks at the sea  and thinks of home." })?
+        let blk_out_ref = StoryRefineBody { project_id: p.id.clone(), scope: "block", block_id: blk.id.clone(), use_local: true }
+        let brr = http.call(.Post, "/api/v1/story/refine", "Content-Type: application/json", jenc(blk_out_ref))
+        assert brr.status == 200u16
+        let br_out = jdec<StoryRefineOut>(ai_t_body(brr))?
+        assert br_out.lines.len() == 0 && br_out.refined_text == "Maya looks at the sea and thinks of home."
+
+        let b_apply = ApplyStoryRefineBody { project_id: p.id.clone(), scope: "block", block_id: blk.id.clone(), refined_text: br_out.refined_text.clone() }
+        let bar = http.call(.Post, "/api/v1/story/apply-refine", "Content-Type: application/json", jenc(b_apply))
+        assert bar.status == 200u16
+        let ba_out = jdec<ApplyStoryRefineOut>(ai_t_body(bar))?
+        assert ba_out.block_id == blk.id && get_story_block_row(blk.id)?.text == "Maya looks at the sea and thinks of home."
+        let bu = apply_undo_group(ba_out.op_group_id)?
+        assert bu.reverted == 1
+        assert get_story_block_row(blk.id)?.text == "Maya looks at the sea  and thinks of home."
+    }
+}
+
+test "AI story refine with zero valid lines fails 502 and never wipes scene" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Guard Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. CABIN - DAY" }, [LineInput { kind: "action", text: "Original action that must survive." }].to_vec())?
+
+        save_gen_keys(GenKeys { llm_key: "sk-test", llm_base: "http://stub-llm.local/v1", llm_model: "kimi-test" })?
+        let reply = r#"{"choices":[{"message":{"content":"{\"summary\":\"bad\",\"lines\":[{\"kind\":\"scene\",\"text\":\"INT. OTHER - DAY\"}]}"}}]}"#
+        http.ClientStubCtrl.on(.Post, .Url { url: "http://stub-llm.local/v1/chat/completions" }, 200, reply)
+
+        let rb = StoryRefineBody { project_id: p.id.clone(), scope: "scene", scene_id: sc.id.clone() }
+        let rr = http.call(.Post, "/api/v1/story/refine", "Content-Type: application/json", jenc(rb))
+        assert rr.status == 502u16
+        assert ai_t_body(rr).contains("llm_refine_invalid")
+        let lines = list_scene_lines(sc.id)?
+        assert lines.len() == 1 && lines[0].text == "Original action that must survive."
+    }
+}
+
+test "LLM mode setting controls auto, AI-only and local-only behavior with persistence" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "LLM Mode Film", act_mode: "preset3" })?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: list_acts(p.id)?[0].id.clone(), heading: "INT. MODE ROOM - DAY" }, Vec.new())?
+        let _ = append_lines_to_scene_pub(sc.id, [LineInput { kind: "action", text: "Mara checks the lock twice.", speaker: "", delivery: "" }], "")?
+
+        let bad = http.call(.Post, "/api/v1/settings", "Content-Type: application/json", "{\"llm_mode\":\"bogus\"}")
+        assert bad.status == 400u16
+
+        let setAi = http.call(.Post, "/api/v1/settings", "Content-Type: application/json", "{\"llm_mode\":\"ai_only\"}")
+        assert setAi.status == 200u16
+        let pv = jdec<PublicSettings>(ai_t_body(http.call(.Get, "/api/v1/settings", "", "")))?
+        assert pv.llm_mode == "ai_only"
+
+        let pr1 = http.call(.Post, "/api/v1/prompts/refine", "Content-Type: application/json", "{\"prompt\":\"doorway\",\"use_local\":false}")
+        assert pr1.status == 400u16
+        assert jdec<ApiError>(ai_t_body(pr1))?.code == "llm_key_required"
+        let body2 = "{\"project_id\":\"${p.id}\",\"scope\":\"scene\",\"scene_id\":\"${sc.id}\",\"use_local\":false}"
+        let st1 = http.call(.Post, "/api/v1/story/refine", "Content-Type: application/json", body2)
+        assert st1.status == 400u16 && jdec<ApiError>(ai_t_body(st1))?.code == "llm_key_required"
+
+        let beforeCnt = http.ClientStubCtrl.request_count()
+        let _ = http.call(.Post, "/api/v1/settings", "Content-Type: application/json", "{\"llm_key\":\"sk-fake-key\",\"llm_base\":\"http://unused-llm.local/v1\",\"llm_mode\":\"local_only\"}")
+        let prLoc = http.call(.Post, "/api/v1/prompts/refine", "Content-Type: application/json", "{\"prompt\":\"doorway in rain\"}")
+        assert prLoc.status == 200u16 && jdec<PromptRefineOut>(ai_t_body(prLoc))?.mode == "local"
+        assert http.ClientStubCtrl.request_count() == beforeCnt
+
+        let url = "http://mode-stub.local/v1/chat/completions"
+        http.ClientStubCtrl.on(.Post, .Url { url: url }, 200, r#"{"choices":[{"message":{"content":"{\"prompt\":\"Mode stub refined doorway prompt\",\"negative_prompt\":\"\"}"}}]}"#)
+        let _ = http.call(.Post, "/api/v1/settings", "Content-Type: application/json", "{\"llm_base\":\"http://mode-stub.local/v1\",\"llm_mode\":\"auto\"}")
+        let prAuto = http.call(.Post, "/api/v1/prompts/refine", "Content-Type: application/json", "{\"prompt\":\"doorway in rain\"}")
+        assert prAuto.status == 200u16 && jdec<PromptRefineOut>(ai_t_body(prAuto))?.mode == "ai"
+        let _ = http.call(.Post, "/api/v1/settings", "Content-Type: application/json", "{\"llm_mode\":\"ai_only\"}")
+        let prAiOnly = http.call(.Post, "/api/v1/prompts/refine", "Content-Type: application/json", "{\"prompt\":\"doorway in rain\"}")
+        assert prAiOnly.status == 200u16 && jdec<PromptRefineOut>(ai_t_body(prAiOnly))?.mode == "ai"
+    }
+}

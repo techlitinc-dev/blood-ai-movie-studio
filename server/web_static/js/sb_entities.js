@@ -346,6 +346,9 @@ export function openMakeReferencesModal(onDone) {
       if (!(k2 in checkedMap)) checkedMap[k2] = !c.face_path;
       rows.push({ key: k1, group: 'Characters', kind: 'character_sheet', target_id: c.id, label: `${c.name} · 3-view turnaround`, hint: 'Front / side / three-quarter', checked: checkedMap[k1], thumb: c.face_path || c.sheet_path || '', prompt: manualPrompts[k1] || '' });
       rows.push({ key: k2, group: 'Characters', kind: 'face_closeup', target_id: c.id, label: `${c.name} · face close-up`, hint: 'Neutral portrait close-up', checked: checkedMap[k2], thumb: c.face_path || '', prompt: manualPrompts[k2] || '' });
+      const k3 = `ex:${c.id}`;
+      if (!(k3 in checkedMap)) checkedMap[k3] = false;
+      rows.push({ key: k3, group: 'Characters', kind: 'expression_sheet', target_id: c.id, label: `${c.name} · expression sheet`, hint: '6 emotion portraits grid', checked: checkedMap[k3], thumb: c.face_path || '', prompt: manualPrompts[k3] || '' });
     });
     bundleLocs().forEach(l => {
       const k0 = `cp:${l.id}`;
@@ -430,11 +433,11 @@ export function openMakeReferencesModal(onDone) {
   const updateCost = () => {
     syncFromDom();
     const m = (S.models || []).find(x => x.id === scope.querySelector('#sb-mr-model').value);
-    const per = m ? Number(m.est_cost_cents || 0) : 0;
+    const perMicros = m && m.provider !== 'local' ? Number(m.cost_usd_micros || (m.est_cost_cents || 0) * 10000) : 0;
     const n = buildRows().filter(r => checkedMap[r.key]).length;
-    const tot = per * n;
+    const totMicros = perMicros * n;
     const cEl = scope.querySelector('#sb-mr-cost');
-    if (cEl) cEl.textContent = `${n} selected · est. ${tot ? '$' + (tot / 100).toFixed(2) : '$0 (local)'}`;
+    if (cEl) cEl.textContent = `${n} selected · est. ${totMicros > 0 ? '$' + (totMicros / 1000000).toFixed(totMicros % 10000 === 0 ? 2 : 4).replace(/0+$/, '').replace(/\.$/, '') : '$0 (local)'}`;
     const goBtn = scope.querySelector('#sb-mr-go');
     if (goBtn) { goBtn.disabled = n === 0; goBtn.textContent = n ? `Stage ${n} reference${n === 1 ? '' : 's'}` : 'Stage references'; }
   };

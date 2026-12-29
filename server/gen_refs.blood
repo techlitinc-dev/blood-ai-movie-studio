@@ -59,7 +59,7 @@ fn node_image_ref_for_gen(node: NodeRow, scene_tod: str) -> str needs { sql.Db, 
             .None => return "",
         }
     }
-    if node.kind == "gen_frame" || node.kind == "sketch" || node.kind == "image_ref" {
+    if node.kind == "gen_frame" || node.kind == "gen_image" || node.kind == "sketch" || node.kind == "image_ref" {
         let raw_ref = if node.ref_id.starts_with("/media/") { node.ref_id.clone() } else if node.ref_id.starts_with("data/media/") { node.ref_id.clone() } else { node.body.clone() }
         let p = media_ref_to_disk(raw_ref)
         if is_disk_image_file(p) { return p }
@@ -88,43 +88,107 @@ fn node_image_ref_for_gen(node: NodeRow, scene_tod: str) -> str needs { sql.Db, 
 
 }
 
+fn edge_role_to_ref_role(role: str) -> str {
+    if role == "identity" { return "character" }
+    if role == "environment" { return "scene" }
+    if role == "style" { return "style" }
+    if role == "costume" { return "outfit" }
+    if role == "composition" { return "sketch" }
+    if role == "pose" { return "pose" }
+    if role == "lighting" { return "lighting" }
+    if role == "start_frame" || role == "edit_target" { return "base" }
+    ""
+}
+
 pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.sys.Fs } fails { ApiError } {
     let out: Vec<RefInputItem> = Vec.new()
-    let seen_paths: Vec<str> = Vec.new()
-    let src_ids: Vec<str> = Vec.new()
+    if g.provider == "local" || g.provider.is_empty() { return out }
+    let p = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
+    let max_refs: i64 = if is_public_image_slug(g.model) { public_model_max_refs(g.model) } else { 8 }
+    if max_refs <= 0 { return out }
+
+    let cand: Vec<RefInputItem> = Vec.new()
     let scene_tod = if g.scene_id.is_empty() { "" } else { get_scene(g.scene_id)?.time_of_day }
 
-    if !g.node_id.is_empty() {
-        let edges1 = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id}")?
-        for e in edges1 { if !src_ids.contains(e.src_id.clone()) { src_ids.push(e.src_id.clone()) } }
+    if p.edit_mode == "edit" || p.edit_mode == "style" || p.edit_mode == "camera_angle" || p.edit_mode == "remove_bg" || p.edit_mode == "inpaint" {
+        let base_disk = resolve_still_image_disk(p.source_node_id.clone(), "", p.source_take_id.clone())?
+        if !base_disk.is_empty() { cand.push(RefInputItem { path: base_disk, role: "base" }) }
+    } else if p.edit_mode == "character_ref" && p.refs.len() == 0 && !p.source_node_id.is_empty() {
+        let char_disk = resolve_still_image_disk(p.source_node_id.clone(), "", "")?
+        if !char_disk.is_empty() { cand.push(RefInputItem { path: char_disk, role: "character" }) }
     }
-    if !g.shot_id.is_empty() {
-        let shot_nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE kind = 'shot_card' AND ref_id = ${g.shot_id}")?
-        for sn in shot_nodes {
-            let edges2 = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${sn.id}")?
-            for e2 in edges2 { if !src_ids.contains(e2.src_id.clone()) { src_ids.push(e2.src_id.clone()) } }
+
+    for sr in p.refs {
+        let d = resolve_still_image_disk(sr.node_id.clone(), sr.path.clone(), "")?
+        let rl = if sr.role.is_empty() { "reference" } else { sr.role.clone() }
+        if !d.is_empty() { cand.push(RefInputItem { path: d, role: rl }) }
+    }
+
+    if p.edit_mode != "remove_bg" {
+        let act_sid = get_kv("active_style_${g.project_id}")?
+        if !act_sid.is_empty() {
+            let st_opt = q_opt<StyleRow>(sql"SELECT id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns, ref_paths_json FROM styles WHERE id = ${act_sid}")?
+            match st_opt {
+                .Some(st) => {
+                    let rps = jdec<Vec<str>>(st.ref_paths_json) catch { _ => Vec.new() }
+                    for rp in rps {
+                        let d3 = local_path_from_url(rp)
+                        if is_disk_image_file(d3) { cand.push(RefInputItem { path: d3, role: "style" }) }
+                    }
+                },
+                .None => (),
+            }
         }
     }
 
-    for sid in src_ids {
-        let n_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${sid}")?
-        match n_opt {
-            .Some(n) => {
-                let p = node_image_ref_for_gen(n, scene_tod)?
-                if !p.is_empty() && !seen_paths.contains(p.clone()) {
-                    seen_paths.push(p.clone())
-                    out.push(RefInputItem { path: p, role: n.kind.clone() })
-                }
-            },
-            .None => (),
-        }
-    }
     let saved_paths = jdec<Vec<str>>(g.ref_paths_json) catch { _ => Vec.new() }
     for rp in saved_paths {
         let p2 = media_ref_to_disk(rp)
-        if !p2.is_empty() && is_disk_image_file(p2) && !seen_paths.contains(p2.clone()) {
-            seen_paths.push(p2.clone())
-            out.push(RefInputItem { path: p2, role: "canon_ref" })
+        if is_disk_image_file(p2) { cand.push(RefInputItem { path: p2, role: "reference" }) }
+    }
+
+    if p.refs.len() == 0 && p.edit_mode.is_empty() {
+        if !g.node_id.is_empty() {
+            let edges1 = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id}")?
+            for e in edges1 {
+                let rr = edge_role_to_ref_role(e.role)
+                if rr.is_empty() { continue }
+                let n_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${e.src_id}")?
+                match n_opt {
+                    .Some(n) => {
+                        let np = node_image_ref_for_gen(n, scene_tod)?
+                        if !np.is_empty() { cand.push(RefInputItem { path: np, role: rr.clone() }) }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if !g.shot_id.is_empty() {
+            let shot_nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE kind = 'shot_card' AND ref_id = ${g.shot_id}")?
+            for sn in shot_nodes {
+                let edges2 = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${sn.id}")?
+                for e2 in edges2 {
+                    let rr2 = edge_role_to_ref_role(e2.role)
+                    if rr2.is_empty() { continue }
+                    let n_opt2 = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${e2.src_id}")?
+                    match n_opt2 {
+                        .Some(n2) => {
+                            let np2 = node_image_ref_for_gen(n2, scene_tod)?
+                            if !np2.is_empty() { cand.push(RefInputItem { path: np2, role: rr2.clone() }) }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        }
+    }
+
+    let seen: Vec<str> = Vec.new()
+    for c in cand {
+        if out.len().to_i64() >= max_refs { break }
+        if !c.path.is_empty() && !seen.contains(c.path.clone()) {
+            seen.push(c.path.clone())
+            out.push(RefInputItem { path: c.path.clone(), role: c.role.clone() })
         }
     }
     out

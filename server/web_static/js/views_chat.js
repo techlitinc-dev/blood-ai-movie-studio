@@ -2,6 +2,9 @@ import { api, esc, icon, toast, openModal, closeModal, mediaUrl, readFileAsB64 }
 import { S } from './state.js';
 import { showExtMenu } from './ui_ext.js';
 import { openGlobalMemoryModal } from './share_shell.js';
+import { modelCostRangeLabel, formatUsdMicros, openExploreStylesModal } from './cv_image_studio.js';
+import { CURATED_STYLES } from './curated_styles.js';
+import { CV, imageUrlForNode } from './cv_util.js';
 
 let chatFetchBusy = false;
 let lastMsgSig = '';
@@ -27,6 +30,8 @@ let mentionNodesScene = '';
 let mentionFlat = [];
 let mentionFocusIdx = 0;
 let mentionSubMenu = null;
+let changeStyleMode = false;
+let changeStylePresetId = (CURATED_STYLES[0] && CURATED_STYLES[0].id) || '';
 
 const PERSONAS = [
   ['director', 'Film Director'], ['storybuilder', 'Storybuilder'], ['dp', 'Director of Photography'],
@@ -258,6 +263,7 @@ function composerHtml(isSide, mode) {
     : 'width:100%;background:transparent;border:none;color:var(--text-0);font-size:12.5px;min-height:44px;max-height:110px;resize:none;outline:none;font-family:inherit';
   return `<div id="chat-composer-zone" class="ag-composer-zone ${isSide ? 'flick-side-input' : 'chat-input-area'}">
     <div id="chat-chips-strip" class="ag-chips-strip"></div>
+    ${changeStyleMode ? changeStyleBannerHtml() : ''}
     <div class="chat-box ${isSide ? 'flick-chat-box' : ''}">
       <textarea id="chat-textarea" placeholder="${isSide ? 'Direct a shot, write a scene… @ to mention' : 'Direct the film… @ to mention a scene or character'}" style="${taStyle}"></textarea>
     </div>
@@ -265,15 +271,61 @@ function composerHtml(isSide, mode) {
       <button class="cv-plain-btn" id="chat-attach-btn" title="Attach node or file reference" style="padding:4px 6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21.4 11.05l-9.19 9.19a6 6 0 01-8.49-8.49l9.19-9.19a4 4 0 015.66 5.66l-9.2 9.19a2 2 0 01-2.83-2.83l8.49-8.48"/></svg></button>
       <input type="file" id="chat-attach-file" accept="image/*,video/*,audio/*" style="display:none">
       <button class="cv-plain-btn" id="chat-at-btn" title="Mention section, node, scene or Agent memory" style="font-size:15px;padding:3px 7px">@</button>
+      <button class="cv-plain-btn ${changeStyleMode ? 'active' : ''}" id="chat-style-mode-btn" title="Change Style mode" style="padding:4px 6px">${icon('draw', 15)}</button>
       <button class="cv-plain-btn" id="chat-memory-btn" title="Agent memory" style="padding:4px 6px"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7M9 11h5"/></svg></button>
       ${isSide ? `<button class="cv-plain-btn" id="chat-persona-btn" title="Agent persona (${esc(S.chatPersona)})" style="padding:4px 6px">${icon('spark', 15)}</button>` : ''}
       ${!isSide ? `<select class="sel" id="chat-mode-sel" style="width:auto;font-size:10.5px;padding:2px 6px" title="Approval policy">${approvalModeOpts(mode)}</select>` : ''}
       <div style="flex:1"></div>
       ${isSide ? `<select class="chat-auto-sel" id="chat-mode-sel" title="Approval policy">${approvalModeOpts(mode)}</select>
-      <button class="chat-send-round" id="chat-send-btn" title="Send (Enter)" style="background:#2c2c2c;color:#ddd">↑</button>
+      <button class="chat-send-round" id="chat-send-btn" title="Send (Enter)" style="background:#181818;color:#ffffff">↑</button>
       <button class="chat-mic-round" id="chat-mic-btn" title="Speak your idea" style="width:32px;height:32px;margin:4px -2px -4px 2px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#111" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>` : `<button class="btn primary sm" id="chat-send-btn" title="Send (Enter)">Send ⏎</button>`}
     </div>
   </div>`;
+}
+
+function changeStyleBannerHtml() {
+  return `<div class="cs-chat-style-banner" id="chat-cs-banner">
+    <span class="cs-chat-style-badge">Change Style Mode</span>
+    <select id="chat-cs-style-sel" class="sel" title="Style preset to apply">
+      ${CURATED_STYLES.map(s => `<option value="${esc(s.id)}" ${s.id === changeStylePresetId ? 'selected' : ''}>${esc(s.name)} · ${esc(s.category)}</option>`).join('')}
+    </select>
+    <button type="button" class="btn ghost sm" id="chat-cs-browse-btn" style="font-size:10.5px;padding:2px 6px">Browse…</button>
+    <button type="button" class="btn ghost sm" id="chat-cs-off-btn" title="Exit Change Style mode" style="font-size:11px;padding:1px 5px">×</button>
+    <div class="cs-chat-style-hint">Attach or select an image on canvas, optionally describe tweaks, then Send</div>
+  </div>`;
+}
+
+function syncStyleModeBanner() {
+  const zone = document.getElementById('chat-composer-zone');
+  if (zone) {
+    const old = zone.querySelector('#chat-cs-banner');
+    if (old) old.remove();
+    if (changeStyleMode) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = changeStyleBannerHtml();
+      const el = tmp.firstElementChild;
+      const chips = zone.querySelector('#chat-chips-strip');
+      if (chips && chips.nextSibling) zone.insertBefore(el, chips.nextSibling);
+      else zone.insertBefore(el, zone.firstChild);
+    }
+  }
+  const btn = document.getElementById('chat-style-mode-btn');
+  if (btn) btn.classList.toggle('active', changeStyleMode);
+  bindStyleModeControls();
+}
+
+function bindStyleModeControls() {
+  const btn = document.getElementById('chat-style-mode-btn');
+  if (btn) btn.onclick = (e) => { e.stopPropagation(); changeStyleMode = !changeStyleMode; syncStyleModeBanner(); };
+  const sel = document.getElementById('chat-cs-style-sel');
+  if (sel) sel.onchange = () => { changeStylePresetId = sel.value; };
+  const off = document.getElementById('chat-cs-off-btn');
+  if (off) off.onclick = (e) => { e.stopPropagation(); changeStyleMode = false; syncStyleModeBanner(); };
+  const br = document.getElementById('chat-cs-browse-btn');
+  if (br) br.onclick = (e) => {
+    e.stopPropagation();
+    openExploreStylesModal({ projectId: S.projectId, onApplied: async () => { toast('Project style updated'); } });
+  };
 }
 
 function approvalModeOpts(mode) {
@@ -289,8 +341,8 @@ export function renderChatDock() {
   const prevFocus = document.activeElement === prevTa;
   const prevCaret = prevTa && prevFocus ? prevTa.selectionStart : null;
 
-  const isSide = S.tab === 'canvas';
-  const expandedSide = isSide && !S.chatCollapsed;
+  const isSide = false;
+  const expandedSide = false;
   document.body.classList.toggle('chat-open', !S.chatCollapsed);
   document.body.classList.toggle('chat-side-open', expandedSide);
   document.body.classList.toggle('chat-collapsed', S.chatCollapsed);
@@ -323,7 +375,7 @@ export function renderChatDock() {
         <div class="chat-body-wrap flick-side-body">
           <div id="chat-welcome"></div>
           <div class="chat-scroll" id="chat-scroll-area"></div>
-          <div style="padding:2px 14px 0;background:#181818"><button class="chat-help-link" id="chat-help-link">${icon('help', 13)} Need help</button></div>
+          <div style="padding:2px 14px 0;background:#ffffff"><button class="chat-help-link" id="chat-help-link">${icon('help', 13)} Need help</button></div>
           ${composerHtml(true, mode)}
         </div>`;
     }
@@ -499,6 +551,7 @@ function bindDockEvents(dock) {
     ta.selectionStart = ta.selectionEnd = pos + 1;
     openMentionMenu(ta, '', pos);
   };
+  bindStyleModeControls();
   const mb = document.getElementById('chat-memory-btn');
   if (mb) mb.onclick = (e) => {
     e.stopPropagation();
@@ -739,7 +792,7 @@ let lastRenderedPillsByMsg = new Map();
 function pillsHtmlFor(pills) {
   return `<div class="ag-results-row">${pills.map((p, i) => `<button type="button" class="ag-result-pill" data-pill-i="${i}" title="Click to locate on canvas">
     <span class="ag-pill-thumb">${p.thumb ? `<img src="${esc(p.thumb)}" alt="">` : icon('image', 15)}</span>
-    <span class="ag-pill-txt"><span class="ag-pill-label"><span class="ag-pill-check">${icon('check', 10)}</span>${esc(p.label)}</span>${p.modelLabel ? `<span class="ag-pill-model">Model · ${esc(p.modelLabel)}</span>` : `<span class="ag-pill-model">${esc(p.kind ? nodeKindLabel({ kind: p.kind }) : 'On canvas')}</span>`}</span>
+    <span class="ag-pill-txt"><span class="ag-pill-label"><span class="ag-pill-check">${icon('check', 10)}</span>${esc(p.label)}</span>${p.modelLabel ? `<span class="ag-pill-model">Model · ${esc(p.modelLabel)}</span>` : `<span class="ag-pill-model">${esc(p.kind ? nodeKindLabel({ kind: p.kind }) : 'On canvas')}</span>`}<span class="ag-pill-locate">Click to locate on canvas</span></span>
   </button>`).join('')}</div>`;
 }
 
@@ -1020,7 +1073,10 @@ function modelOptionsHtml(it, selected) {
     const dis = !m.available ? 'disabled' : '';
     const sel = m.id === selected ? 'selected' : '';
     const note = m.note || '';
-    return `<option value="${esc(m.id)}" data-cost="${m.est_cost_cents || 0}" data-avail="${m.available ? 1 : 0}" ${dis} ${sel} title="${esc(note)}">${esc(m.label)}${m.available ? '' : ' — key/endpoint missing'} — $${((m.est_cost_cents || 0) / 100).toFixed(2)}</option>`;
+    const naTxt = m.available ? '' : (m.provider === 'runpod' ? ' (needs RunPod key)' : ' (key missing)');
+    const costTxt = m.kind === 'frame' ? modelCostRangeLabel(m) : (m.est_cost_cents ? `~$${(m.est_cost_cents / 100).toFixed(2)}` : 'Free');
+    const micros = m.provider === 'local' ? 0 : (m.cost_usd_micros || (m.est_cost_cents || 0) * 10000);
+    return `<option value="${esc(m.id)}" data-cost="${m.est_cost_cents || 0}" data-micros="${micros}" data-provider="${esc(m.provider)}" data-avail="${m.available ? 1 : 0}" ${dis} ${sel} title="${esc(note)}">${esc(m.label)}${esc(naTxt)} — ${esc(costTxt)}</option>`;
   }).join('');
   if (!pool.some(m => m.id === selected) && selected) {
     return `<option value="${esc(selected)}" data-avail="0" data-cost="0" selected disabled>${esc(selected)} — unavailable</option>` + opts;
@@ -1089,15 +1145,18 @@ function renderApprovalModalBatch() {
       const chk = el.querySelector('.appr-chk');
       const sel = el.querySelector('.appr-model');
       const opt = sel.options[sel.selectedIndex];
-      const cost = opt ? parseInt(opt.dataset.cost || '0', 10) : 0;
-      el.querySelector('.appr-cost').textContent = `$${(cost / 100).toFixed(2)}`;
+      const micros = opt ? Number(opt.dataset.micros || 0) : 0;
+      const prov = opt ? opt.dataset.provider || '' : '';
+      const cents = opt ? Number(opt.dataset.cost || 0) : 0;
+      const costTxt = prov === 'local' || (micros <= 0 && cents <= 0) ? 'Free' : (micros > 0 ? formatUsdMicros(micros, prov) : `$${(cents / 100).toFixed(2)}`);
+      el.querySelector('.appr-cost').textContent = costTxt;
       if (chk.checked) {
-        tot += cost; n++;
+        tot += micros > 0 ? micros : cents * 10000; n++;
         if (opt && opt.dataset.avail === '0') anyBad = true;
       }
     });
     const t = document.getElementById('appr-total');
-    if (t) t.textContent = `${n} selected · est. total $${(tot / 100).toFixed(2)}${anyBad ? ' · model unavailable' : ''}`;
+    if (t) t.textContent = `${n} selected · est. total ${tot > 0 ? formatUsdMicros(tot, 'runpod') : '$0 (local)'}${anyBad ? ' · model unavailable' : ''}`;
     const runBtn = document.getElementById('appr-run-sel');
     if (runBtn) runBtn.disabled = approvalModalBusy || n === 0 || anyBad;
   };
@@ -1206,6 +1265,10 @@ export async function sendChatText(text) {
   const eff = effectiveContextNodeIds();
   const nodeIds = eff.all;
   const sceneId = S.chatSceneCtx || (S.tab === 'canvas' ? (S.activeSceneId || '') : '');
+  if (changeStyleMode) {
+    await runChatChangeStyle(text, nodeIds, sceneId);
+    return;
+  }
   const chipTitles = nodeIds.map(id => { const n = findNodeById(id); return n ? nodeShortTitle(n, 40) : ''; }).filter(Boolean);
   const labelParts = chipTitles.slice(0, 10);
   if (chipTitles.length > 10) labelParts.push(`+${chipTitles.length - 10} more nodes`);
@@ -1231,6 +1294,62 @@ export async function sendChatText(text) {
     const ta = document.getElementById('chat-textarea');
     if (ta && !ta.value) { ta.value = text; autoGrowTextarea(ta); }
     toast(e.message, true, 5000);
+  }
+}
+
+async function runChatChangeStyle(text, attachedIds, sceneId) {
+  const resolveImgNode = (id) => {
+    const n = CV.nodes.get(id) || findNodeById(id);
+    if (!n) return null;
+    const url = imageUrlForNode(n);
+    return url ? { n, url } : null;
+  };
+  let target = null;
+  for (const id of (attachedIds || [])) { const r = resolveImgNode(id); if (r) { target = r; break; } }
+  if (!target) {
+    for (const id of Array.from(S.canvasSel || [])) { const r = resolveImgNode(id); if (r) { target = r; break; } }
+  }
+  if (!target) {
+    const ta = document.getElementById('chat-textarea');
+    if (ta && !ta.value) ta.value = text;
+    toast('Select or attach an image node on canvas first', true, 4200);
+    return;
+  }
+  const st = CURATED_STYLES.find(s => s.id === changeStylePresetId) || CURATED_STYLES[0] || { name: 'Style', prompt: '' };
+  const box = document.getElementById('chat-scroll-area') || document.getElementById('chat-scroll');
+  const bubbleId = 'cs-msg-' + Date.now().toString(36);
+  if (box) {
+    box.insertAdjacentHTML('beforeend',
+      `<div class="msg user"><div class="msg-bubble">${esc(text)}</div></div>` +
+      `<div class="msg assistant" id="${bubbleId}"><div style="font-size:10px;color:var(--text-2);margin-left:4px">Change Style Mode</div><div class="msg-bubble" data-role="cs-body">Starting style change (${esc(st.name)}) on RunPod Public Endpoints… <span class="spinner"></span></div></div>`);
+    box.scrollTop = box.scrollHeight;
+  }
+  const sb = document.getElementById('chat-send-btn');
+  if (sb) sb.disabled = true;
+  try {
+    const res = await api('/api/v1/images/stage-edit', 'POST', {
+      source_node_id: target.n.id, source_url: target.url,
+      project_id: S.projectId, scene_id: sceneId || target.n.scene_id || S.activeSceneId || '',
+      edit_mode: 'style', model: 'p-image-edit', provider: 'runpod',
+      style_prompt_override: st.prompt, prompt: text || '',
+      aspect_ratio: 'match', format: 'png', resolution: '1k', count: 1,
+    });
+    const msg = res && res.approval_id
+      ? `Style change (${st.name}) staged for approval — review in Approvals or press Run on the staged card.`
+      : `Style change started on RunPod Public Endpoints — applying "${st.name}"${text ? ' with your tweaks' : ''} and placing a new candidate card beside the source image.`;
+    const bodyEl = document.querySelector(`#${bubbleId} [data-role="cs-body"]`);
+    if (bodyEl) bodyEl.textContent = msg;
+    toast(res && res.approval_id ? 'Staged for approval' : 'Style change started on RunPod Public Endpoints');
+    window.dispatchEvent(new CustomEvent('flick:refresh-canvas'));
+    if (window.__appActions && window.__appActions.triggerPoll) window.__appActions.triggerPoll();
+  } catch (e) {
+    const ta = document.getElementById('chat-textarea');
+    if (ta && !ta.value) ta.value = text;
+    const bodyEl = document.querySelector(`#${bubbleId} [data-role="cs-body"]`);
+    if (bodyEl) bodyEl.textContent = `Style change failed: ${e.message || 'error'}`;
+    toast(e.message || 'Style change failed', true, 5200);
+  } finally {
+    if (sb) sb.disabled = false;
   }
 }
 

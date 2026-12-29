@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+<defs>
+<filter id="grain" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0.9 0 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="grainw" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.75" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0.16 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="rough" x="-10%" y="-10%" width="120%" height="120%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.045" numOctaves="3" seed="7" result="t"/>
+  <feDisplacementMap in="SourceGraphic" in2="t" scale="10" xChannelSelector="R" yChannelSelector="G"/>
+</filter>
+<filter id="softblur" x="-20%" y="-20%" width="140%" height="140%">
+  <feGaussianBlur stdDeviation="10"/>
+</filter>
+<filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+  <feGaussianBlur stdDeviation="8" result="b"/>
+  <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+</filter>
+<pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+  <line x1="0" y1="0" x2="0" y2="8" stroke="#22201d" stroke-width="1.6" opacity="0.75"/>
+</pattern>
+<pattern id="crosshatch" width="9" height="9" patternUnits="userSpaceOnUse">
+  <path d="M0 9L9 0M-2 2L2 -2M7 11L11 7" stroke="#2b2a28" stroke-width="1.2" opacity="0.65"/>
+  <path d="M0 0L9 9" stroke="#2b2a28" stroke-width="0.8" opacity="0.45"/>
+</pattern>
+<pattern id="dots60" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="3.5" cy="3.5" r="2.1" fill="#141414"/>
+</pattern>
+<pattern id="dots30" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="4" cy="4" r="1.3" fill="#141414"/>
+</pattern>
+<pattern id="benday" width="12" height="12" patternUnits="userSpaceOnUse">
+  <circle cx="6" cy="6" r="4.1" fill="#e52521"/>
+</pattern>
+<pattern id="bluegrid" width="32" height="32" patternUnits="userSpaceOnUse">
+  <path d="M32 0H0V32" fill="none" stroke="#a9cdf0" stroke-width="0.7" opacity="0.28"/>
+  <path d="M16 0V32M0 16H32" fill="none" stroke="#a9cdf0" stroke-width="0.4" opacity="0.16"/>
+</pattern>
+<radialGradient id="vig" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#000000" stop-opacity="0"/><stop offset="0.65" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.5"/></radialGradient></defs>
+
+<rect width="640" height="360" fill="#ffffff"/>
+<!-- radial speed lines -->
+<g stroke="#111111" stroke-width="2" opacity="0.8">
+  <line x1="0" y1="0" x2="230" y2="118"/><line x1="80" y1="0" x2="252" y2="110"/><line x1="220" y1="0" x2="290" y2="100"/>
+  <line x1="420" y1="0" x2="366" y2="102"/><line x1="560" y1="0" x2="398" y2="112"/><line x1="640" y1="20" x2="414" y2="134"/>
+  <line x1="0" y1="120" x2="214" y2="154"/><line x1="0" y1="300" x2="226" y2="210"/><line x1="640" y1="290" x2="414" y2="210"/>
+</g>
+<!-- screentone shadow polygon -->
+<polygon points="0,0 260,0 224,120 190,220 0,260" fill="url(#dots60)"/>
+<polygon points="640,360 410,360 442,250 640,190" fill="url(#dots30)"/>
+<!-- dramatic manga face close-up -->
+<g stroke="#111111" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M236 40 Q334 -12 432 48 L454 156 L418 260 L330 314 L248 258 L208 160 Z" fill="#ffffff" stroke-width="5"/>
+  <path d="M236 40 Q334 -12 432 48 L444 104 L400 82 L374 126 L344 76 L304 134 L286 86 L226 130 Z" fill="#111111" stroke-width="4"/>
+  <path d="M418 110 L444 128 L438 196 L408 214 L414 160 Z" fill="url(#dots60)" stroke="none"/>
+  <!-- intense eye -->
+  <path d="M250 158 Q286 138 322 160 Q286 182 250 158 Z" fill="#ffffff" stroke-width="4"/>
+  <ellipse cx="287" cy="160" rx="11" ry="13" fill="#111111" stroke="none"/>
+  <circle cx="290" cy="155" r="3.5" fill="#ffffff" stroke="none"/>
+  <path d="M246 146 L324 150" stroke-width="6"/>
+  <path d="M252 176 L316 176 L304 196 L264 196 Z" fill="url(#dots30)" stroke="none"/>
+  <!-- nose/mouth -->
+  <path d="M342 168 L330 216 L348 220" fill="none" stroke-width="4"/>
+  <path d="M306 248 Q342 238 372 250" fill="none" stroke-width="5"/>
+  <!-- cross hatch jaw -->
+  <g stroke-width="1.5" opacity="0.85"><line x1="254" y1="216" x2="274" y2="236"/><line x1="260" y1="208" x2="280" y2="228"/><line x1="248" y1="226" x2="268" y2="246"/></g>
+</g>
+
+
+</svg>

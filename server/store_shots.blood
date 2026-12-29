@@ -93,13 +93,38 @@ pub fn list_project_shots(project_id: str) -> Vec<ShotRow> needs { sql.Db } fail
 }
 
 pub fn shot_prompt_text(s: ShotRow, proj: ProjectRow, scene: SceneRow) -> str needs { sql.Db } fails { ApiError } {
+    let chars = list_characters(s.project_id)?
+    let locs = list_locations(s.project_id)?
+    let wmap = load_wardrobe_costume_map()?
+    let cmap = load_costume_prompt_map()?
+    shot_prompt_compose(s, proj, scene, chars.view_of(), locs.view_of(), wmap, cmap)
+}
+
+priv fn load_wardrobe_costume_map() -> Map<str, str> needs { sql.Db } fails { ApiError } {
+    let rows = q_all<WardrobeRow>(sql"SELECT act_id, character_id, costume_id FROM wardrobe")?
+    let m: Map<str, str> = Map.new<str, str>()
+    for r in rows {
+        m.insert("${r.act_id}|${r.character_id}", r.costume_id.clone())
+    }
+    m
+}
+
+priv fn load_costume_prompt_map() -> Map<str, str> needs { sql.Db } fails { ApiError } {
+    let rows = q_all<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes")?
+    let m: Map<str, str> = Map.new<str, str>()
+    for r in rows {
+        m.insert(r.id.clone(), r.prompt.clone())
+    }
+    m
+}
+
+priv fn shot_prompt_compose(s: ShotRow, proj: ProjectRow, scene: SceneRow, chars: [CharacterRow], locs: [LocationRow], wmap: Map<str, str>, cmap: Map<str, str>) -> str {
     if !s.prompt_override.is_empty() { return s.prompt_override.clone() }
     let cam = core.CameraSpec { size: core.parse_size(s.size), angle: core.parse_angle(s.angle), move_kind: core.parse_move(s.move_kind), focal_mm: s.focal_mm.to_u64(), aperture_tenths: s.aperture_tenths.to_u64(), camera_speed: s.move_speed.clone() }
     let light = core.LightingSpec { key_direction: s.key_dir.clone(), quality: s.light_quality.clone(), color_temp_k: s.kelvin.to_u64(), contrast: s.light_mood.clone(), practicals: "motivated practical lights" }
     let hay = core.low("${s.subject} ${s.description} ${s.action} ${s.dialogue}")
     let enriched_subj = if s.subject.is_empty() { s.description.clone() } else { s.subject.clone() }
     let cast_count: i64 = 0
-    let chars = list_characters(s.project_id)?
     for c in chars {
         if cast_count >= 3 { break }
         let full_l = core.low(c.name)
@@ -110,15 +135,14 @@ pub fn shot_prompt_text(s: ShotRow, proj: ProjectRow, scene: SceneRow) -> str ne
             if !c.canonical_block.is_empty() && !enriched_subj.contains(c.canonical_block) {
                 enriched_subj = "${enriched_subj}, ${c.canonical_block}".clone()
             }
-            let cost_id = effective_costume_id(scene.act_id, c.id)?
-            let cost_p = costume_prompt_or(cost_id, "")?
+            let cost_id: str = wmap.lookup("${scene.act_id}|${c.id}") ?? ""
+            let cost_p = if cost_id.is_empty() { "" } else { cmap.lookup(cost_id) ?? "" }
             if !cost_p.is_empty() && !enriched_subj.contains(cost_p) {
                 enriched_subj = "${enriched_subj} wearing ${cost_p}".clone()
             }
             cast_count += 1
         }
     }
-    let locs = list_locations(s.project_id)?
     let loc_block = scene.location_name.clone()
     for l in locs {
         if (scene.location_id != "" && l.id == scene.location_id) || l.name == scene.location_name {
@@ -168,6 +192,63 @@ priv fn take_asset_path(take_id: str) -> str needs { sql.Db } fails { ApiError }
         .Some(row) => row.thumb_path,
         .None => "",
     }
+}
+
+pub fn build_shot_views_batch(project_id: str, shots_in: Vec<ShotRow>) -> Vec<ShotView> needs { sql.Db } fails { ApiError } {
+    let out: Vec<ShotView> = Vec.new()
+    if shots_in.is_empty() { return out }
+    let proj = get_project(project_id)?
+    let scene_rows = list_all_scenes(project_id)?
+    let scenes_map: Map<str, SceneRow> = Map.new<str, SceneRow>()
+    for sc in scene_rows { scenes_map.insert(sc.id.clone(), sc.clone()) }
+    let chars = list_characters(project_id)?
+    let locs = list_locations(project_id)?
+    let wmap = load_wardrobe_costume_map()?
+    let cmap = load_costume_prompt_map()?
+    let takes_rows = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE project_id = ${project_id} ORDER BY created_ns DESC, id DESC")?
+    let takes_by_id: Map<str, TakeRow> = Map.new<str, TakeRow>()
+    let takes_by_shot: Map<str, Vec<TakeRow>> = Map.new<str, Vec<TakeRow>>()
+    for t in takes_rows {
+        takes_by_id.insert(t.id.clone(), t.clone())
+        let mut_list = takes_by_shot.remove(t.shot_id.clone()) ?? Vec.new()
+        mut_list.push(t.clone())
+        takes_by_shot.insert(t.shot_id.clone(), mut_list)
+    }
+    for s in shots_in {
+        let scene = match scenes_map.lookup(s.scene_id.clone()) {
+            .Some(sc) => sc,
+            .None => get_scene(s.scene_id)?,
+        }
+        let empty_takes: Vec<TakeRow> = Vec.new()
+        let tlist = takes_by_shot.lookup(s.id.clone()) ?? empty_takes
+        let frame_asset = batch_take_asset(s.frame_take_id, s.id.clone(), "frame", tlist.view_of(), takes_by_id)?
+        let video_asset = batch_take_asset(s.video_take_id, s.id.clone(), "video", tlist.view_of(), takes_by_id)?
+        let sketch_asset = batch_take_asset(s.sketch_take_id, s.id.clone(), "sketch", tlist.view_of(), takes_by_id)?
+        let cnt: i64 = 0
+        for t in tlist {
+            if t.status == "succeeded" { cnt += 1 }
+        }
+        let prompt_preview = shot_prompt_compose(s, proj, scene, chars.view_of(), locs.view_of(), wmap, cmap)
+        let mp = shot_motion_text(s)
+        out.push(ShotView { row: s.clone(), prompt_preview, frame_asset, video_asset, sketch_asset, takes_count: cnt, motion_prompt: mp })
+    }
+    out
+}
+
+priv fn batch_take_asset(take_id: str, shot_id: str, kind: str, tlist: [TakeRow], takes_by_id: Map<str, TakeRow>) -> str needs { sql.Db } fails { ApiError } {
+    if !take_id.is_empty() {
+        let direct = match takes_by_id.lookup(take_id.clone()) {
+            .Some(row) => row.thumb_path.clone(),
+            .None => take_asset_path(take_id)?,
+        }
+        if !direct.is_empty() { return direct }
+    }
+    for t in tlist {
+        if t.kind == kind && t.status == "succeeded" {
+            return if t.thumb_path.is_empty() { t.asset_path.clone() } else { t.thumb_path.clone() }
+        }
+    }
+    ""
 }
 
 pub fn list_shots_view_page(project_id: str, act_id: str, scene_id: str, status: str, size: str, q: str, after_ord: i64, limit_in: i64) -> ShotPageView needs { sql.Db } fails { ApiError } {

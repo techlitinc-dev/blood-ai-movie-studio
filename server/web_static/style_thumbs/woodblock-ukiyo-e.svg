@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+<defs>
+<filter id="grain" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0.9 0 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="grainw" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.75" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0.16 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="rough" x="-10%" y="-10%" width="120%" height="120%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.045" numOctaves="3" seed="7" result="t"/>
+  <feDisplacementMap in="SourceGraphic" in2="t" scale="10" xChannelSelector="R" yChannelSelector="G"/>
+</filter>
+<filter id="softblur" x="-20%" y="-20%" width="140%" height="140%">
+  <feGaussianBlur stdDeviation="10"/>
+</filter>
+<filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+  <feGaussianBlur stdDeviation="8" result="b"/>
+  <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+</filter>
+<pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+  <line x1="0" y1="0" x2="0" y2="8" stroke="#22201d" stroke-width="1.6" opacity="0.75"/>
+</pattern>
+<pattern id="crosshatch" width="9" height="9" patternUnits="userSpaceOnUse">
+  <path d="M0 9L9 0M-2 2L2 -2M7 11L11 7" stroke="#2b2a28" stroke-width="1.2" opacity="0.65"/>
+  <path d="M0 0L9 9" stroke="#2b2a28" stroke-width="0.8" opacity="0.45"/>
+</pattern>
+<pattern id="dots60" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="3.5" cy="3.5" r="2.1" fill="#141414"/>
+</pattern>
+<pattern id="dots30" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="4" cy="4" r="1.3" fill="#141414"/>
+</pattern>
+<pattern id="benday" width="12" height="12" patternUnits="userSpaceOnUse">
+  <circle cx="6" cy="6" r="4.1" fill="#e52521"/>
+</pattern>
+<pattern id="bluegrid" width="32" height="32" patternUnits="userSpaceOnUse">
+  <path d="M32 0H0V32" fill="none" stroke="#a9cdf0" stroke-width="0.7" opacity="0.28"/>
+  <path d="M16 0V32M0 16H32" fill="none" stroke="#a9cdf0" stroke-width="0.4" opacity="0.16"/>
+</pattern>
+<radialGradient id="vig" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#000000" stop-opacity="0"/><stop offset="0.65" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.5"/></radialGradient><linearGradient id="bokashi" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#1f4e79"/><stop offset="32%" stop-color="#7aa5c4"/><stop offset="72%" stop-color="#f3ead3"/><stop offset="100%" stop-color="#f3ead3"/></linearGradient></defs>
+
+<rect width="640" height="360" fill="url(#bokashi)"/>
+<circle cx="492" cy="94" r="46" fill="#e4572e"/>
+<!-- distant Mount Fuji -->
+<polygon points="366,222 446,120 526,222" fill="#f3ead3" stroke="#2b2620" stroke-width="2"/>
+<polygon points="446,120 526,222 366,222" fill="#1f4e79" opacity="0.85"/>
+<polygon points="418,158 446,120 474,158 460,152 446,166 432,152" fill="#f3ead3"/>
+<!-- stylized great wave arcs -->
+<path d="M0 220 Q90 60 250 108 Q344 138 344 224 Q282 176 228 194 Q146 224 120 360 L0 360 Z" fill="#1f4e79" stroke="#2b2620" stroke-width="3"/>
+<path d="M340 360 Q360 248 446 236 Q532 224 640 260 L640 360 Z" fill="#1f4e79" stroke="#2b2620" stroke-width="3"/>
+<path d="M310 360 Q320 286 384 278 Q446 270 470 326" fill="#4f86b0" stroke="#2b2620" stroke-width="2"/>
+<!-- foam claws -->
+<g fill="#f3ead3" stroke="#2b2620" stroke-width="1.6">
+  <path d="M24 200 Q44 132 96 112 Q74 136 78 154 Q96 122 120 120 Q102 144 106 160 Q128 132 150 138 Q132 156 136 172 Q160 152 178 162 Q158 178 162 192 Z"/>
+  <circle cx="206" cy="116" r="6"/><circle cx="226" cy="126" r="4.5"/><circle cx="242" cy="142" r="5"/>
+</g>
+<!-- wave line details -->
+<g fill="none" stroke="#d6c7a1" stroke-width="2" opacity="0.8">
+  <path d="M20 250 Q92 198 172 216"/><path d="M18 276 Q96 224 162 244"/><path d="M380 316 Q450 280 540 296"/><path d="M390 338 Q460 304 560 320"/>
+</g>
+<!-- red hanko seal -->
+<rect x="580" y="28" width="34" height="34" fill="#e4572e"/>
+<path d="M588 36 H606 M596 36 V54 M588 54 H606" stroke="#f3ead3" stroke-width="2.4"/>
+
+
+</svg>

@@ -9,6 +9,18 @@ pub struct ContFinding {
     pub shot_id: str = "",
     pub message: str,
     pub fix_kind: str = "",
+    pub episode_id: str = "",
+    pub category: str = "continuity",
+}
+
+@derive(std.Json)
+pub struct EpisodeRuntimeSummary {
+    pub episode_id: str = "",
+    pub episode_num: i64 = 0,
+    pub title: str = "",
+    pub scene_count: i64 = 0,
+    pub runtime_minutes: f64 = 0.0,
+    pub target_minutes: i64 = 0,
 }
 
 @derive(std.Json)
@@ -16,6 +28,11 @@ pub struct ContinuityReport {
     pub open_count: i64 = 0,
     pub high_count: i64 = 0,
     pub findings: Vec<ContFinding> = [],
+    pub total_runtime_minutes: f64 = 0.0,
+    pub target_runtime_minutes: f64 = 0.0,
+    pub scene_count: i64 = 0,
+    pub shot_count: i64 = 0,
+    pub episode_summaries: Vec<EpisodeRuntimeSummary> = [],
 }
 
 @derive(std.Json)
@@ -54,50 +71,218 @@ pub fn coverage_for_scene_full(scene_id: str) -> Vec<CoverageItem> needs { sql.D
 }
 
 pub fn run_continuity_full(project_id: str, scene_id: str, act_id: str) -> ContinuityReport needs { sql.Db } fails { ApiError } {
-    let scenes = q_all<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE project_id = ${project_id} AND (${scene_id} = '' OR id = ${scene_id}) AND (${act_id} = '' OR act_id = ${act_id}) ORDER BY ord ASC")?
+    run_continuity_filtered_full(project_id, scene_id, act_id, "", "")?
+}
+
+pub fn run_continuity_filtered_full(project_id: str, scene_id: str, act_id: str, episode_id: str, rule_kind: str) -> ContinuityReport needs { sql.Db } fails { ApiError } {
+    let all_scenes = list_all_scenes(project_id)?
+    let all_shots = list_project_shots(project_id)?
+    let chars = list_characters(project_id)?
+    let locs = list_locations(project_id)?
+    let eps = load_project_episodes(project_id)?
+    let link_map = load_scene_episode_links(project_id)?
+    let act_ep_map = act_episode_default_map(eps.view_of())
+    let meta = get_project_series_meta_or(project_id)?
+
+    let shots_by_scene: Map<str, Vec<ShotRow>> = Map.new<str, Vec<ShotRow>>()
+    let dur_by_scene: Map<str, i64> = Map.new<str, i64>()
+    for s in all_shots {
+        let list_s = shots_by_scene.remove(s.scene_id.clone()) ?? Vec.new()
+        list_s.push(s.clone())
+        shots_by_scene.insert(s.scene_id.clone(), list_s)
+        let prev_ms = dur_by_scene.lookup(s.scene_id.clone()) ?? 0
+        dur_by_scene.insert(s.scene_id.clone(), prev_ms + s.duration_ms)
+    }
+    let lines_rows = q_all<ScriptLineRow>(sql"SELECT id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev FROM script_lines WHERE project_id = ${project_id} ORDER BY scene_id ASC, scene_line_ord ASC")?
+    let lines_by_scene: Map<str, Vec<ScriptLineRow>> = Map.new<str, Vec<ScriptLineRow>>()
+    for ln in lines_rows {
+        let list_l = lines_by_scene.remove(ln.scene_id.clone()) ?? Vec.new()
+        list_l.push(ln.clone())
+        lines_by_scene.insert(ln.scene_id.clone(), list_l)
+    }
+
+    let canon_names: Map<str, str> = Map.new<str, str>()
+    for c in chars {
+        let k = core.low(c.name.trim())
+        if !k.is_empty() && !canon_names.contains(k.clone()) { canon_names.insert(k, c.name.clone()) }
+    }
+    let loc_by_low: Map<str, LocationRow> = Map.new<str, LocationRow>()
+    let loc_ids: Map<str, bool> = Map.new<str, bool>()
+    for l in locs {
+        let k = core.low(l.name.trim())
+        if !k.is_empty() && !loc_by_low.contains(k.clone()) { loc_by_low.insert(k, l.clone()) }
+        loc_ids.insert(l.id.clone(), true)
+    }
+
+    let eff_ep_map: Map<str, str> = Map.new<str, str>()
+    for sc in all_scenes {
+        eff_ep_map.insert(sc.id.clone(), effective_episode_for_scene(sc, link_map, act_ep_map))
+    }
+
+    let scenes: Vec<SceneRow> = Vec.new()
+    for sc in all_scenes {
+        if !scene_id.is_empty() && sc.id != scene_id { continue }
+        if !act_id.is_empty() && sc.act_id != act_id { continue }
+        if !episode_id.is_empty() && (eff_ep_map.lookup(sc.id.clone()) ?? "") != episode_id { continue }
+        scenes.push(sc.clone())
+    }
+    scenes.sort_by { a, b => if a.ord != b.ord { a.ord.cmp(b.ord) } else { a.id.cmp(b.id) } }
+
     let findings: Vec<ContFinding> = Vec.new()
-    let high: i64 = 0
     for i in 0..scenes.len() {
         let sc = scenes[i]
-        let shots = list_scene_shots(sc.id)?
+        let sc_ep = eff_ep_map.lookup(sc.id.clone()) ?? ""
+        let shots = shots_by_scene.lookup(sc.id.clone()) ?? Vec.new()
+        let sc_lines = lines_by_scene.lookup(sc.id.clone()) ?? Vec.new()
+
         for j in 0..shots.len() {
             let s = shots[j]
-            if !s.dialogue.is_empty() {
+            if (rule_kind.is_empty() || rule_kind == "dialogue_fit") && !s.dialogue.is_empty() {
                 let words = core.count_words(s.dialogue)
                 let need = core.min_shot_for_dialogue_ms(words, "natural").to_i64()
                 if s.duration_ms < need {
-                    high += 1
-                    findings.push(ContFinding { id: "cf_${s.id}_dur", rule_kind: "dialogue_fit", severity: "warn", scene_id: sc.id.clone(), shot_id: s.id.clone(), message: "Shot ${s.shot_number} runs ${s.duration_ms}ms but dialogue needs ~${need}ms — extend shot length so the line fits", fix_kind: "extend_duration" })
+                    findings.push(ContFinding { id: "cf_${s.id}_dur", rule_kind: "dialogue_fit", severity: "warn", scene_id: sc.id.clone(), shot_id: s.id.clone(), message: "Shot ${s.shot_number} runs ${s.duration_ms}ms but dialogue needs ~${need}ms — extend shot length so the line fits", fix_kind: "extend_duration", episode_id: sc_ep.clone(), category: "continuity" })
                 }
             }
-            if j > 0 {
+            if (rule_kind.is_empty() || rule_kind == "axis") && j > 0 {
                 let prev = shots[j - 1]
                 let cross_pair = (prev.axis_side == "a" && s.axis_side == "b") || (prev.axis_side == "b" && s.axis_side == "a")
                 let bridged = prev.purpose == "transition" || s.purpose == "transition" || s.move_kind == "arc_cross" || prev.move_kind == "arc_cross"
                 if cross_pair && !bridged && (prev.angle == "over_shoulder" || s.angle == "over_shoulder") {
-                    findings.push(ContFinding { id: "cf_${prev.id}_${s.id}_axis", rule_kind: "axis", severity: "info", scene_id: sc.id.clone(), shot_id: s.id.clone(), message: "Possible 180° line cross between Shots ${prev.shot_number} and ${s.shot_number} (axis ${prev.axis_side} → ${s.axis_side}) — add a neutral on-axis bridge or arc move", fix_kind: "mark_bridge" })
+                    findings.push(ContFinding { id: "cf_${prev.id}_${s.id}_axis", rule_kind: "axis", severity: "info", scene_id: sc.id.clone(), shot_id: s.id.clone(), message: "Possible 180° line cross between Shots ${prev.shot_number} and ${s.shot_number} (axis ${prev.axis_side} → ${s.axis_side}) — add a neutral on-axis bridge or arc move", fix_kind: "mark_bridge", episode_id: sc_ep.clone(), category: "continuity" })
                 }
             }
-            if s.status == "done" && s.frame_take_id.is_empty() && s.video_take_id.is_empty() {
-                findings.push(ContFinding { id: "cf_${s.id}_media", rule_kind: "missing_media", severity: "warn", scene_id: sc.id.clone(), shot_id: s.id.clone(), message: "Shot ${s.shot_number} is marked Done but has no In-use frame or video take", fix_kind: "" })
+            if (rule_kind.is_empty() || rule_kind == "missing_media") && s.status == "done" && s.frame_take_id.is_empty() && s.video_take_id.is_empty() {
+                findings.push(ContFinding { id: "cf_${s.id}_media", rule_kind: "missing_media", severity: "warn", scene_id: sc.id.clone(), shot_id: s.id.clone(), message: "Shot ${s.shot_number} is marked Done but has no In-use frame or video take", fix_kind: "", episode_id: sc_ep.clone(), category: "continuity" })
             }
         }
-        if i > 0 {
+
+        if (rule_kind.is_empty() || rule_kind == "time_of_day") && i > 0 {
             let prev_sc = scenes[i - 1]
             if prev_sc.location_name == sc.location_name && !sc.location_name.is_empty() && prev_sc.time_of_day != sc.time_of_day && sc.cont_note != "time jump" {
-                findings.push(ContFinding { id: "cf_${sc.id}_tod", rule_kind: "time_of_day", severity: "info", scene_id: sc.id.clone(), message: "Time of day jumps from ${prev_sc.time_of_day} (Scene ${prev_sc.scene_num}) to ${sc.time_of_day} (Scene ${sc.scene_num}) at the same location — mark cont_note 'time jump' if intentional", fix_kind: "" })
+                findings.push(ContFinding { id: "cf_${sc.id}_tod", rule_kind: "time_of_day", severity: "info", scene_id: sc.id.clone(), message: "Time of day jumps from ${prev_sc.time_of_day} (Scene ${prev_sc.scene_num}) to ${sc.time_of_day} (Scene ${sc.scene_num}) at the same location — mark cont_note 'time jump' if intentional", fix_kind: "", episode_id: sc_ep.clone(), category: "continuity" })
+            }
+        }
+
+        let body_text_count: i64 = 0
+        let seen_sp: Map<str, bool> = Map.new<str, bool>()
+        for ln in sc_lines {
+            if ln.kind != "scene" && !ln.text.trim().is_empty() { body_text_count += 1 }
+            if (rule_kind.is_empty() || rule_kind == "canon_speaker") && (ln.kind == "character" || ln.kind == "dialogue") {
+                let raw_sp = if ln.kind == "character" && ln.speaker.is_empty() { ln.text.clone() } else { ln.speaker.clone() }
+                let sp_segs = raw_sp.trim().split(" (")
+                let sp_name = sp_segs[0].trim()
+                if !sp_name.is_empty() {
+                    let sp_key = core.low(sp_name)
+                    if !canon_names.contains(sp_key.clone()) && !seen_sp.contains(sp_key.clone()) {
+                        seen_sp.insert(sp_key, true)
+                        findings.push(ContFinding { id: "cf_${ln.id}_canon_spk", rule_kind: "canon_speaker", severity: "warn", scene_id: sc.id.clone(), shot_id: "", message: "Speaker '${sp_name}' in Scene ${sc.scene_num} is not in project character canon", fix_kind: "", episode_id: sc_ep.clone(), category: "canon" })
+                    }
+                }
+            }
+        }
+
+        if (rule_kind.is_empty() || rule_kind == "missing_board_shots") && body_text_count > 0 && shots.len() == 0 {
+            findings.push(ContFinding { id: "cf_${sc.id}_noboard", rule_kind: "missing_board_shots", severity: "warn", scene_id: sc.id.clone(), shot_id: "", message: "Scene ${sc.scene_num} has script text (${body_text_count} lines) but no storyboard shots — plan shots for this scene", fix_kind: "", episode_id: sc_ep.clone(), category: "board" })
+        }
+        if (rule_kind.is_empty() || rule_kind == "missing_story_text") && shots.len() > 0 && body_text_count == 0 {
+            findings.push(ContFinding { id: "cf_${sc.id}_noscript", rule_kind: "missing_story_text", severity: "info", scene_id: sc.id.clone(), shot_id: "", message: "Scene ${sc.scene_num} has ${shots.len()} shots but no story script lines", fix_kind: "", episode_id: sc_ep.clone(), category: "story" })
+        }
+        if (rule_kind.is_empty() || rule_kind == "canon_location") && !sc.location_name.trim().is_empty() {
+            let lname_key = core.low(sc.location_name.trim())
+            match loc_by_low.lookup(lname_key) {
+                .Some(loc) => {
+                    if sc.location_id != loc.id {
+                        findings.push(ContFinding { id: "cf_${sc.id}_canon_loc", rule_kind: "canon_location", severity: "info", scene_id: sc.id.clone(), shot_id: "", message: "Location '${sc.location_name}' matches canon location '${loc.name}' — link scene to canon location", fix_kind: "match_location", episode_id: sc_ep.clone(), category: "canon" })
+                    }
+                },
+                .None => {
+                    if sc.location_id.is_empty() && locs.len() > 0 {
+                        findings.push(ContFinding { id: "cf_${sc.id}_canon_loc", rule_kind: "canon_location", severity: "info", scene_id: sc.id.clone(), shot_id: "", message: "Scene location '${sc.location_name}' is not in project location canon", fix_kind: "", episode_id: sc_ep.clone(), category: "canon" })
+                    }
+                },
             }
         }
     }
-    ContinuityReport { open_count: findings.len().to_i64(), high_count: high, findings }
+
+    if rule_kind.is_empty() || rule_kind == "duplicate_scene_num" {
+        let num_counts: Map<str, i64> = Map.new<str, i64>()
+        for sc in scenes {
+            let k = "${sc.act_id}|${sc.scene_num}"
+            let prev_n = num_counts.lookup(k.clone()) ?? 0
+            num_counts.insert(k, prev_n + 1)
+        }
+        for sc in scenes {
+            let k = "${sc.act_id}|${sc.scene_num}"
+            if (num_counts.lookup(k) ?? 0) > 1 {
+                let sc_ep = eff_ep_map.lookup(sc.id.clone()) ?? ""
+                findings.push(ContFinding { id: "cf_${sc.id}_dupnum", rule_kind: "duplicate_scene_num", severity: "warn", scene_id: sc.id.clone(), shot_id: "", message: "Scene number ${sc.scene_num} is duplicated within its Act — renumber scenes sequentially", fix_kind: "renumber_scenes", episode_id: sc_ep, category: "continuity" })
+            }
+        }
+    }
+
+    let ep_sc_cnt: Map<str, i64> = Map.new<str, i64>()
+    let ep_ms: Map<str, i64> = Map.new<str, i64>()
+    let ep_first_sc: Map<str, str> = Map.new<str, str>()
+    let ord_scenes = all_scenes.clone()
+    ord_scenes.sort_by { a, b => if a.ord != b.ord { a.ord.cmp(b.ord) } else { a.id.cmp(b.id) } }
+    for sc in ord_scenes {
+        let eid = eff_ep_map.lookup(sc.id.clone()) ?? ""
+        if eid.is_empty() { continue }
+        ep_sc_cnt.insert(eid.clone(), (ep_sc_cnt.lookup(eid.clone()) ?? 0) + 1)
+        ep_ms.insert(eid.clone(), (ep_ms.lookup(eid.clone()) ?? 0) + (dur_by_scene.lookup(sc.id.clone()) ?? 0))
+        if !ep_first_sc.contains(eid.clone()) { ep_first_sc.insert(eid, sc.id.clone()) }
+    }
+
+    let episode_summaries: Vec<EpisodeRuntimeSummary> = Vec.new()
+    for ep in eps {
+        if !episode_id.is_empty() && ep.id != episode_id { continue }
+        let sc_cnt = ep_sc_cnt.lookup(ep.id.clone()) ?? 0
+        let ms = ep_ms.lookup(ep.id.clone()) ?? 0
+        let run_min = ms.to_f64() / 60000.0
+        episode_summaries.push(EpisodeRuntimeSummary { episode_id: ep.id.clone(), episode_num: ep.episode_num, title: ep.title.clone(), scene_count: sc_cnt, runtime_minutes: run_min, target_minutes: ep.target_minutes })
+        if (rule_kind.is_empty() || rule_kind == "episode_runtime") && scene_id.is_empty() && act_id.is_empty() && ep.target_minutes > 0 && sc_cnt > 0 {
+            let target_ms = ep.target_minutes * 60000
+            let diff_ms = if ms >= target_ms { ms - target_ms } else { target_ms - ms }
+            if diff_ms * 5 > target_ms {
+                let first_sid = ep_first_sc.lookup(ep.id.clone()) ?? ""
+                let approx_min = ms / 60000
+                let ep_label = if ep.title.is_empty() { "Episode ${ep.episode_num}" } else { ep.title.clone() }
+                findings.push(ContFinding { id: "cf_ep_${ep.id}_runtime", rule_kind: "episode_runtime", severity: "warn", scene_id: first_sid, shot_id: "", message: "${ep_label} runs ~${approx_min} min vs target ${ep.target_minutes} min (${sc_cnt} scenes) — adjust scene count or episode target runtime", fix_kind: "", episode_id: ep.id.clone(), category: "runtime" })
+            }
+        }
+    }
+
+    let out_findings = if findings.len() > 1500 { findings.slice(0, 1500) } else { findings }
+    let high: i64 = 0
+    for f in out_findings {
+        if f.rule_kind == "dialogue_fit" { high += 1 }
+    }
+    let total_sc_ms: i64 = 0
+    let total_sh_cnt: i64 = 0
+    for sc in scenes {
+        total_sc_ms += (dur_by_scene.lookup(sc.id.clone()) ?? 0)
+        total_sh_cnt += (shots_by_scene.lookup(sc.id.clone()) ?? Vec.new()).len().to_i64()
+    }
+    ContinuityReport {
+        open_count: out_findings.len().to_i64(),
+        high_count: high,
+        findings: out_findings,
+        total_runtime_minutes: total_sc_ms.to_f64() / 60000.0,
+        target_runtime_minutes: meta.target_runtime_minutes.to_f64(),
+        scene_count: scenes.len().to_i64(),
+        shot_count: total_sh_cnt,
+        episode_summaries,
+    }
 }
 
 @derive(std.Json)
 pub struct FixContinuityBody {
-    pub rule_kind: str,
-    pub fix_kind: str,
+    pub rule_kind: str = "",
+    pub fix_kind: str = "",
     pub scene_id: str = "",
     pub shot_id: str = "",
+    pub project_id: str = "",
 }
 
 pub fn apply_continuity_fix_full(body: FixContinuityBody) -> i64 needs { sql.Db } fails { ApiError } {
@@ -110,6 +295,35 @@ pub fn apply_continuity_fix_full(body: FixContinuityBody) -> i64 needs { sql.Db 
     if body.fix_kind == "mark_bridge" && !body.shot_id.is_empty() {
         let _ = q_exec(sql"UPDATE shots SET purpose = 'transition', rev = rev + 1 WHERE id = ${body.shot_id}")?
         return 1
+    }
+    if body.fix_kind == "match_location" && !body.scene_id.is_empty() {
+        let sc = get_scene(body.scene_id)?
+        let locs = list_locations(sc.project_id)?
+        let want = core.low(sc.location_name.trim())
+        for l in locs {
+            if core.low(l.name.trim()) == want {
+                let _ = q_exec(sql"UPDATE scenes SET location_id = ${l.id}, rev = rev + 1 WHERE id = ${sc.id}")?
+                return 1
+            }
+        }
+        return 0
+    }
+    if body.fix_kind == "renumber_scenes" {
+        let pid = if !body.project_id.is_empty() { body.project_id.clone() } else if !body.scene_id.is_empty() { get_scene(body.scene_id)?.project_id } else { "" }
+        if pid.is_empty() { return 0 }
+        let mut_scenes = list_all_scenes(pid)?
+            let qs: Vec<sql.Query> = Vec.new()
+        let changed: i64 = 0
+        for i in 0..mut_scenes.len() {
+            let sc = mut_scenes[i]
+            let new_num = i.to_i64() + 1
+            if sc.scene_num != new_num {
+                changed += 1
+                qs.push(sql"UPDATE scenes SET scene_num = ${new_num}, rev = rev + 1 WHERE id = ${sc.id}")
+            }
+        }
+        run_queries_tx(qs)?
+        return changed
     }
     0
 }

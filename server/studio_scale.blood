@@ -1,0 +1,791 @@
+namespace server
+
+// Episode membership rule (single source of truth for /episodes counts, /scenes/index,
+// /script-window, /storyboard/page, /scene-manager, /episodes/{id}/scenes and continuity filters):
+// 1. If a scene has a scene_episodes row: non-empty episode_id links it to that episode;
+//    an empty episode_id in an existing row means explicitly unlinked (episode_id = "").
+// 2. If a scene has NO scene_episodes row: it falls back to the first episode (in
+//    season_num, episode_num, ord order) whose act_id equals scene.act_id, else "".
+// Each scene therefore belongs to at most one effective episode.
+
+pub fn effective_episode_for_scene(sc: SceneRow, link_map: Map<str, str>, act_ep_map: Map<str, str>) -> str {
+    match link_map.lookup(sc.id.clone()) {
+        .Some(lid) => { return lid.clone() },
+        .None => (),
+    }
+    act_ep_map.lookup(sc.act_id.clone()) ?? ""
+}
+
+pub fn load_project_episodes(project_id: str) -> Vec<EpisodeRow> needs { sql.Db } fails { ApiError } {
+    q_all<EpisodeRow>(sql"SELECT id, project_id, season_num, episode_num, title, logline, status, target_minutes, act_id, ord, rev, created_ns FROM episodes WHERE project_id = ${project_id} ORDER BY season_num ASC, episode_num ASC, ord ASC, id ASC")?
+}
+
+pub fn load_scene_episode_links(project_id: str) -> Map<str, str> needs { sql.Db } fails { ApiError } {
+    let rows = q_all<SceneEpisodeLink>(sql"SELECT scene_id, project_id, episode_id FROM scene_episodes WHERE project_id = ${project_id}")?
+    let m: Map<str, str> = Map.new<str, str>()
+    for r in rows { m.insert(r.scene_id.clone(), r.episode_id.clone()) }
+    m
+}
+
+pub fn act_episode_default_map(eps: [EpisodeRow]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new<str, str>()
+    for ep in eps {
+        if ep.act_id.is_empty() { continue }
+        if !m.contains(ep.act_id.clone()) { m.insert(ep.act_id.clone(), ep.id.clone()) }
+    }
+    m
+}
+
+pub fn get_project_series_meta_or(project_id: str) -> ProjectSeriesMeta needs { sql.Db } fails { ApiError } {
+    let found = q_opt<ProjectSeriesMeta>(sql"SELECT project_id, project_kind, target_runtime_minutes FROM project_series_meta WHERE project_id = ${project_id}")?
+    match found {
+        .Some(m) => m,
+        .None => ProjectSeriesMeta { project_id: project_id.clone(), project_kind: "feature", target_runtime_minutes: 120 },
+    }
+}
+
+priv fn episode_for_scene_id(scene_id: str) -> str needs { sql.Db } fails { ApiError } {
+    let link_opt = q_opt<SceneEpisodeLink>(sql"SELECT scene_id, project_id, episode_id FROM scene_episodes WHERE scene_id = ${scene_id}")?
+    let sc_opt = q_opt<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE id = ${scene_id}")?
+    match sc_opt {
+        .Some(sc) => {
+            let ep_rows = load_project_episodes(sc.project_id)?
+            let link_map: Map<str, str> = Map.new<str, str>()
+            match link_opt {
+                .Some(l) => { link_map.insert(l.scene_id.clone(), l.episode_id.clone()) },
+                .None => (),
+            }
+            let act_map = act_episode_default_map(ep_rows.view_of())
+            effective_episode_for_scene(sc, link_map, act_map)
+        },
+        .None => "",
+    }
+}
+
+@derive(std.Json)
+pub struct EpisodeView {
+    pub id: str = "",
+    pub project_id: str = "",
+    pub season_num: i64 = 1,
+    pub episode_num: i64 = 1,
+    pub title: str = "",
+    pub logline: str = "",
+    pub status: str = "draft",
+    pub target_minutes: i64 = 45,
+    pub act_id: str = "",
+    pub ord: i64 = 0,
+    pub rev: i64 = 1,
+    pub scene_count: i64 = 0,
+    pub shot_count: i64 = 0,
+    pub runtime_minutes: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct EpisodesListOut {
+    pub items: Vec<EpisodeView> = [],
+    pub project_kind: str = "feature",
+    pub target_runtime_minutes: i64 = 120,
+    pub total_runtime_minutes: f64 = 0.0,
+}
+
+@derive(std.Json)
+pub struct EpisodeCreateBody {
+    pub season_num: i64 = 1,
+    pub episode_num: i64 = 0,
+    pub title: str = "",
+    pub logline: str = "",
+    pub target_minutes: i64 = 45,
+    pub act_id: str = "",
+}
+
+@derive(std.Json)
+pub struct EpisodePatchBody {
+    pub title: str = "",
+    pub logline: str = "",
+    pub status: str = "",
+    pub target_minutes: i64 = 0,
+    pub episode_num: i64 = 0,
+    pub season_num: i64 = 0,
+    pub clear_logline: bool = false,
+}
+
+@derive(std.Json)
+pub struct EpisodeDeleteOut {
+    pub deleted: bool = true,
+    pub unlinked_scenes: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct SeriesMetaBody {
+    pub project_kind: str = "",
+    pub target_runtime_minutes: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct SceneIndexItem {
+    pub id: str = "",
+    pub act_id: str = "",
+    pub episode_id: str = "",
+    pub ord: i64 = 0,
+    pub scene_num: i64 = 0,
+    pub heading: str = "",
+    pub location_name: str = "",
+    pub time_of_day: str = "",
+    pub status: str = "",
+    pub synopsis: str = "",
+}
+
+@derive(std.Json)
+pub struct SceneIndexOut {
+    pub items: Vec<SceneIndexItem> = [],
+    pub total: i64 = 0,
+    pub total_all: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct SceneCanvasLink {
+    pub scene_id: str = "",
+    pub canvas_id: str = "",
+}
+
+@derive(std.Json)
+pub struct ScriptWindowOut {
+    pub scenes: Vec<SceneRow> = [],
+    pub lines: Vec<ScriptLineRow> = [],
+    pub scene_ids: Vec<str> = [],
+    pub start_index: i64 = 0,
+    pub total_scenes: i64 = 0,
+    pub has_more: bool = false,
+    pub next_start_index: i64 = 0,
+    pub prev_start_index: i64 = 0,
+    pub canvas_links: Vec<SceneCanvasLink> = [],
+}
+
+@derive(std.Json)
+pub struct StoryboardPageOut {
+    pub scenes: Vec<SceneRow> = [],
+    pub shots: Vec<ShotView> = [],
+    pub page: i64 = 1,
+    pub page_size: i64 = 25,
+    pub total_scenes: i64 = 0,
+    pub total_pages: i64 = 0,
+    pub start_scene_index: i64 = 0,
+    pub total_shots: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct SceneManageRow {
+    pub id: str = "",
+    pub scene_num: i64 = 0,
+    pub ord: i64 = 0,
+    pub heading: str = "",
+    pub int_ext: str = "",
+    pub location_name: str = "",
+    pub location_id: str = "",
+    pub time_of_day: str = "",
+    pub weather: str = "",
+    pub status: str = "",
+    pub synopsis: str = "",
+    pub act_id: str = "",
+    pub episode_id: str = "",
+    pub episode_num: i64 = 0,
+    pub episode_title: str = "",
+    pub canvas_id: str = "",
+    pub shot_count: i64 = 0,
+    pub frame_done: i64 = 0,
+    pub video_done: i64 = 0,
+    pub line_count: i64 = 0,
+    pub est_duration_ms: i64 = 0,
+    pub issue_count: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct SceneManagerPage {
+    pub items: Vec<SceneManageRow> = [],
+    pub page: i64 = 1,
+    pub limit: i64 = 50,
+    pub total: i64 = 0,
+    pub total_pages: i64 = 0,
+    pub total_runtime_minutes: f64 = 0.0,
+    pub target_runtime_minutes: i64 = 120,
+    pub open_issues_total: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct SceneBulkBody {
+    pub scene_ids: Vec<str> = [],
+    pub action: str = "",
+    pub value: str = "",
+    pub episode_id: str = "",
+    pub act_id: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+}
+
+@derive(std.Json)
+pub struct SceneBulkOut {
+    pub updated: i64 = 0,
+    pub staged: i64 = 0,
+    pub skipped: i64 = 0,
+    pub total_cost_cents: i64 = 0,
+    pub approval_id: str = "",
+    pub gen_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct BlockSceneLinkBody {
+    pub scene_id: str = "",
+}
+
+@derive(sql.Row)
+priv struct CanvasIdScene {
+    pub id: str,
+    pub scene_id: str,
+}
+
+@derive(sql.Row)
+priv struct SceneCountRow {
+    pub scene_id: str,
+    pub n: i64,
+}
+
+priv fn get_episode_row(id: str) -> EpisodeRow needs { sql.Db } fails { ApiError } {
+    q_one<EpisodeRow>(sql"SELECT id, project_id, season_num, episode_num, title, logline, status, target_minutes, act_id, ord, rev, created_ns FROM episodes WHERE id = ${id}")?
+}
+
+priv fn episode_view_from_row(r: EpisodeRow, sc_cnt: i64, sh_cnt: i64, run_min: f64) -> EpisodeView {
+    EpisodeView { id: r.id.clone(), project_id: r.project_id.clone(), season_num: r.season_num, episode_num: r.episode_num, title: r.title.clone(), logline: r.logline.clone(), status: r.status.clone(), target_minutes: r.target_minutes, act_id: r.act_id.clone(), ord: r.ord, rev: r.rev, scene_count: sc_cnt, shot_count: sh_cnt, runtime_minutes: run_min }
+}
+
+pub fn episodes_list_full(project_id: str) -> EpisodesListOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    let meta = get_project_series_meta_or(project_id)?
+    let eps = load_project_episodes(project_id)?
+    let link_map = load_scene_episode_links(project_id)?
+    let act_map = act_episode_default_map(eps.view_of())
+    let scenes = list_all_scenes(project_id)?
+    let all_shots = list_project_shots(project_id)?
+
+    let shot_cnt_by_sc: Map<str, i64> = Map.new<str, i64>()
+    let dur_by_sc: Map<str, i64> = Map.new<str, i64>()
+    for s in all_shots {
+        shot_cnt_by_sc.insert(s.scene_id.clone(), (shot_cnt_by_sc.lookup(s.scene_id.clone()) ?? 0) + 1)
+        dur_by_sc.insert(s.scene_id.clone(), (dur_by_sc.lookup(s.scene_id.clone()) ?? 0) + s.duration_ms)
+    }
+    let ep_sc_cnt: Map<str, i64> = Map.new<str, i64>()
+    let ep_sh_cnt: Map<str, i64> = Map.new<str, i64>()
+    let ep_ms: Map<str, i64> = Map.new<str, i64>()
+    for sc in scenes {
+        let eid = effective_episode_for_scene(sc, link_map, act_map)
+        if eid.is_empty() { continue }
+        ep_sc_cnt.insert(eid.clone(), (ep_sc_cnt.lookup(eid.clone()) ?? 0) + 1)
+        ep_sh_cnt.insert(eid.clone(), (ep_sh_cnt.lookup(eid.clone()) ?? 0) + (shot_cnt_by_sc.lookup(sc.id.clone()) ?? 0))
+        ep_ms.insert(eid.clone(), (ep_ms.lookup(eid.clone()) ?? 0) + (dur_by_sc.lookup(sc.id.clone()) ?? 0))
+    }
+    let items: Vec<EpisodeView> = Vec.new()
+    let total_ms: i64 = 0
+    for ep in eps {
+        let ms = ep_ms.lookup(ep.id.clone()) ?? 0
+        total_ms += ms
+        items.push(episode_view_from_row(ep, ep_sc_cnt.lookup(ep.id.clone()) ?? 0, ep_sh_cnt.lookup(ep.id.clone()) ?? 0, ms.to_f64() / 60000.0))
+    }
+    EpisodesListOut { items, project_kind: meta.project_kind.clone(), target_runtime_minutes: meta.target_runtime_minutes, total_runtime_minutes: total_ms.to_f64() / 60000.0 }
+}
+
+pub fn episode_create_full(project_id: str, b: EpisodeCreateBody) -> EpisodeView needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    let season_num = if b.season_num > 0 { b.season_num } else { 1 }
+    let existing = load_project_episodes(project_id)?
+    let max_ep_num: i64 = 0
+    let max_ord: i64 = 0
+    for e in existing {
+        if e.season_num == season_num && e.episode_num > max_ep_num { max_ep_num = e.episode_num }
+        if e.ord > max_ord { max_ord = e.ord }
+    }
+    let ep_num = if b.episode_num <= 0 { max_ep_num + 1 } else { b.episode_num }
+    let mut_act_id = b.act_id.clone()
+    if mut_act_id.is_empty() {
+        let act_title = if b.title.is_empty() { "Episode ${ep_num}" } else { "Episode ${ep_num}: ${b.title}" }
+        let act = create_act_record(project_id, act_title, b.logline, "")?
+        mut_act_id = act.id.clone()
+    } else {
+        let act = get_act(mut_act_id)?
+        if act.project_id != project_id { fail api_err(400, "bad_act", "Act does not belong to project") }
+    }
+    let id = new_id("ep")
+    let now = now_ns()
+    let target_min = if b.target_minutes > 0 { b.target_minutes } else { 45 }
+    let ep_ord = if max_ord == 0 { ep_num } else { max_ord + 1 }
+    let _ = q_exec(sql"INSERT INTO episodes(id, project_id, season_num, episode_num, title, logline, status, target_minutes, act_id, ord, rev, created_ns) VALUES(${id}, ${project_id}, ${season_num}, ${ep_num}, ${b.title}, ${b.logline}, 'draft', ${target_min}, ${mut_act_id}, ${ep_ord}, 1, ${now})")?
+    let row = get_episode_row(id)?
+    episode_view_from_row(row, 0, 0, 0.0)
+}
+
+pub fn episode_patch_full(id: str, b: EpisodePatchBody) -> EpisodeView needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_episode_row(id)?
+    let title = if b.title.is_empty() { cur.title.clone() } else { b.title.clone() }
+    let logline = if b.clear_logline { "" } else if b.logline.is_empty() { cur.logline.clone() } else { b.logline.clone() }
+    let status = if b.status.is_empty() { cur.status.clone() } else { b.status.clone() }
+    let target_min = if b.target_minutes <= 0 { cur.target_minutes } else { b.target_minutes }
+    let ep_num = if b.episode_num <= 0 { cur.episode_num } else { b.episode_num }
+    let season_num = if b.season_num <= 0 { cur.season_num } else { b.season_num }
+    let _ = q_exec(sql"UPDATE episodes SET title = ${title}, logline = ${logline}, status = ${status}, target_minutes = ${target_min}, episode_num = ${ep_num}, season_num = ${season_num}, rev = rev + 1 WHERE id = ${id}")?
+    let list = episodes_list_full(cur.project_id)?
+    for item in list.items {
+        if item.id == id { return item.clone() }
+    }
+    let row = get_episode_row(id)?
+    episode_view_from_row(row, 0, 0, 0.0)
+}
+
+pub fn episode_delete_full(id: str, move_to_episode_id: str) -> EpisodeDeleteOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_episode_row(id)?
+    let links = q_all<SceneEpisodeLink>(sql"SELECT scene_id, project_id, episode_id FROM scene_episodes WHERE episode_id = ${id}")?
+    let qs: Vec<sql.Query> = Vec.new()
+    if !move_to_episode_id.is_empty() {
+        let to_ep = get_episode_row(move_to_episode_id)?
+        if to_ep.project_id != cur.project_id { fail api_err(400, "project_mismatch", "Target episode belongs to a different project") }
+        for l in links {
+            if l.project_id != cur.project_id { continue }
+            qs.push(sql"INSERT OR REPLACE INTO scene_episodes(scene_id, project_id, episode_id) VALUES(${l.scene_id}, ${l.project_id}, ${move_to_episode_id})")
+            if !to_ep.act_id.is_empty() {
+                qs.push(sql"UPDATE scenes SET act_id = ${to_ep.act_id}, rev = rev + 1 WHERE id = ${l.scene_id} AND project_id = ${cur.project_id}")
+            }
+        }
+    } else {
+        qs.push(sql"DELETE FROM scene_episodes WHERE episode_id = ${id} AND project_id = ${cur.project_id}")
+    }
+    qs.push(sql"DELETE FROM episodes WHERE id = ${id} AND project_id = ${cur.project_id}")
+    run_queries_tx(qs)?
+    EpisodeDeleteOut { deleted: true, unlinked_scenes: links.len().to_i64() }
+}
+
+pub fn episode_add_scene_full(episode_id: str, body: CreateSceneBody) -> SceneRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let ep = get_episode_row(episode_id)?
+    let b = body.clone()
+    b.episode_id = ep.id.clone()
+    b.act_id = ep.act_id.clone()
+    if b.act_id.is_empty() {
+        let act = create_act_record(ep.project_id, "Episode ${ep.episode_num}", ep.logline, "")?
+        b.act_id = act.id.clone()
+        let aid = act.id.clone()
+        let _ = q_exec(sql"UPDATE episodes SET act_id = ${aid}, rev = rev + 1 WHERE id = ${ep.id}")?
+    }
+    create_scene_full(ep.project_id, b, Vec.new())?
+}
+
+pub fn series_patch_full(project_id: str, b: SeriesMetaBody) -> EpisodesListOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    if !b.project_kind.is_empty() && b.project_kind != "feature" && b.project_kind != "series" {
+        fail api_err(400, "bad_project_kind", "project_kind must be feature or series")
+    }
+    let cur = get_project_series_meta_or(project_id)?
+    let new_kind = if b.project_kind.is_empty() { cur.project_kind.clone() } else { b.project_kind.clone() }
+    let new_target = if b.target_runtime_minutes > 0 {
+        b.target_runtime_minutes
+    } else if new_kind != cur.project_kind {
+        if new_kind == "series" { 45 } else { 120 }
+    } else {
+        cur.target_runtime_minutes
+    }
+    let _ = q_exec(sql"INSERT OR REPLACE INTO project_series_meta(project_id, project_kind, target_runtime_minutes) VALUES(${project_id}, ${new_kind}, ${new_target})")?
+
+    let eps_now = load_project_episodes(project_id)?
+    if new_kind == "series" && eps_now.len() == 0 {
+        let acts = list_acts(project_id)?
+        let first_act_id = if acts.len() > 0 {
+            acts[0].id.clone()
+        } else {
+            create_act_record(project_id, "Episode 1", "", "")?.id
+        }
+        let created = episode_create_full(project_id, EpisodeCreateBody { season_num: 1, episode_num: 1, title: "Episode 1", logline: "", target_minutes: 45, act_id: first_act_id.clone() })?
+        let eid1 = created.id.clone()
+        let links = load_scene_episode_links(project_id)?
+        let scenes = list_all_scenes(project_id)?
+        let qs: Vec<sql.Query> = Vec.new()
+        for sc in scenes {
+            if sc.act_id == first_act_id && !links.contains(sc.id.clone()) {
+                qs.push(sql"INSERT OR REPLACE INTO scene_episodes(scene_id, project_id, episode_id) VALUES(${sc.id}, ${project_id}, ${eid1})")
+            }
+        }
+        run_queries_tx(qs)?
+    }
+    episodes_list_full(project_id)?
+}
+
+pub fn scenes_index_full(project_id: str, episode_id: str, act_id: str) -> SceneIndexOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    let mut_scenes = list_all_scenes(project_id)?
+    let total_all = mut_scenes.len().to_i64()
+    let link_map = load_scene_episode_links(project_id)?
+    let eps = load_project_episodes(project_id)?
+    let act_map = act_episode_default_map(eps.view_of())
+    let items: Vec<SceneIndexItem> = Vec.new()
+    for sc in mut_scenes {
+        if !act_id.is_empty() && sc.act_id != act_id { continue }
+        let ep_id = effective_episode_for_scene(sc, link_map, act_map)
+        if !episode_id.is_empty() && ep_id != episode_id { continue }
+        items.push(SceneIndexItem { id: sc.id.clone(), act_id: sc.act_id.clone(), episode_id: ep_id, ord: sc.ord, scene_num: sc.scene_num, heading: sc.heading.clone(), location_name: sc.location_name.clone(), time_of_day: sc.time_of_day.clone(), status: sc.status.clone(), synopsis: sc.synopsis.clone() })
+    }
+    SceneIndexOut { total: items.len().to_i64(), total_all, items }
+}
+
+pub fn script_window_full(project_id: str, start_index_in: i64, limit_in: i64, episode_id: str, act_id: str, q: str) -> ScriptWindowOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    let limit = if limit_in < 1 { 1 } else if limit_in > 200 { 200 } else { limit_in }
+    let link_map = load_scene_episode_links(project_id)?
+    let eps = load_project_episodes(project_id)?
+    let act_map = act_episode_default_map(eps.view_of())
+    let mut_scenes = list_all_scenes(project_id)?
+    let ql = core.low(q.trim())
+    let filtered: Vec<SceneRow> = Vec.new()
+    for sc in mut_scenes {
+        if !act_id.is_empty() && sc.act_id != act_id { continue }
+        let ep_id = effective_episode_for_scene(sc, link_map, act_map)
+        if !episode_id.is_empty() && ep_id != episode_id { continue }
+        if !ql.is_empty() {
+            let hay = core.low("${sc.heading} ${sc.location_name} ${sc.synopsis}")
+            if !hay.contains(ql) { continue }
+        }
+        filtered.push(sc.clone())
+    }
+    let total_scenes = filtered.len().to_i64()
+    let start = if start_index_in < 0 { 0 } else if start_index_in > total_scenes { total_scenes } else { start_index_in }
+    let end = if start + limit > total_scenes { total_scenes } else { start + limit }
+    let window_scenes = filtered.slice(start.to_u64(), end.to_u64())
+
+    let cv_rows = q_all<CanvasIdScene>(sql"SELECT id, scene_id FROM canvases WHERE project_id = ${project_id}")?
+    let canvas_map: Map<str, str> = Map.new<str, str>()
+    for c in cv_rows { canvas_map.insert(c.scene_id.clone(), c.id.clone()) }
+
+    let lines: Vec<ScriptLineRow> = Vec.new()
+    let scene_ids: Vec<str> = Vec.new()
+    let canvas_links: Vec<SceneCanvasLink> = Vec.new()
+    for sc in window_scenes {
+        let ls = list_scene_lines(sc.id)?
+        for ln in ls { lines.push(ln.clone()) }
+        scene_ids.push(sc.id.clone())
+        canvas_links.push(SceneCanvasLink { scene_id: sc.id.clone(), canvas_id: canvas_map.lookup(sc.id.clone()) ?? "" })
+    }
+    let returned = window_scenes.len().to_i64()
+    ScriptWindowOut {
+        scenes: window_scenes,
+        lines,
+        scene_ids,
+        start_index: start,
+        total_scenes,
+        has_more: start + returned < total_scenes,
+        next_start_index: if start + returned > total_scenes { total_scenes } else { start + returned },
+        prev_start_index: if start > limit { start - limit } else { 0 },
+        canvas_links,
+    }
+}
+
+pub fn storyboard_page_full(project_id: str, page_in: i64, page_size_in: i64, episode_id: str, act_id: str, status: str, q: str) -> StoryboardPageOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    let page_size = if page_size_in <= 0 { 25 } else if page_size_in > 100 { 100 } else { page_size_in }
+    let link_map = load_scene_episode_links(project_id)?
+    let eps = load_project_episodes(project_id)?
+    let act_map = act_episode_default_map(eps.view_of())
+    let mut_scenes = list_all_scenes(project_id)?
+    let all_shots = list_project_shots(project_id)?
+    let shots_by_scene: Map<str, Vec<ShotRow>> = Map.new<str, Vec<ShotRow>>()
+    for s in all_shots {
+        let list_s = shots_by_scene.remove(s.scene_id.clone()) ?? Vec.new()
+        list_s.push(s.clone())
+        shots_by_scene.insert(s.scene_id.clone(), list_s)
+    }
+    let ql = core.low(q.trim())
+    let filtered: Vec<SceneRow> = Vec.new()
+    for sc in mut_scenes {
+        if !act_id.is_empty() && sc.act_id != act_id { continue }
+        let ep_id = effective_episode_for_scene(sc, link_map, act_map)
+        if !episode_id.is_empty() && ep_id != episode_id { continue }
+        if !ql.is_empty() {
+            let sc_hay = core.low("${sc.heading} ${sc.location_name} ${sc.synopsis}")
+            let mut_matches = sc_hay.contains(ql)
+            if !mut_matches {
+                let sc_shots = shots_by_scene.lookup(sc.id.clone()) ?? Vec.new()
+                for sh in sc_shots {
+                    if core.low("${sh.description} ${sh.dialogue} ${sh.subject} ${sh.action}").contains(ql) {
+                        mut_matches = true
+                        break
+                    }
+                }
+            }
+            if !mut_matches { continue }
+        }
+        filtered.push(sc.clone())
+    }
+    let total_scenes = filtered.len().to_i64()
+    let total_pages = if total_scenes == 0 { 0 } else { (total_scenes + page_size - 1) / page_size }
+    let mut_page = if page_in < 1 { 1 } else { page_in }
+    if total_pages > 0 && mut_page > total_pages { mut_page = total_pages }
+    let start_idx = if total_scenes == 0 { 0 } else { (mut_page - 1) * page_size }
+    let end_idx = if start_idx + page_size > total_scenes { total_scenes } else { start_idx + page_size }
+    let page_scenes = filtered.slice(start_idx.to_u64(), end_idx.to_u64())
+
+    let page_shots: Vec<ShotRow> = Vec.new()
+    for sc in page_scenes {
+        let sc_shots = shots_by_scene.lookup(sc.id.clone()) ?? Vec.new()
+        for sh in sc_shots {
+            if !status.is_empty() && sh.status != status { continue }
+            page_shots.push(sh.clone())
+        }
+    }
+    let shot_views = build_shot_views_batch(project_id, page_shots)?
+    let total_shots = shot_views.len().to_i64()
+    StoryboardPageOut { scenes: page_scenes, shots: shot_views, page: mut_page, page_size, total_scenes, total_pages, start_scene_index: start_idx, total_shots }
+}
+
+pub fn scene_manager_full(project_id: str, page_in: i64, limit_in: i64, q: str, status: str, episode_id: str, act_id: str, sort_in: str, only_issues: bool) -> SceneManagerPage needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    let limit = if limit_in <= 0 { 50 } else if limit_in > 200 { 200 } else { limit_in }
+    let sort_key = if sort_in == "scene_num" || sort_in == "runtime_desc" || sort_in == "shots_desc" || sort_in == "issues_desc" { sort_in } else { "ord" }
+    let meta = get_project_series_meta_or(project_id)?
+    let link_map = load_scene_episode_links(project_id)?
+    let eps = load_project_episodes(project_id)?
+    let act_map = act_episode_default_map(eps.view_of())
+    let ep_by_id: Map<str, EpisodeRow> = Map.new<str, EpisodeRow>()
+    for ep in eps { ep_by_id.insert(ep.id.clone(), ep.clone()) }
+
+    let all_scenes = list_all_scenes(project_id)?
+    let film_pos: Map<str, i64> = Map.new<str, i64>()
+    for i in 0..all_scenes.len() { film_pos.insert(all_scenes[i].id.clone(), i.to_i64()) }
+    let all_shots = list_project_shots(project_id)?
+    let shots_by_scene: Map<str, Vec<ShotRow>> = Map.new<str, Vec<ShotRow>>()
+    for sh in all_shots {
+        let list_s = shots_by_scene.remove(sh.scene_id.clone()) ?? Vec.new()
+        list_s.push(sh.clone())
+        shots_by_scene.insert(sh.scene_id.clone(), list_s)
+    }
+    let line_cnt_rows = q_all<SceneCountRow>(sql"SELECT scene_id, count(*) AS n FROM script_lines WHERE project_id = ${project_id} AND kind != 'scene' GROUP BY scene_id")?
+    let line_cnt_map: Map<str, i64> = Map.new<str, i64>()
+    for r in line_cnt_rows { line_cnt_map.insert(r.scene_id.clone(), r.n) }
+
+    let cv_rows = q_all<CanvasIdScene>(sql"SELECT id, scene_id FROM canvases WHERE project_id = ${project_id}")?
+    let canvas_map: Map<str, str> = Map.new<str, str>()
+    for c in cv_rows { canvas_map.insert(c.scene_id.clone(), c.id.clone()) }
+
+    let cont_rep = run_continuity_filtered_full(project_id, "", "", "", "")?
+    let issues_by_sc: Map<str, i64> = Map.new<str, i64>()
+    for f in cont_rep.findings {
+        if f.scene_id.is_empty() { continue }
+        issues_by_sc.insert(f.scene_id.clone(), (issues_by_sc.lookup(f.scene_id.clone()) ?? 0) + 1)
+    }
+
+    let ql = core.low(q.trim())
+    let filtered: Vec<SceneManageRow> = Vec.new()
+    for sc in all_scenes {
+        let ep_id = effective_episode_for_scene(sc, link_map, act_map)
+        if !episode_id.is_empty() && ep_id != episode_id { continue }
+        if !act_id.is_empty() && sc.act_id != act_id { continue }
+        if !status.is_empty() && sc.status != status { continue }
+        if !ql.is_empty() {
+            let hay = core.low("${sc.heading} ${sc.location_name} ${sc.synopsis}")
+            if !hay.contains(ql) { continue }
+        }
+        let issue_cnt = issues_by_sc.lookup(sc.id.clone()) ?? 0
+        if only_issues && issue_cnt == 0 { continue }
+        let sc_shots = shots_by_scene.lookup(sc.id.clone()) ?? Vec.new()
+        let frame_done: i64 = 0
+        let video_done: i64 = 0
+        let dur_ms: i64 = 0
+        for sh in sc_shots {
+            if !sh.frame_take_id.is_empty() { frame_done += 1 }
+            if !sh.video_take_id.is_empty() { video_done += 1 }
+            dur_ms += sh.duration_ms
+        }
+        let ep_num: i64 = 0
+        let ep_title = ""
+        match ep_by_id.lookup(ep_id.clone()) {
+            .Some(ep_row) => {
+                ep_num = ep_row.episode_num
+                ep_title = ep_row.title.clone()
+            },
+            .None => (),
+        }
+        filtered.push(SceneManageRow {
+            id: sc.id.clone(), scene_num: sc.scene_num, ord: sc.ord, heading: sc.heading.clone(),
+            int_ext: sc.int_ext.clone(), location_name: sc.location_name.clone(), location_id: sc.location_id.clone(),
+            time_of_day: sc.time_of_day.clone(), weather: sc.weather.clone(), status: sc.status.clone(),
+            synopsis: sc.synopsis.clone(), act_id: sc.act_id.clone(), episode_id: ep_id, episode_num: ep_num,
+            episode_title: ep_title, canvas_id: canvas_map.lookup(sc.id.clone()) ?? "",
+            shot_count: sc_shots.len().to_i64(), frame_done, video_done, line_count: line_cnt_map.lookup(sc.id.clone()) ?? 0,
+            est_duration_ms: dur_ms, issue_count: issue_cnt,
+        })
+    }
+    filtered.sort_by { a, b =>
+        if sort_key == "scene_num" {
+            if a.scene_num != b.scene_num { a.scene_num.cmp(b.scene_num) } else { a.id.cmp(b.id) }
+        } else if sort_key == "runtime_desc" {
+            if a.est_duration_ms != b.est_duration_ms { b.est_duration_ms.cmp(a.est_duration_ms) } else { a.id.cmp(b.id) }
+        } else if sort_key == "shots_desc" {
+            if a.shot_count != b.shot_count { b.shot_count.cmp(a.shot_count) } else { a.id.cmp(b.id) }
+        } else if sort_key == "issues_desc" {
+            if a.issue_count != b.issue_count { b.issue_count.cmp(a.issue_count) } else { a.id.cmp(b.id) }
+        } else {
+            (film_pos.lookup(a.id.clone()) ?? 0).cmp(film_pos.lookup(b.id.clone()) ?? 0)
+        }
+    }
+    let total = filtered.len().to_i64()
+    let total_ms: i64 = 0
+    for r in filtered { total_ms += r.est_duration_ms }
+    let total_pages = if total == 0 { 0 } else { (total + limit - 1) / limit }
+    let mut_page = if page_in < 1 { 1 } else { page_in }
+    if total_pages > 0 && mut_page > total_pages { mut_page = total_pages }
+    let start_idx = if total == 0 { 0 } else { (mut_page - 1) * limit }
+    let end_idx = if start_idx + limit > total { total } else { start_idx + limit }
+    let page_items = filtered.slice(start_idx.to_u64(), end_idx.to_u64())
+    SceneManagerPage { items: page_items, page: mut_page, limit, total, total_pages, total_runtime_minutes: total_ms.to_f64() / 60000.0, target_runtime_minutes: meta.target_runtime_minutes, open_issues_total: cont_rep.open_count }
+}
+
+pub fn scenes_bulk_manage_full(project_id: str, b: SceneBulkBody) -> SceneBulkOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    if b.action == "stage_missing_frames" && b.scene_ids.len() > 50 {
+        fail api_err(400, "batch_too_large", "Stage at most 50 scenes per batch")
+    }
+    let all_scenes = list_all_scenes(project_id)?
+    let scene_by_id: Map<str, SceneRow> = Map.new<str, SceneRow>()
+    for sc in all_scenes { scene_by_id.insert(sc.id.clone(), sc.clone()) }
+
+    let target_ids: Vec<str> = Vec.new()
+    if b.action == "renumber" {
+        let ep_id = b.episode_id.clone()
+        if !ep_id.is_empty() {
+            let ep = get_episode_row(ep_id)?
+            if ep.project_id != project_id { fail api_err(400, "invalid_episode", "Episode does not belong to project") }
+        }
+        let links = load_scene_episode_links(project_id)?
+        let eps = load_project_episodes(project_id)?
+        let act_map = act_episode_default_map(eps.view_of())
+        let mut_scenes = all_scenes.clone()
+            for sc in mut_scenes {
+            if !ep_id.is_empty() && effective_episode_for_scene(sc, links, act_map) != ep_id { continue }
+            target_ids.push(sc.id.clone())
+        }
+    } else {
+        if b.scene_ids.is_empty() { fail api_err(400, "scene_ids_required", "scene_ids required for this bulk action") }
+        let seen_t: Map<str, bool> = Map.new<str, bool>()
+        for sid in b.scene_ids {
+            match scene_by_id.lookup(sid.clone()) {
+                .None => fail api_err(400, "invalid_scene", "Scene does not belong to project: ${sid}"),
+                .Some(sc) => {
+                    if sc.project_id != project_id { fail api_err(400, "invalid_scene", "Scene does not belong to project: ${sid}") }
+                    if !seen_t.contains(sid.clone()) {
+                        seen_t.insert(sid.clone(), true)
+                        target_ids.push(sid.clone())
+                    }
+                },
+            }
+        }
+    }
+
+    let qs: Vec<sql.Query> = Vec.new()
+    if b.action == "set_status" {
+        let val = b.value.trim()
+        if val.is_empty() || !",todo,in_progress,needs_review,done,".contains(",${val},") {
+            fail api_err(400, "bad_scene_status", "Unsupported scene status: ${b.value}")
+        }
+        for sid in target_ids { qs.push(sql"UPDATE scenes SET status = ${val}, rev = rev + 1 WHERE id = ${sid} AND project_id = ${project_id}") }
+        run_queries_tx(qs)?
+        return SceneBulkOut { updated: target_ids.len().to_i64() }
+    }
+    if b.action == "move_to_episode" {
+        if b.episode_id.is_empty() { fail api_err(400, "invalid_episode", "episode_id required") }
+        let ep = get_episode_row(b.episode_id)?
+        if ep.project_id != project_id { fail api_err(400, "invalid_episode", "Episode does not belong to project") }
+        let eid = ep.id.clone()
+        let eact = ep.act_id.clone()
+        for sid in target_ids {
+            qs.push(sql"INSERT OR REPLACE INTO scene_episodes(scene_id, project_id, episode_id) VALUES(${sid}, ${project_id}, ${eid})")
+            qs.push(sql"UPDATE scenes SET act_id = ${eact}, rev = rev + 1 WHERE id = ${sid} AND project_id = ${project_id}")
+        }
+        run_queries_tx(qs)?
+        return SceneBulkOut { updated: target_ids.len().to_i64() }
+    }
+    if b.action == "move_to_act" {
+        if b.act_id.is_empty() { fail api_err(400, "bad_act", "act_id required") }
+        let act = get_act(b.act_id)?
+        if act.project_id != project_id { fail api_err(400, "bad_act", "Act does not belong to project") }
+        let aid = act.id.clone()
+        for sid in target_ids {
+            qs.push(sql"UPDATE scenes SET act_id = ${aid}, rev = rev + 1 WHERE id = ${sid} AND project_id = ${project_id}")
+            qs.push(sql"DELETE FROM scene_episodes WHERE scene_id = ${sid} AND project_id = ${project_id}")
+        }
+        run_queries_tx(qs)?
+        return SceneBulkOut { updated: target_ids.len().to_i64() }
+    }
+    if b.action == "renumber" {
+        let mut_changed: i64 = 0
+        for i in 0..target_ids.len() {
+            let tid = target_ids[i].clone()
+            let new_num = i.to_i64() + 1
+            let cur_num = match scene_by_id.lookup(tid.clone()) {
+                .Some(sc) => sc.scene_num,
+                .None => new_num,
+            }
+            if cur_num != new_num {
+                mut_changed += 1
+                qs.push(sql"UPDATE scenes SET scene_num = ${new_num}, rev = rev + 1 WHERE id = ${tid} AND project_id = ${project_id}")
+            }
+        }
+        run_queries_tx(qs)?
+        return SceneBulkOut { updated: mut_changed }
+    }
+    if b.action == "stage_missing_frames" {
+        let all_shots = list_project_shots(project_id)?
+        let target_map: Map<str, bool> = Map.new<str, bool>()
+        for tid in target_ids { target_map.insert(tid.clone(), true) }
+        let takes_rows = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE project_id = ${project_id}")?
+        let takes_by_shot: Map<str, Vec<TakeRow>> = Map.new<str, Vec<TakeRow>>()
+        for t in takes_rows {
+            let list_t = takes_by_shot.remove(t.shot_id.clone()) ?? Vec.new()
+            list_t.push(t.clone())
+            takes_by_shot.insert(t.shot_id.clone(), list_t)
+        }
+        let items: Vec<StageItemIn> = Vec.new()
+        let skipped: i64 = 0
+        for sh in all_shots {
+            if !target_map.contains(sh.scene_id.clone()) { continue }
+            if !sh.frame_take_id.is_empty() {
+                skipped += 1
+                continue
+            }
+            let tlist = takes_by_shot.lookup(sh.id.clone()) ?? Vec.new()
+            let has_frame_take = false
+            for t in tlist {
+                if t.kind == "frame" && t.status != "failed" && t.status != "cancelled" {
+                    has_frame_take = true
+                    break
+                }
+            }
+            if has_frame_take {
+                skipped += 1
+                continue
+            }
+            items.push(StageItemIn { kind: "frame", shot_id: sh.id.clone(), scene_id: sh.scene_id.clone(), model: b.model.clone(), provider: b.provider.clone(), prompt: "", place_node: true, count: 1 })
+        }
+        if items.len() == 0 { return SceneBulkOut { skipped } }
+        let res = stage_items_full(project_id, items, "")?
+        return SceneBulkOut { updated: res.staged, staged: res.staged, skipped, total_cost_cents: res.total_cost_cents, approval_id: res.approval_id, gen_ids: res.gen_ids }
+    }
+    fail api_err(400, "bad_action", "Unknown bulk scene action: ${b.action}")
+}
+
+pub fn block_scene_link_full(block_id: str, b: BlockSceneLinkBody) -> BlockSceneLink needs { sql.Db } fails { ApiError } {
+    let blk = get_story_block_row(block_id)?
+    if b.scene_id.is_empty() {
+        let _ = q_exec(sql"DELETE FROM story_block_scenes WHERE block_id = ${block_id}")?
+        return BlockSceneLink { block_id: block_id.clone(), scene_id: "" }
+    }
+    let sc_opt = q_opt<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE id = ${b.scene_id}")?
+    match sc_opt {
+        .Some(sc) => {
+            if sc.project_id != blk.project_id { fail api_err(400, "project_mismatch", "Scene belongs to a different project than block") }
+        },
+        .None => fail api_err(400, "invalid_scene", "Scene not found"),
+    }
+    let _ = q_exec(sql"INSERT OR REPLACE INTO story_block_scenes(block_id, project_id, scene_id) VALUES(${block_id}, ${blk.project_id}, ${b.scene_id})")?
+    BlockSceneLink { block_id: block_id.clone(), scene_id: b.scene_id.clone() }
+}

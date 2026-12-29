@@ -281,19 +281,19 @@
 .sb-bulk-bar {
   position: sticky; bottom: 12px; align-self: center; z-index: 20; margin: 10px auto 12px;
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: calc(100% - 24px);
-  background: #1b1b1b; color: #f5f5f3; border-radius: 12px; padding: 7px 10px;
+  background: #ffffff; color: #17181a; border: 1px solid #dcdad5; border-radius: 12px; padding: 7px 10px;
   box-shadow: 0 12px 32px rgba(0,0,0,0.28), 0 2px 6px rgba(0,0,0,0.2); font-size: 12px; flex-shrink: 0;
 }
 .sb-bulk-bar .sb-bulk-count { font-weight: 600; font-size: 12.5px; padding: 0 8px 0 6px; white-space: nowrap; }
 .sb-bulk-bar button, .sb-bulk-bar select {
-  background: #2c2c2c; color: #f0efed; border: 1px solid #444; border-radius: 7px; padding: 5px 10px;
+  background: #f4f3ef; color: #1d1d1b; border: 1px solid #dcdad5; border-radius: 7px; padding: 5px 10px;
   font-size: 12px; cursor: pointer; font-family: inherit; white-space: nowrap;
 }
-.sb-bulk-bar button:hover, .sb-bulk-bar select:hover { background: #3a3a3a; border-color: #666; }
-.sb-bulk-bar button.sb-bulk-danger { color: #ff9b9b; border-color: #5c3333; background: #351f1f; }
-.sb-bulk-bar button.sb-bulk-danger:hover { background: #4a2626; }
-.sb-bulk-bar select option { background: #262626; color: #fff; }
-.sb-bulk-sep { width: 1px; height: 20px; background: #3c3c3c; margin: 0 2px; }
+.sb-bulk-bar button:hover, .sb-bulk-bar select:hover { background: #eae8e2; border-color: #b8b5ae; }
+.sb-bulk-bar button.sb-bulk-danger { color: #c93838; border-color: #eec9c9; background: #fdeeee; }
+.sb-bulk-bar button.sb-bulk-danger:hover { background: #fbdede; }
+.sb-bulk-bar select option { background: #ffffff; color: #17181a; }
+.sb-bulk-sep { width: 1px; height: 20px; background: #e2e0db; margin: 0 2px; }
 
 /* Light modals used by staging / approvals / make references (stack above Large Shot via z-index 100) */
 .modal-backdrop:has(.sb-light-modal) { background: rgba(20,20,20,0.36); backdrop-filter: blur(3px); }

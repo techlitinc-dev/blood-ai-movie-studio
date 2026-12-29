@@ -5,6 +5,7 @@ pub struct NodeExtraRow {
     pub node_id: str,
     pub color: str,
     pub collapsed: i64,
+    pub favorite: i64 = 0,
 }
 
 @derive(sql.Row, std.Json)
@@ -23,6 +24,7 @@ pub struct TakeExtraRow {
     pub references_json: str,
     pub is_draft: i64,
     pub script_line_id: str,
+    pub cost_micros: i64 = 0,
 }
 
 @derive(sql.Row, std.Json)
@@ -91,10 +93,10 @@ pub struct ShotCastRow {
 }
 
 pub fn get_node_extra(node_id: str) -> NodeExtraRow needs { sql.Db } fails { ApiError } {
-    let r = q_opt<NodeExtraRow>(sql"SELECT node_id, color, collapsed FROM node_extras WHERE node_id = ${node_id}")?
+    let r = q_opt<NodeExtraRow>(sql"SELECT node_id, color, collapsed, favorite FROM node_extras WHERE node_id = ${node_id}")?
     match r {
         .Some(e) => e,
-        .None => NodeExtraRow { node_id: node_id.clone(), color: "", collapsed: 0 },
+        .None => NodeExtraRow { node_id: node_id.clone(), color: "", collapsed: 0, favorite: 0 },
     }
 }
 
@@ -102,11 +104,11 @@ pub fn set_node_extra(node_id: str, color: Option<str>, collapsed: Option<i64>) 
     let cur = get_node_extra(node_id)?
     let c = color ?? cur.color
     let cl = collapsed ?? cur.collapsed
-    let _ = q_exec(sql"INSERT INTO node_extras(node_id, color, collapsed) VALUES(${node_id}, ${c}, ${cl}) ON CONFLICT(node_id) DO UPDATE SET color = ${c}, collapsed = ${cl}")?
+    let _ = q_exec(sql"INSERT INTO node_extras(node_id, color, collapsed, favorite) VALUES(${node_id}, ${c}, ${cl}, ${cur.favorite}) ON CONFLICT(node_id) DO UPDATE SET color = ${c}, collapsed = ${cl}")?
 }
 
 pub fn list_canvas_node_extras(canvas_id: str) -> Vec<NodeExtraRow> needs { sql.Db } fails { ApiError } {
-    q_all<NodeExtraRow>(sql"SELECT node_id, color, collapsed FROM node_extras WHERE node_id IN (SELECT id FROM canvas_nodes WHERE canvas_id = ${canvas_id})")?
+    q_all<NodeExtraRow>(sql"SELECT node_id, color, collapsed, favorite FROM node_extras WHERE node_id IN (SELECT id FROM canvas_nodes WHERE canvas_id = ${canvas_id})")?
 }
 
 pub fn get_project_extra(project_id: str) -> ProjectExtraRow needs { sql.Db } fails { ApiError } {
@@ -121,14 +123,6 @@ pub fn upsert_project_extra(project_id: str, is_shared: i64, link_access: str, s
     let _ = q_exec(sql"INSERT INTO project_extras(project_id, is_shared, link_access, share_token) VALUES(${project_id}, ${is_shared}, ${link_access}, ${share_token}) ON CONFLICT(project_id) DO UPDATE SET is_shared = ${is_shared}, link_access = ${link_access}, share_token = ${share_token}")?
 }
 
-pub fn get_take_extra(take_id: str) -> TakeExtraRow needs { sql.Db } fails { ApiError } {
-    let r = q_opt<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id FROM take_extras WHERE take_id = ${take_id}")?
-    match r {
-        .Some(e) => e,
-        .None => TakeExtraRow { take_id: take_id.clone(), width: 0, height: 0, references_json: "[]", is_draft: 0, script_line_id: "" },
-    }
-}
-
 pub fn upsert_take_extra(row: TakeExtraRow) -> () needs { sql.Db } fails { ApiError } {
     let tid = row.take_id.clone()
     let w = row.width
@@ -136,9 +130,9 @@ pub fn upsert_take_extra(row: TakeExtraRow) -> () needs { sql.Db } fails { ApiEr
     let rj = row.references_json.clone()
     let dr = row.is_draft
     let sl = row.script_line_id.clone()
-    let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height, references_json, is_draft, script_line_id) VALUES(${tid}, ${w}, ${h}, ${rj}, ${dr}, ${sl}) ON CONFLICT(take_id) DO UPDATE SET width = ${w}, height = ${h}, references_json = ${rj}, is_draft = ${dr}, script_line_id = ${sl}")?
+    let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height, references_json, is_draft, script_line_id, cost_micros) VALUES(${tid}, ${w}, ${h}, ${rj}, ${dr}, ${sl}, ${row.cost_micros}) ON CONFLICT(take_id) DO UPDATE SET width = ${w}, height = ${h}, references_json = ${rj}, is_draft = ${dr}, script_line_id = ${sl}, cost_micros = ${row.cost_micros}")?
 }
 
 pub fn list_take_extras_for_project(project_id: str) -> Vec<TakeExtraRow> needs { sql.Db } fails { ApiError } {
-    q_all<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id FROM take_extras WHERE take_id IN (SELECT id FROM takes WHERE project_id = ${project_id})")?
+    q_all<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id, cost_micros FROM take_extras WHERE take_id IN (SELECT id FROM takes WHERE project_id = ${project_id})")?
 }

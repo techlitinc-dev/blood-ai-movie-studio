@@ -1,0 +1,424 @@
+/* Image Studio integration UI — floating image panel, card buttons, style mode banner, bibles galleries */
+
+.cs-ig-panel {
+  position: absolute;
+  z-index: 46;
+  width: 604px;
+  max-width: calc(100% - 24px);
+  background: #ffffff;
+  color: #141412;
+  border: 1px solid #dcd9d2;
+  border-radius: 12px;
+  box-shadow: 0 18px 48px rgba(20, 20, 18, 0.16), 0 3px 12px rgba(20, 20, 18, 0.08);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13px;
+  line-height: 1.42;
+  text-align: left;
+  user-select: none;
+}
+.cs-ig-panel, .cs-ig-panel * { box-sizing: border-box; }
+.cs-ig-panel button { font-family: inherit; cursor: pointer; }
+.cs-ig-panel input, .cs-ig-panel select, .cs-ig-panel textarea {
+  font-family: inherit;
+  color: #141412;
+}
+.cs-ig-panel[data-stop-drag] { touch-action: auto; }
+
+.cs-ig-head {
+  border-bottom: 1px solid #e9e6df;
+  padding: 12px 14px 11px;
+}
+.cs-ig-head-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cs-ig-sel {
+  appearance: auto;
+  background: #ffffff;
+  border: 1px solid #d7d4cd;
+  border-radius: 6px;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  outline: none;
+  min-width: 0;
+}
+.cs-ig-sel:focus { border-color: #141412; }
+.cs-ig-model { flex: 1; width: auto; font-weight: 550; }
+.cs-ig-res { width: 74px; flex-shrink: 0; }
+.cs-ig-fmt { width: 74px; flex-shrink: 0; }
+.cs-ig-count { width: 62px; flex-shrink: 0; text-align: center; }
+.cs-ig-icon-btn {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid #d7d4cd;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #4a4843;
+}
+.cs-ig-icon-btn:hover, .cs-ig-icon-btn.active { background: #f4f3ef; color: #141412; }
+.cs-ig-subhead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: #6f6d66;
+}
+.cs-ig-mode-pill {
+  background: #f3f1ec;
+  border: 1px solid #e5e2da;
+  color: #2b2925;
+  font-weight: 600;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+}
+.cs-ig-gear-row {
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  font-size: 11.5px;
+  color: #5b5953;
+}
+.cs-ig-gear-row label { display: flex; align-items: center; gap: 6px; }
+.cs-ig-gear-row .cs-ig-seed { width: 92px; }
+.cs-ig-gear-row .cs-ig-neg-lbl { flex: 1; }
+.cs-ig-inp {
+  border: 1px solid #d7d4cd;
+  border-radius: 6px;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+  background: #fbfaf8;
+  min-width: 0;
+  width: 100%;
+}
+.cs-ig-neg { width: 100%; }
+
+.cs-ig-body { padding: 13px 16px 14px; }
+.cs-ig-refs-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 9px;
+}
+.cs-ig-refs-lbl { font-weight: 600; font-size: 13px; color: #141412; }
+.cs-ig-ref-cnt { font-size: 13px; color: #3f3d38; font-variant-numeric: tabular-nums; }
+.cs-ig-ref-cap-note { font-size: 10.5px; color: #8b8880; }
+.cs-ig-refs-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.cs-ig-ref-chip {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 7px;
+  border: 1px solid #d7d4cd;
+  overflow: hidden;
+  background: #f5f4f0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cs-ig-ref-chip.base { border-color: #b9b4a7; }
+.cs-ig-ref-chip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cs-ig-ref-fallback { color: #8a8780; display: flex; }
+.cs-ig-base-tag {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(20, 20, 18, 0.68);
+  color: #fff;
+  font-size: 8.5px;
+  line-height: 13px;
+  text-align: center;
+  font-weight: 600;
+}
+.cs-ig-ref-x {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(20, 20, 18, 0.78);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 18px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.cs-ig-ref-chip:hover .cs-ig-ref-x { opacity: 1; }
+.cs-ig-ref-add {
+  width: 62px;
+  height: 56px;
+  border: 1.5px dashed #cfcbc2;
+  border-radius: 7px;
+  background: #faf9f6;
+  color: #6f6d66;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  font-size: 10.5px;
+}
+.cs-ig-ref-add:hover { background: #f2f0ea; border-color: #a8a399; color: #141412; }
+.cs-ig-ref-plus { font-size: 19px; line-height: 20px; font-weight: 400; }
+
+.cs-ig-noref-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #7c7971;
+  background: #faf9f6;
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin: -2px 0 10px;
+}
+.cs-ig-noref-note button {
+  border: none;
+  background: transparent;
+  color: #141412;
+  font-weight: 600;
+  font-size: 11.5px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  padding: 0;
+  white-space: nowrap;
+}
+.cs-ig-inline-hint {
+  font-size: 11.5px;
+  color: #8a5a14;
+  background: #fdf6e8;
+  border: 1px solid #f0e0be;
+  border-radius: 6px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+}
+.cs-ig-linked-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #5e5b55;
+  margin-bottom: 6px;
+}
+.cs-ig-linked-row button {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: #141412;
+  text-decoration: underline;
+  font-size: 11.5px;
+}
+
+.cs-ig-prompt-wrap { position: relative; }
+.cs-ig-prompt {
+  display: block;
+  width: 100%;
+  min-height: 116px;
+  max-height: 230px;
+  resize: vertical;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  padding: 6px 4px;
+  font-size: 13.5px;
+  line-height: 1.48;
+  color: #141412;
+  outline: none;
+  user-select: text;
+}
+.cs-ig-prompt:hover, .cs-ig-prompt:focus { background: #faf9f7; border-color: #ece9e2; }
+.cs-ig-prompt::placeholder { color: #b0ada5; }
+.cs-ig-prompt.linked { color: #6f6d66; background: #f6f5f1; }
+
+.cs-ig-mention {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 4px);
+  width: min(360px, 100%);
+  max-height: 236px;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 1px solid #dedbd4;
+  border-radius: 9px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
+  z-index: 8;
+  padding: 4px;
+}
+.cs-ig-mention-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+}
+.cs-ig-mention-item:hover, .cs-ig-mention-item.active { background: #f3f1ec; }
+.cs-ig-mention-item img { width: 28px; height: 28px; border-radius: 4px; object-fit: cover; flex-shrink: 0; }
+.cs-ig-mention-ic { width: 28px; height: 28px; display: flex; align-items: center; justify-content: center; background: #f3f1ec; border-radius: 4px; flex-shrink: 0; }
+.cs-ig-mention-title { font-size: 12px; font-weight: 500; color: #141412; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.cs-ig-lint:empty { display: none; }
+.cs-ig-lint {
+  font-size: 11px;
+  color: #7c796f;
+  line-height: 1.42;
+  margin: 2px 0 4px;
+}
+.cs-ig-lint > div + div { margin-top: 2px; }
+
+.cs-ig-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-top: 1px solid #e9e6df;
+  margin: 10px -16px -14px;
+  padding: 11px 16px;
+}
+.cs-ig-foot-left { font-size: 11px; color: #8a877f; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-ig-foot-right { display: flex; align-items: center; gap: 7px; margin-left: auto; flex-shrink: 0; }
+.cs-ig-pill-btn {
+  height: 32px;
+  border: 1px solid #d7d4cd;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #2b2925;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  max-width: 165px;
+}
+.cs-ig-pill-btn:hover { background: #f5f4f0; }
+.cs-ig-style { padding: 0 8px; }
+.cs-ig-style-thumb { width: 22px; height: 22px; object-fit: cover; border-radius: 3px; }
+.cs-ig-style-dot { width: 8px; height: 8px; border-radius: 50%; background: #d4d1c9; flex-shrink: 0; }
+.cs-ig-style-dot.has-style { background: #c98a3d; }
+.cs-ig-style-name { max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.cs-ig-run {
+  height: 34px;
+  min-width: 98px;
+  padding: 0 15px;
+  border-radius: 999px;
+  border: none;
+  background: #141412;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.12s;
+}
+.cs-ig-run:hover:not(:disabled) { background: #2d2b26; }
+.cs-ig-run.disabled, .cs-ig-run:disabled {
+  background: #e4e3df;
+  color: #8b8983;
+  cursor: not-allowed;
+}
+.cs-ig-run-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #ffffff;
+  display: inline-block;
+}
+.cs-ig-run.disabled .cs-ig-run-dot, .cs-ig-run:disabled .cs-ig-run-dot { background: #8f8d87; }
+.cs-ig-run-arr { font-size: 14px; line-height: 1; }
+
+/* Canvas card additions */
+.cv-fav-btn.is-fav svg { filter: drop-shadow(0 1px 2px rgba(229, 72, 77, 0.25)); }
+.cv-staged-run-row { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 8px; }
+.cv-staged-run-row .cv-run-pill { margin-top: 0 !important; }
+.cv-staged-set-btn {
+  width: 32px;
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid rgba(20, 20, 18, 0.16);
+  background: rgba(255, 255, 255, 0.92);
+  color: #2b2925;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.cv-staged-set-btn:hover { background: #ffffff; border-color: rgba(20, 20, 18, 0.4); }
+.cv-gp-noref-note { margin-top: 2px; }
+
+/* Chat Change Style mode banner */
+.cs-chat-style-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  margin: 0 0 5px;
+  border-radius: 8px;
+  background: rgba(200, 138, 61, 0.12);
+  border: 1px solid rgba(200, 138, 61, 0.32);
+  font-size: 11px;
+  color: inherit;
+}
+.cs-chat-style-badge {
+  font-weight: 700;
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #c98a3d;
+  color: #ffffff;
+}
+.cs-chat-style-banner select {
+  flex: 1;
+  min-width: 110px;
+  font-size: 11px;
+  padding: 3px 6px;
+}
+.cs-chat-style-hint { font-size: 10px; opacity: 0.75; width: 100%; }
+#chat-style-mode-btn.active { background: rgba(201, 138, 61, 0.25); color: #e8ab4b; border-radius: 6px; }
+.ag-pill-locate { font-size: 9.5px; color: var(--text-2, #8b8880); opacity: 0.9; }
+
+/* Bibles galleries */
+.cs-char-refs-box { margin-top: 14px; border-top: 1px solid var(--line, #e5e2da); padding-top: 10px; }
+.cs-char-refs-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; font-size: 12.5px; }
+.cs-char-refs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; margin-bottom: 10px; }
+.cs-char-ref-card { border: 1px solid var(--line, #e5e2da); border-radius: 8px; overflow: hidden; background: var(--bg-1, #fff); }
+.cs-char-ref-card img { width: 100%; height: 82px; object-fit: cover; display: block; background: #eceae5; }
+.cs-char-ref-meta { padding: 5px 6px; font-size: 10.5px; }
+.cs-char-ref-kind { font-size: 9.5px; color: var(--text-2, #777); }
+.cs-char-ref-btns { display: flex; gap: 4px; margin-top: 4px; flex-wrap: wrap; }
+.cs-char-ref-btns button { font-size: 9.5px; padding: 2px 5px; }
+.cs-prop-states { margin-top: 10px; border-top: 1px dashed var(--line, #e5e2da); padding-top: 8px; }
+.cs-prop-states-list { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+.cs-prop-state-chip { position: relative; width: 64px; border: 1px solid var(--line, #e5e2da); border-radius: 6px; overflow: hidden; background: var(--bg-1, #fff); font-size: 9.5px; text-align: center; }
+.cs-prop-state-chip img { width: 100%; height: 44px; object-fit: cover; display: block; background: #eceae5; }
+.cs-prop-state-chip span { display: block; padding: 2px 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-prop-state-x { position: absolute; top: 1px; right: 2px; border: none; background: rgba(0,0,0,0.6); color: #fff; border-radius: 50%; width: 15px; height: 15px; font-size: 10px; line-height: 14px; padding: 0; cursor: pointer; }

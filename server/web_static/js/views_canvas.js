@@ -13,8 +13,20 @@ import {
   runBatchesByCanvas, undoCanvasLocal, toastWithUndo, openColorRowAt, copyText, copyImageToClipboard,
   downloadNodeAsset, handleStageResult, stageItems, runGenById, retryNodeGen, extractFrameFromNode,
   openCharacterModalSafe, openShotTakesSafe, openShotDetailsSafe, openPlanModalSafe, svgIconRaw,
-  SVG_CURSOR, SVG_SECTION, SVG_LABEL, SVG_BUBBLE, resolveImageSrc, resolveVideoSrc,
+  SVG_CURSOR, SVG_SECTION, SVG_LABEL, SVG_BUBBLE, resolveImageSrc, resolveVideoSrc, imageUrlForNode,
 } from './cv_util.js';
+import {
+  initImageStudioPanel, openImagePanel, closeImagePanel, isImagePanelOpen, imagePanelAnchorId, positionImagePanel,
+} from './cv_imgpanel.js';
+import { openVideoGuide } from './video_guide.js';
+import { refinePromptModal, ensureH3ImageTermsAccepted } from './prompt_refine_ui.js';
+import { openSceneInStory, openSceneInStoryboard } from './scene_links.js';
+import {
+  createImagePlaceholderAndOpenPanel, openSmartSettingsForNode, actionEditMerge, actionAdjustColor,
+  actionInpaint, actionRemoveBg, actionChangeStyle, actionChangeAngle, actionCharacterRef, actionUpscale,
+  actionSaveAsStyle, folderMenuItemsForNode, showFolderMenuForNode, openAddToStoryboardModal, addImageToTimeline,
+  openCompareForNodes, openCompareRelatedForNode,
+} from './cv_imgactions.js';
 import {
   syncNodesDom, syncHandles, syncMediaPositions, cleanupMediaPools, flushAllNoteSaves,
   initNodesLayerEvents, toggleAudioNode, seekAudioNode,
@@ -132,6 +144,7 @@ function mergeGensList(a, b) {
 }
 
 let loadSeq = 0;
+let lastScopeCapKey = '';
 
 export async function loadCanvasData(sceneIdOrOpts) {
   let opts = {};
@@ -144,7 +157,19 @@ export async function loadCanvasData(sceneIdOrOpts) {
   const seq = ++loadSeq;
   if (!S.projectId) return S.canvasData;
 
-  const scenes = visibleSceneRows();
+  const allScenes = visibleSceneRows();
+  const f = cvFilters();
+  const multiScope = f.sceneMode === 'all' || f.sceneMode === 'act' || f.sceneMode === 'custom';
+  const capTotal = allScenes.length;
+  const capApplies = multiScope && capTotal > 50;
+  const scenes = capApplies ? allScenes.slice(0, 50) : allScenes;
+  CV.scopeCap = capApplies ? { shown: scenes.length, total: capTotal } : null;
+  const capKey = capApplies ? `${S.projectId}:${f.sceneMode}:${scenes.length}/${capTotal}` : '';
+  if (capApplies && (!opts.quiet || capKey !== lastScopeCapKey)) {
+    toast(`Scope capped to ${scenes.length} of ${capTotal} scenes — narrow by Act or use Scenes`, false, 5200);
+  }
+  lastScopeCapKey = capKey;
+
   if (!scenes.length) {
     CV.bundles = [];
     rebuildIndex();
@@ -171,11 +196,16 @@ export async function loadCanvasData(sceneIdOrOpts) {
     }).catch(() => {})
     : Promise.resolve();
 
-  const payloads = await Promise.all(scenes.map(sc =>
-    api(`/api/v1/canvases/by-scene/${encodeURIComponent(sc.id)}`)
-      .then(d => ({ scene: sc, canvas: d.canvas, data: d }))
-      .catch(() => null)
-  ));
+  const payloads = [];
+  for (let i = 0; i < scenes.length; i += 8) {
+    if (seq !== loadSeq) return S.canvasData;
+    const part = await Promise.all(scenes.slice(i, i + 8).map(sc =>
+      api(`/api/v1/canvases/by-scene/${encodeURIComponent(sc.id)}`)
+        .then(d => ({ scene: sc, canvas: d.canvas, data: d }))
+        .catch(() => null)
+    ));
+    payloads.push(...part);
+  }
 
   if (seq !== loadSeq) return S.canvasData; // superseded by a newer load
 
@@ -252,6 +282,16 @@ export async function updateCanvasFromServer() {
 // ---------------- Camera & zoom ----------------
 
 let camSaveTimer = null;
+let cullRafPending = false;
+
+function scheduleViewportCullDom() {
+  if (cullRafPending) return;
+  cullRafPending = true;
+  requestAnimationFrame(() => {
+    cullRafPending = false;
+    if (S.tab === 'canvas' && document.getElementById('cv-world')) syncNodesDom();
+  });
+}
 
 export function applyCamera(opts = {}) {
   const shell = document.getElementById('canvas-shell');
@@ -272,7 +312,9 @@ export function applyCamera(opts = {}) {
   syncSelectionToolbar();
   syncWirePill();
   if (CV.genPanel.open) syncGenPanel();
+  positionImagePanel();
   requestCanvasDraw();
+  scheduleViewportCullDom();
   if (!opts.noSave) {
     clearTimeout(camSaveTimer);
     camSaveTimer = setTimeout(() => {
@@ -655,9 +697,21 @@ function railHtml() {
   </aside>`;
 }
 
+function sceneJumpRowsOrdered() {
+  return allSceneRows().slice().sort((a, b) =>
+    (a.ord || 0) - (b.ord || 0) || (a.scene_num || 0) - (b.scene_num || 0) || String(a.id).localeCompare(String(b.id)));
+}
+
+function sceneJumpOptionLabel(s, idx) {
+  const raw = String(s.heading || 'Scene').replace(/^(INT\.|EXT\.|INT\/EXT\.|I\/E\.)\s*/i, '').trim();
+  const short = raw.length > 30 ? raw.slice(0, 29) + '…' : raw;
+  return `Sc ${idx + 1} · ${short || 'Scene'}`;
+}
+
 function filterBarHtml() {
   const acts = ((S.bundle && S.bundle.acts) || []).map(a => a.row || a);
   const f = cvFilters();
+  const jumpRows = sceneJumpRowsOrdered();
   return `<div class="cv-filter-bar cv-top-filter-bar" id="cv-filter-bar">
     <span class="cv-tb-scene-lbl" id="cv-tb-scene-lbl">Scene Canvas</span>
     <span class="cv-tb-count" id="cv-tb-count">0</span>
@@ -673,6 +727,17 @@ function filterBarHtml() {
       <option value="custom" ${f.sceneMode === 'custom' ? 'selected' : ''}>Custom scenes…</option>
     </select>
     ${f.sceneMode === 'custom' ? `<button type="button" class="cv-top-btn" id="cv-custom-scenes-btn" title="Pick visible scenes">${icon('layers', 12)} <span>${(f.customSceneIds || []).length}</span></button>` : ''}
+    <span class="cv-scene-jump" data-stop-drag="1">
+      <button type="button" class="cv-top-btn cv-sc-step" id="cv-sc-prev" title="Previous scene">‹</button>
+      <select class="cv-filter-sel cv-scene-jump-sel" id="cv-scene-jump-sel" title="Jump to scene on Canvas">
+        ${jumpRows.map((s, i) => `<option value="${esc(s.id)}" ${s.id === S.activeSceneId ? 'selected' : ''}>${esc(sceneJumpOptionLabel(s, i))}</option>`).join('')}
+      </select>
+      <button type="button" class="cv-top-btn cv-sc-step" id="cv-sc-next" title="Next scene">›</button>
+    </span>
+    <button type="button" class="cv-top-btn" id="cv-jump-story" title="Open active scene in Story">Story</button>
+    <button type="button" class="cv-top-btn" id="cv-jump-board" title="Open active scene in Storyboard">Board</button>
+    <button type="button" class="cv-top-btn" id="cv-open-manager" title="Open Scene Manager">Scenes</button>
+    <span class="cv-scope-cap-note" id="cv-scope-cap-note" style="display:none"></span>
     <select class="cv-filter-sel" id="cv-f-status" title="Shot status filter">
       <option value="" ${!f.shotStatus ? 'selected' : ''}>All statuses</option>
       ${Object.entries(STATUS_META).map(([k, m]) => `<option value="${k}" ${f.shotStatus === k ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}
@@ -779,6 +844,27 @@ function updateTopBarMeta() {
   if (cnt) cnt.textContent = `${visibleNodesForRender().length}`;
   const qInp = document.getElementById('cv-f-query');
   if (qInp && document.activeElement !== qInp && qInp.value !== (f.query || '')) qInp.value = f.query || '';
+
+  const jumpRows = sceneJumpRowsOrdered();
+  const jumpIdx = jumpRows.findIndex(s => s.id === S.activeSceneId);
+  const jumpSel = document.getElementById('cv-scene-jump-sel');
+  if (jumpSel && jumpIdx >= 0 && jumpSel.value !== S.activeSceneId) jumpSel.value = S.activeSceneId;
+  const prevBtn = document.getElementById('cv-sc-prev');
+  if (prevBtn) prevBtn.disabled = jumpIdx <= 0;
+  const nextBtn = document.getElementById('cv-sc-next');
+  if (nextBtn) nextBtn.disabled = jumpIdx < 0 || jumpIdx >= jumpRows.length - 1;
+  const capEl = document.getElementById('cv-scope-cap-note');
+  if (capEl) {
+    const cap = CV.scopeCap;
+    if (cap && cap.total > cap.shown) {
+      const txt = `Showing first ${cap.shown} of ${cap.total} scenes — narrow by Act or use Scenes`;
+      capEl.textContent = txt;
+      capEl.title = txt;
+      capEl.style.display = '';
+    } else {
+      capEl.style.display = 'none';
+    }
+  }
   syncWiresLabel();
 
   const emptyHint = document.getElementById('cv-empty-canvas-hint');
@@ -801,6 +887,7 @@ function syncAll() {
   syncSelectionToolbar();
   syncWirePill();
   syncPickBanner();
+  positionImagePanel();
   updateTopBarMeta();
   requestCanvasDraw();
 }
@@ -1414,6 +1501,7 @@ function animateMenuForNode(n, x, y) {
     { label: 'Animate (Local Motion Clip — Free)', icon: 'video', subtitle: 'Offline MP4 on this machine · $0', disabled: !localOk, action: () => doStage('studio_animatic', 'local') },
     { label: 'Animate (Wan 2.2 I2V — RunPod)', icon: 'spark', subtitle: wanOk ? 'Cloud image-to-video render' : 'Key / endpoint not configured', disabled: !wanOk, action: () => doStage('wan22-i2v', 'runpod') },
     { label: 'Pick another video model…', icon: 'panel', action: () => openStagePromptModal('video', n) },
+    { label: 'Motion prompt guide…', icon: 'spark', action: () => openVideoGuide('frame') },
   ]);
 }
 
@@ -1481,10 +1569,22 @@ async function handleNodeAction(act, n, btnEl, ev) {
       break;
     case 'run-gen': {
       const gid = btnEl.dataset.gid || (genForNode(n) && genForNode(n).id) || '';
-      if (gid) await runGenById(gid);
+      const gRun = gid ? (CV.gensById.get(gid) || genForNode(n)) : genForNode(n);
+      if (gRun && gRun.status === 'staged' && !String(gRun.prompt || '').trim() && (n.kind === 'gen_frame' || n.kind === 'gen_image' || n.kind === 'image_ref')) {
+        openImagePanel({ nodeId: n.id, genId: gRun.id });
+      } else if (gid) await runGenById(gid);
       else await retryNodeGen(n);
       break;
     }
+    case 'favorite': {
+      const isFav = Number(extraFor(n.id).favorite || 0) === 1;
+      await runBatchAndSync(n.canvas_id, [{ op: 'update', id: n.id, favorite: isFav ? 0 : 1 }], { silentSkip: true });
+      await loadCanvasData({ quiet: true });
+      syncAll();
+      break;
+    }
+    case 'folder': showFolderMenuForNode(n, btnEl); break;
+    case 'open-img-panel': await openSmartSettingsForNode(n); break;
     case 'cancel-gen': {
       const gid = btnEl.dataset.gid;
       if (!gid) break;
@@ -1673,6 +1773,10 @@ function openNodeContextMenu(x, y, n) {
   if (n.kind !== 'text_note' && n.kind !== 'text_label' && n.kind !== 'section') {
     items.push({ label: 'Download', icon: 'download', action: () => downloadNodeAsset(n) });
   }
+  const selImgTargets = targets.filter(tn => imageUrlForNode(tn));
+  if (selImgTargets.length >= 2) {
+    items.push({ label: `Compare selected (${selImgTargets.length})`, icon: 'grid', action: () => openCompareForNodes(selImgTargets) });
+  }
   items.push({ divider: true });
 
   if (n.kind === 'shot_card') {
@@ -1696,19 +1800,39 @@ function openNodeContextMenu(x, y, n) {
         { label: 'Extract first frame', icon: 'film', action: () => extractFrameFromNode(n, 'first') },
         { label: 'Extract frame at playhead', icon: 'frame', action: () => extractFrameFromNode(n, 'at') },
         { label: 'Extract last frame', icon: 'film', action: () => extractFrameFromNode(n, 'last') },
+        { label: 'Motion prompt guide…', icon: 'spark', action: () => openVideoGuide('menu') },
       ],
     });
     items.push({ divider: true });
   } else if (n.kind === 'gen_frame' || n.kind === 'gen_image' || n.kind === 'image_ref') {
     items.push({ label: 'Regenerate / Re-run', icon: 'undo', action: () => retryNodeGen(n) });
+    items.push({ label: 'Edit settings / new batch', icon: 'settings', action: () => openSmartSettingsForNode(n) });
     items.push({
       label: 'Image', icon: 'image', children: [
+        { label: 'Edit & Merge', icon: 'edit', action: () => actionEditMerge(n) },
+        { label: 'Adjust Color & Light', icon: 'sun', action: () => actionAdjustColor(n) },
+        { label: 'Inpaint', icon: 'pen', action: () => actionInpaint(n) },
+        { label: 'Remove Background', icon: 'layers', action: () => actionRemoveBg(n) },
+        { label: 'Change Style', icon: 'spark', action: () => actionChangeStyle(n) },
+        { label: 'Change Angle', icon: 'compass', action: () => actionChangeAngle(n) },
+        { label: 'Character Reference', icon: 'users', action: () => actionCharacterRef(n) },
+        { label: 'Upscale Image', icon: 'frame', action: () => actionUpscale(n) },
+      ],
+    });
+    items.push({
+      label: 'Video', icon: 'video', children: [
         { label: 'Generate video from this frame', icon: 'video', subtitle: 'Local Motion Clip — Free', action: () => stageAnimateVariant(n, 'studio_animatic', 'local') },
         { label: 'Animate (Wan 2.2 I2V — RunPod)', icon: 'spark', disabled: !modelAvailableFor('wan22-i2v'), action: () => stageAnimateVariant(n, 'wan22-i2v', 'runpod') },
         { label: 'Wire as start_frame reference', icon: 'link', action: () => armWireWithRole(n.id, 'start_frame') },
-        { label: 'Wire as identity reference', icon: 'link', action: () => armWireWithRole(n.id, 'identity') },
+        { label: 'Motion prompt guide…', icon: 'spark', action: () => openVideoGuide('frame') },
       ],
     });
+    items.push({ label: 'Wire as identity reference', icon: 'link', action: () => armWireWithRole(n.id, 'identity') });
+    items.push({ label: 'Save as Style', icon: 'spark', action: () => actionSaveAsStyle(n) });
+    items.push({ divider: true });
+    items.push({ label: 'Add to storyboard', icon: 'board', action: () => openAddToStoryboardModal(n) });
+    items.push({ label: 'Add to Timeline', icon: 'film', action: () => addImageToTimeline(n) });
+    items.push({ divider: true });
   }
 
   if (n.kind === 'text_note') {
@@ -1743,13 +1867,16 @@ function openNodeContextMenu(x, y, n) {
     if (secKids.length) items.push({ label: 'Add to section', icon: 'layers', children: secKids });
   }
 
-  // Add to folder for reference assets (backed by asset folders API)
+  // Add to folder for image nodes and reference assets (backed by asset folders API)
+  const isCoreImageNode = n.kind === 'gen_frame' || n.kind === 'gen_image' || n.kind === 'image_ref' || imageUrlForNode(n);
   const assetRow = (function () {
     if (CV.assetsById.has(n.ref_id)) return CV.assetsById.get(n.ref_id);
     for (const a of CV.assets) if (a.asset_path && (a.asset_path === n.ref_id || a.asset_path === n.body)) return a;
     return null;
   })();
-  if (assetRow) {
+  if (isCoreImageNode) {
+    items.push({ label: 'Add to folder', icon: 'folder', children: folderMenuItemsForNode(n) });
+  } else if (assetRow) {
     const folderKids = [
       ...CV.folders.map(fd => ({
         label: fd.name, icon: 'folder', action: async () => {
@@ -1873,7 +2000,7 @@ function openCanvasContextMenu(x, y, wpt) {
     { label: 'Section', icon: 'layers', hint: 'S', action: () => createNodeOfKind('section', wpt) },
     { divider: true },
     { label: 'Upload files…', icon: 'image', subtitle: 'Image, video or audio', action: () => triggerUploadPicker() },
-    { label: 'Generate Image', icon: 'spark', action: () => openGenerateModal('frame') },
+    { label: 'Generate Image', icon: 'spark', action: () => createImagePlaceholderAndOpenPanel({ world: { x: wpt.x, y: wpt.y - 120 } }) },
     { label: 'Generate Video', icon: 'video', action: () => openGenerateModal('video') },
   ];
   if (CV.clipboard && CV.clipboard.nodes.length) items.push({ label: 'Paste copied nodes', icon: 'plus', action: () => pasteClipboardNodes(wpt) });
@@ -1948,8 +2075,9 @@ function openNodeFullscreen(n) {
       ${prompt ? `<div class="cv-prompt-box cv-light-pbox" style="margin-top:12px">${esc(prompt)}</div>` : ''}
       ${(isVid && vSrc) ? `<div class="muted" style="font-size:11px;margin-top:8px">Tip: close this viewer and use Image › Extract Frame on the canvas video node to extract at its playhead.</div>` : ''}
     </div>`,
-    `<button class="btn ghost" id="cv-fs-show">Show on canvas</button><button class="btn" id="cv-fs-dl">Download</button><button class="btn primary" data-modal-close="1">Close</button>`, 'wide');
+    `<button class="btn ghost" id="cv-fs-show">Show on canvas</button><button class="btn" id="cv-fs-compare">Compare with related</button><button class="btn" id="cv-fs-dl">Download</button><button class="btn primary" data-modal-close="1">Close</button>`, 'wide');
   document.getElementById('cv-fs-show').onclick = () => { closeModal(); focusNodeById(n.id, true); };
+  document.getElementById('cv-fs-compare').onclick = () => { closeModal(); openCompareRelatedForNode(n); };
   document.getElementById('cv-fs-dl').onclick = () => downloadNodeAsset(n);
 }
 
@@ -2006,18 +2134,46 @@ function openEditMergeModal(noteNode) {
 
 function openStagePromptModal(kind, sourceNode) {
   openModal(kind === 'video' ? 'Generate Video' : 'Generate Image', `
-    <label class="field-label">Prompt</label>
+    <div style="display:flex;align-items:center;justify-content:space-between"><label class="field-label">Prompt</label><button type="button" class="btn ghost sm" id="cv-gen-refine" style="margin-left:8px">✨ Refine</button></div>
     <textarea class="txt" id="cv-gen-prompt" style="width:100%;min-height:110px" placeholder="Describe shot, subject, lighting…">${esc(sourceNode ? (nodePrompt(sourceNode) || '') : '')}</textarea>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px">
       <div><label class="field-label">Model</label><select class="sel" id="cv-gen-model" style="width:100%">${modelOptionsHtml(kind, pickModel(kind, sourceNode && takeForNode(sourceNode) ? takeForNode(sourceNode).model : '').model)}</select></div>
       <div><label class="field-label">Aspect ratio</label><select class="sel" id="cv-gen-ratio" style="width:100%">${ASPECT_LIST.map(r => `<option value="${r}" ${getPrefsRatioInit() === r ? 'selected' : ''}>${r}</option>`).join('')}</select></div>
     </div>`,
-    `<button class="btn ghost" data-modal-close="1">Cancel</button><button class="btn primary" id="cv-gen-go">Generate on canvas</button>`);
+    `<button class="btn ghost" data-modal-close="1">Cancel</button>${kind === 'video' ? '<button type="button" class="btn ghost" id="cv-gen-guide">Motion guide</button>' : ''}<button class="btn primary" id="cv-gen-go">Generate on canvas</button>`);
+  const guideBtn = document.getElementById('cv-gen-guide');
+  if (guideBtn) guideBtn.onclick = () => openVideoGuide('frame');
+  const refineBtn = document.getElementById('cv-gen-refine');
+  if (refineBtn) refineBtn.onclick = () => {
+    refinePromptModal({
+      kind: kind === 'video' ? 'video' : 'image',
+      getContext: () => {
+        const ta = document.getElementById('cv-gen-prompt');
+        const mEl = document.getElementById('cv-gen-model');
+        const rEl = document.getElementById('cv-gen-ratio');
+        return {
+          prompt: ta ? ta.value : '',
+          model: mEl ? mEl.value : '',
+          sceneId: (sourceNode && sourceNode.scene_id) || S.activeSceneId || '',
+          sourceNodeId: sourceNode ? sourceNode.id : '',
+          aspectRatio: rEl ? rEl.value : '',
+          projectId: S.projectId || '',
+        };
+      },
+      onApply: next => {
+        const ta = document.getElementById('cv-gen-prompt');
+        if (ta) ta.value = next;
+      },
+    });
+  };
   document.getElementById('cv-gen-go').onclick = async () => {
     const prompt = document.getElementById('cv-gen-prompt').value.trim();
     if (!prompt) { toast('Write a prompt first', true); return; }
     const mSel = document.getElementById('cv-gen-model');
     const chosen = pickModel(kind, mSel.value);
+    if (chosen.model === 'minimax-h3-image') {
+      if (!(await ensureH3ImageTermsAccepted())) return;
+    }
     const mi = modelInfo(chosen.model);
     if (mi && !mi.available) { toast('Model unavailable — pick a model with key configured', true); return; }
     const ratio = document.getElementById('cv-gen-ratio').value;
@@ -2129,7 +2285,7 @@ function openPlusMenu(btn) {
     { divider: true },
     { label: 'Text Note', icon: 'type', hint: 'T', action: () => createNodeOfKind('text_note', viewportCenterWorld()) },
     { label: 'Text Label', icon: 'type', hint: 'T plain', action: () => createNodeOfKind('text_label', viewportCenterWorld()) },
-    { label: 'Generate Image', icon: 'image', hint: 'I', action: () => openGenerateModal('frame') },
+    { label: 'Generate Image', icon: 'image', hint: 'I', action: () => createImagePlaceholderAndOpenPanel() },
     { label: 'Generate Video', icon: 'video', action: () => openGenerateModal('video') },
     { label: 'Section', icon: SVG_SECTION, hint: 'S', action: () => createNodeOfKind('section', viewportCenterWorld()) },
     { divider: true },
@@ -2157,12 +2313,66 @@ function openZoomMenu(btn) {
   ]);
 }
 
+async function jumpCanvasToScene(sceneId) {
+  if (!sceneId) return;
+  S.activeSceneId = sceneId;
+  S.canvasSel.clear();
+  try { sessionStorage.setItem('flick:canvas-active-scene', String(sceneId)); } catch {}
+  const f = cvFilters();
+  f.sceneMode = 'active';
+  f.query = '';
+  await loadCanvasData({ quiet: true, keepCam: true });
+  const vis = visibleNodesForRender();
+  if (vis.length) fitNodes(vis);
+  renderFilterModeSelectOnly();
+  refreshFilterBarOnly();
+  syncAll();
+}
+
+async function stepCanvasScene(delta) {
+  const rows = sceneJumpRowsOrdered();
+  if (!rows.length) { toast('No scenes in project', true); return; }
+  let idx = rows.findIndex(s => s.id === S.activeSceneId);
+  if (idx < 0) idx = delta > 0 ? -1 : 0;
+  const target = idx + delta;
+  if (target < 0 || target >= rows.length) {
+    toast(delta < 0 ? 'Already at first scene' : 'Already at last scene');
+    return;
+  }
+  await jumpCanvasToScene(rows[target].id);
+}
+
 function bindFilterBarEvents(shell) {
+  shell.addEventListener('click', async e => {
+    const t = e.target && e.target.closest ? e.target.closest('button') : null;
+    if (!t) return;
+    if (t.id === 'cv-sc-prev') { await stepCanvasScene(-1); }
+    else if (t.id === 'cv-sc-next') { await stepCanvasScene(1); }
+    else if (t.id === 'cv-jump-story') {
+      const sid = S.activeSceneId || (sceneJumpRowsOrdered()[0] || {}).id || '';
+      if (!sid) { toast('No scene selected', true); return; }
+      S.activeSceneId = sid;
+      await openSceneInStory(sid);
+    } else if (t.id === 'cv-jump-board') {
+      const sid = S.activeSceneId || (sceneJumpRowsOrdered()[0] || {}).id || '';
+      if (!sid) { toast('No scene selected', true); return; }
+      S.activeSceneId = sid;
+      await openSceneInStoryboard(sid);
+    } else if (t.id === 'cv-open-manager') {
+      try {
+        const m = await import('./scene_manager.js');
+        if (m && typeof m.openSceneManagerModal === 'function') await m.openSceneManagerModal();
+        else toast('Scene Manager is not available yet', true);
+      } catch (err) { toast((err && err.message) || 'Could not open Scene Manager', true, 4200); }
+    }
+  });
   shell.addEventListener('change', async e => {
     const t = e.target;
     if (!t || !t.id) return;
     const f = cvFilters();
-    if (t.id === 'cv-f-act') {
+    if (t.id === 'cv-scene-jump-sel') {
+      if (t.value) await jumpCanvasToScene(t.value);
+    } else if (t.id === 'cv-f-act') {
       f.actId = t.value;
       await loadCanvasData({ quiet: true });
       fitNodes(visibleNodesForRender());
@@ -2403,7 +2613,7 @@ function bindShellEvents(shell) {
     if (CV.suppressCtxUntil && Date.now() < CV.suppressCtxUntil) { e.preventDefault(); return; }
     const t = e.target;
     if (!(t instanceof Element)) return;
-    if (t.closest('.cv-flick-rail, .cv-filter-bar, #cv-inspector, #cv-genpanel, #cv-settings-pop, .minimap')) return;
+    if (t.closest('.cv-flick-rail, .cv-filter-bar, #cv-inspector, #cv-genpanel, #cv-imgpanel, #cv-settings-pop, .minimap')) return;
     e.preventDefault();
     const n = nodeFromEvent(e);
     if (n) {
@@ -2422,7 +2632,7 @@ function bindShellEvents(shell) {
     const t = e.target;
     if (!(t instanceof Element)) return;
     if (t.closest('#cv-inspector, #cv-settings-pop')) return;
-    if (t.closest('#cv-genpanel') && !(e.ctrlKey || e.metaKey)) return;
+    if (t.closest('#cv-genpanel, #cv-imgpanel') && !(e.ctrlKey || e.metaKey)) return;
     if (t.closest('.exm-pop')) return;
     e.preventDefault();
     const r = shell.getBoundingClientRect();
@@ -2584,6 +2794,15 @@ function onShellPointerDown(e) {
     renderInspector({ force: false });
     requestCanvasDraw();
 
+    const plainSingle = !e.metaKey && !e.ctrlKey && !e.shiftKey && S.canvasSel.size === 1 && S.canvasSel.has(n.id);
+    const gSel = genForNode(n);
+    const stagedImgCard = (n.kind === 'gen_frame' || n.kind === 'gen_image') && gSel && gSel.status === 'staged';
+    if (plainSingle && stagedImgCard) {
+      if (imagePanelAnchorId() !== n.id) openImagePanel({ nodeId: n.id, genId: gSel.id });
+    } else if (isImagePanelOpen()) {
+      closeImagePanel();
+    }
+
     const canStart = n.kind === 'section' || !isGeomLocked(n);
     if (!canStart) return;
     const moveIds = computeMovableMoveSet(S.canvasSel);
@@ -2594,6 +2813,7 @@ function onShellPointerDown(e) {
     }
     CV.drag = { type: 'move', sx: e.clientX, sy: e.clientY, origs, ids: moveIds, moved: false, primaryId: n.id, prevSel: new Set(S.canvasSel) };
   } else {
+    if (isImagePanelOpen()) closeImagePanel();
     const wpt = screenToWorld(e.clientX, e.clientY);
     CV.selectedEdgeId = '';
     CV.drag = { type: 'marquee', sx: e.clientX, sy: e.clientY, wx0: wpt.x, wy0: wpt.y, x1: wpt.x, y1: wpt.y, moved: false, additive: e.shiftKey || e.metaKey || e.ctrlKey, initialSel: new Set(S.canvasSel) };
@@ -2946,7 +3166,7 @@ function onGlobalKeyDown(e) {
   else if (lk === 'h') { setTool('hand'); }
   else if (lk === 'n' || lk === 't') { e.preventDefault(); createNodeOfKind('text_note', viewportCenterWorld()); }
   else if (lk === 's') { e.preventDefault(); createNodeOfKind('section', viewportCenterWorld()); }
-  else if (lk === 'i' || lk === 'g') { e.preventDefault(); openGenerateModal('frame'); }
+  else if (lk === 'i' || lk === 'g') { e.preventDefault(); createImagePlaceholderAndOpenPanel(); }
   else if (k === 'Delete' || k === 'Backspace') { e.preventDefault(); deleteNodes(); }
   else if (k === 'Enter') { runSelectedStaged(); }
   else if (k === '+' || k === '=') { e.preventDefault(); zoomStep(1.2); }
@@ -3164,6 +3384,7 @@ async function focusNodeIdByIdWithScene(nodeId) {
 // ---------------- Global once-only listeners & registration ----------------
 
 function bindGlobalListenersOnce() {
+  initImageStudioPanel();
   // Also install CV hooks & actions on every render so they always point at live functions
   CV.hooks.loadCanvasData = loadCanvasData;
   CV.hooks.syncAll = syncAll;
@@ -3231,10 +3452,11 @@ function bindGlobalListenersOnce() {
   });
   window.addEventListener('flick:escape', () => {
     if (S.tab !== 'canvas') return;
-    const hadUi = !!(CV.pickRef || CV.selectedEdgeId || CV.settingsOpen || CV.genPanel.open || CV.wireDraft || CV.marquee);
+    const hadUi = !!(CV.pickRef || CV.selectedEdgeId || CV.settingsOpen || CV.genPanel.open || CV.wireDraft || CV.marquee || isImagePanelOpen());
     CV.pickRef = null; CV.wireDraft = null; CV.wireSticky = false; CV.wireHoverId = '';
     CV.selectedEdgeId = ''; CV.marquee = null; CV.drag = null;
     if (CV.settingsOpen) toggleSettingsPopover(false);
+    if (isImagePanelOpen()) closeImagePanel();
     CV.genPanel.open = false;
     syncGenPanel();
     syncPickBanner();

@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+<defs>
+<filter id="grain" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0.9 0 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="grainw" x="0%" y="0%" width="100%" height="100%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.75" numOctaves="3" stitchTiles="stitch" result="n"/>
+  <feColorMatrix in="n" type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0.16 0 0 0" result="a"/>
+  <feComposite in="a" in2="SourceGraphic" operator="in"/>
+</filter>
+<filter id="rough" x="-10%" y="-10%" width="120%" height="120%">
+  <feTurbulence type="fractalNoise" baseFrequency="0.045" numOctaves="3" seed="7" result="t"/>
+  <feDisplacementMap in="SourceGraphic" in2="t" scale="10" xChannelSelector="R" yChannelSelector="G"/>
+</filter>
+<filter id="softblur" x="-20%" y="-20%" width="140%" height="140%">
+  <feGaussianBlur stdDeviation="10"/>
+</filter>
+<filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+  <feGaussianBlur stdDeviation="8" result="b"/>
+  <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+</filter>
+<pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+  <line x1="0" y1="0" x2="0" y2="8" stroke="#22201d" stroke-width="1.6" opacity="0.75"/>
+</pattern>
+<pattern id="crosshatch" width="9" height="9" patternUnits="userSpaceOnUse">
+  <path d="M0 9L9 0M-2 2L2 -2M7 11L11 7" stroke="#2b2a28" stroke-width="1.2" opacity="0.65"/>
+  <path d="M0 0L9 9" stroke="#2b2a28" stroke-width="0.8" opacity="0.45"/>
+</pattern>
+<pattern id="dots60" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="3.5" cy="3.5" r="2.1" fill="#141414"/>
+</pattern>
+<pattern id="dots30" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">
+  <circle cx="4" cy="4" r="1.3" fill="#141414"/>
+</pattern>
+<pattern id="benday" width="12" height="12" patternUnits="userSpaceOnUse">
+  <circle cx="6" cy="6" r="4.1" fill="#e52521"/>
+</pattern>
+<pattern id="bluegrid" width="32" height="32" patternUnits="userSpaceOnUse">
+  <path d="M32 0H0V32" fill="none" stroke="#a9cdf0" stroke-width="0.7" opacity="0.28"/>
+  <path d="M16 0V32M0 16H32" fill="none" stroke="#a9cdf0" stroke-width="0.4" opacity="0.16"/>
+</pattern>
+<radialGradient id="vig" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#000000" stop-opacity="0"/><stop offset="0.65" stop-color="#000000" stop-opacity="0"/><stop offset="1" stop-color="#000000" stop-opacity="0.5"/></radialGradient><linearGradient id="sky" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#cfd6da"/><stop offset="100%" stop-color="#8fa1ad"/></linearGradient><linearGradient id="water" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#8fa1ad"/><stop offset="100%" stop-color="#4c5d6b"/></linearGradient></defs>
+
+<rect width="640" height="360" fill="url(#sky)"/>
+<g opacity="0.35" fill="#5d707d">
+  <polygon points="0,220 90,130 180,210 270,120 390,220"/>
+  <polygon points="280,220 410,105 520,195 600,140 640,175 640,240"/>
+</g>
+<g opacity="0.55" fill="#4c5d6b">
+  <polygon points="0,250 120,170 240,248 340,185 460,250 560,190 640,240 640,290 0,290"/>
+</g>
+<rect y="224" width="640" height="136" fill="url(#water)"/>
+<rect y="190" width="640" height="58" fill="#cfd6da" opacity="0.42" filter="url(#softblur)"/>
+<!-- lonely cabin -->
+<g>
+  <rect x="414" y="222" width="56" height="34" fill="#27333d"/>
+  <polygon points="406,224 442,200 478,224" fill="#1c242c"/>
+  <rect x="456" y="206" width="8" height="16" fill="#1c242c"/>
+  <rect x="426" y="232" width="12" height="12" fill="#e3c892" opacity="0.85"/>
+</g>
+<!-- red jacket lone figure -->
+<ellipse cx="238" cy="310" rx="14" ry="3" fill="#1c242c" opacity="0.5"/>
+<rect x="232" y="280" width="12" height="24" rx="4" fill="#a63a2b"/>
+<circle cx="238" cy="274" r="5.5" fill="#d8c2ad"/>
+<path d="M234 304 L233 312 M242 304 L243 312" stroke="#1c242c" stroke-width="3.5" stroke-linecap="round"/>
+<line x1="0" y1="268" x2="640" y2="268" stroke="#e4eaee" stroke-width="18" opacity="0.28" filter="url(#softblur)"/>
+
+
+</svg>

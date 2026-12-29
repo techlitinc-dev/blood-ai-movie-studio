@@ -110,6 +110,17 @@ pub struct ArgsStageTool {
     pub scene_id: str = "",
     pub prompt: str = "",
     pub shot_ids: Vec<str> = [],
+    pub model: str = "",
+    pub kind: str = "frame",
+    pub target_id: str = "",
+    pub character_id: str = "",
+}
+
+@derive(std.Json)
+pub struct ArgsEditImageTool {
+    pub prompt: str = "",
+    pub source_node_id: str = "",
+    pub model: str = "",
 }
 
 @derive(std.Json)
@@ -127,7 +138,7 @@ fn json_tool_err(msg: str) -> str {
     "{\"ok\":false,\"error\":${std.json.encode(msg)}}"
 }
 
-pub fn exec_agent_tool(tool_name: str, args_json: str, project_id: str, scene_id: str, meta: AgentMeta, undo_ids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+pub fn exec_agent_tool(tool_name: str, args_json: str, project_id: str, scene_id: str, meta: AgentMeta, undo_ids: [str], ctx_node_ids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let outcome: (str, AgentMeta, Vec<str>) = try {
         let aj = if args_json.trim().is_empty() { "{}" } else { args_json.clone() }
         let m = meta.clone()
@@ -199,18 +210,43 @@ pub fn exec_agent_tool(tool_name: str, args_json: str, project_id: str, scene_id
             let u2 = push_group_id(uids.view_of(), gid)
             m.actions.push("Updated lighting on ${shots.len().to_i64()} shot(s)")
             ("{\"ok\":true,\"updated\":${shots.len().to_i64()}}", m, u2)
+        } else if tool_name == "edit_image" {
+            let a = jdec<ArgsEditImageTool>(aj)?
+            let src_node = if !a.source_node_id.is_empty() { a.source_node_id.clone() } else if ctx_node_ids.len() > 0 { ctx_node_ids[0].clone() } else { "" }
+            let extra_refs: Vec<StageRefIn> = Vec.new()
+            for nid in ctx_node_ids {
+                if nid != src_node { extra_refs.push(StageRefIn { node_id: nid.clone(), role: "reference" }) }
+            }
+            let res_str: str = try {
+                let r = stage_edit_full(StageEditBody { project_id: project_id.clone(), scene_id: scene_id.clone(), source_node_id: src_node.clone(), edit_mode: "edit", prompt: a.prompt.clone(), model: a.model.clone(), refs: extra_refs })?
+                if !r.approval_id.is_empty() { m.approval_id = r.approval_id.clone() }
+                for gid2 in r.gen_ids { m.gen_ids.push(gid2.clone()) }
+                for nid2 in r.node_ids { m.node_ids.push(nid2.clone()) }
+                m.actions.push("Started image edit on a new connected canvas node via RunPod Public Endpoints")
+                jenc(r)
+            } catch {
+                err => json_tool_err(err.detail)
+            }
+            (res_str, m, uids)
         } else if tool_name == "stage_images" || tool_name == "stage_videos" {
             let a = jdec<ArgsStageTool>(aj)?
             let sid = resolve_tool_scene(a.scene_id, scene_id)
-            let kind_s = if tool_name == "stage_videos" { "video" } else { "frame" }
+            let kind_s = if tool_name == "stage_videos" { "video" } else if a.kind == "character_sheet" || a.kind == "face_closeup" || a.kind == "expression_sheet" || a.kind == "prop_sheet" { a.kind } else { "frame" }
+            let att_refs: Vec<StageRefIn> = Vec.new()
+            for cnid in ctx_node_ids {
+                if att_refs.len() < 8 { att_refs.push(StageRefIn { node_id: cnid.clone(), role: "reference" }) }
+            }
+            let tid_target = if !a.target_id.is_empty() { a.target_id.clone() } else { a.character_id.clone() }
             let items: Vec<StageItemIn> = Vec.new()
-            if a.shot_ids.len() > 0 {
+            if kind_s != "frame" && !tid_target.is_empty() {
+                items.push(StageItemIn { kind: kind_s.clone(), shot_id: "", scene_id: sid.clone(), target_id: tid_target.clone(), prompt: a.prompt.clone(), model: a.model.clone(), refs: att_refs })
+            } else if a.shot_ids.len() > 0 {
                 for sh_id in a.shot_ids {
                     let sc_id = get_shot(sh_id.clone())?.scene_id
-                    items.push(StageItemIn { kind: kind_s.clone(), shot_id: sh_id.clone(), scene_id: sc_id, prompt: a.prompt.clone() })
+                    items.push(StageItemIn { kind: kind_s.clone(), shot_id: sh_id.clone(), scene_id: sc_id, prompt: a.prompt.clone(), model: a.model.clone(), refs: att_refs.clone() })
                 }
             } else {
-                items.push(StageItemIn { kind: kind_s.clone(), shot_id: "", scene_id: sid.clone(), prompt: if a.prompt.is_empty() { "cinematic frame" } else { a.prompt.clone() } })
+                items.push(StageItemIn { kind: kind_s.clone(), shot_id: "", scene_id: sid.clone(), prompt: if a.prompt.is_empty() { "cinematic frame" } else { a.prompt.clone() }, model: a.model.clone(), refs: att_refs })
             }
             let r = stage_items_full(project_id, items.view_of(), "")?
             if !r.approval_id.is_empty() { m.approval_id = r.approval_id.clone() }
@@ -263,7 +299,7 @@ fn find_char_id_by_name(project_id: str, name_or_full: str) -> str needs { sql.D
 }
 
 fn llm_tools_catalog_json() -> str {
-    r#"[{"type":"function","function":{"name":"read_scene_script","description":"Read screenplay lines for a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"read_story_blocks","description":"Read Story document blocks, script docs and line mappings","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"list_characters","description":"List project cast characters with IDs and canon blocks","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"insert_story_blocks","description":"Insert Story document blocks (headings, paragraphs, lists, table blocks with table_json) into Story","parameters":{"type":"object","properties":{"blocks":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"level":{"type":"integer"},"table_json":{"type":"string"}},"required":["kind","text"]}}},"required":["blocks"]}}},{"type":"function","function":{"name":"append_script_lines","description":"Append screenplay lines (character/dialogue/action/scene) into a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"after_line_id":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"speaker":{"type":"string"}},"required":["kind","text"]}}},"required":["lines"]}}},{"type":"function","function":{"name":"rename_character","description":"Rename a character everywhere (name, script cues, shot text) undoably","parameters":{"type":"object","properties":{"character_id":{"type":"string"},"new_name":{"type":"string"}},"required":["new_name"]}}},{"type":"function","function":{"name":"plan_shots","description":"Break a scene script into storyboard shots on Storyboard and Scene Canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"density":{"type":"string"}}}}},{"type":"function","function":{"name":"tighten_dialogue","description":"Tighten dialogue lines in a scene with inline diffs and undo","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"update_lighting","description":"Update Kelvin color temperature, key direction and contrast on scene shots","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"kelvin":{"type":"integer"},"key_dir":{"type":"string"},"contrast":{"type":"string"}},"required":["kelvin"]}}},{"type":"function","function":{"name":"stage_images","description":"Stage image generations (respects approval policy and budget); creates approval card if approval needed","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"prompt":{"type":"string"},"shot_ids":{"type":"array","items":{"type":"string"}}}}}},{"type":"function","function":{"name":"stage_videos","description":"Stage video motion generations for shots (respects approval policy and budget)","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"prompt":{"type":"string"},"shot_ids":{"type":"array","items":{"type":"string"}}}}}},{"type":"function","function":{"name":"create_section","description":"Create a named section frame on a scene canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"name":{"type":"string"}},"required":["name"]}}},{"type":"function","function":{"name":"tidy_canvas","description":"Tidy nodes on a scene canvas into a clean grid","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}}]"#
+    r#"[{"type":"function","function":{"name":"read_scene_script","description":"Read screenplay lines for a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"read_story_blocks","description":"Read Story document blocks, script docs and line mappings","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"list_characters","description":"List project cast characters with IDs and canon blocks","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"insert_story_blocks","description":"Insert Story document blocks (headings, paragraphs, lists, table blocks with table_json) into Story","parameters":{"type":"object","properties":{"blocks":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"level":{"type":"integer"},"table_json":{"type":"string"}},"required":["kind","text"]}}},"required":["blocks"]}}},{"type":"function","function":{"name":"append_script_lines","description":"Append screenplay lines (character/dialogue/action/scene) into a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"after_line_id":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"speaker":{"type":"string"}},"required":["kind","text"]}}},"required":["lines"]}}},{"type":"function","function":{"name":"rename_character","description":"Rename a character everywhere (name, script cues, shot text) undoably","parameters":{"type":"object","properties":{"character_id":{"type":"string"},"new_name":{"type":"string"}},"required":["new_name"]}}},{"type":"function","function":{"name":"plan_shots","description":"Break a scene script into storyboard shots on Storyboard and Scene Canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"density":{"type":"string"}}}}},{"type":"function","function":{"name":"tighten_dialogue","description":"Tighten dialogue lines in a scene with inline diffs and undo","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"update_lighting","description":"Update Kelvin color temperature, key direction and contrast on scene shots","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"kelvin":{"type":"integer"},"key_dir":{"type":"string"},"contrast":{"type":"string"}},"required":["kelvin"]}}},{"type":"function","function":{"name":"stage_images","description":"Generate new images via RunPod Public Endpoints (model optional: e.g. black-forest-labs-flux-1-schnell $0.0025/MP, seedream-v4-t2i $0.027, or character_sheet/expression_sheet kind)","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"prompt":{"type":"string"},"shot_ids":{"type":"array","items":{"type":"string"}},"model":{"type":"string"},"kind":{"type":"string"},"target_id":{"type":"string"},"character_id":{"type":"string"}}}}},{"type":"function","function":{"name":"edit_image","description":"Edit an existing image on canvas (prompt change keeping rest) via RunPod Public Endpoints into a new connected image node","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"source_node_id":{"type":"string"},"model":{"type":"string"}},"required":["prompt"]}}},{"type":"function","function":{"name":"stage_videos","description":"Stage video motion generations for shots (respects approval policy and budget)","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"prompt":{"type":"string"},"shot_ids":{"type":"array","items":{"type":"string"}}}}}},{"type":"function","function":{"name":"create_section","description":"Create a named section frame on a scene canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"name":{"type":"string"}},"required":["name"]}}},{"type":"function","function":{"name":"tidy_canvas","description":"Tidy nodes on a scene canvas into a clean grid","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}}]"#
 }
 
 @derive(std.Json)
@@ -341,7 +377,7 @@ fn call_llm_tools_safe(msgs: [str], keys: GenKeys) -> (bool, LlmToolsResp, str) 
     r
 }
 
-pub fn run_llm_agent_loop(project_id: str, persona: str, text: str, scene_id: str, meta: AgentMeta, keys: GenKeys) -> TurnOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+pub fn run_llm_agent_loop(project_id: str, persona: str, text: str, scene_id: str, meta: AgentMeta, keys: GenKeys, ctx_node_ids: [str]) -> TurnOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let sc = get_scene(scene_id)?
     let scene_lines = list_scene_lines(scene_id)?
     let script_buf = std.bytes.Bytes.new()
@@ -372,7 +408,17 @@ pub fn run_llm_agent_loop(project_id: str, persona: str, text: str, scene_id: st
         let c_trim = if hm.text.len() > 1200 { hm.text[0..hm.text.floor_char_boundary(1200)].clone() } else { hm.text.clone() }
         msgs_v.push(simple_text_msg_json(hm.role.clone(), c_trim))
     }
-    msgs_v.push(simple_text_msg_json("user", text))
+    let user_txt = if ctx_node_ids.len() > 0 {
+        let titles: Vec<str> = Vec.new()
+        for cn in ctx_node_ids {
+            let nopt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${cn}")?
+            match nopt { .Some(n) => { titles.push("${n.title} (id=${n.id}, kind=${n.kind})") }, .None => () }
+        }
+        "${text}
+
+[User attached canvas nodes: ${std.text.join(titles, ", ")}. Pass their ids in edit_image source_node_id or reference them.]"
+    } else { text.clone() }
+    msgs_v.push(simple_text_msg_json("user", user_txt))
 
     let m = meta.clone()
     let undo_ids: Vec<str> = Vec.new()
@@ -399,7 +445,7 @@ pub fn run_llm_agent_loop(project_id: str, persona: str, text: str, scene_id: st
         for tc in tcs {
             let tname = tc.func.name.clone()
             let targs = tc.func.arguments.clone()
-            let out3 = exec_agent_tool(tname, targs, project_id, scene_id, m, undo_ids.view_of())?
+            let out3 = exec_agent_tool(tname, targs, project_id, scene_id, m, undo_ids.view_of(), ctx_node_ids)?
             m = out3.1
             undo_ids = out3.2
             let tmsg = jenc(LlmToolMsgOut { tool_call_id: tc.id.clone(), content: out3.0 })
@@ -433,8 +479,10 @@ fn default_agent_suggestions() -> Vec<str> {
     v
 }
 
-pub fn try_agent_local_extra_intent(project_id: str, text: str, scene_id: str, ctx: ChatUserCtx, meta: AgentMeta) -> Option<TurnOut> needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+pub fn try_agent_local_extra_intent(project_id: str, text: str, scene_id: str, ctx: ChatUserCtx, meta: AgentMeta) -> Option<TurnOut> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let t = core.low(text.trim())
+    let local_img = image_studio_chat_turn(project_id, text, t, scene_id, ctx, meta)?
+    match local_img { .Some(turn_v) => { return .Some(turn_v) }, .None => () }
     // 1. Remember a standing rule in Project memory
     if t.starts_with("remember ") || t.starts_with("remember:") || t.starts_with("remember that ") {
         let mut_rule = text.trim()
@@ -554,6 +602,93 @@ pub fn try_agent_local_extra_intent(project_id: str, text: str, scene_id: str, c
         m.actions.push("Added text note on Scene Canvas")
         m.links.push(LinkChip { kind: "canvas", id: scene_id.clone(), label: "Open Scene Canvas" })
         return .Some(TurnOut { text: "Added a text note to Scene Canvas with your text.", meta: m })
+    }
+    .None
+}
+
+fn image_studio_chat_turn(project_id: str, text: str, t: str, scene_id: str, ctx: ChatUserCtx, meta: AgentMeta) -> Option<TurnOut> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let keys = load_gen_keys()?
+    let chars = list_characters(project_id)?
+
+    let is_expr = t.contains("expression sheet") || (t.contains("expressions") && t.contains("sheet"))
+    let is_char_sheet = t.contains("character sheet") || t.contains("turnaround") || t.contains("three-view") || t.contains("3-view")
+    if is_char_sheet || is_expr {
+        let mut_found_ch: Option<CharacterRow> = .None
+        for c in chars {
+            let cn = core.low(c.name)
+            if !cn.is_empty() && (t.contains(cn) || t.contains(cn.split(" ")[0])) {
+                mut_found_ch = .Some(c.clone())
+                break
+            }
+        }
+        match mut_found_ch {
+            .Some(ch) => {
+                let has_existing_ref = !ch.face_path.is_empty() || !ch.sheet_path.is_empty()
+                let model_pick: str = if t.contains("seedream") { "seedream-v4-t2i" } else if t.contains("nano banana") && has_existing_ref { "nano-banana-2-edit" } else if has_existing_ref { "qwen-image-edit-2511" } else { "black-forest-labs-flux-1-dev" }
+                let kind_pick = if is_expr { "expression_sheet" } else { "character_sheet" }
+                let refs_c: Vec<StageRefIn> = Vec.new()
+                if has_existing_ref && model_pick != "black-forest-labs-flux-1-dev" && model_pick != "seedream-v4-t2i" {
+                    let rp = if !ch.face_path.is_empty() { ch.face_path.clone() } else { ch.sheet_path.clone() }
+                    refs_c.push(StageRefIn { path: rp, role: "character" })
+                }
+                let it = StageItemIn { kind: kind_pick, scene_id: scene_id.clone(), target_id: ch.id.clone(), prompt: "", model: model_pick.clone(), provider: "runpod", refs: refs_c }
+                let st = try { stage_items_full(project_id, [it], "")? } catch { err => { return .Some(TurnOut { text: "Could not stage character sheet: ${err.detail}", meta: meta.clone() }) } }
+                let m = meta.clone()
+                m.gen_ids = st.gen_ids.clone()
+                m.node_ids = st.node_ids.clone()
+                m.approval_id = st.approval_id.clone()
+                m.actions.push("Staged ${if is_expr { "expression" } else { "3-view turnaround" }} sheet for ${ch.name} via RunPod Public Endpoints")
+                m.links.push(LinkChip { kind: "canvas", id: scene_id.clone(), label: "Open Scene Canvas" })
+                let msg = if !st.approval_id.is_empty() { "Prepared a ${ch.name} reference sheet on canvas and staged it for your approval below." } else { "Generating a ${ch.name} reference sheet with RunPod Public Endpoints on the canvas — it will appear on the new node connected to your character." }
+                return .Some(TurnOut { text: msg, meta: m })
+            },
+            .None => {
+                if t.contains("character sheet") || t.contains("turnaround") {
+                    return .Some(TurnOut { text: "Which character is this sheet for? Create the character in World & Cast → Cast Bible (or tell me their name) and I can generate a 3-view turnaround sheet.", meta: meta.clone() })
+                }
+            },
+        }
+    }
+
+    let img_nodes: Vec<NodeRow> = Vec.new()
+    for nid in ctx.node_ids {
+        let nopt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${nid}")?
+        match nopt {
+            .Some(n) => {
+                if n.kind == "gen_frame" || n.kind == "gen_image" || n.kind == "image_ref" || n.kind == "shot_card" || n.kind == "character_card" || n.kind == "prop_card" { img_nodes.push(n) }
+            },
+            .None => (),
+        }
+    }
+
+    let want_style = t.contains("change style") || t.contains("restyle") || t.contains("change the style")
+    let want_edit = t.starts_with("edit ") || t.starts_with("edit:") || t.contains("edit this image") || t.contains("edit the image") || t.contains("edit the attached")
+    if (want_style || want_edit) && img_nodes.len() > 0 {
+        if keys.runpod_key.is_empty() {
+            return .Some(TurnOut { text: "Image editing and style changes run on RunPod Public Endpoints. Save your RunPod API key in Settings → Providers & API Keys, then ask me again.", meta: meta.clone() })
+        }
+        let src0 = img_nodes[0].id.clone()
+        let extra_r: Vec<StageRefIn> = Vec.new()
+        for in2 in img_nodes {
+            if in2.id != src0 { extra_r.push(StageRefIn { node_id: in2.id.clone(), role: "reference" }) }
+        }
+        let proj = get_project(project_id)?
+        let b_edit = StageEditBody {
+            project_id: project_id.clone(), scene_id: img_nodes[0].scene_id.clone(), source_node_id: src0.clone(), anchor_node_id: src0,
+            edit_mode: if want_style { "style" } else { "edit" }, prompt: text.clone(),
+            model: if want_style { "p-image-edit" } else { "qwen-image-edit-2511" },
+            style_prompt_override: if want_style && !proj.style_prompt.is_empty() && !t.contains("style:") { proj.style_prompt.clone() } else { "" },
+            refs: extra_r,
+        }
+        let res = try { stage_edit_full(b_edit)? } catch { err2 => { return .Some(TurnOut { text: "Could not run image edit: ${err2.detail}", meta: meta.clone() }) } }
+        let m2 = meta.clone()
+        m2.gen_ids = res.gen_ids.clone()
+        m2.node_ids = res.node_ids.clone()
+        m2.approval_id = res.approval_id.clone()
+        m2.actions.push(if want_style { "Started Change Style on the attached image via RunPod Public Endpoints" } else { "Started image edit via RunPod Public Endpoints into a new connected node" })
+        m2.links.push(LinkChip { kind: "canvas", id: img_nodes[0].scene_id.clone(), label: "Open Scene Canvas" })
+        let reply_txt = if !res.approval_id.is_empty() { "I staged the edit on the canvas — approve it in the approval card below to render on RunPod Public Endpoints." } else { "I sent the edit to RunPod Public Endpoints; the result appears as a new image node connected to your source image (original untouched). Click a result pill to locate it." }
+        return .Some(TurnOut { text: reply_txt, meta: m2 })
     }
     .None
 }

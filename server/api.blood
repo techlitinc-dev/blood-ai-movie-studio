@@ -157,6 +157,44 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Get, "/api/v1/projects/{id}/sharing", 432)?
         b.add(.Patch, "/api/v1/projects/{id}/sharing", 433)?
         b.add(.Get, "/api/v1/shared/{token}", 434)?
+
+        b.add(.Post, "/api/v1/generations/placeholder", 440)?
+        b.add(.Post, "/api/v1/generations/{id}/run-panel", 441)?
+        b.add(.Post, "/api/v1/images/adjust", 442)?
+        b.add(.Post, "/api/v1/images/upscale", 443)?
+        b.add(.Post, "/api/v1/images/stage-edit", 444)?
+        b.add(.Get, "/api/v1/characters/{id}/refs", 445)?
+        b.add(.Post, "/api/v1/characters/{id}/refs", 446)?
+        b.add(.Post, "/api/v1/characters/{id}/refs/select", 447)?
+        b.add(.Get, "/api/v1/props/{id}/states", 448)?
+        b.add(.Post, "/api/v1/props/{id}/states", 449)?
+        b.add(.Delete, "/api/v1/prop-states/{id}", 450)?
+        b.add(.Patch, "/api/v1/props/{id}", 451)?
+        b.add(.Post, "/api/v1/images/add-to-shot", 452)?
+        b.add(.Get, "/api/v1/generations/{id}/resolved-refs", 453)?
+        b.add(.Delete, "/api/v1/styles/{id}", 454)?
+        b.add(.Post, "/api/v1/projects/{id}/clear-style", 455)?
+
+        b.add(.Get, "/api/v1/h3-image/status", 456)?
+        b.add(.Post, "/api/v1/h3-image/terms", 457)?
+
+        b.add(.Get, "/api/v1/skills", 460)?
+        b.add(.Post, "/api/v1/prompts/refine", 461)?
+        b.add(.Post, "/api/v1/story/refine", 462)?
+        b.add(.Post, "/api/v1/story/apply-refine", 463)?
+
+        b.add(.Get, "/api/v1/projects/{id}/episodes", 466)?
+        b.add(.Post, "/api/v1/projects/{id}/episodes", 467)?
+        b.add(.Patch, "/api/v1/episodes/{id}", 468)?
+        b.add(.Delete, "/api/v1/episodes/{id}", 469)?
+        b.add(.Get, "/api/v1/projects/{id}/scenes/index", 470)?
+        b.add(.Get, "/api/v1/projects/{id}/script-window", 471)?
+        b.add(.Get, "/api/v1/projects/{id}/storyboard/page", 472)?
+        b.add(.Get, "/api/v1/projects/{id}/scene-manager", 473)?
+        b.add(.Post, "/api/v1/projects/{id}/scenes/bulk-manage", 474)?
+        b.add(.Post, "/api/v1/story-blocks/{id}/scene-link", 475)?
+        b.add(.Patch, "/api/v1/projects/{id}/series", 476)?
+        b.add(.Post, "/api/v1/episodes/{id}/scenes", 477)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -202,8 +240,8 @@ fn route_a_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
     if rid == 14 {
         let keys = load_gen_keys()?
         let ep = query_param(req, "endpoint_id")
-        let use_ep = if ep.is_empty() { keys.runpod_img_ep } else { ep }
-        if use_ep.is_empty() || keys.runpod_key.is_empty() { fail api_err(400, "runpod_cfg", "Save your RunPod API key and image endpoint ID before testing") }
+        let use_ep = if ep.is_empty() { "black-forest-labs-flux-1-schnell" } else { ep }
+        if keys.runpod_key.is_empty() { fail api_err(400, "runpod_cfg", "Save your RunPod API key in Settings before testing RunPod Public Endpoints") }
         return json_text_response(200, runpod_health_json(use_ep, keys.runpod_key)?)
     }
     if rid == 15 {

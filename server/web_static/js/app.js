@@ -10,6 +10,7 @@ import { initChatsForProject, renderChatDock, pollChatMessages } from './views_c
 import { renderStudioHome, renderActBoard, openCreateProjectModal, openAddSceneModal } from './views_acts.js';
 import './ui_ext.js';
 import './share_shell.js';
+import { openExploreStylesModal } from './cv_image_studio.js';
 
 window.__appCtxMenu = showCtxMenu;
 
@@ -72,7 +73,7 @@ export async function switchProject(pid) {
 
 export async function switchTab(tab) {
   S.tab = tab;
-  S.chatCollapsed = tab !== 'canvas';
+  S.chatCollapsed = true;
   renderChatDock();
   S.sbLoadedOnce = S.sbLoadedOnce && tab === 'storyboard' ? true : S.sbLoadedOnce;
   if (tab === 'library') S.bibleTab = 'library';
@@ -109,12 +110,37 @@ export async function renderCurrentView(force = false) {
   }
 }
 
-function openScene(sceneId) {
+async function openScene(sceneId) {
   if (sceneId) S.activeSceneId = sceneId;
+  if (S.cvFilters) { S.cvFilters.sceneMode = 'active'; S.cvFilters.query = ''; }
   const sc = S.sceneTiles.map(t => t.row || t).find(s => s.id === sceneId);
   if (sc && sc.act_id) S.projectLastAct = sc.act_id;
   S.canvasSel.clear();
-  switchTab('canvas');
+  if (sceneId && S.projectId) api(`/api/v1/projects/${S.projectId}`, 'PATCH', { active_scene_id: sceneId }).catch(() => {});
+  if (S.tab === 'canvas') {
+    renderChrome();
+    await renderSceneCanvasView();
+  } else {
+    await switchTab('canvas');
+  }
+}
+
+async function openContinuitySmart() {
+  try {
+    const m = await import('./scene_manager.js');
+    await m.openContinuityModalV2();
+  } catch (e) {
+    console.warn('Continuity V2 load failed, using classic modal', e);
+    await openContinuityModal();
+  }
+}
+
+function openStudioSceneManager() {
+  import('./scene_manager.js').then(m => m.openSceneManagerModal()).catch(e => toast(e.message || 'Could not open Scene Manager', true));
+}
+
+function openStudioEpisodesModal() {
+  import('./scene_manager.js').then(m => m.openEpisodesModal()).catch(e => toast(e.message || 'Could not open Episodes modal', true));
 }
 
 function renderRail() {
@@ -144,32 +170,53 @@ function renderTopbar() {
     <div class="brand-crumb">
       <button class="proj-pill" id="proj-switcher" title="Switch film">${icon('studio', 14)} <span class="proj-title" style="max-width:150px">${esc(p.name)}</span> <span class="muted">▾</span></button>
     </div>
-    <nav class="tabs-bar" style="margin-left:14px">
+    <nav class="tabs-bar" style="margin-left:4px">
       ${TABS.map(([k, l]) => `<button class="tab-btn ${S.tab === k ? 'active' : ''}" data-tab="${k}">${l}</button>`).join('')}
     </nav>
     <div class="topbar-spacer"></div>
-    <button class="chip gold" id="style-chip" style="max-width:145px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="Visual Style Bible">${icon('sun', 12)} <span>${esc(p.style_name || 'Style')}</span></button>
-    <button class="btn ghost sm" id="tb-share" title="Share project & links" style="margin-left:6px">Share</button>
-    <button class="btn ghost sm nav-badge" id="tb-continuity" title="Continuity & 180° Axis report" style="margin-left:6px">${icon('compass', 14)}<span class="notif-badge" id="tb-cont-badge" style="display:none">!</span></button>
-    <button class="btn ghost sm nav-badge" id="tb-approvals" title="Pending generation approvals" style="margin-left:4px">${icon('bell', 14)}<span class="notif-badge" id="tb-appr-badge" style="display:none">0</span></button>
-    <button class="btn ghost sm" id="tb-undo" title="Undo last change (Ctrl+Z)" style="margin-left:4px">${icon('undo', 14)}</button>
-    <button class="btn ghost sm" id="tb-search" title="Command palette (Ctrl+K)" style="margin-left:4px">${icon('search', 14)}</button>
-    <button class="btn primary sm" id="tb-export" style="margin-left:6px">${icon('export', 12)} Export</button>`;
+    <button class="chip gold" id="style-chip" style="max-width:145px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:1" title="${p.style_name ? `Default style: ${esc(p.style_name)} — click to change visual style` : 'No style — click to choose a visual style'}">${icon('sun', 12)} <span>${esc(p.style_name || 'No style')}</span></button>
+    <button class="btn ghost sm" id="tb-chat" title="Open or close AI Director chat (floating panel — not docked)" style="flex-shrink:0">${icon('spark', 14)}<span>AI Director</span></button>
+    <button class="btn ghost sm" id="tb-share" title="Share project & links" style="flex-shrink:0">Share</button>
+    <button class="btn ghost sm nav-badge" id="tb-continuity" title="Continuity report across film / episodes" style="flex-shrink:0">${icon('compass', 14)}<span class="notif-badge" id="tb-cont-badge" style="display:none">!</span></button>
+    <button class="btn ghost sm nav-badge" id="tb-approvals" title="Pending generation approvals" style="flex-shrink:0">${icon('bell', 14)}<span class="notif-badge" id="tb-appr-badge" style="display:none">0</span></button>
+    <button class="btn ghost sm" id="tb-undo" title="Undo last change (Ctrl+Z)" style="flex-shrink:0">${icon('undo', 14)}</button>
+    <button class="btn ghost sm" id="tb-search" title="Command palette (Ctrl+K)" style="flex-shrink:0">${icon('search', 14)}</button>
+    <button class="btn ghost sm" id="tb-settings" title="Settings & API Keys (RunPod, LLM brain, models)" style="flex-shrink:0">${icon('settings', 14)}<span>Settings</span></button>
+    <button class="btn primary sm" id="tb-export" style="flex-shrink:0">${icon('export', 12)} Export</button>`;
 
   document.getElementById('proj-switcher').onclick = (e) => {
     const r = e.currentTarget.getBoundingClientRect();
     const items = S.projects.map(sp => ({ label: `${(sp.row || sp).name}${(sp.row || sp).id === S.projectId ? '  ✓' : ''}`, action: () => switchProject((sp.row || sp).id).then(() => renderCurrentView(true)) }));
     items.push({ divider: true });
-    items.push({ label: '+ New feature film…', action: openCreateProjectModal });
+    items.push({ label: 'Scenes manager (all scenes)…', action: () => openStudioSceneManager() });
+    items.push({ label: 'Episodes & web series format…', action: () => openStudioEpisodesModal() });
+    items.push({ label: '+ New feature film or series…', action: openCreateProjectModal });
     showCtxMenu(r.left, r.bottom + 6, items);
   };
   tb.querySelectorAll('[data-tab]').forEach(b => { b.onclick = () => switchTab(b.dataset.tab); });
-  document.getElementById('style-chip').onclick = () => { S.bibleTab = 'styles'; switchTab('bibles'); };
+  document.getElementById('style-chip').onclick = () => {
+    openExploreStylesModal({
+      projectId: S.projectId,
+      onApplied: async () => {
+        await refreshStyleStateLocal();
+        renderTopbar();
+        window.dispatchEvent(new CustomEvent('flick:style-changed'));
+      },
+    });
+  };
   document.getElementById('tb-share').onclick = () => {
     if (window.__openShareModal) window.__openShareModal();
     else window.dispatchEvent(new CustomEvent('flick:open-share'));
   };
-  document.getElementById('tb-continuity').onclick = openContinuityModal;
+  document.getElementById('tb-continuity').onclick = () => openContinuitySmart();
+  const tbChat = document.getElementById('tb-chat');
+  tbChat.onclick = () => {
+    S.chatCollapsed = !S.chatCollapsed;
+    tbChat.classList.toggle('active', !S.chatCollapsed);
+    tbChat.style.background = S.chatCollapsed ? '' : '#e9e7e2';
+    renderChatDock();
+  };
+  document.getElementById('tb-settings').onclick = openSettingsModal;
   document.getElementById('tb-approvals').onclick = async () => {
     if ((S.approvals || []).length) { const m = await import('./views_chat.js'); m.openApprovalsModal(); }
     else toast('No pending generation approvals');
@@ -177,6 +224,16 @@ function renderTopbar() {
   document.getElementById('tb-undo').onclick = () => window.__appActions.undoProject();
   document.getElementById('tb-search').onclick = openCommandPalette;
   document.getElementById('tb-export').onclick = openExportModal;
+}
+
+async function refreshStyleStateLocal() {
+  if (!S.projectId) return;
+  try {
+    const res = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}`);
+    if (res && res.project) S.bundle = res;
+    else if (res && res.id) S.bundle = Object.assign({}, S.bundle || {}, { project: res });
+    S.styles = await api(`/api/v1/projects/${S.projectId}/styles`).catch(() => S.styles || []);
+  } catch {}
 }
 
 function renderScopebar() {
@@ -256,7 +313,7 @@ async function pollNow() {
     if (ab) { const n = S.approvals.length; ab.style.display = n ? 'flex' : 'none'; ab.textContent = n; }
     const pb = document.getElementById('chat-appr-bell');
 
-    if (prevActive !== nextActive && !isInputFocused()) {
+    if (prevActive !== nextActive && (!isInputFocused() || S.tab === 'canvas')) {
       S.sbLoadedOnce = false;
       if (S.tab === 'story') { loadStoryData().catch(() => {}); }
       if (S.tab === 'canvas') await updateCanvasFromServer();
@@ -289,7 +346,7 @@ async function openContinuityModal() {
   catch (e) { toast(e.message, true); return; }
   S.continuityReport = rep;
   const badge = document.getElementById('tb-cont-badge');
-  if (badge) { badge.style.display = rep.open_count ? 'flex' : 'none'; badge.textContent = rep.open_count; }
+  if (badge) { badge.style.display = rep.open_count ? 'flex' : 'none'; badge.textContent = rep.open_count > 999 ? '999+' : String(rep.open_count); }
   const findings = rep.findings || [];
   openModal('Continuity & 180° Axis Report', `
     <div style="display:flex;gap:10px;margin-bottom:14px;align-items:center">
@@ -329,31 +386,42 @@ async function openContinuityModal() {
 
 function openSettingsModal() {
   const st = S.settings || {};
+  const defProv = st.default_provider === 'local' || st.default_provider === 'runpod'
+    ? st.default_provider
+    : (st.default_provider === 'openai' || st.default_provider === 'gemini' || st.default_provider === 'bfl' ? 'runpod' : 'local');
   openModal('Studio Settings — Providers & API Keys', `
-    <div class="muted" style="font-size:12px;margin-bottom:14px;line-height:1.5">Local generation (<b>Studio Concept Art</b> & <b>Studio Motion Clip</b>) runs on this machine at $0 with no keys. Connect RunPod Serverless ComfyUI pods or image/LLM APIs to switch any generation batch to cloud models.</div>
+    <div class="muted" style="font-size:12px;margin-bottom:14px;line-height:1.5">Local preview (<b>Studio Concept Art</b> &amp; <b>Studio Motion Clip</b>) runs on this machine at $0 with no keys. Add a <b>RunPod Public Endpoints</b> key for cloud AI image generation and editing, and a Wan 2.2 I2V endpoint for RunPod video.</div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px">
       <div style="border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg-1)">
-        <div style="display:flex;justify-content:space-between;align-items:center"><b style="color:var(--teal)">RunPod ComfyUI Serverless</b><span class="badge ${st.has_runpod ? 'green' : ''}">${st.has_runpod ? 'Key saved ' + esc(st.runpod_mask) : 'Not configured'}</span></div>
-        <label class="field-label">RunPod API key</label><input type="password" class="inp" id="set-rp-key" placeholder="rpa_… (leave blank to keep saved)" style="width:100%">
-        <label class="field-label">Image workflow endpoint ID</label><input class="inp" id="set-rp-img" value="${esc(st.runpod_img_ep || '')}" placeholder="e.g. abcdef1234" style="width:100%">
-        <label class="field-label">Video (Wan I2V) endpoint ID</label><input class="inp" id="set-rp-vid" value="${esc(st.runpod_vid_ep || '')}" placeholder="e.g. zyxwv98765" style="width:100%">
-        <div style="display:flex;gap:8px;margin-top:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center"><b style="color:var(--teal)">RunPod Public Endpoints</b><span class="badge ${st.has_runpod ? 'green' : ''}">${st.has_runpod ? 'Key saved ' + esc(st.runpod_mask) : 'Not configured'}</span></div>
+        <label class="field-label">RunPod Public Endpoints API key (image generation &amp; editing)</label><input type="password" class="inp" id="set-rp-key" placeholder="rpa_… (leave blank to keep saved)" style="width:100%">
+        <div style="font-size:11px;margin-top:4px"><a href="https://console.runpod.io/hub?tabSelected=public_endpoints" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">Open RunPod Public Endpoints Hub ↗</a></div>
+        <label class="field-label">MiniMax H3 Image serverless endpoint ID (ComfyUI on RunPod)</label><input class="inp" id="set-rp-h3" value="${esc(st.runpod_h3_ep || '')}" placeholder="Endpoint ID for MiniMax H3 Image (blank = use image endpoint)" style="width:100%">
+        <div style="font-size:11px;color:var(--text-2);margin-top:3px;line-height:1.45">Leave blank to use your main image endpoint below — it must have MiniMax H3 Image weights installed. <a href="https://www.runpod.io/blog/minimax-h3-image-runpod-comfyui" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">H3 Image on RunPod guide ↗</a></div>
+        <label class="field-label">Main ComfyUI image serverless endpoint ID (fallback for H3 Image)</label><input class="inp" id="set-rp-img" value="${esc(st.runpod_img_ep || '')}" placeholder="Optional image ComfyUI endpoint ID" style="width:100%">
+        <label class="field-label">Video (Wan 2.2 I2V) serverless endpoint ID</label><input class="inp" id="set-rp-vid" value="${esc(st.runpod_vid_ep || '')}" placeholder="Private video endpoint ID (video generation — later)" style="width:100%">
+        <div style="display:flex;gap:8px;align-items:center;margin-top:12px">
           <button class="btn sm" id="set-test-rp">Test RunPod connection</button>
           <span id="set-rp-test-out" class="muted" style="font-size:11px"></span>
         </div>
       </div>
       <div style="border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg-1)">
-        <div><b style="color:#88c5ff">Image APIs</b> <span class="muted" style="font-size:11px">(OpenAI / Gemini)</span></div>
-        <label class="field-label">OpenAI API key ${st.has_openai ? '(' + esc(st.openai_mask) + ')' : ''}</label><input type="password" class="inp" id="set-oa-key" placeholder="sk-…" style="width:100%">
-        <label class="field-label">OpenAI image model</label><input class="inp" id="set-oa-model" value="${esc(st.openai_model || 'gpt-image-1')}" style="width:100%">
-        <label class="field-label">Gemini API key ${st.has_gemini ? '(' + esc(st.gemini_mask) + ')' : ''}</label><input type="password" class="inp" id="set-gm-key" placeholder="AIza…" style="width:100%">
-        <label class="field-label">Gemini image model</label><input class="inp" id="set-gm-model" value="${esc(st.gemini_model || 'gemini-2.5-flash-image')}" style="width:100%">
-        <label class="field-label">Black Forest Labs (BFL) Flux Pro API key ${st.has_bfl ? '(' + esc(st.bfl_mask || 'saved') + ')' : ''}</label><input type="password" class="inp" id="set-bfl-key" placeholder="bfl-…" style="width:100%">
+        <div><b style="color:#1b7a6f">Image generation &amp; editing</b></div>
+        <div class="muted" style="font-size:12px;line-height:1.6;margin-top:10px">Image generation uses <b>RunPod Public Endpoints</b> (Flux, Qwen, Seedream, Nano Banana, P-Image, Z-Image) plus <b>MiniMax H3 Image</b> on your RunPod Serverless ComfyUI endpoint (T2I &amp; multi-reference edit up to 16 refs, native audio-free stills, 4 MP grid). Model costs are shown in every model dropdown.</div>
+        <div class="muted" style="font-size:11.5px;line-height:1.6;margin-top:10px">Studio Concept Art (Local preview) stays available offline at $0. Adjust Color and Upscale also run locally at $0.</div>
+        <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
+          <label class="field-label">ElevenLabs API key (voice, optional)</label><input type="password" class="inp" id="set-eleven-key" placeholder="${st.has_eleven ? esc(st.eleven_mask || 'Saved — leave blank to keep') : 'Leave blank to skip'}" style="width:100%">
+        </div>
       </div>
       <div style="border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg-1)">
         <div><b style="color:var(--violet)">LLM Director Brain</b> <span class="muted" style="font-size:11px">(OpenAI-compatible)</span></div>
-        <div class="muted" style="font-size:11px;margin-top:4px">Offline director brain runs by default. Add an LLM endpoint for open-ended screenwriting. ${st.has_llm ? 'Saved: ' + esc(st.llm_mask) : ''}</div>
+        <div class="muted" style="font-size:11px;margin-top:4px">Powers AI prompt refinement (image &amp; motion prompts, model-aware with references) and Story refinement with Director / Acting / Dialogue skills. Works with OpenAI-compatible endpoints including <b>OpenRouter</b> (base <code>https://openrouter.ai/api/v1</code>) for Kimi etc. ${st.has_llm ? 'Saved: ' + esc(st.llm_mask) : ''}</div>
         <label class="field-label">LLM API key</label><input type="password" class="inp" id="set-llm-key" placeholder="sk-…" style="width:100%">
+        <label class="field-label">LLM mode</label><select class="sel" id="set-llm-mode" style="width:100%">
+          <option value="auto" ${(st.llm_mode || 'auto') === 'auto' ? 'selected' : ''}>Auto — use AI when key saved, local fallback otherwise</option>
+          <option value="ai_only" ${st.llm_mode === 'ai_only' ? 'selected' : ''}>AI only — always call LLM (error if no key)</option>
+          <option value="local_only" ${st.llm_mode === 'local_only' ? 'selected' : ''}>Local only — offline brain &amp; craft templates (never call LLM API)</option>
+        </select>
         <label class="field-label">Base URL</label><input class="inp" id="set-llm-base" value="${esc(st.llm_base || '')}" style="width:100%">
         <label class="field-label">Model</label><input class="inp" id="set-llm-model" value="${esc(st.llm_model || '')}" style="width:100%">
       </div>
@@ -361,7 +429,7 @@ function openSettingsModal() {
         <div><b>Default Generation Provider</b></div>
         <label class="field-label">Route new generations to</label>
         <select class="sel" id="set-def-prov" style="width:100%">
-          ${[['local', 'Studio Local (offline, $0)'], ['runpod', 'RunPod ComfyUI Serverless'], ['openai', 'OpenAI Image API'], ['gemini', 'Gemini Image API'], ['bfl', 'Black Forest Labs · Flux Pro']].map(([v, l]) => `<option value="${v}" ${st.default_provider === v ? 'selected' : ''}>${l}</option>`).join('')}
+          ${[['local', 'Studio Local (offline preview, $0)'], ['runpod', 'RunPod Public Endpoints (AI images)']].map(([v, l]) => `<option value="${v}" ${defProv === v ? 'selected' : ''}>${l}</option>`).join('')}
         </select>
         <div class="muted" style="font-size:11px;margin-top:10px">Keys are stored locally in the studio database and only sent to the provider you choose.</div>
         <button class="btn sm danger" id="set-clear-keys" style="margin-top:14px">Clear saved API keys</button>
@@ -374,16 +442,15 @@ function openSettingsModal() {
     try {
       S.settings = await api('/api/v1/settings', 'POST', {
         runpod_key: document.getElementById('set-rp-key').value,
+        runpod_h3_ep: document.getElementById('set-rp-h3').value,
+        clear_runpod_h3_ep: !document.getElementById('set-rp-h3').value.trim(),
         runpod_img_ep: document.getElementById('set-rp-img').value,
         runpod_vid_ep: document.getElementById('set-rp-vid').value,
-        openai_key: document.getElementById('set-oa-key').value,
-        openai_model: document.getElementById('set-oa-model').value,
-        gemini_key: document.getElementById('set-gm-key').value,
-        gemini_model: document.getElementById('set-gm-model').value,
-        bfl_key: document.getElementById('set-bfl-key').value,
+        eleven_key: document.getElementById('set-eleven-key').value,
         llm_key: document.getElementById('set-llm-key').value,
         llm_base: document.getElementById('set-llm-base').value,
         llm_model: document.getElementById('set-llm-model').value,
+        llm_mode: document.getElementById('set-llm-mode').value,
         default_provider: document.getElementById('set-def-prov').value,
       });
       S.models = await api('/api/v1/models').catch(() => S.models);
@@ -391,19 +458,18 @@ function openSettingsModal() {
     } catch (e) { toast(e.message, true, 5000); }
   };
   document.getElementById('set-test-rp').onclick = async () => {
-    const ep = document.getElementById('set-rp-img').value.trim();
     const out = document.getElementById('set-rp-test-out');
     out.textContent = 'Testing…';
     try {
-      await api('/api/v1/settings', 'POST', { runpod_key: document.getElementById('set-rp-key').value, runpod_img_ep: ep, runpod_vid_ep: document.getElementById('set-rp-vid').value });
-      const r = await api(`/api/v1/runpod/test?endpoint_id=${encodeURIComponent(ep)}`, 'POST', {});
-      const isOk = !!(r && (r.ok || r.jobs || r.workers));
+      S.settings = await api('/api/v1/settings', 'POST', { runpod_key: document.getElementById('set-rp-key').value, runpod_vid_ep: document.getElementById('set-rp-vid').value });
+      S.models = await api('/api/v1/models').catch(() => S.models);
+      const r = await api('/api/v1/runpod/test', 'POST', {});
+      const isOk = !!(r && (r.ok !== false && (r.ok || r.jobs || r.workers || r.status || Object.keys(r).length)));
       if (isOk) {
-        const q = (r.jobs && (r.jobs.inQueue ?? r.jobs.inProgress)) ?? r.queue ?? 0;
-        const w = (r.workers && (r.workers.ready ?? r.workers.idle)) ?? 0;
-        out.textContent = `Connected · in queue ${q} · ready/idle workers ${w}`;
+        const q = (r.jobs && (r.jobs.inQueue ?? r.jobs.inProgress)) ?? r.queue ?? null;
+        out.textContent = q !== null && r.jobs ? `Connected · queue ${q}` : 'Connected to RunPod Public Endpoints';
       } else {
-        out.textContent = `Error: ${(r && (r.detail || r.error)) || JSON.stringify(r).slice(0, 80)}`;
+        out.textContent = `Response: ${JSON.stringify(r).slice(0, 90)}`;
       }
       out.style.color = isOk ? 'var(--green)' : 'var(--amber)';
     } catch (e) { out.textContent = e.message; out.style.color = 'var(--red)'; }
@@ -484,6 +550,7 @@ window.__appActions = {
   openAudioStudio: (lineId) => openAudioStudio(lineId),
   refreshBundleThen: async (cb) => { await loadBundleAndScenes(); renderScopebar(); if (cb) await cb(); },
   refreshBundle: () => loadBundleAndScenes().then(() => { renderChrome(); }),
+  refreshTopbar: () => renderTopbar(),
   refreshFloatingStory: () => refreshFloatingStory(),
   toggleFloatingStory: () => toggleFloatingStory(),
   refreshCurrentView: (force) => renderCurrentView(force),
@@ -495,6 +562,9 @@ window.__appActions = {
   autoEditScene: (sid) => { S.activeSceneId = sid; switchTab('editor').then(() => setTimeout(() => autoEditTimeline(), 150)); },
   switchTab,
   switchProject,
+  openSceneManager: openStudioSceneManager,
+  openEpisodesModal: openStudioEpisodesModal,
+  toggleChat: () => { S.chatCollapsed = !S.chatCollapsed; renderChatDock(); },
   refreshAfterAgent: async () => {
     try {
       await loadBundleAndScenes();
@@ -595,7 +665,7 @@ async function boot() {
       await switchProject(chosen.row ? chosen.row.id : chosen.id);
     }
     S.tab = 'canvas';
-    S.chatCollapsed = false;
+    S.chatCollapsed = true;
     renderChrome();
     renderChatDock();
     await renderCurrentView(true);

@@ -45,6 +45,8 @@ pub struct ProjectBundle {
     pub total_shots: i64 = 0,
     pub done_shots: i64 = 0,
     pub pending_approvals: i64 = 0,
+    pub project_kind: str = "feature",
+    pub target_runtime_minutes: i64 = 120,
 }
 
 @derive(std.Json)
@@ -267,7 +269,8 @@ pub fn project_bundle_full(project_id: str) -> ProjectBundle needs { sql.Db } fa
     let t_sh = q_all<CountRow>(sql"SELECT count(*) AS n FROM shots WHERE project_id = ${pid}")?
     let d_sh = q_all<CountRow>(sql"SELECT count(*) AS n FROM shots WHERE project_id = ${pid} AND status = 'done'")?
     let ap = q_all<CountRow>(sql"SELECT count(*) AS n FROM approvals WHERE project_id = ${pid} AND status = 'pending'")?
-    ProjectBundle { project: proj, acts, characters, locations, props, total_scenes: t_sc[0].n, total_shots: t_sh[0].n, done_shots: d_sh[0].n, pending_approvals: ap[0].n }
+    let smeta = get_project_series_meta_or(project_id)?
+    ProjectBundle { project: proj, acts, characters, locations, props, total_scenes: t_sc[0].n, total_shots: t_sh[0].n, done_shots: d_sh[0].n, pending_approvals: ap[0].n, project_kind: smeta.project_kind.clone(), target_runtime_minutes: smeta.target_runtime_minutes }
 }
 
 pub fn scene_tiles_page(project_id: str, act_id: str, status: str, location: str, q: str, after_ord: i64, limit_in: i64) -> SceneTilePage needs { sql.Db } fails { ApiError } {

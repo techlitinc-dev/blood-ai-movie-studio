@@ -33,16 +33,18 @@ priv fn run_studio_server() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Pro
 
 pub fn main() -> u8 {
     provide { http.Client.Host } {
-        run_studio_server() catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("I/O error starting FLICKLONG")
-                1u8
-            },
+        provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+            run_studio_server() catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("I/O error starting FLICKLONG")
+                    1u8
+                },
 
-            _ => {
-                std.sys.Stdio.eprintln("Studio startup error — check database permissions and port availability")
-                1u8
-            },
+                _ => {
+                    std.sys.Stdio.eprintln("Studio startup error — check database permissions and port availability")
+                    1u8
+                },
+            }
         }
     }
 }

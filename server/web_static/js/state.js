@@ -51,7 +51,7 @@ export const S = {
   continuityReport: null,
 
   chatOpen: true,
-  chatCollapsed: false,
+  chatCollapsed: true,
   chats: [],
   activeChatId: null,
   chatMessages: [],

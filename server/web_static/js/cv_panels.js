@@ -6,9 +6,11 @@ import {
   modelLabel, modelOptionsHtml, modelInfo, modelsForKind, pickModel, ASPECT_LIST, ASPECT_DIMS,
   getRatio, setRatioPref, costLabel, nodeDisplayTitle, entityInfo, runBatchAndSync, runBatch,
   stageItems, runGenById, retryNodeGen, extractFrameFromNode, undoCanvasLocal, toastWithUndo,
-  openColorRowAt, worldToScreen, isGeomLocked, nodeDims, getPrefs, setPref,
+  openColorRowAt, worldToScreen, isGeomLocked, nodeDims, getPrefs, setPref, genExactCostLabel, ratioDimsForResolution,
 } from './cv_util.js';
+import { estimateModelCostMicros, formatUsdMicros } from './cv_image_studio.js';
 import { scheduleNoteSave } from './cv_nodes.js';
+import { refinePromptModal, ensureH3ImageTermsAccepted } from './prompt_refine_ui.js';
 
 function escAttr(v) { return esc(v); }
 
@@ -122,7 +124,7 @@ function promptTabHtml(n) {
   const kind = (t && t.kind === 'video') || n.kind === 'gen_video' ? 'video' : 'frame';
   const sv = n.kind === 'shot_card' ? (CV.shots.get(n.ref_id) || null) : null;
   const prompt = isGen ? ((g && g.prompt) || (t && t.prompt) || n.body || '') : nodePrompt(n);
-  const cost = g && g.est_cost_cents ? costLabel(g.est_cost_cents, g.provider) : '';
+  const cost = g ? genExactCostLabel(g) : '';
   const modelCur = (g && g.model) || (t && t.model) || '';
   const st = (g && g.status) || (t && t.status) || '';
   const neg = (g && g.negative_prompt) || (t && t.negative_prompt) || '';
@@ -526,12 +528,22 @@ function requestQuoteForGp() {
         gp.costCents = r.items[0].cost_cents;
         gp.etaMs = r.items[0].eta_ms;
         const costEl = document.getElementById('cv-gp-run-cost');
-        if (costEl) costEl.textContent = costLabel(gp.costCents, gp.provider);
+        const isStagedRun = ctx.targetGen && ctx.targetGen.status === 'staged' && ctx.note && ctx.linkedEdge;
+        const newCostTxt = gpRunNewCostLabel(m, ctx);
+        if (costEl) costEl.textContent = isStagedRun ? genExactCostLabel(ctx.targetGen) : newCostTxt;
         const etaEl = document.getElementById('cv-gp-eta');
         if (etaEl && gp.etaMs) etaEl.textContent = `~${Math.max(1, Math.round(gp.etaMs / 1000))}s`;
       }
     } catch {}
   }, 260);
+}
+
+function gpRunNewCostLabel(mInfo, ctx) {
+  if (!mInfo) return 'Free';
+  if (mInfo.provider === 'local') return 'Free';
+  const dims = ratioDimsForResolution(CV.genPanel.ratio, '1k');
+  const cnt = ctx && ctx.note ? (CV.genPanel.count || 1) : 1;
+  return formatUsdMicros(estimateModelCostMicros(mInfo, { resolution: '1k', width: dims[0], height: dims[1] }) * cnt, mInfo.provider);
 }
 
 export function syncGenPanel() {
@@ -557,8 +569,9 @@ export function syncGenPanel() {
   if (panel.dataset.pkey !== pkey) {
     const promptVal = note ? (note.body || '') : (gp.promptDraft !== '' && gp._draftFor === targetNode && targetNode ? gp.promptDraft : (targetGen && targetGen.prompt) || (targetNode && targetNode.body) || '');
     if (!note) { gp.promptDraft = promptVal; gp._draftFor = targetNode; }
-    const costTxt = gp.costCents !== null && gp.costCents !== undefined ? costLabel(gp.costCents, gp.provider) : '';
     const mInfo = modelInfo(gp.model);
+    const maxRefs = mInfo && mInfo.max_identity_refs !== undefined && mInfo.max_identity_refs !== null ? Number(mInfo.max_identity_refs) : 0;
+    const costTxt = gpRunNewCostLabel(mInfo, { note, targetNode });
     const headerLabel = isLinkedNote
       ? 'From connected text node'
       : note ? 'Text note prompt (creates linked generation)' : 'Independent prompt';
@@ -592,8 +605,9 @@ export function syncGenPanel() {
             }).join('')}
             <button type="button" class="cv-gp-ref-add" data-gp-act="add-ref" title="Add reference image or wire a node">${icon('plus', 20)}</button>
           </div>
-          <span class="cv-gp-ref-cnt" id="cv-gp-ref-cnt">${allRefIds.length} of ${mInfo && mInfo.max_identity_refs ? mInfo.max_identity_refs : 10}</span>
+          <span class="cv-gp-ref-cnt" id="cv-gp-ref-cnt">${allRefIds.length} of ${maxRefs}</span>
         </div>
+        ${maxRefs === 0 ? `<div class="cv-gp-hint cv-gp-noref-note">Model takes no reference images</div>` : ''}
         <div class="cv-gp-linked-row">
           <span class="cv-gp-from">${icon('link', 13)} <span>${esc(headerLabel)}</span></span>
           ${isLinkedNote ? `<button type="button" class="cv-gp-disconnect" data-gp-act="disconnect" data-eid="${esc(linkedEdge.id)}">Disconnect</button>` : note ? `<span class="cv-gp-hint">Will auto-link on Generate</span>` : `<button type="button" class="cv-gp-disconnect" data-gp-act="link-note">Link text note</button>`}
@@ -602,9 +616,10 @@ export function syncGenPanel() {
         <div class="cv-gp-bottom-row">
           <span class="cv-gp-status-note" id="cv-gp-status-note">${targetGen && targetGen.status === 'staged' && isLinkedNote ? 'Target card is staged — Run uses current prompt' : mInfo ? `${esc(mInfo.label)}` : ''} <span id="cv-gp-eta">${gp.etaMs ? `· ~${Math.max(1, Math.round(gp.etaMs / 1000))}s` : ''}</span></span>
           <div class="cv-gp-actions">
+            <button type="button" class="cv-gp-new-btn cv-gp-refine-btn" data-gp-act="refine" title="Refine prompt with AI agent for selected model">✨ Refine</button>
             <input type="number" id="cv-gp-count" class="cv-gp-count" min="1" max="4" value="${gp.count}" title="Batch count" ${isLinkedNote ? 'disabled' : ''} />
             ${isLinkedNote && targetGen && targetGen.status === 'staged'
-              ? `<button type="button" class="cv-gp-run-btn" data-gp-act="run-staged" title="Run the linked staged card now">${icon('play', 12)} <span>Run staged</span> <em id="cv-gp-run-cost">${esc(costTxt || costLabel(targetGen.est_cost_cents, targetGen.provider))}</em></button>
+              ? `<button type="button" class="cv-gp-run-btn" data-gp-act="run-staged" title="Run the linked staged card now">${icon('play', 12)} <span>Run staged</span> <em id="cv-gp-run-cost">${esc(genExactCostLabel(targetGen))}</em></button>
                  <button type="button" class="cv-gp-new-btn" data-gp-act="run-new" title="Generate a fresh linked card beside the note">+ New</button>`
               : `<button type="button" class="cv-gp-run-btn" data-gp-act="run-new" title="Generate on canvas">
                   <span class="cv-gp-dot"></span> <em id="cv-gp-run-cost">${esc(costTxt || 'Free')}</em> ↑
@@ -743,11 +758,48 @@ function bindGpEventsOnce(panel) {
       ]);
       return;
     }
+    if (act === 'refine') {
+      const ctx = gpContext();
+      if (!ctx) return;
+      const gp = CV.genPanel;
+      const panelKind = (gp.kind === 'video' || (ctx.targetGen && ctx.targetGen.kind === 'video')) ? 'video' : 'image';
+      refinePromptModal({
+        kind: panelKind,
+        getContext: () => {
+          const t = document.getElementById('cv-gp-prompt');
+          const targetRefs = ctx.targetNode
+            ? CV.edges.filter(e => e.dst_id === ctx.targetNode.id && e.role !== 'prompt').map(e => ({ node_id: e.src_id, role: 'reference' }))
+            : [];
+          const extraRefs = (gp.pendingRefs || []).map(id => ({ node_id: id, role: 'reference' }));
+          return {
+            prompt: t ? t.value : (ctx.note ? (ctx.note.body || '') : (gp.promptDraft || '')),
+            model: gp.model || (ctx.targetGen && ctx.targetGen.model) || '',
+            refs: [...targetRefs, ...extraRefs],
+            sceneId: ctx.anchor.scene_id || S.activeSceneId || '',
+            sourceNodeId: ctx.anchor.id || '',
+            aspectRatio: gp.ratio || '',
+            projectId: S.projectId || '',
+          };
+        },
+        onApply: next => {
+          const t = document.getElementById('cv-gp-prompt');
+          if (t) {
+            t.value = next;
+            t.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+        },
+      });
+      return;
+    }
     if (act === 'run-staged') {
       const ctx = gpContext();
       if (!ctx || !ctx.targetGen) return;
       const m = modelInfo(CV.genPanel.model);
       const useModel = m && m.available ? m : null;
+      const effModelId = useModel ? useModel.id : ctx.targetGen.model;
+      if (effModelId === 'minimax-h3-image') {
+        if (!(await ensureH3ImageTermsAccepted())) return;
+      }
       if (useModel && ctx.targetGen.status === 'staged') {
         try { await api(`/api/v1/generations/${encodeURIComponent(ctx.targetGen.id)}`, 'PATCH', { model: useModel.id, provider: useModel.provider, prompt: ctx.note ? ctx.note.body : CV.genPanel.promptDraft }); } catch {}
       }
@@ -770,6 +822,9 @@ async function runGenPanelGenerate() {
     return;
   }
   const chosen = pickModel(gp.kind, gp.model, gp.provider);
+  if (chosen.model === 'minimax-h3-image' || gp.model === 'minimax-h3-image') {
+    if (!(await ensureH3ImageTermsAccepted())) return;
+  }
   const prompt = ctx.note ? (ctx.note.body || '').trim() : (gp.promptDraft || '').trim();
   if (!prompt) { toast('Write a prompt first', true); return; }
 
@@ -957,7 +1012,7 @@ function renderSettingsPopover() {
   const linesCur = S.linesMode || 'all';
   pop.innerHTML = `
     <div class="cv-set-title">Canvas settings</div>
-    <div class="cv-set-row"><span>Appearance</span>${segHtml('theme', p.theme, [['light', 'Light'], ['dark', 'Dark']])}</div>
+    <div class="cv-set-row"><span>Appearance</span><span class="muted" style="font-size:11.5px">Light</span></div>
     <div class="cv-set-row"><span>Lines</span>${segHtml('lines', linesCur, [['all', 'All'], ['selected', 'Selected'], ['none', 'Off']])}</div>
     <div class="cv-set-row"><span>Minimap</span><button type="button" class="cv-switch ${p.minimap ? 'on' : ''}" data-set-tog="minimap"><span></span></button></div>
     <div class="cv-set-row"><span>Play on hover</span><button type="button" class="cv-switch ${p.playHover ? 'on' : ''}" data-set-tog="playHover"><span></span></button></div>

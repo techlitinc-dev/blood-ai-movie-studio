@@ -1,0 +1,353 @@
+namespace server
+
+priv fn st_body_str(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn st_post_json(path: str, js: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Content-Type: application/json", js)
+}
+
+priv fn st_patch_json(path: str, js: str) -> http.Response needs { http.App } {
+    http.call(.Patch, path, "Content-Type: application/json", js)
+}
+
+test "v9 migration creates side tables and series meta defaults" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let ms = schema_migrations()
+        let has_v9 = false
+        for m in ms { if m.version == 9 { has_v9 = true } }
+        assert has_v9
+        let tbls = q_all<CountRow>(sql"SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN ('episodes', 'scene_episodes', 'story_block_scenes', 'project_series_meta')")?
+        assert tbls[0].n == 4
+        let idxs = q_all<CountRow>(sql"SELECT count(*) AS n FROM sqlite_master WHERE type = 'index' AND name IN ('episodes_proj_idx', 'scene_episodes_ep_idx', 'story_block_scenes_sc_idx')")?
+        assert idxs[0].n == 3
+
+        let p = create_project_with_structure(CreateProjectBody { name: "Meta Default Film", act_mode: "preset3" })?
+        let meta = get_project_series_meta_or(p.id)?
+        assert meta.project_kind == "feature"
+        assert meta.target_runtime_minutes == 120
+        let bundle = project_bundle_full(p.id)?
+        assert bundle.project_kind == "feature"
+        assert bundle.target_runtime_minutes == 120
+
+        let bad = st_patch_json("/api/v1/projects/${p.id}/series", std.json.encode(SeriesMetaBody { project_kind: "invalid_kind" }))
+        assert bad.status == 400u16
+    }
+}
+
+test "episodes, scenes index, script window, storyboard page, scene manager and links over HTTP" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let rp = st_post_json("/api/v1/projects", std.json.encode(CreateProjectBody { name: "Series Epic", act_mode: "preset3" }))
+        assert rp.status == 201u16
+        let proj = std.json.decode<ProjectRow>(st_body_str(rp))?
+        let pid = proj.id.clone()
+
+        let rs = st_patch_json("/api/v1/projects/${pid}/series", std.json.encode(SeriesMetaBody { project_kind: "series", target_runtime_minutes: 90 }))
+        assert rs.status == 200u16
+        let series_out = std.json.decode<EpisodesListOut>(st_body_str(rs))?
+        assert series_out.project_kind == "series"
+        assert series_out.target_runtime_minutes == 90
+        assert series_out.items.len() == 1
+        let ep1 = series_out.items[0].clone()
+        assert ep1.episode_num == 1
+        assert ep1.act_id != ""
+
+        let bundle_res = http.call(.Get, "/api/v1/projects/${pid}", "", "")
+        assert bundle_res.status == 200u16
+        let bundle = std.json.decode<ProjectBundle>(st_body_str(bundle_res))?
+        assert bundle.project_kind == "series"
+
+        let re2 = st_post_json("/api/v1/projects/${pid}/episodes", std.json.encode(EpisodeCreateBody { title: "Second Night", target_minutes: 30 }))
+        assert re2.status == 201u16
+        let ep2 = std.json.decode<EpisodeView>(st_body_str(re2))?
+        assert ep2.episode_num == 2
+        assert ep2.act_id != "" && ep2.act_id != ep1.act_id
+
+        let rp_ep2 = st_patch_json("/api/v1/episodes/${ep2.id}", std.json.encode(EpisodePatchBody { title: "Second Night Revised", clear_logline: true }))
+        assert rp_ep2.status == 200u16
+        assert std.json.decode<EpisodeView>(st_body_str(rp_ep2))?.title == "Second Night Revised"
+
+        let sc1 = create_scene_full(pid, CreateSceneBody { act_id: ep1.act_id.clone(), heading: "INT. KITCHEN - NIGHT", episode_id: ep1.id.clone() }, Vec.new())?
+        let sc2 = create_scene_full(pid, CreateSceneBody { act_id: ep1.act_id.clone(), heading: "INT. HALL - NIGHT", episode_id: ep1.id.clone() }, Vec.new())?
+        let sc3_res = st_post_json("/api/v1/episodes/${ep2.id}/scenes", std.json.encode(CreateSceneBody { act_id: "", heading: "EXT. PIER - DAWN" }))
+        assert sc3_res.status == 201u16
+        let sc3 = std.json.decode<SceneRow>(st_body_str(sc3_res))?
+        assert episode_for_scene_id(sc3.id)? == ep2.id
+
+        let sc_unlinked = create_scene_full(pid, CreateSceneBody { act_id: ep1.act_id.clone(), heading: "INT. PANTRY - NIGHT" }, Vec.new())?
+        assert episode_for_scene_id(sc_unlinked.id)? == ep1.id
+
+        let ep_list = http.call(.Get, "/api/v1/projects/${pid}/episodes", "", "")
+        let el_out = std.json.decode<EpisodesListOut>(st_body_str(ep_list))?
+        assert el_out.items.len() == 2
+        let exp_ep1: i64 = 0
+        let exp_ep2: i64 = 0
+        for sc_row in list_all_scenes(pid)? {
+            let eid = episode_for_scene_id(sc_row.id)?
+            if eid == ep1.id { exp_ep1 += 1 }
+            if eid == ep2.id { exp_ep2 += 1 }
+        }
+        assert exp_ep1 == 4 && exp_ep2 == 1
+        for ev in el_out.items {
+            if ev.id == ep1.id { assert ev.scene_count == exp_ep1 }
+            if ev.id == ep2.id { assert ev.scene_count == exp_ep2 }
+        }
+
+        let _ = append_lines_to_scene_pub(sc1.id, [LineInput { kind: "action", text: "Mara opens the window.", speaker: "", delivery: "" }], "")?
+        let _ = append_lines_to_scene_pub(sc2.id, [LineInput { kind: "action", text: "Footsteps in the hall.", speaker: "", delivery: "" }], "")?
+
+        let idx_res = http.call(.Get, "/api/v1/projects/${pid}/scenes/index", "", "")
+        let idx = std.json.decode<SceneIndexOut>(st_body_str(idx_res))?
+        assert idx.total == 5 && idx.total_all == 5
+        let idx_ep2 = std.json.decode<SceneIndexOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/scenes/index?episode_id=${ep2.id}", "", "")))?
+        assert idx_ep2.total == 1 && idx_ep2.items[0].id == sc3.id && idx_ep2.items[0].episode_id == ep2.id
+
+        let sw1 = std.json.decode<ScriptWindowOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/script-window?start_index=0&limit=1", "", "")))?
+        assert sw1.scenes.len() == 1
+        assert sw1.total_scenes == 5
+        assert sw1.has_more == true
+        assert sw1.next_start_index == 1
+        assert sw1.prev_start_index == 0
+        assert sw1.canvas_links.len() == 1 && sw1.canvas_links[0].canvas_id != ""
+        for ln in sw1.lines { assert ln.scene_id == sw1.scenes[0].id }
+        let sw2 = std.json.decode<ScriptWindowOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/script-window?start_index=1&limit=1", "", "")))?
+        assert sw2.scenes.len() == 1 && sw2.scenes[0].id != sw1.scenes[0].id
+        let sw_all = std.json.decode<ScriptWindowOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/script-window?start_index=0&limit=200", "", "")))?
+        assert sw_all.scenes.len() == 5 && sw_all.lines.len() >= 2
+        let sw_scene_ids: Vec<str> = Vec.new()
+        for scw in sw_all.scenes { sw_scene_ids.push(scw.id.clone()) }
+        for ln2 in sw_all.lines { assert sw_scene_ids.contains(ln2.scene_id.clone()) }
+
+        let sh1 = create_manual_shot_full(sc1.id, ShotInput { description: "Wide shot of Mara at window" }, "")?
+        let _ = create_manual_shot_full(sc1.id, ShotInput { description: "Close on Mara hands" }, "")?
+        let _ = create_manual_shot_full(sc3.id, ShotInput { description: "Boat approaching pier" }, "")?
+        let now_t = now_ns()
+        let tid = new_id("tk")
+        let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${tid}, ${pid}, ${sh1.row.id}, 'frame', 'succeeded', 'frame 1', '/tmp/f1.jpg', '/tmp/f1_t.jpg', 'prompt', '', 7, 'studio_concept', 'local', 0, 4000, 1, '', ${now_t})")?
+        let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${tid} WHERE id = ${sh1.row.id}")?
+
+        let batch_views = build_shot_views_batch(pid, list_project_shots(pid)?)?
+        assert batch_views.len() == 3
+        for bv in batch_views {
+            let single = build_shot_view(bv.row.clone())?
+            assert bv.row.id == single.row.id
+            assert bv.prompt_preview == single.prompt_preview
+            assert bv.motion_prompt == single.motion_prompt
+            assert bv.frame_asset == single.frame_asset
+            assert bv.video_asset == single.video_asset
+            assert bv.sketch_asset == single.sketch_asset
+            assert bv.takes_count == single.takes_count
+        }
+
+        let sbp1 = std.json.decode<StoryboardPageOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/storyboard/page?page=1&page_size=2", "", "")))?
+        assert sbp1.scenes.len() == 2
+        assert sbp1.total_scenes == 5 && sbp1.total_pages == 3
+        assert sbp1.page == 1 && sbp1.start_scene_index == 0
+        let sbp_all = std.json.decode<StoryboardPageOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/storyboard/page?page=1&page_size=50", "", "")))?
+        assert sbp_all.shots.len() == 3
+        for sv in sbp_all.shots {
+            assert sv.row.id != "" && sv.prompt_preview != ""
+            let sc_found = false
+            for psc in sbp_all.scenes { if psc.id == sv.row.scene_id { sc_found = true } }
+            assert sc_found
+        }
+        let sbp2 = std.json.decode<StoryboardPageOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/storyboard/page?page=2&page_size=2", "", "")))?
+        assert sbp2.scenes.len() == 2 && sbp2.page == 2
+        assert sbp2.scenes[0].id != sbp1.scenes[0].id && sbp2.scenes[0].id != sbp1.scenes[1].id
+        assert sbp2.scenes[1].id != sbp1.scenes[0].id && sbp2.scenes[1].id != sbp1.scenes[1].id
+        let sbp_last = std.json.decode<StoryboardPageOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/storyboard/page?page=99&page_size=2", "", "")))?
+        assert sbp_last.page == 3 && sbp_last.scenes.len() == 1
+
+        let sm = std.json.decode<SceneManagerPage>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/scene-manager?limit=50", "", "")))?
+        assert sm.total == 5
+        assert sm.items.len() == 5
+        assert sm.total_runtime_minutes > 0.0
+        assert sm.target_runtime_minutes == 90
+        for r in sm.items { assert r.canvas_id != "" }
+
+        let b1 = SceneBulkBody { action: "set_status", value: "done" }
+        b1.scene_ids.push(sc1.id.clone())
+        let r_st = st_post_json("/api/v1/projects/${pid}/scenes/bulk-manage", std.json.encode(b1))
+        assert r_st.status == 200u16
+        assert std.json.decode<SceneBulkOut>(st_body_str(r_st))?.updated == 1
+        assert get_scene(sc1.id)?.status == "done"
+
+        let b_bad = SceneBulkBody { action: "set_status", value: "not_a_status" }
+        b_bad.scene_ids.push(sc1.id.clone())
+        assert st_post_json("/api/v1/projects/${pid}/scenes/bulk-manage", std.json.encode(b_bad)).status == 400u16
+
+        let b_mv = SceneBulkBody { action: "move_to_episode", episode_id: ep2.id.clone() }
+        b_mv.scene_ids.push(sc1.id.clone())
+        let r_mv = st_post_json("/api/v1/projects/${pid}/scenes/bulk-manage", std.json.encode(b_mv))
+        assert r_mv.status == 200u16
+        assert std.json.decode<SceneBulkOut>(st_body_str(r_mv))?.updated == 1
+        assert episode_for_scene_id(sc1.id)? == ep2.id
+        assert get_scene(sc1.id)?.act_id == ep2.act_id
+
+        let b_ren = SceneBulkBody { action: "renumber", episode_id: ep2.id.clone() }
+        let r_ren = st_post_json("/api/v1/projects/${pid}/scenes/bulk-manage", std.json.encode(b_ren))
+        assert r_ren.status == 200u16
+        let ep2_idx = std.json.decode<SceneIndexOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/scenes/index?episode_id=${ep2.id}", "", "")))?
+        assert ep2_idx.total == 2
+        assert ep2_idx.items[0].scene_num == 1 && ep2_idx.items[1].scene_num == 2
+
+        let p2 = create_project_with_structure(CreateProjectBody { name: "Other Project", act_mode: "preset3" })?
+        let acts2 = list_acts(p2.id)?
+        let sc_other = create_scene_full(p2.id, CreateSceneBody { act_id: acts2[0].id.clone(), heading: "INT. OTHER - DAY" }, Vec.new())?
+        let b_cross = SceneBulkBody { action: "set_status", value: "done" }
+        b_cross.scene_ids.push(sc_other.id.clone())
+        assert st_post_json("/api/v1/projects/${pid}/scenes/bulk-manage", std.json.encode(b_cross)).status == 400u16
+
+        let blk1 = std.json.decode<StoryBlockRow>(st_body_str(st_post_json("/api/v1/projects/${pid}/story-blocks", std.json.encode(CreateBlockBody { kind: "note", text: "Linked to kitchen", scene_id: sc1.id.clone() }))))?
+        let blk2 = std.json.decode<StoryBlockRow>(st_body_str(st_post_json("/api/v1/projects/${pid}/story-blocks", std.json.encode(CreateBlockBody { kind: "note", text: "Relinkable note" }))))?
+        let link_res = st_post_json("/api/v1/story-blocks/${blk2.id}/scene-link", std.json.encode(BlockSceneLinkBody { scene_id: sc2.id.clone() }))
+        assert link_res.status == 200u16
+        assert std.json.decode<BlockSceneLink>(st_body_str(link_res))?.scene_id == sc2.id
+        assert st_post_json("/api/v1/story-blocks/${blk2.id}/scene-link", std.json.encode(BlockSceneLinkBody { scene_id: sc_other.id.clone() })).status == 400u16
+
+        let doc_res = http.call(.Get, "/api/v1/projects/${pid}/story-doc", "", "")
+        assert doc_res.status == 200u16
+        let doc = std.json.decode<StoryDocOut>(st_body_str(doc_res))?
+        let linked_cnt: i64 = 0
+        for bl in doc.block_scenes {
+            if bl.block_id == blk1.id && bl.scene_id == sc1.id { linked_cnt += 1 }
+            if bl.block_id == blk2.id && bl.scene_id == sc2.id { linked_cnt += 1 }
+        }
+        assert linked_cnt == 2
+
+        let re_extra = st_post_json("/api/v1/projects/${pid}/episodes", std.json.encode(EpisodeCreateBody { title: "Empty Ep" }))
+        let ep_extra = std.json.decode<EpisodeView>(st_body_str(re_extra))?
+        let r_del = http.call(.Delete, "/api/v1/episodes/${ep_extra.id}?move_to_episode_id=${ep2.id}", "", "")
+        assert r_del.status == 200u16
+        assert std.json.decode<EpisodeDeleteOut>(st_body_str(r_del))?.deleted == true
+        assert std.json.decode<EpisodesListOut>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/episodes", "", "")))?.items.len() == 2
+        assert get_scene(sc1.id)?.id == sc1.id
+    }
+}
+
+test "bulk stage_missing_frames enforces batch cap and skips active frame takes" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Stage Bulk Test", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. STUDIO - DAY" }, Vec.new())?
+        let sh_a = create_manual_shot_full(sc.id, ShotInput { description: "First angle" }, "")?
+        let _ = create_manual_shot_full(sc.id, ShotInput { description: "Second angle" }, "")?
+        let now_t = now_ns()
+        let tid = new_id("tk")
+        let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${tid}, ${p.id}, ${sh_a.row.id}, 'frame', 'succeeded', 'done frame', '/tmp/a.jpg', '/tmp/a_t.jpg', 'p', '', 1, 'studio_concept', 'local', 0, 4000, 1, '', ${now_t})")?
+
+        let many_ids: Vec<str> = Vec.new()
+        for i in 0..51 { many_ids.push("fake_sc_${i}") }
+        let big = SceneBulkBody { action: "stage_missing_frames", scene_ids: many_ids, model: "studio_concept", provider: "local" }
+        let r_big = st_post_json("/api/v1/projects/${p.id}/scenes/bulk-manage", std.json.encode(big))
+        assert r_big.status == 400u16
+        assert std.json.decode<ApiError>(st_body_str(r_big))?.code == "batch_too_large"
+
+        let req1 = SceneBulkBody { action: "stage_missing_frames", model: "studio_concept", provider: "local" }
+        req1.scene_ids.push(sc.id.clone())
+        let r1 = st_post_json("/api/v1/projects/${p.id}/scenes/bulk-manage", std.json.encode(req1))
+        assert r1.status == 200u16
+        let out1 = std.json.decode<SceneBulkOut>(st_body_str(r1))?
+        assert out1.staged == 1
+        assert out1.skipped == 1
+
+        let r2 = st_post_json("/api/v1/projects/${p.id}/scenes/bulk-manage", std.json.encode(req1))
+        let out2 = std.json.decode<SceneBulkOut>(st_body_str(r2))?
+        assert out2.staged == 0 && out2.skipped == 2
+    }
+}
+
+test "continuity set-based rules, filters and auto fixes" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Continuity V2", act_mode: "preset3" })?
+        let pid = p.id.clone()
+        let sr = st_patch_json("/api/v1/projects/${pid}/series", std.json.encode(SeriesMetaBody { project_kind: "series" }))
+        let s_out = std.json.decode<EpisodesListOut>(st_body_str(sr))?
+        let ep1 = s_out.items[0].clone()
+        let ep2 = std.json.decode<EpisodeView>(st_body_str(st_post_json("/api/v1/projects/${pid}/episodes", std.json.encode(EpisodeCreateBody { title: "Ep Two" }))))?
+
+        let loc = create_location_full(pid, LocationBody { name: "Kitchen", kind: "INT" })?
+        let _ = create_character_full(pid, CharacterBody { name: "Mara", role_tier: "lead" })?
+
+        let sc_a = create_scene_full(pid, CreateSceneBody { act_id: ep1.act_id.clone(), heading: "INT. KITCHEN - NIGHT", episode_id: ep1.id.clone() }, Vec.new())?
+        let _ = patch_scene_full(sc_a.id, PatchSceneBody { location_name: .Some("kitchen") })?
+        let _ = append_lines_to_scene_pub(sc_a.id, [LineInput { kind: "character", text: "STRANGER", speaker: "STRANGER" }, LineInput { kind: "dialogue", text: "You should not be here.", speaker: "STRANGER" }], "")?
+
+        let sc_b = create_scene_full(pid, CreateSceneBody { act_id: ep1.act_id.clone(), heading: "INT. CELLAR - NIGHT", episode_id: ep1.id.clone() }, Vec.new())?
+        let _ = create_manual_shot_full(sc_b.id, ShotInput { description: "Empty cellar insert" }, "")?
+
+        let sc_c = create_scene_full(pid, CreateSceneBody { act_id: ep2.act_id.clone(), heading: "INT. HALL - DAY", episode_id: ep2.id.clone() }, Vec.new())?
+        let _ = append_lines_to_scene_pub(sc_c.id, [LineInput { kind: "character", text: "MARA", speaker: "Mara" }, LineInput { kind: "dialogue", text: "I know the way.", speaker: "Mara" }], "")?
+
+        let sc_d = create_scene_full(pid, CreateSceneBody { act_id: ep2.act_id.clone(), heading: "INT. STUDY - DAY", episode_id: ep2.id.clone() }, Vec.new())?
+        let _ = append_lines_to_scene_pub(sc_d.id, [LineInput { kind: "character", text: "GHOST", speaker: "GHOST" }, LineInput { kind: "dialogue", text: "Boo.", speaker: "GHOST" }], "")?
+
+        let sn_a = get_scene(sc_a.id)?.scene_num
+        let _ = q_exec(sql"UPDATE scenes SET scene_num = ${sn_a} WHERE id = ${sc_b.id}")?
+
+        let rep = run_continuity_filtered_full(pid, "", "", "", "")?
+        assert rep.open_count == rep.findings.len().to_i64()
+        assert rep.scene_count == 4
+        assert rep.shot_count == 1
+        assert rep.target_runtime_minutes == 45.0
+        assert rep.episode_summaries.len() == 2
+        let ep_sum_total: i64 = 0
+        for es in rep.episode_summaries {
+            assert es.episode_id != "" && es.target_minutes > 0
+            ep_sum_total += es.scene_count
+        }
+        assert ep_sum_total == 4
+
+        let found_canon_spk = false
+        let found_missing_board = false
+        let found_missing_text = false
+        let found_dup = false
+        let found_loc_fix = false
+        let found_ep_rt = false
+        for f in rep.findings {
+            if f.rule_kind == "canon_speaker" && f.category == "canon" && f.episode_id != "" {
+                found_canon_spk = true
+                assert f.scene_id != sc_c.id
+            }
+            if f.rule_kind == "missing_board_shots" && f.scene_id == sc_a.id { found_missing_board = true }
+            if f.rule_kind == "missing_story_text" && f.scene_id == sc_b.id { found_missing_text = true }
+            if f.rule_kind == "duplicate_scene_num" { found_dup = true }
+            if f.rule_kind == "canon_location" && f.fix_kind == "match_location" && f.scene_id == sc_a.id {
+                found_loc_fix = true
+                assert f.category == "canon"
+            }
+            if f.rule_kind == "episode_runtime" {
+                found_ep_rt = true
+                assert f.category == "runtime" && f.scene_id != "" && f.episode_id != ""
+            }
+        }
+        assert found_canon_spk && found_missing_board && found_missing_text && found_dup && found_loc_fix && found_ep_rt
+
+        let fixed_loc = apply_continuity_fix_full(FixContinuityBody { rule_kind: "canon_location", fix_kind: "match_location", scene_id: sc_a.id.clone() })?
+        assert fixed_loc == 1
+        assert get_scene(sc_a.id)?.location_id == loc.id
+
+        let fixed_num = apply_continuity_fix_full(FixContinuityBody { rule_kind: "duplicate_scene_num", fix_kind: "renumber_scenes", scene_id: sc_a.id.clone() })?
+        assert fixed_num >= 1
+        let after_scenes = list_all_scenes(pid)?
+        let seen_nums: Map<str, bool> = Map.new<str, bool>()
+        for sc in after_scenes {
+            let k = "${sc.scene_num}"
+            assert !seen_nums.contains(k.clone())
+            seen_nums.insert(k, true)
+        }
+
+        let http_rep = std.json.decode<ContinuityReport>(st_body_str(http.call(.Get, "/api/v1/projects/${pid}/continuity?episode_id=${ep2.id}&rule_kind=canon_speaker", "", "")))?
+        assert http_rep.open_count == http_rep.findings.len().to_i64()
+        assert http_rep.findings.len() == 1
+        assert http_rep.findings[0].rule_kind == "canon_speaker" && http_rep.findings[0].episode_id == ep2.id
+
+        let fix_via_http = st_post_json("/api/v1/continuity/fix", std.json.encode(FixContinuityBody { rule_kind: "canon_location", fix_kind: "match_location", scene_id: sc_a.id.clone(), project_id: pid }))
+        assert fix_via_http.status == 200u16
+    }
+}

@@ -25,7 +25,7 @@ fn route_c_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
     if rid == 186 { return ok_json(decide_approval_full(param_or(req, 0), req_json<ApprovalDecideBody>(req)?)?) }
     if rid == 187 {
         let pid = param_or(req, 0)
-        return ok_json(run_continuity_full(pid, query_param(req, "scene_id"), query_param(req, "act_id"))?)
+        return ok_json(run_continuity_filtered_full(pid, query_param(req, "scene_id"), query_param(req, "act_id"), query_param(req, "episode_id"), query_param(req, "rule_kind"))?)
     }
     if rid == 188 {
         let b = req_json<FixContinuityBody>(req)?

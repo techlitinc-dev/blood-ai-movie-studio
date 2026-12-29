@@ -24,16 +24,16 @@ body.tab-canvas .view-host, #view { overflow: hidden; }
 }
 
 .canvas-shell.flick-canvas-shell.cv-shell.cv-theme-dark {
-  --cv-ui-bg: rgba(30, 30, 30, 0.95);
-  --cv-ui-bg-solid: #222222;
-  --cv-ui-fg: #eceae4;
-  --cv-ui-muted: #a5a29b;
-  --cv-ui-line: rgba(255, 255, 255, 0.14);
-  --cv-ui-hover: #2f2f2f;
-  --cv-ui-input-bg: #2a2a2a;
-  --cv-rail-bg: #1b1b1b;
-  --cv-rail-line: #2d2d2d;
-  background: #1b1b1b;
+  --cv-ui-bg: rgba(255, 255, 255, 0.96);
+  --cv-ui-bg-solid: #ffffff;
+  --cv-ui-fg: #1d1c1a;
+  --cv-ui-muted: #73706a;
+  --cv-ui-line: rgba(20, 20, 20, 0.13);
+  --cv-ui-hover: #f3f1ed;
+  --cv-ui-input-bg: #f7f6f3;
+  --cv-rail-bg: #fbfaf8;
+  --cv-rail-line: #e5e3de;
+  background: #f7f6f2;
 }
 
 body.tab-canvas .canvas-shell.flick-canvas-shell.cv-shell #scene-canvas-el,

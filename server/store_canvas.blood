@@ -36,7 +36,7 @@ pub fn canvas_payload(canvas_id: str) -> CanvasPayload needs { sql.Db } fails { 
     let takes = if sid.is_empty() { Vec.new() } else { q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ${sid})")? }
     let extras = list_canvas_node_extras(canvas_id)?
     let pid = cv.project_id.clone()
-    let take_extras = q_all<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id FROM take_extras WHERE take_id IN (SELECT id FROM takes WHERE project_id = ${pid})")?
+    let take_extras = q_all<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id, cost_micros FROM take_extras WHERE take_id IN (SELECT id FROM takes WHERE project_id = ${pid})")?
     CanvasPayload { canvas: cv, nodes, edges, shots, takes, extras, take_extras }
 }
 
@@ -57,6 +57,7 @@ pub struct CanvasOpItem {
     pub color: Option<str> = .None,
     pub collapsed: Option<i64> = .None,
     pub clear_ref: bool = false,
+    pub favorite: Option<i64> = .None,
     pub src_id: str = "",
     pub dst_id: str = "",
     pub role: str = "lineage",
@@ -256,8 +257,8 @@ priv fn compute_tidy_map(base_nodes: [NodeRow], mode: str, filter_ids: [str]) ->
     out_map
 }
 
-fn extras_upsert_q(node_id: str, color: str, collapsed: i64) -> sql.Query {
-    sql"INSERT INTO node_extras(node_id, color, collapsed) VALUES(${node_id}, ${color}, ${collapsed}) ON CONFLICT(node_id) DO UPDATE SET color = ${color}, collapsed = ${collapsed}"
+fn extras_upsert_q(node_id: str, color: str, collapsed: i64, favorite: i64) -> sql.Query {
+    sql"INSERT INTO node_extras(node_id, color, collapsed, favorite) VALUES(${node_id}, ${color}, ${collapsed}, ${favorite}) ON CONFLICT(node_id) DO UPDATE SET color = ${color}, collapsed = ${collapsed}, favorite = ${favorite}"
 }
 
 pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -322,9 +323,9 @@ pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchR
             }
             nmap.insert(nid.clone(), row)
             order_ids.push(nid.clone())
-            if op.color.is_some() || op.collapsed.is_some() {
+            if op.color.is_some() || op.collapsed.is_some() || op.favorite.is_some() {
                 let c0 = get_node_extra(nid)?
-                extra_qs.push(extras_upsert_q(nid, (op.color ?? c0.color).clone(), op.collapsed ?? c0.collapsed))
+                extra_qs.push(extras_upsert_q(nid, (op.color ?? c0.color).clone(), op.collapsed ?? c0.collapsed, op.favorite ?? c0.favorite))
             }
             applied += 1
             structural_change = true
@@ -352,10 +353,10 @@ pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchR
                     if cur.kind == "text_note" && op.body.is_some() {
                         note_prompt_touched = true
                     }
-                    if op.color.is_some() || op.collapsed.is_some() {
+                    if op.color.is_some() || op.collapsed.is_some() || op.favorite.is_some() {
                         let ex = get_node_extra(cur.id.clone())?
                         let cid = cur.id.clone()
-                        extra_qs.push(extras_upsert_q(cid, (op.color ?? ex.color).clone(), op.collapsed ?? ex.collapsed))
+                        extra_qs.push(extras_upsert_q(cid, (op.color ?? ex.color).clone(), op.collapsed ?? ex.collapsed, op.favorite ?? ex.favorite))
                     }
                     applied += 1
                     structural_change = true
@@ -447,6 +448,7 @@ pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchR
                     skipped += 1
                 } else {
                     if role == "prompt" {
+                        note_prompt_touched = true
                         let all_edges_now = current_edges_vec(edge_ids.view_of(), emap)
                         for e in all_edges_now {
                             if e.dst_id == op.dst_id && e.role == "prompt" {

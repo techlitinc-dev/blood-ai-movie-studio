@@ -2,6 +2,7 @@ import { api, esc, icon, toast, openModal, closeModal, mediaUrl, SIZE_OPTS, ANGL
 import { S } from './state.js';
 import { showExtMenu, closeExtMenus, downloadUrl, downloadTextFile } from './ui_ext.js';
 import { stageItemsModal, submitStageBatch, loadAllGensCache, findGenForTake, defaultModelId, modelOptionsHtml, ensureModelsLoaded, modelKindForStageKind } from './sb_stage.js';
+import { openVideoGuide } from './video_guide.js';
 
 let ls = null;
 let hooks = { onClose: null, getOrderedShots: null, getScenes: null };
@@ -989,6 +990,7 @@ function openGenerateModal(initialKind, frameTake = null) {
     `;
     openModal(kind === 'video' && frameTake ? 'Animate frame to video' : 'Generate a new take', bodyHtml, `
       <span id="sb-gen-cost" style="margin-right:auto;font-size:12px;color:#666"></span>
+      <button type="button" class="btn ghost" id="sb-gen-guide" style="display:${kind === 'video' ? '' : 'none'}">Motion guide</button>
       <button type="button" class="btn ghost" id="sb-gen-cancel">Cancel</button>
       <button type="button" class="btn primary" id="sb-gen-go">Stage take</button>
     `, 'light-modal sb-light-modal');
@@ -1004,6 +1006,8 @@ function openGenerateModal(initialKind, frameTake = null) {
       pTa.value = kind === 'video' ? (ls.sv.motion_prompt || r.action || r.description || '') : (ls.sv.prompt_preview || r.description || '');
       pLbl.textContent = kind === 'video' ? 'Motion prompt' : 'Image prompt';
       srcWrap.style.display = kind === 'video' ? 'block' : 'none';
+      const guideBtn = root.querySelector('#sb-gen-guide');
+      if (guideBtn) guideBtn.style.display = kind === 'video' ? '' : 'none';
       root.querySelectorAll('#sb-gen-kind .seg-btn').forEach(b => {
         const on = b.dataset.gk === kind;
         b.style.background = on ? '#fff' : 'transparent';
@@ -1023,6 +1027,7 @@ function openGenerateModal(initialKind, frameTake = null) {
     fillModelAndPrompt();
 
     root.querySelector('#sb-gen-cancel').onclick = closeModal;
+    root.querySelector('#sb-gen-guide').onclick = () => openVideoGuide('frame');
     root.querySelector('#sb-gen-go').onclick = async () => {
       const m = (S.models || []).find(x => x.id === mSel.value);
       if (!m) { toast('Choose an available model', true); return; }

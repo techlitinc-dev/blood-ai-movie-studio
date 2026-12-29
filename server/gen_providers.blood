@@ -15,8 +15,10 @@ pub struct GenKeys {
     pub llm_key: str = "",
     pub llm_base: str = "https://api.openai.com/v1",
     pub llm_model: str = "gpt-4o-mini",
+    pub llm_mode: str = "auto",
     pub default_provider: str = "local",
     pub runpod_image_template: str = "",
+    pub runpod_h3_ep: str = "",
 }
 
 pub fn get_kv(key: str) -> str needs { sql.Db } fails { ApiError } {
@@ -72,6 +74,8 @@ pub struct PublicSettings {
     pub llm_model: str,
     pub default_provider: str,
     pub runpod_image_template: str,
+    pub runpod_h3_ep: str = "",
+    pub llm_mode: str = "auto",
 }
 
 pub fn public_settings_view() -> str needs { sql.Db } fails { ApiError } {
@@ -83,7 +87,7 @@ pub fn public_settings_view() -> str needs { sql.Db } fails { ApiError } {
         has_bfl: k.bfl_key.len() > 0, bfl_mask: mask_key(k.bfl_key),
         has_eleven: k.eleven_key.len() > 0, eleven_mask: mask_key(k.eleven_key),
         has_llm: k.llm_key.len() > 0, llm_mask: mask_key(k.llm_key), llm_base: k.llm_base.clone(), llm_model: k.llm_model.clone(),
-        default_provider: k.default_provider.clone(), runpod_image_template: k.runpod_image_template.clone(),
+        default_provider: k.default_provider.clone(), runpod_image_template: k.runpod_image_template.clone(), runpod_h3_ep: k.runpod_h3_ep.clone(), llm_mode: if k.llm_mode.is_empty() { "auto" } else { k.llm_mode.clone() },
     })
 }
 
@@ -105,6 +109,9 @@ pub struct SettingsPatchBody {
     pub default_provider: str = "",
     pub runpod_image_template: str = "",
     pub clear_keys: bool = false,
+    pub runpod_h3_ep: str = "",
+    pub clear_runpod_h3_ep: bool = false,
+    pub llm_mode: str = "",
 }
 
 pub fn update_settings_patch(body: SettingsPatchBody) -> str needs { sql.Db } fails { ApiError } {
@@ -131,6 +138,12 @@ pub fn update_settings_patch(body: SettingsPatchBody) -> str needs { sql.Db } fa
     if !body.llm_model.is_empty() { k.llm_model = body.llm_model.clone() }
     if !body.default_provider.is_empty() { k.default_provider = body.default_provider.clone() }
     if !body.runpod_image_template.is_empty() { k.runpod_image_template = body.runpod_image_template.clone() }
+    if body.clear_runpod_h3_ep { k.runpod_h3_ep = "" }
+    if !body.llm_mode.is_empty() {
+        if body.llm_mode != "auto" && body.llm_mode != "ai_only" && body.llm_mode != "local_only" { fail api_err(400, "bad_llm_mode", "llm_mode must be auto, ai_only, or local_only") }
+        k.llm_mode = body.llm_mode.clone()
+    }
+    if !body.runpod_h3_ep.is_empty() { k.runpod_h3_ep = body.runpod_h3_ep.clone() }
     save_gen_keys(k)?
     public_settings_view()?
 }
@@ -222,18 +235,40 @@ pub struct ModelInfoView {
     pub available: bool,
     pub note: str,
     pub eta_ms: i64 = 8000,
+    pub cost_usd_micros: i64 = 0,
+    pub price_per_mp_micros: i64 = 0,
+    pub price_2k_micros: i64 = 0,
+    pub price_4k_micros: i64 = 0,
+    pub price_detail: str = "",
+    pub supports_t2i: bool = true,
+    pub supports_edit: bool = false,
+    pub supports_resolution: bool = false,
+    pub resolutions: str = "1k",
+    pub formats: str = "png,jpeg",
 }
 
 pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError } {
     let k = load_gen_keys()?
     let out_list: Vec<ModelInfoView> = Vec.new()
-    out_list.push(ModelInfoView { id: "studio_concept", label: "Studio Concept Art (Local)", provider: "local", kind: "frame", est_cost_cents: 0, max_identity_refs: 8, supports_start_frame: true, supports_end_frame: false, supports_negative: true, supports_seed: true, available: true, note: "Instant offline painter — runs on this machine", eta_ms: 800 })
-    out_list.push(ModelInfoView { id: "studio_animatic", label: "Studio Motion Clip (Local MP4)", provider: "local", kind: "video", est_cost_cents: 0, max_identity_refs: 4, supports_start_frame: true, supports_end_frame: false, supports_negative: false, supports_seed: true, available: true, note: "Renders motion MP4 clips locally via ffmpeg following shot camera move", eta_ms: 5000 })
-    out_list.push(ModelInfoView { id: "flux1-dev", label: "RunPod · Flux.1 Dev", provider: "runpod", kind: "frame", est_cost_cents: 4, max_identity_refs: 4, supports_start_frame: false, supports_end_frame: false, supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_img_ep.len() > 0, note: "ComfyUI Flux on RunPod (uses wired reference images via img2img init when attached)", eta_ms: 15000 })
-    out_list.push(ModelInfoView { id: "flux1-schnell", label: "RunPod · Flux.1 Schnell (Draft)", provider: "runpod", kind: "frame", est_cost_cents: 2, max_identity_refs: 4, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_img_ep.len() > 0, note: "Fast draft stills on your RunPod pool", eta_ms: 8000 })
-    out_list.push(ModelInfoView { id: "wan22-i2v", label: "RunPod · Wan 2.2 I2V Video", provider: "runpod", kind: "video", est_cost_cents: 45, max_identity_refs: 1, supports_start_frame: true, supports_end_frame: false, supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_vid_ep.len() > 0, note: "Image-to-video on RunPod ComfyUI (start frame required)", eta_ms: 180000 })
-    out_list.push(ModelInfoView { id: k.openai_model, label: "OpenAI Image API", provider: "openai", kind: "frame", est_cost_cents: 6, max_identity_refs: 4, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: false, available: k.openai_key.len() > 0, note: "OpenAI images generation; uses /images/edits multipart when references are wired", eta_ms: 25000 })
-    out_list.push(ModelInfoView { id: k.gemini_model, label: "Gemini Image (Nano Banana)", provider: "gemini", kind: "frame", est_cost_cents: 4, max_identity_refs: 8, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: false, available: k.gemini_key.len() > 0, note: "Multi-reference consistency via Gemini inlineData parts", eta_ms: 18000 })
-    out_list.push(ModelInfoView { id: "bfl-flux-pro", label: "BFL · Flux Pro (Black Forest Labs)", provider: "bfl", kind: "frame", est_cost_cents: 5, max_identity_refs: 0, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: true, available: k.bfl_key.len() > 0, note: "Official Black Forest Labs Flux Pro HTTP API", eta_ms: 15000 })
+    out_list.push(ModelInfoView { id: "studio_concept", label: "Studio Concept Art (Local preview)", provider: "local", kind: "frame", est_cost_cents: 0, max_identity_refs: 0, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: true, available: true, note: "Offline procedural preview painter — $0, ignores reference images. Use RunPod Public Endpoints for real AI images.", eta_ms: 800, cost_usd_micros: 0, formats: "jpeg" })
+    out_list.push(ModelInfoView { id: "studio_animatic", label: "Studio Motion Clip (Local MP4)", provider: "local", kind: "video", est_cost_cents: 0, max_identity_refs: 4, supports_start_frame: true, supports_end_frame: false, supports_negative: false, supports_seed: true, available: true, note: "Renders motion MP4 clips locally via ffmpeg following shot camera move", eta_ms: 5000, formats: "mp4" })
+    let pub_models = public_image_catalog_entries(k.runpod_key.len() > 0)
+    for pm in pub_models { out_list.push(pm.clone()) }
+    let h3_ep_eff = h3_image_endpoint(k)
+    let h3_avail = k.runpod_key.len() > 0 && !h3_ep_eff.is_empty()
+    let h3_ep_src = if !k.runpod_h3_ep.is_empty() { "runpod_h3_ep" } else if !k.runpod_img_ep.is_empty() { "runpod_img_ep" } else { "" }
+    let h3_note = if h3_avail {
+        "MiniMax H3 Image on your RunPod Serverless ComfyUI endpoint (${h3_ep_src}: ${h3_ep_eff}) — 4 MP, up to 16 reference images, per-second GPU billing."
+    } else {
+        "Add a RunPod API key and H3 Image Serverless ComfyUI endpoint ID (or image endpoint ID fallback) in Settings to enable native 4 MP T2I and 16-reference edits."
+    }
+    out_list.push(ModelInfoView {
+        id: "minimax-h3-image", label: "MiniMax H3 Image (RunPod Serverless)", provider: "runpod", kind: "frame",
+        est_cost_cents: 6, max_identity_refs: 16, supports_start_frame: false, supports_end_frame: false,
+        supports_negative: false, supports_seed: true, available: h3_avail, note: h3_note, eta_ms: 90000,
+        cost_usd_micros: 60000, price_detail: "~$0.06 GPU est. · per-second serverless GPU billing",
+        supports_t2i: true, supports_edit: true, supports_resolution: false, resolutions: "4mp", formats: "png,jpeg",
+    })
+    out_list.push(ModelInfoView { id: "wan22-i2v", label: "RunPod · Wan 2.2 I2V Video (Serverless)", provider: "runpod", kind: "video", est_cost_cents: 45, max_identity_refs: 1, supports_start_frame: true, supports_end_frame: false, supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_vid_ep.len() > 0, note: "Image-to-video on your RunPod ComfyUI serverless video endpoint (start frame required)", eta_ms: 180000, formats: "mp4" })
     out_list
 }

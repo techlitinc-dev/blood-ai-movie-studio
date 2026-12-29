@@ -1,0 +1,148 @@
+{
+  "generate-image": [
+    {
+      "file": "ref/docs-images/generate-image-01.gif",
+      "source_url": "https://flick.art/docs/assets/a26e586c6f754b28.gif",
+      "alt": "The zoomed-out Flick canvas with sections such as Story Setting, Character Design, Basic Scene Generation and Multi-Character Dialogue holding image nodes.",
+      "width": 1600,
+      "height": 1316,
+      "extracted_frames": [
+        "ref/docs-images/gif-frames/generate-image-01_frame0.png",
+        "ref/docs-images/gif-frames/generate-image-01_frame1.png",
+        "ref/docs-images/gif-frames/generate-image-01_frame2.png",
+        "ref/docs-images/gif-frames/generate-image-01_frame3.png",
+        "ref/docs-images/gif-frames/generate-image-01_frame4.png",
+        "ref/docs-images/gif-frames/generate-image-01_frame5.png"
+      ]
+    }
+  ],
+  "editimage": [],
+  "Image-Generation-prompts": [
+    {
+      "file": "ref/docs-images/image-generation-prompts-01.png",
+      "source_url": "https://flick.art/docs/assets/e071da11221a42a9.png",
+      "alt": "An example of using Nano Banana Pro with proper prompting techniques to generate an image of a character in a scene. Learn more by exploring our comprehensive guide to achieving character consistency in 2026.",
+      "width": 1076,
+      "height": 742
+    },
+    {
+      "file": "ref/docs-images/image-generation-prompts-02.jpg",
+      "source_url": "https://flick.art/docs/assets/55198b514b8c4311.jpg",
+      "alt": "An example of using Nano Banana Pro with proper prompting techniques to generate an image with a character. \nGenerated with the following prompt: \u201cUse the provided sketch as the composition reference. composition 100% exactly match the provided sketch. camera position 100% unchanged. framing 100% unchanged. character pose 100% match the provided sketch. Keep the broken white birch snag, the marked branch, the swamp layout, and the overall spatial arrangement 100% unchanged. Use the provided face reference for the character identity. facial identity 100% match the provided face reference. facial structure 100% match the provided face reference. facial features 100% match the provided face reference.\u201d",
+      "width": 2752,
+      "height": 1536
+    },
+    {
+      "file": "ref/docs-images/image-generation-prompts-03.png",
+      "source_url": "https://flick.art/docs/assets/417a98c737ec4258.png",
+      "alt": "An example of using Nano Banana Pro to generate a scene, using prompting to specify the lighting, camera focus, foreground and background exactly.",
+      "width": 1074,
+      "height": 834
+    },
+    {
+      "file": "ref/docs-images/image-generation-prompts-04.jpg",
+      "source_url": "https://flick.art/docs/assets/a08ca190e6e64ab4.jpg",
+      "alt": "An example of an image of a scene using Nano Banana Pro and proper prompting techniques to achieve desired the lighting, background, foreground, and camera focus. Alongside a reference sketch, this image was generated with the following prompt: \u201cCool blue-gray nightfall light filtered through heavy fog. No direct sunlight. Focus sits on the two large leaning trunks and the water passage, but not perfectly locked or clinically sharp. Foreground branches can be heavily out of focus. Background fades strongly into fog. Natural imperfect real-camera rendering, subtle film grain, slight sensor noise, mild lens softness, soft white bloom in the fog, realistic wet bark texture, realistic water texture, material wear, aged surface, and traces of use.\u201d",
+      "width": 2752,
+      "height": 1536
+    }
+  ],
+  "visual-styles": [
+    {
+      "file": "ref/docs-images/visual-styles-01.jpg",
+      "source_url": "https://flick.art/docs/assets/7c80fa3dd4824845.jpg",
+      "alt": "The Explore Styles dialog with All (913) and Saved Styles (0) tabs, Create My Style button, category filters Cinematic to 3D, and a grid of style thumbnails.",
+      "width": 2400,
+      "height": 1370
+    },
+    {
+      "file": "ref/docs-images/visual-styles-02.png",
+      "source_url": "https://flick.art/docs/assets/2b9a1c767ca74d13.png",
+      "alt": "The Create My Style dialog with Upload Style Reference marked Start Here (Upload up to 5 images) beside a faded Create My LoRA card marked Coming Soon.",
+      "width": 1730,
+      "height": 1175
+    },
+    {
+      "file": "ref/docs-images/visual-styles-03.png",
+      "source_url": "https://flick.art/docs/assets/441f458484bc81be.png",
+      "alt": "A selected image node and its menu, with Save as Style below Image, Video and Audio.",
+      "width": 1210,
+      "height": 780
+    }
+  ],
+  "camera-control": [
+    {
+      "file": "ref/docs-images/camera-control-01.png",
+      "source_url": "https://flick.art/docs/assets/8c26734b17524731.png",
+      "alt": "The Camera Control panel with Qwen Camera Control, sliders Rotation -30\u00b0, Tilt 15\u00b0 and Forward 5.0, a Source Image, a prompt box and a 10 credit button.",
+      "width": 1500,
+      "height": 1425
+    }
+  ],
+  "character-reference": [
+    {
+      "file": "ref/docs-images/character-reference-01.jpg",
+      "source_url": "https://flick.art/docs/assets/5db124f23aab4324.jpg",
+      "alt": "A generated reference sheet from the Flick residency film Happy Souls Alive: the elderly tailor in four views plus three expressions, on a plain background so nothing competes with the character.",
+      "width": 2400,
+      "height": 1339
+    },
+    {
+      "file": "ref/docs-images/character-reference-02.gif",
+      "source_url": "https://flick.art/docs/assets/f0a636330e24441d.gif",
+      "alt": "Selecting an image, choosing Image then Character Reference, adding a scene under Reference Scene, and writing the prompt. The still used here is a placeholder, not a three-view sheet.",
+      "width": 1600,
+      "height": 1588,
+      "extracted_frames": [
+        "ref/docs-images/gif-frames/character-reference-02_frame0.png",
+        "ref/docs-images/gif-frames/character-reference-02_frame1.png",
+        "ref/docs-images/gif-frames/character-reference-02_frame2.png",
+        "ref/docs-images/gif-frames/character-reference-02_frame3.png"
+      ]
+    },
+    {
+      "file": "ref/docs-images/character-reference-03.png",
+      "source_url": "https://flick.art/docs/assets/3daf458484bc8046.png",
+      "alt": "A full-body turnaround of a heavy bearded man in a leather apron and armored arm, beside a Character Reference Sheet with face views from front, side and back.",
+      "width": 2258,
+      "height": 724
+    }
+  ],
+  "character-consistency-three-shots": [
+    {
+      "file": "ref/docs-images/character-consistency-three-shots-01.png",
+      "source_url": "https://flick.art/docs/assets/3daf458484bc80ee.png",
+      "alt": "A Character: Theodred group of reference sheets and turnarounds of a red-haired young man in worn medieval clothes, plus an 11th-Century English Dagger.",
+      "width": 2512,
+      "height": 962
+    },
+    {
+      "file": "ref/docs-images/character-consistency-three-shots-02.png",
+      "source_url": "https://flick.art/docs/assets/3daf458484bc807e.png",
+      "alt": "A picker for Character: Theodred reference images with an Add all button, listing turnarounds and a dagger, above an image prompt box set to 21:9.",
+      "width": 2000,
+      "height": 1312
+    },
+    {
+      "file": "ref/docs-images/character-consistency-three-shots-03.jpg",
+      "source_url": "https://flick.art/docs/assets/027f22b9af7243bd.jpg",
+      "alt": "Wide. She is small in the shop; the bun, the dress, and the apron do the recognizing.",
+      "width": 2400,
+      "height": 1339
+    },
+    {
+      "file": "ref/docs-images/character-consistency-three-shots-04.jpg",
+      "source_url": "https://flick.art/docs/assets/ef6dc728e6dc4e3d.jpg",
+      "alt": "Medium. The face and hair become clear at the sewing machine, and the costume still matches the sheet.",
+      "width": 1376,
+      "height": 768
+    },
+    {
+      "file": "ref/docs-images/character-consistency-three-shots-05.jpg",
+      "source_url": "https://flick.art/docs/assets/894a989caaa341ee.jpg",
+      "alt": "Close-up. Only her hands and the rose; the aged hands and the red fabric are the details that must survive here.",
+      "width": 2400,
+      "height": 1339
+    }
+  ]
+}

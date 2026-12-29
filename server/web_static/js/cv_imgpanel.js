@@ -1,0 +1,1009 @@
+import { api, esc, icon, toast, mediaUrl, readFileAsB64 } from './api.js';
+import { S } from './state.js';
+import { showExtMenu } from './ui_ext.js';
+import {
+  CV, modelInfo, modelsForKind, pickModel, nodePrompt, nodeDisplayTitle,
+  imageUrlForNode, imageNodeGroups, loadAssetImageItems, ratioDimsForResolution,
+  genForNode, ASPECT_LIST, runBatch,
+} from './cv_util.js';
+import { scheduleNoteSave } from './cv_nodes.js';
+import { refinePromptModal, ensureH3ImageTermsAccepted } from './prompt_refine_ui.js';
+import {
+  modelOptionsHtmlRich, modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros,
+  openRefPicker, openExploreStylesModal,
+} from './cv_image_studio.js';
+
+const DEFAULT_PROMPT_PH = 'Describe the image you want to generate... (or connect a text node) · @ to reference an asset';
+const EDIT_MERGE_PH = 'Describe what to change or how to merge the references...';
+
+const P = {
+  open: false,
+  anchorNodeId: '',
+  genId: '',
+  sourceNodeId: '',
+  editMode: '',
+  panelTitle: '',
+  promptPlaceholder: DEFAULT_PROMPT_PH,
+  fixedBase: false,
+  model: '',
+  resolution: '1k',
+  format: 'png',
+  ratio: '16:9',
+  count: 1,
+  prompt: '',
+  negativePrompt: '',
+  seed: -1,
+  styleOverride: '',
+  showGear: false,
+  refs: [],
+  running: false,
+};
+
+let listenersInit = false;
+let posRaf = 0;
+let activeRefPicker = null;
+let mention = null; // { start, query, idx, items }
+let styleRefCache = '';
+
+function lsGet(k, def) {
+  try { return localStorage.getItem(k) || def; } catch { return def; }
+}
+
+export function isImagePanelOpen() { return P.open; }
+export function imagePanelAnchorId() { return P.open ? P.anchorNodeId : ''; }
+
+function panelEl() {
+  const shell = document.getElementById('canvas-shell');
+  if (!shell) return null;
+  let el = document.getElementById('cv-imgpanel');
+  if (!el || el.parentElement !== shell) {
+    if (!el) el = document.createElement('div');
+    el.id = 'cv-imgpanel';
+    el.className = 'cs-ig-panel';
+    el.dataset.stopDrag = '1';
+    shell.appendChild(el);
+  }
+  return el;
+}
+
+function safeParams(g) {
+  try { return (g && g.params_json) ? (JSON.parse(g.params_json) || {}) : {}; } catch { return {}; }
+}
+
+function supportedResolutions(m) {
+  if (!m || !m.supports_resolution) {
+    const one = String((m && m.resolutions) || '1k').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    return one.length ? one : ['1k'];
+  }
+  const list = String(m.resolutions || '1k,2k').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  return list.length ? list : ['1k'];
+}
+
+function normalizeResolution() {
+  const m = modelInfo(P.model);
+  const opts = supportedResolutions(m);
+  if (!opts.includes(String(P.resolution || '').toLowerCase())) P.resolution = opts[0] || '1k';
+  else P.resolution = String(P.resolution).toLowerCase();
+}
+
+function availableFrameModels() {
+  return modelsForKind('frame').filter(m => m.available);
+}
+
+export function defaultPanelModelId(isEdit = false) {
+  const avail = availableFrameModels();
+  const findAvail = id => avail.find(m => m.id === id);
+  if (isEdit) {
+    const pick = findAvail('p-image-edit') || findAvail('qwen-image-edit-2511') || findAvail('seedream-v4-edit')
+      || avail.find(m => m.supports_edit) || avail[0];
+    return pick ? pick.id : 'p-image-edit';
+  }
+  const pick = findAvail('black-forest-labs-flux-1-schnell') || findAvail('studio_concept') || avail[0];
+  return pick ? pick.id : 'studio_concept';
+}
+
+function ensureUsableModel(preferredId, isEdit) {
+  const m = preferredId ? modelInfo(preferredId) : null;
+  if (m && m.available && (isEdit ? m.supports_edit || m.kind === 'frame' : true)) {
+    // In plain mode allow any available frame model (including edit-only T2I-edit models with hint)
+    return m.id;
+  }
+  return defaultPanelModelId(isEdit);
+}
+
+function linkedPromptInfo(anchorId) {
+  const edge = CV.edges.find(e => e.dst_id === anchorId && e.role === 'prompt') || null;
+  const note = edge ? (CV.nodes.get(edge.src_id) || null) : null;
+  return { edge: note ? edge : null, note: note || null };
+}
+
+function refFromNode(n, role = 'reference') {
+  return { node_id: n.id, role, img: imageUrlForNode(n), title: nodeDisplayTitle(n) };
+}
+
+function refFromKey(key, lookupMap) {
+  if (lookupMap && lookupMap.has(key)) {
+    const item = lookupMap.get(key);
+    if (item.node_id || key.startsWith('/media/')) {
+      return key.startsWith('/media/')
+        ? { path: item.key || key, role: 'reference', img: item.img || key, title: item.title || 'Asset' }
+        : { node_id: key, role: 'reference', img: item.img || '', title: item.title || key };
+    }
+  }
+  if (key.startsWith('/media/')) {
+    const clean = key.split('/').pop() || 'image';
+    return { path: key, role: 'reference', img: key, title: clean };
+  }
+  const n = CV.nodes.get(key);
+  if (n) return refFromNode(n);
+  return { node_id: key, role: 'reference', img: '', title: key };
+}
+
+function refsFromStageRefs(list) {
+  const out = [];
+  if (!Array.isArray(list)) return out;
+  for (const r of list) {
+    if (!r) continue;
+    const key = r.node_id || r.path || '';
+    if (!key) continue;
+    if (P.fixedBase && key === P.sourceNodeId) continue;
+    const base = refFromKey(key, null);
+    out.push({ ...base, role: r.role || 'reference' });
+  }
+  return out;
+}
+
+function buildLookupMap() {
+  const map = new Map();
+  for (const g of imageNodeGroups()) for (const it of (g.items || [])) map.set(it.key, it);
+  return map;
+}
+
+function maxModelRefs(m = modelInfo(P.model)) {
+  if (!m) return 0;
+  const n = Number(m.max_identity_refs);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function maxSelectableRefs() {
+  const baseCount = (P.fixedBase && P.sourceNodeId) ? 1 : 0;
+  return Math.max(0, maxModelRefs() - baseCount);
+}
+
+function refCountLabel() {
+  const used = P.refs.length + ((P.fixedBase && P.sourceNodeId) ? 1 : 0);
+  const m = modelInfo(P.model);
+  const cap = m ? maxModelRefs(m) : 0;
+  return `${used} of ${cap}`;
+}
+
+export function positionImagePanel() {
+  if (!P.open) return;
+  const panel = document.getElementById('cv-imgpanel');
+  const shell = document.getElementById('canvas-shell');
+  const n = P.anchorNodeId ? CV.nodes.get(P.anchorNodeId) : null;
+  if (!panel || !shell || !n || S.tab !== 'canvas') {
+    if (P.open) closeImagePanel();
+    return;
+  }
+  const shW = shell.clientWidth || window.innerWidth;
+  const shH = shell.clientHeight || window.innerHeight;
+  const pw = panel.offsetWidth || 600;
+  const ph = panel.offsetHeight || 400;
+  const cam = S.canvasCam || { x: 0, y: 0, zoom: 1 };
+  const z = cam.zoom || 1;
+  const sx = (n.x - cam.x) * z;
+  const sy = (n.y - cam.y) * z;
+  const sw = n.w * z;
+  const sh = n.h * z;
+
+  let left = sx + sw - pw;
+  if (left < 52) left = sx;
+  left = Math.max(8, Math.min(left, shW - pw - 10));
+
+  let top = sy + sh + 10;
+  if (top + ph > shH - 10) {
+    const above = sy - ph - 10;
+    if (above >= 52) top = above;
+    else top = Math.max(52, Math.min(top, shH - ph - 10));
+  }
+  panel.style.left = `${Math.round(left)}px`;
+  panel.style.top = `${Math.round(top)}px`;
+}
+
+function startPosLoop() {
+  if (posRaf) cancelAnimationFrame(posRaf);
+  const tick = () => {
+    if (!P.open) { posRaf = 0; return; }
+    positionImagePanel();
+    posRaf = requestAnimationFrame(tick);
+  };
+  posRaf = requestAnimationFrame(tick);
+}
+
+export function closeImagePanel() {
+  P.open = false;
+  mention = null;
+  if (posRaf) { cancelAnimationFrame(posRaf); posRaf = 0; }
+  if (activeRefPicker) {
+    try { activeRefPicker.close(); } catch {}
+    activeRefPicker = null;
+  }
+  const el = document.getElementById('cv-imgpanel');
+  if (el) { el.style.display = 'none'; el.innerHTML = ''; }
+}
+
+function projectStyleInfo() {
+  const p = (S.bundle && S.bundle.project) || {};
+  const hasStyle = !!(p.style_name || p.style_prompt);
+  const label = p.style_name ? p.style_name : 'No style';
+  let thumb = '';
+  if (hasStyle) {
+    const list = Array.isArray(S.styles) ? S.styles : [];
+    const st = list.find(s => s.name === p.style_name && s.ref_path);
+    if (st && st.ref_path) thumb = mediaUrl(st.ref_path);
+    if (!thumb && styleRefCache) thumb = styleRefCache;
+  }
+  return { label, hasStyle, thumb };
+}
+
+function styleChipInnerHtml() {
+  const st = projectStyleInfo();
+  const dot = st.thumb
+    ? `<img class="cs-ig-style-thumb" src="${esc(st.thumb)}" alt="" />`
+    : `<span class="cs-ig-style-dot ${st.hasStyle ? 'has-style' : ''}"></span>`;
+  return `${dot}<span class="cs-ig-style-name">${esc(st.label)}</span>`;
+}
+
+function lintTipsHtml(promptText) {
+  const p = promptText || '';
+  const tips = [];
+  if (/\b(left|right)\b/i.test(p)) tips.push('Tip: Nano Banana can confuse left/right — try "side facing the window" or "edge near the character"');
+  if (/\b(maybe|could be)\b/i.test(p)) tips.push('Avoid open-ended words like "maybe" or "could be" — state exactly what should be in frame.');
+  if (/\bcinematic\b/i.test(p) && projectStyleInfo().hasStyle) tips.push('Style is pinned by project style — describe lighting/material details instead of "cinematic"');
+  return tips.length ? `<div class="cs-ig-lint">${tips.slice(0, 2).map(t => `<div>${esc(t)}</div>`).join('')}</div>` : '';
+}
+
+function effectivePromptText() {
+  const { note } = linkedPromptInfo(P.anchorNodeId);
+  return note ? (note.body || P.prompt || '') : (P.prompt || '');
+}
+
+function computeRunState() {
+  const m = modelInfo(P.model);
+  const promptOk = !!effectivePromptText().trim();
+  const hasBase = !!(P.sourceNodeId || P.anchorNodeId);
+  const baseRefCount = (P.fixedBase && P.sourceNodeId) ? 1 : 0;
+  const effRefs = P.refs.length + baseRefCount;
+  let disabled = false;
+  let reason = '';
+  if (!m || !m.available) {
+    disabled = true;
+    reason = m && m.provider === 'runpod' ? 'Save your RunPod API key in Settings to run this model' : 'Model unavailable — pick an available model';
+  } else if (P.editMode) {
+    if (m.provider === 'local') {
+      disabled = true; reason = 'Local preview cannot edit images — choose a RunPod Edit model (add RunPod key in Settings)';
+    } else if (m.supports_edit === false || Number(m.max_identity_refs || 0) === 0) {
+      disabled = true; reason = 'Pick an Edit model — this text-to-image model cannot edit images';
+    } else if (!promptOk) {
+      disabled = true; reason = 'Describe what to change first';
+    } else if (P.editMode !== 'character_ref' && !hasBase) {
+      disabled = true; reason = 'Connect or select one source image first';
+    }
+  } else {
+    if (!promptOk) { disabled = true; reason = 'Write a prompt first'; }
+    else if (m.supports_t2i === false && effRefs === 0) { disabled = true; reason = 'Attach at least one reference image for this edit model'; }
+  }
+  const [w, h] = ratioDimsForResolution(P.ratio, P.resolution);
+  const micros = m ? estimateModelCostMicros(m, { resolution: P.resolution, width: w, height: h }) : 0;
+  const totalMicros = micros * (P.count || 1);
+  const costLabel = m && m.provider === 'local' ? 'Free' : formatUsdMicros(totalMicros, m ? m.provider : '');
+  return { disabled, reason, costLabel, m, effRefs, w, h };
+}
+
+function modeBadgeText() {
+  if (P.panelTitle) return P.panelTitle;
+  if (P.editMode === 'edit') return 'Edit & Merge';
+  if (P.editMode === 'style') return 'Change Style';
+  if (P.editMode === 'character_ref') return 'Character Reference';
+  if (P.editMode === 'camera_angle') return 'Camera Control';
+  return '';
+}
+
+function renderRefChipsHtml() {
+  const parts = [];
+  if (P.fixedBase && P.sourceNodeId) {
+    const bn = CV.nodes.get(P.sourceNodeId);
+    const bimg = bn ? imageUrlForNode(bn) : '';
+    const btitle = bn ? nodeDisplayTitle(bn) : 'Base image';
+    parts.push(`<div class="cs-ig-ref-chip base" title="${esc(btitle)} (base image)">
+      ${bimg ? `<img src="${esc(bimg)}" alt="" />` : `<span class="cs-ig-ref-fallback">${icon('image', 18)}</span>`}
+      <span class="cs-ig-base-tag">Base</span>
+    </div>`);
+  }
+  P.refs.forEach((r, i) => {
+    parts.push(`<div class="cs-ig-ref-chip" title="${esc(r.title || 'Reference')}">
+      ${r.img ? `<img src="${esc(mediaUrl(r.img))}" alt="" />` : `<span class="cs-ig-ref-fallback">${icon('image', 18)}</span>`}
+      <button type="button" class="cs-ig-ref-x" data-ig-remove-ref="${i}" title="Remove reference">×</button>
+    </div>`);
+  });
+  parts.push(`<button type="button" class="cs-ig-ref-add" data-ig-act="add-ref" title="Pick reference images from canvas or library">
+    <span class="cs-ig-ref-plus">+</span><span>Optional</span>
+  </button>`);
+  return parts.join('');
+}
+
+export function renderImagePanel(opts = {}) {
+  if (!P.open) return;
+  const panel = panelEl();
+  if (!panel) { P.open = false; return; }
+
+  const keepFocus = opts.keepFocus !== false;
+  const ae = document.activeElement;
+  let focusKey = '', selStart = null, selEnd = null;
+  if (keepFocus && ae && panel.contains(ae)) {
+    focusKey = ae.id || (ae.dataset && (ae.dataset.igChange || ae.dataset.igInput || ae.dataset.igAct)) || '';
+    if (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT') {
+      try { selStart = ae.selectionStart; selEnd = ae.selectionEnd; } catch {}
+    }
+  }
+
+  const m = modelInfo(P.model);
+  const { edge: linkedEdge, note: linkedNote } = linkedPromptInfo(P.anchorNodeId);
+  const rs = computeRunState();
+  const maxRefs = maxModelRefs(m);
+  const baseOffset = (P.fixedBase && P.sourceNodeId) ? 1 : 0;
+  const atCap = P.refs.length + baseOffset >= maxRefs;
+  const badge = modeBadgeText();
+  const placeholder = linkedEdge ? 'Prompt from connected text note — edits sync to the note…' : P.promptPlaceholder;
+  const promptVal = linkedNote ? (noteText(linkedNote)) : P.prompt;
+
+  const resOpts = supportedResolutions(m);
+  const fmtOpts = [['png', 'PNG'], ['jpeg', 'JPG']];
+
+  const hints = [];
+  if (maxRefs === 0) {
+    hints.push(`<div class="cs-ig-noref-note"><span>This text-to-image model doesn't use reference images</span> <button type="button" data-ig-act="use-edit-model">Use an Edit model</button></div>`);
+  }
+  if (P.editMode && m && m.available && m.provider !== 'local' && m.supports_edit === false) {
+    hints.push(`<div class="cs-ig-inline-hint">Pick an Edit model to apply this edit.</div>`);
+  } else if (P.editMode && m && (m.provider === 'local' || !m.available)) {
+    hints.push(`<div class="cs-ig-inline-hint">Image editing runs on RunPod Public Endpoints — add your RunPod API key in Settings and choose a RunPod Edit model.</div>`);
+  }
+
+  panel.innerHTML = `
+    <div class="cs-ig-head" data-stop-drag="1">
+      <div class="cs-ig-head-row">
+        <select id="cs-ig-model" class="cs-ig-sel cs-ig-model" data-ig-change="model" title="Generation model">${modelOptionsHtmlRich(modelsForKind('frame').map(m => ({ ...m, label: String(m.label || m.id).replace(/\s*\(RunPod Public\)\s*/g, '') })), P.model, { kind: 'frame', allowLocal: true })}</select>
+        <select class="cs-ig-sel cs-ig-res" data-ig-change="resolution" title="Resolution" ${resOpts.length <= 1 ? '' : ''}>
+          ${resOpts.map(r => `<option value="${esc(r)}" ${r === P.resolution ? 'selected' : ''}>${esc(r.toUpperCase())}</option>`).join('')}
+        </select>
+        <select class="cs-ig-sel cs-ig-fmt" data-ig-change="format" title="Image format">
+          ${fmtOpts.map(([v, l]) => `<option value="${v}" ${P.format === v ? 'selected' : ''}>${l}</option>`).join('')}
+        </select>
+        <button type="button" class="cs-ig-icon-btn ${P.showGear ? 'active' : ''}" data-ig-act="gear" title="Seed & negative prompt">${icon('settings', 15)}</button>
+        <button type="button" class="cs-ig-icon-btn" data-ig-act="close" title="Close panel">${icon('x', 16)}</button>
+      </div>
+      ${badge ? `<div class="cs-ig-subhead"><span class="cs-ig-mode-pill">${esc(badge)}</span><span class="cs-ig-subhead-model">${m ? esc(String(m.label).replace(/\s*\(RunPod Public\)\s*/g, '')) : ''}</span></div>` : ''}
+      <div class="cs-ig-gear-row" style="display:${P.showGear ? 'flex' : 'none'}">
+        <label>Seed <input type="number" class="cs-ig-inp cs-ig-seed" data-ig-input="seed" value="${esc(P.seed)}" title="Seed (-1 = random)" /></label>
+        ${m && m.supports_negative === false ? '<span class="cs-ig-neg-off" style="font-size:11px;color:#6a6e77">Negative prompt not used by this model</span>' : `<label class="cs-ig-neg-lbl">Negative <input type="text" class="cs-ig-inp cs-ig-neg" data-ig-input="negative" value="${esc(P.negativePrompt)}" placeholder="Negative prompt…" /></label>`}
+      </div>
+    </div>
+    <div class="cs-ig-body" data-stop-drag="1">
+      <div class="cs-ig-refs-line">
+        <span class="cs-ig-refs-lbl">Reference Image(s):</span>
+        <span class="cs-ig-ref-cnt" data-role="refcount">${esc(refCountLabel())}</span>
+        ${atCap && maxRefs > 0 ? `<span class="cs-ig-ref-cap-note">max</span>` : ''}
+      </div>
+      <div class="cs-ig-refs-strip" data-role="refstrip">${renderRefChipsHtml()}</div>
+      ${hints.join('')}
+      ${linkedEdge ? `<div class="cs-ig-linked-row">${icon('link', 12)} <span>From connected text note</span> <button type="button" data-ig-act="disconnect" data-eid="${esc(linkedEdge.id)}">Disconnect</button></div>` : ''}
+      <div class="cs-ig-prompt-wrap">
+        <textarea id="cs-ig-prompt" class="cs-ig-prompt ${linkedEdge ? 'linked' : ''}" placeholder="${esc(placeholder)}" spellcheck="true">${esc(promptVal)}</textarea>
+        <div class="cs-ig-mention" id="cs-ig-mention" style="display:none"></div>
+      </div>
+      <div class="cs-ig-lint-host">${lintTipsHtml(promptVal)}</div>
+      <div class="cs-ig-foot">
+        <span class="cs-ig-foot-left">${m ? esc(modelCostRangeLabel(m)) : ''}</span>
+        <div class="cs-ig-foot-right">
+          <button type="button" class="cs-ig-pill-btn cs-ig-ratio" data-ig-act="ratio" title="Aspect ratio">▭ ${esc(P.ratio)}</button>
+          <button type="button" class="cs-ig-pill-btn cs-ig-style" data-ig-act="style" title="Visual style — click to change">${styleChipInnerHtml()}</button>
+          <button type="button" class="cs-ig-pill-btn cs-ig-refine" data-ig-act="refine" title="Refine prompt with AI agent for selected model">✨ Refine</button>
+          <select class="cs-ig-sel cs-ig-count" data-ig-change="count" title="Number of images">
+            ${[1, 2, 3, 4].map(n => `<option value="${n}" ${P.count === n ? 'selected' : ''}>${n}x</option>`).join('')}
+          </select>
+          <button type="button" class="cs-ig-run ${rs.disabled ? 'disabled' : ''}" data-ig-act="run" ${rs.disabled ? 'disabled' : ''} title="${esc(rs.disabled ? rs.reason : 'Run image generation')}">
+            <span class="cs-ig-run-dot"></span><span class="cs-ig-run-cost">${esc(rs.costLabel)}</span><span class="cs-ig-run-arr">↑</span>
+          </button>
+        </div>
+      </div>
+    </div>`;
+
+  const modelSel = panel.querySelector('#cs-ig-model');
+  if (modelSel && modelSel.value !== P.model) modelSel.value = P.model;
+
+  panel.style.display = 'block';
+  positionImagePanel();
+  renderMentionDropdown();
+
+  if (focusKey) {
+    let target = null;
+    if (focusKey === 'cs-ig-prompt' || focusKey === 'prompt') target = panel.querySelector('#cs-ig-prompt');
+    if (!target) target = panel.querySelector(`[data-ig-change="${CSS.escape(focusKey)}"]`) || panel.querySelector(`[data-ig-input="${CSS.escape(focusKey)}"]`) || panel.querySelector(`[data-ig-act="${CSS.escape(focusKey)}"]`);
+    if (target) {
+      try { target.focus({ preventScroll: true }); } catch {}
+      if (selStart !== null && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) {
+        try { target.setSelectionRange(selStart, selEnd); } catch {}
+      }
+    }
+  }
+}
+
+function noteText(n) {
+  return (CV.localNoteText && CV.localNoteText.has(n.id)) ? CV.localNoteText.get(n.id) : (n.body || '');
+}
+
+function updateRunAndLintOnly() {
+  const panel = document.getElementById('cv-imgpanel');
+  if (!panel || !P.open) return;
+  const rs = computeRunState();
+  const btn = panel.querySelector('[data-ig-act="run"]');
+  if (btn) {
+    btn.disabled = rs.disabled;
+    btn.classList.toggle('disabled', rs.disabled);
+    btn.title = rs.disabled ? rs.reason : 'Run image generation';
+    const c = btn.querySelector('.cs-ig-run-cost');
+    if (c) c.textContent = rs.costLabel;
+  }
+  const lh = panel.querySelector('.cs-ig-lint-host');
+  if (lh) lh.innerHTML = lintTipsHtml(effectivePromptText());
+}
+
+// ---------------- @ mention autocomplete ----------------
+
+function mentionCandidates(query) {
+  const q = String(query || '').toLowerCase();
+  const out = [];
+  const seen = new Set();
+  for (const n of CV.nodes.values()) {
+    if (seen.has(n.id)) continue;
+    const isChar = n.kind === 'character_card';
+    const img = imageUrlForNode(n);
+    if (!img && !isChar) continue;
+    if (n.kind === 'gen_video' || n.kind === 'video_ref' || n.kind === 'gen_audio' || n.kind === 'audio_ref' || n.kind === 'text_note' || n.kind === 'text_label' || n.kind === 'section') continue;
+    const title = nodeDisplayTitle(n);
+    const hay = title.toLowerCase();
+    if (q && !hay.includes(q)) continue;
+    seen.add(n.id);
+    out.push({ nodeId: n.id, title, img, rank: !q || hay.startsWith(q) ? 0 : 1 });
+  }
+  out.sort((a, b) => a.rank - b.rank);
+  return out.slice(0, 8);
+}
+
+function closeMentionList() {
+  mention = null;
+  const box = document.getElementById('cs-ig-mention');
+  if (box) { box.style.display = 'none'; box.innerHTML = ''; }
+}
+
+function renderMentionDropdown() {
+  const box = document.getElementById('cs-ig-mention');
+  if (!box) return;
+  if (!mention || !mention.items.length) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  box.innerHTML = mention.items.map((it, i) => `<button type="button" class="cs-ig-mention-item ${i === mention.idx ? 'active' : ''}" data-ig-mention="${i}">
+    ${it.img ? `<img src="${esc(it.img)}" alt="" />` : `<span class="cs-ig-mention-ic">${icon('users', 14)}</span>`}
+    <span class="cs-ig-mention-title">${esc(it.title)}</span>
+  </button>`).join('');
+  box.style.display = 'block';
+}
+
+function checkMentionFromTextarea(ta) {
+  const pos = ta.selectionStart ?? ta.value.length;
+  const before = ta.value.slice(0, pos);
+  const m = before.match(/(?:^|\s)@([^\s@]{0,30})$/);
+  if (!m) { if (mention) closeMentionList(); return; }
+  const items = mentionCandidates(m[1]);
+  mention = { start: pos - m[1].length - 1, query: m[1], idx: 0, items };
+  renderMentionDropdown();
+}
+
+function chooseMention(index = -1) {
+  if (!mention || !mention.items.length) return;
+  const it = mention.items[index >= 0 ? index : mention.idx] || mention.items[0];
+  const ta = document.getElementById('cs-ig-prompt');
+  if (!ta || !it) { closeMentionList(); return; }
+  const pos = ta.selectionStart ?? ta.value.length;
+  const insert = `@${it.title} `;
+  const nextVal = ta.value.slice(0, mention.start) + insert + ta.value.slice(pos);
+  ta.value = nextVal;
+  const caret = mention.start + insert.length;
+  ta.focus({ preventScroll: true });
+  ta.setSelectionRange(caret, caret);
+  P.prompt = nextVal;
+  closeMentionList();
+
+  const maxRefs = maxModelRefs();
+  const already = P.refs.some(r => r.node_id === it.nodeId);
+  if (!already) {
+    if (maxRefs === 0 || P.refs.length >= maxSelectableRefs()) {
+      toast(maxRefs === 0 ? `This text-to-image model takes no reference images — @ mention added to prompt text` : `Reference limit of ${maxRefs} reached — @ mention added to prompt text`);
+      renderImagePanel();
+      return;
+    }
+    const n = CV.nodes.get(it.nodeId);
+    if (n) P.refs.push(refFromNode(n));
+  }
+  renderImagePanel();
+}
+
+// ---------------- Reference picker ----------------
+
+function openImageRefPicker(anchorEl) {
+  if (activeRefPicker) { try { activeRefPicker.close(); } catch {} activeRefPicker = null; }
+  const maxSel = maxSelectableRefs();
+  if (maxSel <= 0) {
+    toast('This model takes no reference images — switch to an Edit model to attach references');
+    return;
+  }
+  const lookup = buildLookupMap();
+  const picker = openRefPicker({
+    anchorEl,
+    max: maxSel,
+    title: 'Reference Image(s)',
+    getGroups: () => {
+      const gs = imageNodeGroups();
+      // Refresh lookup with canvas items for onPick
+      for (const g of gs) for (const it of (g.items || [])) lookup.set(it.key, it);
+      return gs;
+    },
+    loadAssetItems: async () => {
+      const items = await loadAssetImageItems();
+      for (const it of items) lookup.set(it.key, it);
+      return items;
+    },
+    selectedKeys: P.refs.map(r => r.node_id || r.path || ''),
+    onPick: (keys) => {
+      const prevByKey = new Map(P.refs.map(r => [r.node_id || r.path || '', r]));
+      P.refs = (keys || []).slice(0, maxSel).map(k => prevByKey.get(k) || refFromKey(k, lookup));
+      renderImagePanel();
+    },
+    onUpload: async (files) => {
+      const urls = [];
+      for (const f of Array.from(files || [])) {
+        const b64 = await readFileAsB64(f);
+        const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
+        if (up && up.url) urls.push(up.url);
+      }
+      for (const u of urls) if (!lookup.has(u)) lookup.set(u, { key: u, title: u.split('/').pop(), img: u });
+      return urls;
+    },
+  });
+  activeRefPicker = picker;
+}
+
+// ---------------- Actions & Run ----------------
+
+const settleGenIds = new Set();
+let settleTimer = null;
+let settleTicks = 0;
+let settleQuiet = 0;
+
+export function scheduleGensSettle(genIds) {
+  (genIds || []).forEach(id => { if (id) settleGenIds.add(id); });
+  if (settleTimer) return;
+  settleTicks = 0;
+  settleQuiet = 0;
+  const tick = async () => {
+    settleTicks++;
+    try {
+      if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true }).catch(() => {});
+      if (CV.hooks.syncAll) CV.hooks.syncAll();
+    } catch {}
+    let anyActive = settleGenIds.size > 0;
+    if (settleGenIds.size > 0) {
+      anyActive = false;
+      for (const id of settleGenIds) {
+        const g = CV.gensById.get(id);
+        if (!g || ['queued', 'running', 'submitted'].includes(g.status)) { anyActive = true; break; }
+      }
+    }
+    if (!anyActive) settleQuiet++; else settleQuiet = 0;
+    if ((settleQuiet >= 2 && settleTicks >= 3) || settleTicks >= 20) {
+      clearInterval(settleTimer);
+      settleTimer = null;
+      settleGenIds.clear();
+    }
+  };
+  settleTimer = setInterval(tick, 2000);
+  setTimeout(tick, 450);
+}
+
+async function refreshCanvasAfterRun() {
+  if (window.__appActions && window.__appActions.triggerPoll) window.__appActions.triggerPoll();
+  if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true }).catch(() => {});
+  if (CV.hooks.syncAll) CV.hooks.syncAll();
+}
+
+async function refreshProjectStyleState() {
+  if (!S.projectId) return;
+  try {
+    const res = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}`);
+    if (res && res.project) S.bundle = res;
+    else if (res && res.id) S.bundle = Object.assign({}, S.bundle || {}, { project: res });
+    S.styles = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/styles`).catch(() => S.styles || []);
+  } catch {}
+  if (window.__appActions && window.__appActions.refreshTopbar) window.__appActions.refreshTopbar();
+  else {
+    const chip = document.getElementById('style-chip');
+    const p = (S.bundle && S.bundle.project) || {};
+    if (chip) {
+      const sp = chip.querySelector('span');
+      if (sp) sp.textContent = p.style_name || 'No style';
+    }
+  }
+  if (P.open) renderImagePanel();
+}
+
+function openStyleExplorer() {
+  openExploreStylesModal({
+    projectId: S.projectId,
+    onApplied: async () => { await refreshProjectStyleState(); },
+  });
+}
+
+function openRatioMenu(btn) {
+  const r = btn.getBoundingClientRect();
+  showExtMenu(r.left, r.top - 8, ASPECT_LIST.map(ar => ({
+    label: ar,
+    icon: 'frame',
+    active: P.ratio === ar,
+    right: P.ratio === ar ? '✓' : '',
+    action: () => {
+      P.ratio = ar;
+      try { localStorage.setItem('cvLastRatio', ar); } catch {}
+      renderImagePanel();
+    },
+  })));
+  // Position above button if menu opened downwards overlaps footer
+}
+
+function switchToEditModel() {
+  const avail = availableFrameModels();
+  const pick = avail.find(m => m.id === 'qwen-image-edit-2511') || avail.find(m => m.id === 'p-image-edit') || avail.find(m => m.supports_edit) || null;
+  if (!pick) {
+    toast('Add your RunPod API key in Settings to enable Edit models', true, 4600);
+    return;
+  }
+  P.model = pick.id;
+  normalizeResolution();
+  renderImagePanel();
+}
+
+async function runPanelGenerate() {
+  if (P.running) return;
+  const rs = computeRunState();
+  if (rs.disabled) { toast(rs.reason || 'Generation unavailable', true, 4200); return; }
+  const m = rs.m;
+  if (P.model === 'minimax-h3-image' || (m && m.id === 'minimax-h3-image')) {
+    if (!(await ensureH3ImageTermsAccepted())) return;
+  }
+  const negForRun = (m && m.supports_negative === false) ? '' : (P.negativePrompt || '');
+  P.running = true;
+  updateRunAndLintOnly();
+  try {
+    const { note } = linkedPromptInfo(P.anchorNodeId);
+    const prompt = note ? (noteText(note).trim()) : (P.prompt || '').trim();
+    if (note) {
+      try { await runBatch(note.canvas_id, [{ op: 'update', id: note.id, body: note.body || prompt }]); } catch {}
+    }
+    const anchor = CV.nodes.get(P.anchorNodeId);
+    const extraRefs = P.refs
+      .filter(r => !(P.fixedBase && r.node_id && r.node_id === P.sourceNodeId))
+      .map(r => {
+        const o = { role: r.role || 'reference' };
+        if (r.node_id) o.node_id = r.node_id;
+        if (r.path) o.path = r.path;
+        return o;
+      });
+
+    let res;
+    if (!P.editMode) {
+      let gid = P.genId;
+      if (!gid) {
+        const ph = await api('/api/v1/generations/placeholder', 'POST', {
+          project_id: S.projectId, scene_id: (anchor && anchor.scene_id) || S.activeSceneId || '',
+          canvas_id: (anchor && anchor.canvas_id) || '', model: P.model, provider: m.provider, title: 'Image',
+          aspect_ratio: P.ratio, resolution: P.resolution, format: P.format,
+        });
+        gid = ph.gen_id;
+        P.genId = gid;
+        if (ph.node_id) P.anchorNodeId = ph.node_id;
+      }
+      const body = {
+        prompt, model: P.model, provider: m.provider,
+        width: rs.w, height: rs.h, aspect_ratio: P.ratio, resolution: P.resolution, format: P.format,
+        count: P.count, negative_prompt: negForRun, refs: P.refs.map(r => {
+          const o = { role: r.role || 'reference' };
+          if (r.node_id) o.node_id = r.node_id;
+          if (r.path) o.path = r.path;
+          return o;
+        }),
+        edit_mode: '', style_prompt_override: P.styleOverride || '',
+        source_node_id: P.sourceNodeId || '',
+      };
+      if (P.seed !== '' && P.seed !== null && Number(P.seed) >= 0) body.seed = Number(P.seed);
+      res = await api(`/api/v1/generations/${encodeURIComponent(gid)}/run-panel`, 'POST', body);
+    } else {
+      const srcNode = P.sourceNodeId ? CV.nodes.get(P.sourceNodeId) : null;
+      const sourceImgUrl = srcNode ? imageUrlForNode(srcNode) : '';
+      res = await api('/api/v1/images/stage-edit', 'POST', {
+        project_id: S.projectId, scene_id: (srcNode && srcNode.scene_id) || (anchor && anchor.scene_id) || S.activeSceneId || '',
+        source_node_id: P.sourceNodeId, source_url: sourceImgUrl, edit_mode: P.editMode || 'edit',
+        prompt, model: P.model, provider: m.provider,
+        width: rs.w, height: rs.h, aspect_ratio: P.ratio, resolution: P.resolution, format: P.format,
+        count: P.count, refs: extraRefs, negative_prompt: negForRun, style_prompt_override: P.styleOverride || '',
+      });
+    }
+
+    if (res && res.approval_id) {
+      toast('Staged for approval — review in Approvals or press Run on the staged card', false, 4800);
+    } else if (m.provider === 'local') {
+      toast('Rendering locally on this machine…');
+    } else if (P.model === 'minimax-h3-image') {
+      toast('Running MiniMax H3 Image on RunPod…');
+    } else {
+      toast('Running on RunPod Public Endpoints…');
+    }
+    await refreshCanvasAfterRun();
+    scheduleGensSettle(res && res.gen_ids);
+    positionImagePanel();
+  } catch (e) {
+    toast(e && e.message ? e.message : 'Generation failed', true, 5600);
+  } finally {
+    P.running = false;
+    if (P.open) renderImagePanel({ keepFocus: true });
+  }
+}
+
+// ---------------- Public openers ----------------
+
+export function openImagePanel(opts = {}) {
+  const n = opts.nodeId ? CV.nodes.get(opts.nodeId) : null;
+  if (!n) { toast('Select an image node on canvas first', true); return null; }
+  if (CV.genPanel.open) {
+    CV.genPanel.open = false;
+    if (CV.hooks.syncGenPanel) CV.hooks.syncGenPanel();
+  }
+
+  const g = genForNode(n);
+  const params = safeParams(g);
+  const editMode = opts.editMode !== undefined ? opts.editMode : (params.edit_mode || '');
+  const isEdit = !!editMode;
+
+  P.open = true;
+  P.anchorNodeId = n.id;
+  P.genId = opts.genId || (g && g.id) || '';
+  P.sourceNodeId = opts.sourceNodeId !== undefined ? opts.sourceNodeId : (params.source_node_id || (opts.fixedBase ? n.id : ''));
+  P.editMode = editMode;
+  P.fixedBase = !!opts.fixedBase || (isEdit && !!P.sourceNodeId && opts.fixedBase !== false);
+  P.panelTitle = opts.panelTitle || '';
+  P.promptPlaceholder = opts.promptPlaceholder || (editMode === 'edit' ? EDIT_MERGE_PH : DEFAULT_PROMPT_PH);
+  P.model = ensureUsableModel(opts.model || g?.model || '', isEdit);
+  P.resolution = opts.resolution || params.resolution || '1k';
+  normalizeResolution();
+  P.format = opts.format || params.format || (g && g.format) || 'png';
+  if (!['png', 'jpeg'].includes(P.format)) P.format = 'png';
+  P.ratio = opts.ratio || params.aspect_ratio || lsGet('cvLastRatio', '') || (S.bundle && S.bundle.project && S.bundle.project.aspect_ratio) || '16:9';
+  if (!ASPECT_LIST.includes(P.ratio)) P.ratio = '16:9';
+  P.count = Math.max(1, Math.min(8, Number(opts.count || 1) || 1));
+  P.negativePrompt = opts.negativePrompt !== undefined ? opts.negativePrompt : (params.negative_prompt || (g && g.negative_prompt) || '');
+  P.seed = opts.seed !== undefined ? opts.seed : -1;
+  P.styleOverride = opts.stylePromptOverride || '';
+  P.showGear = false;
+  P.running = false;
+  mention = null;
+
+  const { note: linkedNote } = linkedPromptInfo(n.id);
+  if (opts.initialPrompt !== undefined) P.prompt = opts.initialPrompt;
+  else if (linkedNote) P.prompt = noteText(linkedNote);
+  else P.prompt = params.prompt !== undefined && params.prompt !== null ? String(params.prompt) : ((g && g.prompt) || '');
+
+  if (Array.isArray(opts.initialRefs)) {
+    P.refs = opts.initialRefs.slice(0, maxSelectableRefs() || opts.initialRefs.length);
+  } else {
+    const fromParams = refsFromStageRefs(params.refs);
+    const maxSel = maxSelectableRefs();
+    P.refs = maxSel > 0 ? fromParams.slice(0, maxSel) : (maxModelRefs() === 0 ? [] : fromParams);
+  }
+
+  panelEl();
+  renderImagePanel({ keepFocus: false });
+  startPosLoop();
+  return { close: closeImagePanel };
+}
+
+export function openImagePanelForNode(n) {
+  if (!n) return null;
+  return openImagePanel({ nodeId: n.id });
+}
+
+export function openEditMergeImagePanel(n) {
+  if (!n) return null;
+  return openImagePanel({
+    nodeId: n.id,
+    editMode: 'edit',
+    sourceNodeId: n.id,
+    fixedBase: true,
+    panelTitle: 'Edit & Merge',
+    model: defaultPanelModelId(true),
+    promptPlaceholder: EDIT_MERGE_PH,
+    initialPrompt: '',
+    initialRefs: [],
+  });
+}
+
+// ---------------- Event binding & lifecycle ----------------
+
+export function initImageStudioPanel() {
+  if (listenersInit) return;
+  listenersInit = true;
+
+  document.addEventListener('click', async e => {
+    const panel = e.target && e.target.closest ? e.target.closest('#cv-imgpanel') : null;
+    if (!panel) return;
+    const mBtn = e.target.closest('[data-ig-mention]');
+    if (mBtn) {
+      e.preventDefault();
+      chooseMention(Number(mBtn.dataset.igMention));
+      return;
+    }
+    const rm = e.target.closest('[data-ig-remove-ref]');
+    if (rm) {
+      const idx = Number(rm.dataset.igRemoveRef);
+      if (idx >= 0 && idx < P.refs.length) P.refs.splice(idx, 1);
+      renderImagePanel();
+      return;
+    }
+    const b = e.target.closest('[data-ig-act]');
+    if (!b) return;
+    const act = b.dataset.igAct;
+    if (act === 'close') { closeImagePanel(); }
+    else if (act === 'gear') { P.showGear = !P.showGear; renderImagePanel(); }
+    else if (act === 'add-ref') { openImageRefPicker(b); }
+    else if (act === 'use-edit-model') { switchToEditModel(); }
+    else if (act === 'ratio') { openRatioMenu(b); }
+    else if (act === 'style') { openStyleExplorer(); }
+    else if (act === 'run') { await runPanelGenerate(); }
+    else if (act === 'refine') {
+      const anchor = P.anchorNodeId ? CV.nodes.get(P.anchorNodeId) : null;
+      refinePromptModal({
+        kind: 'image',
+        getContext: () => {
+          const ta = document.querySelector('#cv-imgpanel #cs-ig-prompt');
+          const { note } = linkedPromptInfo(P.anchorNodeId);
+          return {
+            prompt: ta ? ta.value : (note ? noteText(note) : (P.prompt || '')),
+            negativePrompt: P.negativePrompt || '',
+            model: P.model,
+            refs: P.refs,
+            sceneId: (anchor && anchor.scene_id) || S.activeSceneId || '',
+            sourceNodeId: P.anchorNodeId || '',
+            editMode: P.editMode || '',
+            aspectRatio: P.ratio || '',
+            projectId: S.projectId || '',
+          };
+        },
+        onApply: (next, neg) => {
+          const ta = document.querySelector('#cv-imgpanel #cs-ig-prompt');
+          if (ta) {
+            ta.value = next;
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+          } else {
+            P.prompt = next;
+          }
+          const curM = modelInfo(P.model);
+          if (curM && curM.supports_negative === false) P.negativePrompt = '';
+          else if (typeof neg === 'string' && neg) P.negativePrompt = neg;
+          updateRunAndLintOnly();
+        },
+      });
+    }
+    else if (act === 'disconnect') {
+      const eid = b.dataset.eid;
+      try {
+        await api(`/api/v1/canvas-edges/${encodeURIComponent(eid)}`, 'DELETE');
+        toast('Disconnected prompt sync');
+        if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true });
+        const n = CV.nodes.get(P.anchorNodeId);
+        P.prompt = n ? nodePrompt(n) : P.prompt;
+        if (CV.hooks.syncAll) CV.hooks.syncAll();
+        renderImagePanel();
+      } catch (err) { toast(err.message || 'Could not disconnect', true); }
+    }
+  });
+
+  document.addEventListener('change', e => {
+    const t = e.target;
+    if (!t || !t.dataset || !P.open) return;
+    const panel = document.getElementById('cv-imgpanel');
+    if (!panel || !panel.contains(t)) return;
+    const kind = t.dataset.igChange;
+    if (kind === 'model') {
+      const m = modelInfo(t.value);
+      if (m && m.available) P.model = m.id;
+      normalizeResolution();
+      if (P.refs.length > maxSelectableRefs() && maxModelRefs() > 0) P.refs = P.refs.slice(0, maxSelectableRefs());
+      renderImagePanel();
+    } else if (kind === 'resolution') {
+      P.resolution = t.value;
+      updateRunAndLintOnly();
+    } else if (kind === 'format') {
+      P.format = t.value;
+    } else if (kind === 'count') {
+      P.count = Math.max(1, Math.min(8, Number(t.value) || 1));
+      updateRunAndLintOnly();
+    }
+  });
+
+  document.addEventListener('input', e => {
+    const t = e.target;
+    if (!t || !t.dataset || !P.open) return;
+    const panel = document.getElementById('cv-imgpanel');
+    if (!panel || !panel.contains(t)) return;
+    const kind = t.dataset.igInput;
+    if (kind === 'seed') {
+      P.seed = t.value.trim() === '' ? -1 : Number(t.value);
+    } else if (kind === 'negative') {
+      P.negativePrompt = t.value;
+    }
+    if (t.id === 'cs-ig-prompt') {
+      P.prompt = t.value;
+      const { note } = linkedPromptInfo(P.anchorNodeId);
+      if (note) {
+        scheduleNoteSave(note.id, t.value);
+      }
+      updateRunAndLintOnly();
+      checkMentionFromTextarea(t);
+    }
+  });
+
+  document.addEventListener('keydown', e => {
+    if (!P.open || e.key !== 'Escape') return;
+    if (!(e.target && e.target.id === 'cs-ig-prompt')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (mention && mention.items.length) closeMentionList();
+    else closeImagePanel();
+  });
+
+  document.addEventListener('keydown', e => {
+    if (!P.open || !(e.target && e.target.id === 'cs-ig-prompt')) return;
+    if (!mention || !mention.items.length) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); mention.idx = (mention.idx + 1) % mention.items.length; renderMentionDropdown(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); mention.idx = (mention.idx - 1 + mention.items.length) % mention.items.length; renderMentionDropdown(); }
+    else if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); e.stopPropagation(); chooseMention(); }
+  });
+
+  // Capture-phase Escape so closing #cv-imgpanel never wipes selection or text notes via app.js handlers
+  window.addEventListener('keydown', e => {
+    if (!P.open || e.key !== 'Escape') return;
+    if (document.querySelector('.cs-backdrop, .cs-float-root, .cs-ref-pop, .cs-popover, .modal-backdrop')) return;
+    if (document.querySelector('.exm-pop')) return;
+    if (mention && mention.items.length && e.target && e.target.id === 'cs-ig-prompt') return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeImagePanel();
+  }, true);
+
+  document.addEventListener('pointerdown', e => {
+    if (!mention) return;
+    if (e.target && e.target.closest && (e.target.closest('#cs-ig-mention') || e.target.id === 'cs-ig-prompt')) return;
+    closeMentionList();
+  });
+
+  window.addEventListener('flick:escape', () => { if (P.open) closeImagePanel(); });
+  window.addEventListener('flick-canvas-redraw', () => { if (P.open) positionImagePanel(); });
+  window.addEventListener('flick:style-changed', () => { styleRefCache = ''; if (P.open) renderImagePanel(); });
+}

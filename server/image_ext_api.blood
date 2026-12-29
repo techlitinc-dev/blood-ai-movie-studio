@@ -1,0 +1,411 @@
+namespace server
+
+@derive(std.Json)
+pub struct PlaceholderBody {
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub canvas_id: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+    pub title: str = "Image",
+    pub edit_mode: str = "",
+    pub source_node_id: str = "",
+    pub aspect_ratio: str = "",
+    pub resolution: str = "1k",
+    pub format: str = "png",
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+}
+
+@derive(std.Json)
+pub struct PlaceholderOut {
+    pub gen: GenRow,
+    pub node_id: str,
+    pub gen_id: str,
+}
+
+@derive(std.Json)
+pub struct PanelRunBody {
+    pub prompt: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+    pub aspect_ratio: str = "",
+    pub resolution: str = "",
+    pub format: str = "",
+    pub count: i64 = 1,
+    pub negative_prompt: str = "",
+    pub seed: Option<i64> = .None,
+    pub refs: Vec<StageRefIn> = [],
+    pub edit_mode: str = "inherit",
+    pub style_prompt_override: str = "",
+    pub rotation: i64 = 0,
+    pub tilt: i64 = 0,
+    pub forward: f64 = 5.0,
+    pub strength: f64 = 0.8,
+    pub source_node_id: str = "",
+}
+
+@derive(std.Json)
+pub struct StageEditBody {
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub source_node_id: str = "",
+    pub source_url: str = "",
+    pub source_take_id: str = "",
+    pub anchor_node_id: str = "",
+    pub edit_mode: str = "edit",
+    pub prompt: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+    pub aspect_ratio: str = "",
+    pub resolution: str = "1k",
+    pub format: str = "png",
+    pub count: i64 = 1,
+    pub refs: Vec<StageRefIn> = [],
+    pub style_prompt_override: str = "",
+    pub rotation: i64 = 0,
+    pub tilt: i64 = 0,
+    pub forward: f64 = 5.0,
+    pub mask_data_b64: str = "",
+}
+
+fn catalog_provider_for(model: str, fallback: str) -> str needs { sql.Db } fails { ApiError } {
+    let cat = models_catalog()?
+    for m in cat { if m.id == model { return m.provider.clone() } }
+    fallback.clone()
+}
+
+pub fn create_placeholder_full(b: PlaceholderBody) -> PlaceholderOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cv = CanvasRow { id: "", scene_id: "", project_id: "", rev: 0, cam_x: 0.0, cam_y: 0.0, cam_zoom: 1.0 }
+    let have_cv = false
+    if !b.canvas_id.is_empty() {
+        cv = get_canvas_by_id(b.canvas_id)?
+        have_cv = true
+    } else if !b.scene_id.is_empty() {
+        cv = get_canvas_by_scene(b.scene_id)?
+        have_cv = true
+    } else if !b.source_node_id.is_empty() {
+        let sn_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${b.source_node_id}")?
+        match sn_opt {
+            .Some(sn) => { cv = get_canvas_by_id(sn.canvas_id)?; have_cv = true },
+            .None => (),
+        }
+    }
+    if !have_cv {
+        let pid0 = b.project_id
+        let p0 = get_project(pid0)?
+        let scid = if !p0.active_scene_id.is_empty() { p0.active_scene_id.clone() } else {
+            let scs = list_all_scenes(pid0)?
+            if scs.len() > 0 { scs[0].id.clone() } else { fail api_err(400, "no_scene", "Create a scene before adding image nodes") }
+        }
+        cv = get_canvas_by_scene(scid)?
+    }
+    let pid = cv.project_id.clone()
+    let scene_id = cv.scene_id.clone()
+    let keys = load_gen_keys()?
+    let model = b.model.clone()
+    let prov = b.provider.clone()
+    if model.is_empty() {
+        if keys.runpod_key.is_empty() && b.edit_mode.is_empty() {
+            model = "studio_concept"
+            prov = "local"
+        } else {
+            model = default_public_model_for(!b.edit_mode.is_empty())
+            prov = "runpod"
+        }
+    }
+    if prov.is_empty() { prov = catalog_provider_for(model, "runpod")? }
+    if prov == "openai" || prov == "gemini" || prov == "bfl" {
+        fail api_err(400, "image_provider_retired", "Image generation uses RunPod Public Endpoints only — pick a RunPod Public model or Studio Concept Art (Local preview)")
+    }
+    let cat = models_catalog()?
+    for m in cat {
+        if m.id == model && !m.available && !(m.provider == "runpod" && b.edit_mode.is_empty() && keys.runpod_key.is_empty()) {
+            fail api_err(400, "model_unavailable", "Model ${m.label} is unavailable — add your RunPod API key in Settings")
+        }
+    }
+    if model.starts_with("studio_") && prov != "local" { prov = "local" }
+
+    let last_ar = get_kv("last_aspect_${pid}")?
+    let ar = if !b.aspect_ratio.is_empty() { b.aspect_ratio.clone() } else if !last_ar.is_empty() { last_ar } else { get_project(pid)?.aspect_ratio }
+    let dims = public_dims_for_aspect(ar, b.resolution)
+    let wh_ph = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims }
+    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_ph.0, wh_ph.1) } else { wh_ph }
+    let cost_mic = image_cost_micros_for(prov, model, w, h, b.resolution)
+    let cost_c = cost_cents_ceil_micros(cost_mic)
+    let now = now_ns()
+
+    let p = StageItemIn {
+        kind: "frame", scene_id: scene_id.clone(), model: model.clone(), provider: prov.clone(),
+        width: w, height: h, aspect_ratio: ar, resolution: b.resolution.clone(), format: b.format.clone(),
+        source_node_id: b.source_node_id.clone(), edit_mode: b.edit_mode.clone(), seed: -1,
+    }
+    let tid = new_id("tk")
+    let trow = TakeRow {
+        id: tid.clone(), project_id: pid.clone(), shot_id: "", kind: "frame", status: "staged",
+        label: b.title.clone(), asset_path: "", thumb_path: "", prompt: "", negative_prompt: "",
+        seed: 0, model: model.clone(), provider: prov.clone(), cost_cents: 0, duration_ms: 3000, in_use: 0, error: "", created_ns: now,
+    }
+    let _ = q_exec(take_insert_q(trow))?
+
+    let nid = new_id("nd")
+    let nx = 0.0
+    let ny = 0.0
+    let nparent = ""
+    let src_found = false
+    let ops: Vec<CanvasOpItem> = Vec.new()
+    if !b.source_node_id.is_empty() {
+        let sn_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${b.source_node_id}")?
+        match sn_opt {
+            .Some(sn) => {
+                nx = sn.x + sn.w + 120.0
+                ny = sn.y
+                nparent = sn.parent_id.clone()
+                src_found = true
+                ops.push(CanvasOpItem { op: "edge_add", src_id: sn.id.clone(), dst_id: nid.clone(), role: "lineage", label: "" })
+            },
+            .None => (),
+        }
+    }
+    if !src_found {
+        if b.x.is_some() { nx = (b.x ?? 0.0) - 210.0 } else {
+            let nodes = list_canvas_nodes(cv.id)?
+            let count_x: f64 = 0.0
+            let cnt_n: i64 = 0
+            for nd in nodes {
+                if nd.kind != "section" { count_x += nd.x; cnt_n += 1 }
+            }
+            if cnt_n > 0 { nx = (count_x / cnt_n.to_f64()) - 210.0 } else { nx = 0.0 }
+        }
+        if b.y.is_some() { ny = (b.y ?? 0.0) - 145.0 } else {
+            let nodes2 = list_canvas_nodes(cv.id)?
+            let max_y: f64 = -300.0
+            for nd2 in nodes2 { if nd2.kind != "section" && nd2.y + nd2.h > max_y { max_y = nd2.y + nd2.h + 60.0 } }
+            ny = if max_y > -300.0 { max_y } else { 0.0 }
+        }
+    }
+    ops.push(CanvasOpItem { op: "add", id: nid.clone(), kind: "gen_frame", ref_id: .Some(tid.clone()), title: .Some(b.title.clone()), body: .Some(""), parent_id: nparent.clone(), x: .Some(nx), y: .Some(ny), w: .Some(420.0), h: .Some(300.0) })
+    let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops })?
+
+    let gid = new_id("gn")
+    let seed_num = (hash_u64(now.to_u64() ^ 0x9e3779b97f4a7c15u64) & 0x7fffffffu64).to_i64()
+    let grow = GenRow {
+        id: gid.clone(), project_id: pid, scene_id, shot_id: "", node_id: nid.clone(),
+        kind: "frame", provider: prov, model, status: "staged", prompt: "",
+        negative_prompt: "", params_json: jenc(p), ref_paths_json: "[]", seed: seed_num,
+        est_cost_cents: cost_c, cost_cents: 0, provider_job_id: "", take_id: tid, error: "", progress: 0,
+        width: w, height: h, duration_ms: 3000, created_ns: now, updated_ns: now,
+    }
+    let _ = q_exec(gen_insert_q(grow))?
+    PlaceholderOut { gen: get_gen(gid)?, node_id: nid, gen_id: gid }
+}
+
+fn count_role_refs(refs: [StageRefIn], role: str) -> i64 {
+    let tmp_n: i64 = 0
+    for r in refs { if r.role == role { tmp_n += 1 } }
+    tmp_n
+}
+
+pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    let g0 = get_gen(gid)?
+    let p0 = jdec<StageItemIn>(g0.params_json) catch { _ => StageItemIn {} }
+    let mode = if b.edit_mode == "inherit" { p0.edit_mode.clone() } else { b.edit_mode.clone() }
+    let user_p = b.prompt.trim()
+    if user_p.is_empty() && mode != "camera_angle" && mode != "remove_bg" {
+        fail api_err(400, "empty_prompt", "Write a prompt first")
+    }
+    let model = if !b.model.is_empty() { b.model.clone() } else { g0.model.clone() }
+    let prov = catalog_provider_for(model, if !b.provider.is_empty() { b.provider.clone() } else { g0.provider.clone() })?
+    if model == "minimax-h3-image" && !h3_image_terms_accepted()? {
+        fail api_err(400, "h3_image_terms_required", "Accept MiniMax H3 Image licence terms in the Image panel first")
+    }
+    if prov == "local" && mode != "" && mode != "generate" {
+        fail api_err(400, "local_cannot_edit", "Local Concept Art preview cannot edit images — choose a RunPod Public edit model and add your RunPod API key in Settings")
+    }
+    let max_ref_cap = if model == "minimax-h3-image" { 16 } else { public_model_max_refs(model) }
+    if mode != "" && mode != "generate" && (is_public_image_slug(model) || model == "minimax-h3-image") && max_ref_cap == 0 {
+        fail api_err(400, "model_not_editable", "Model ${model} cannot use reference images — pick an Edit model for edits and references")
+    }
+    let ar = if !b.aspect_ratio.is_empty() { b.aspect_ratio.clone() } else if !p0.aspect_ratio.is_empty() { p0.aspect_ratio.clone() } else { get_project(g0.project_id)?.aspect_ratio }
+    let res = if !b.resolution.is_empty() { b.resolution.clone() } else { p0.resolution.clone() }
+    let fmt = if !b.format.is_empty() { b.format.clone() } else { p0.format.clone() }
+    let dims_p = public_dims_for_aspect(ar, res)
+    let wh_pn = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims_p }
+    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_pn.0, wh_pn.1) } else { wh_pn }
+    let neg = if model == "minimax-h3-image" { "" } else if !b.negative_prompt.is_empty() { b.negative_prompt.clone() } else { p0.negative_prompt.clone() }
+    let seed_v = b.seed ?? -1
+
+    let src_img_node = if !b.source_node_id.is_empty() { b.source_node_id.clone() } else { p0.source_node_id.clone() }
+    let place_anchor = if !g0.node_id.is_empty() { g0.node_id.clone() } else { src_img_node.clone() }
+
+    let child_refs: Vec<StageRefIn> = Vec.new()
+    let child_src_node: str = ""
+    if mode == "camera_angle" {
+        let disk_c = resolve_still_image_disk(src_img_node.clone(), "", "")?
+        if disk_c.is_empty() { fail api_err(400, "not_single_image", "Not Supported: Change Angle accepts one source image") }
+        child_refs.push(StageRefIn { node_id: src_img_node.clone(), role: "base" })
+    } else if mode == "character_ref" {
+        for r in b.refs { child_refs.push(r.clone()) }
+        if count_role_refs(child_refs.view_of(), "character") == 0 {
+            if src_img_node.is_empty() { fail api_err(400, "no_ref_image", "Add at least one character reference image under Character") }
+            child_refs.push(StageRefIn { node_id: src_img_node.clone(), role: "character" })
+        }
+    } else if mode != "" && mode != "generate" {
+        if src_img_node.is_empty() { fail api_err(400, "not_single_image", "Not Supported: connect one image") }
+        child_refs.push(StageRefIn { node_id: src_img_node.clone(), role: "base" })
+        for r2 in b.refs { child_refs.push(r2.clone()) }
+    } else {
+        for r3 in b.refs { child_refs.push(r3.clone()) }
+    }
+    if model == "minimax-h3-image" && child_refs.len() > 16 {
+        child_refs = child_refs.slice(0, 16)
+    }
+    let _ = child_src_node
+
+    // Update the placeholder template so next Run remembers model, ratio, resolution, format, refs.
+    let tmpl_refs: Vec<StageRefIn> = child_refs.clone()
+    let p_tmpl = StageItemIn {
+        kind: "frame", scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
+        prompt: user_p.clone(), width: w, height: h, aspect_ratio: ar.clone(), resolution: res.clone(), format: fmt.clone(),
+        edit_mode: mode.clone(), negative_prompt: neg.clone(), source_node_id: src_img_node.clone(),
+        refs: if mode == "camera_angle" { Vec.new() } else { tmpl_refs },
+        rotation: b.rotation, tilt: b.tilt, forward: b.forward, strength: b.strength, seed: -1,
+    }
+    let cost_mic = image_cost_micros_for(prov, model, w, h, res)
+    let cost_c = cost_cents_ceil_micros(cost_mic)
+    let now = now_ns()
+    let p_tmpl_j = jenc(p_tmpl)
+    let gid_u = g0.id.clone()
+    let tid_u = g0.take_id.clone()
+    let _ = q_exec(sql"UPDATE generations SET prompt = ${user_p}, model = ${model}, provider = ${prov}, width = ${w}, height = ${h}, negative_prompt = ${neg}, est_cost_cents = ${cost_c}, params_json = ${p_tmpl_j}, updated_ns = ${now} WHERE id = ${gid_u} AND status = 'staged'")?
+    let _ = q_exec(sql"UPDATE takes SET prompt = ${user_p}, model = ${model}, provider = ${prov}, negative_prompt = ${neg} WHERE id = ${tid_u} AND status = 'staged'")?
+    put_kv("last_aspect_${g0.project_id}", ar)?
+
+    let child_src_id: str = if mode == "camera_angle" || mode == "edit" || mode == "style" || mode == "remove_bg" || mode == "inpaint" { src_img_node.clone() } else { "" }
+    let child = StageItemIn {
+        kind: "frame", scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
+        prompt: user_p.clone(), width: w, height: h, aspect_ratio: ar, resolution: res, format: fmt,
+        count: b.count, refs: child_refs, edit_mode: mode, negative_prompt: neg,
+        style_prompt_override: b.style_prompt_override.clone(), rotation: b.rotation, tilt: b.tilt, forward: b.forward, strength: b.strength,
+        source_node_id: child_src_id,
+        place_anchor_id: place_anchor, seed: seed_v,
+    }
+    stage_items_full(g0.project_id, [child], "")?
+}
+
+pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let mode = b.edit_mode.clone()
+    let base_disk = resolve_still_image_disk(b.source_node_id.clone(), b.source_url.clone(), b.source_take_id.clone())?
+    let needs_base = mode == "camera_angle" || mode == "remove_bg" || mode == "inpaint" || mode == "style" || mode == "edit"
+    if needs_base && base_disk.is_empty() {
+        if mode == "camera_angle" { fail api_err(400, "not_single_image", "Not Supported: Change Angle accepts one source image") }
+        fail api_err(400, "not_single_image", "Not Supported: connect one image")
+    }
+
+    let model = if !b.model.is_empty() { b.model.clone() } else if mode == "camera_angle" { "qwen-image-edit-2511" } else if mode == "character_ref" { "seedream-v4-edit" } else if mode == "inpaint" { "qwen-image-edit" } else { "p-image-edit" }
+    let prov = catalog_provider_for(model, if !b.provider.is_empty() { b.provider.clone() } else { "runpod" })?
+    if prov == "local" {
+        fail api_err(400, "local_cannot_edit", "Local Concept Art preview cannot edit images — choose a RunPod Public edit model and add your RunPod API key in Settings")
+    }
+    let max_ref_cap = if model == "minimax-h3-image" { 16 } else { public_model_max_refs(model) }
+    if (is_public_image_slug(model) || model == "minimax-h3-image") && max_ref_cap == 0 {
+        fail api_err(400, "model_not_editable", "Model ${model} is a text-to-image model that cannot use reference images — pick an Edit model such as P-Image Edit, Qwen Image Edit or Nano Banana Edit")
+    }
+
+    let pid = if !b.project_id.is_empty() { b.project_id.clone() } else {
+        if !b.source_node_id.is_empty() {
+            let sn = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${b.source_node_id}")?
+            get_canvas_by_id(sn.canvas_id)?.project_id
+        } else { get_project(b.project_id)?.id }
+    }
+    let scene_id = if !b.scene_id.is_empty() { b.scene_id.clone() } else if !b.source_node_id.is_empty() {
+        let sn2 = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${b.source_node_id}")?
+        sn2.scene_id
+    } else { get_project(pid)?.active_scene_id }
+
+    let refs_out: Vec<StageRefIn> = Vec.new()
+    if mode == "character_ref" {
+        for r in b.refs { refs_out.push(r.clone()) }
+        if count_role_refs(refs_out.view_of(), "character") == 0 {
+            if b.source_node_id.is_empty() { fail api_err(400, "no_ref_image", "Add at least one character reference image") }
+            refs_out.push(StageRefIn { node_id: b.source_node_id.clone(), role: "character" })
+        }
+    } else if mode == "camera_angle" {
+        refs_out.push(StageRefIn { node_id: b.source_node_id.clone(), path: disk_path_to_media_url(base_disk.clone()), role: "base" })
+    } else {
+        refs_out.push(StageRefIn { node_id: b.source_node_id.clone(), path: disk_path_to_media_url(base_disk.clone()), role: "base" })
+        for r2 in b.refs { refs_out.push(r2.clone()) }
+    }
+
+    let tmp_mask_path = ""
+    if mode == "inpaint" {
+        if b.mask_data_b64.is_empty() { fail api_err(400, "no_mask", "Paint over the area to change before running Inpaint") }
+        let raw_b64 = if b.mask_data_b64.starts_with("data:") {
+            let ci = b.mask_data_b64.find(",") ?? std.u64.MAX
+            if ci == std.u64.MAX { "" } else { b.mask_data_b64[ci + 1..].clone() }
+        } else { b.mask_data_b64.clone() }
+        let mbytes = b64_decode(raw_b64)?
+        if mbytes.len() < 16 { fail api_err(400, "bad_mask", "Inpaint mask PNG is invalid") }
+        ensure_dir("data/media/masks")?
+        let mp = "data/media/masks/mask_${new_id("mk")}.png"
+        write_file_bytes(mp.clone(), mbytes)?
+        tmp_mask_path = mp
+    }
+
+    if mode != "camera_angle" && mode != "remove_bg" && mode != "character_ref" {
+        if b.prompt.trim().is_empty() && b.style_prompt_override.trim().is_empty() {
+            fail api_err(400, "empty_prompt", "Describe what to change first")
+        }
+    }
+
+    let ar = if !b.aspect_ratio.is_empty() { b.aspect_ratio.clone() } else { get_project(pid)?.aspect_ratio }
+    let dims = public_dims_for_aspect(ar, b.resolution)
+    let wh_se = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims }
+    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_se.0, wh_se.1) } else { wh_se }
+    if model == "minimax-h3-image" && refs_out.len() > 16 { refs_out = refs_out.slice(0, 16) }
+
+    let item = StageItemIn {
+        kind: "frame", shot_id: "", scene_id: scene_id.clone(), prompt: b.prompt.trim(), model: model.clone(), provider: prov.clone(),
+        place_node: true, width: w, height: h, source_node_id: if mode == "character_ref" { "" } else { b.source_node_id.clone() },
+        place_anchor_id: if !b.anchor_node_id.is_empty() { b.anchor_node_id.clone() } else { b.source_node_id.clone() },
+        aspect_ratio: ar, resolution: b.resolution.clone(), format: b.format.clone(), count: b.count,
+        refs: refs_out, edit_mode: mode, style_prompt_override: b.style_prompt_override.clone(),
+        mask_path: tmp_mask_path, rotation: b.rotation, tilt: b.tilt, forward: b.forward,
+    }
+    stage_items_full(pid, [item], "")?
+}
+
+pub fn dispatch_images_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 440 { return created_json(create_placeholder_full(req_json<PlaceholderBody>(req)?)?) }
+    if rid == 441 { return ok_json(run_panel_full(param_or(req, 0), req_json<PanelRunBody>(req)?)?) }
+    if rid == 442 {
+        let b = req_json<ImageAdjustBody>(req)?
+        return ok_json(local_grade_or_upscale_to_node(b.project_id.clone(), b.scene_id.clone(), b.node_id.clone(), b.source_url.clone(), "adjust", b, 2)?)
+    }
+    if rid == 443 {
+        let b = req_json<ImageUpscaleBody>(req)?
+        return ok_json(local_grade_or_upscale_to_node(b.project_id.clone(), b.scene_id.clone(), b.node_id.clone(), b.source_url.clone(), "upscale", ImageAdjustBody {}, b.scale)?)
+    }
+    if rid == 444 { return ok_json(stage_edit_full(req_json<StageEditBody>(req)?)?) }
+    if rid == 445 { return ok_json(list_character_refs_full(param_or(req, 0))?) }
+    if rid == 446 { return created_json(add_character_ref_full(param_or(req, 0), req_json<CharRefCreateBody>(req)?)?) }
+    if rid == 447 { return ok_json(select_character_ref_full(param_or(req, 0), req_json<CharRefSelectBody>(req)?)?) }
+    if rid == 448 { return ok_json(list_prop_states_full(param_or(req, 0))?) }
+    if rid == 449 { return created_json(add_prop_state_full(param_or(req, 0), req_json<PropStateBody>(req)?)?) }
+    if rid == 450 { return ok_json(delete_prop_state_full(param_or(req, 0))?) }
+    if rid == 451 { return ok_json(patch_prop_full(param_or(req, 0), req_json<PatchPropBody>(req)?)?) }
+    if rid == 452 { return created_json(add_image_to_shot_full(req_json<AddToShotBody>(req)?)?) }
+    if rid == 453 { return ok_json(resolve_refs_for_gen(get_gen(param_or(req, 0))?)?) }
+    if rid == 454 {
+        delete_style_full(param_or(req, 0))?
+        return ok_json(CountOnly { n: 1 })
+    }
+    if rid == 455 { return ok_json(clear_project_style_full(param_or(req, 0))?) }
+    http.Response.text(404, "unknown image studio ext route")
+}

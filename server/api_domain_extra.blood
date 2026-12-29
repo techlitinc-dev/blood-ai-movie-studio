@@ -2,8 +2,8 @@ namespace server
 
 @derive(std.Json)
 pub struct PatchCharacterPathsBody {
-    pub sheet_path: str = "",
-    pub face_path: str = "",
+    pub sheet_path: Option<str> = .None,
+    pub face_path: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -23,8 +23,8 @@ pub struct LocDetailBundle {
 
 pub fn patch_character_paths_full(id: str, body: PatchCharacterPathsBody) -> CharacterRow needs { sql.Db } fails { ApiError } {
     let cur = get_character(id)?
-    let sp = if body.sheet_path.is_empty() { cur.sheet_path.clone() } else { body.sheet_path.clone() }
-    let fp = if body.face_path.is_empty() { cur.face_path.clone() } else { body.face_path.clone() }
+    let sp = (body.sheet_path ?? cur.sheet_path).clone()
+    let fp = (body.face_path ?? cur.face_path).clone()
     update_character_paths(id, sp, fp)?
     get_character(id)?
 }

@@ -75,6 +75,47 @@ CREATE INDEX script_docs_proj_idx ON script_docs(project_id, ord);
 CREATE TABLE script_line_docs(line_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL);
 CREATE INDEX script_line_docs_doc_idx ON script_line_docs(doc_id);"
     out.push(sql.Migration { version: 7, name: "story_blocks_and_script_docs", up: v7 })
+    let v8 = "ALTER TABLE node_extras ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE take_extras ADD COLUMN cost_micros INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE styles ADD COLUMN ref_paths_json TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE character_refs(id TEXT PRIMARY KEY, character_id TEXT NOT NULL, project_id TEXT NOT NULL, kind TEXT NOT NULL, asset_path TEXT NOT NULL, take_id TEXT NOT NULL, label TEXT NOT NULL, created_ns INTEGER NOT NULL);
+CREATE INDEX char_refs_char_idx ON character_refs(character_id, created_ns);
+CREATE TABLE prop_states(id TEXT PRIMARY KEY, prop_id TEXT NOT NULL, project_id TEXT NOT NULL, name TEXT NOT NULL, asset_path TEXT NOT NULL, prompt TEXT NOT NULL, created_ns INTEGER NOT NULL);
+CREATE INDEX prop_states_prop_idx ON prop_states(prop_id, created_ns);"
+    out.push(sql.Migration { version: 8, name: "image_studio_favorites_costs_style_refs_char_refs_props", up: v8 })
+    let v9 = "CREATE TABLE IF NOT EXISTS episodes(
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  season_num INTEGER NOT NULL DEFAULT 1,
+  episode_num INTEGER NOT NULL DEFAULT 1,
+  title TEXT NOT NULL DEFAULT '',
+  logline TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'draft',
+  target_minutes INTEGER NOT NULL DEFAULT 45,
+  act_id TEXT NOT NULL DEFAULT '',
+  ord INTEGER NOT NULL DEFAULT 0,
+  rev INTEGER NOT NULL DEFAULT 1,
+  created_ns INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS scene_episodes(
+  scene_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  episode_id TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS story_block_scenes(
+  block_id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  scene_id TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS project_series_meta(
+  project_id TEXT PRIMARY KEY,
+  project_kind TEXT NOT NULL DEFAULT 'feature',
+  target_runtime_minutes INTEGER NOT NULL DEFAULT 120
+);
+CREATE INDEX IF NOT EXISTS episodes_proj_idx ON episodes(project_id, ord);
+CREATE INDEX IF NOT EXISTS scene_episodes_ep_idx ON scene_episodes(episode_id);
+CREATE INDEX IF NOT EXISTS story_block_scenes_sc_idx ON story_block_scenes(scene_id);"
+    out.push(sql.Migration { version: 9, name: "studio_series_episodes_and_links", up: v9 })
     out
 }
 
@@ -259,6 +300,36 @@ pub struct ShotRow {
 }
 
 @derive(sql.Row, std.Json)
+pub struct EpisodeRow {
+    pub id: str,
+    pub project_id: str,
+    pub season_num: i64,
+    pub episode_num: i64,
+    pub title: str,
+    pub logline: str,
+    pub status: str,
+    pub target_minutes: i64,
+    pub act_id: str,
+    pub ord: i64,
+    pub rev: i64,
+    pub created_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct SceneEpisodeLink {
+    pub scene_id: str,
+    pub project_id: str,
+    pub episode_id: str,
+}
+
+@derive(sql.Row, std.Json)
+pub struct ProjectSeriesMeta {
+    pub project_id: str,
+    pub project_kind: str,
+    pub target_runtime_minutes: i64,
+}
+
+@derive(sql.Row, std.Json)
 pub struct TakeRow {
     pub id: str,
     pub project_id: str,
@@ -436,6 +507,7 @@ pub struct StyleRow {
     pub ref_path: str,
     pub preset_version: i64,
     pub created_ns: i64,
+    pub ref_paths_json: str = "[]",
 }
 
 @derive(sql.Row, std.Json)

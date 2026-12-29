@@ -1,0 +1,309 @@
+namespace server
+
+priv fn t_body_str(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn rm_quiet_t(path: str) -> () needs { std.sys.Fs } {
+    let _ = remove_quiet(path)
+}
+
+priv fn read_rgb_pixels(png_disk: str, pix_fmt: str, channels: i64) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let raw_out = "data/media/tmp/pix_${new_id("px")}.raw"
+    ensure_dir("data/media/tmp")?
+    let args: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", png_disk.clone(), "-frames:v", "1", "-pix_fmt", pix_fmt.clone(), "-f", "rawvideo", raw_out.clone()] { args.push(a.clone()) }
+    run_cmd_args(args)?
+    let b: Vec<u8> = std.sys.Fs.read(raw_out) ?? Vec.new()
+    rm_quiet_t(raw_out)
+    let _ = channels
+    b
+}
+
+test "RunPod cloud image catalog has public endpoints plus MiniMax H3 Image with exact costs" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let cat = models_catalog()?
+        let mut_frame_cnt: i64 = 0
+        for m in cat {
+            if m.kind == "frame" {
+                mut_frame_cnt += 1
+                assert m.provider == "local" || m.provider == "runpod"
+                if m.provider == "runpod" {
+                    assert is_public_image_slug(m.id) || m.id == "minimax-h3-image"
+                    assert !m.available
+                    assert m.cost_usd_micros > 0 || m.price_per_mp_micros > 0
+                    if m.id == "minimax-h3-image" {
+                        assert m.max_identity_refs == 16
+                        assert m.supports_t2i && m.supports_edit && !m.supports_negative
+                    }
+                }
+            }
+        }
+        assert mut_frame_cnt == 16
+
+        let mut_nbp = 0
+        for m2 in cat {
+            if m2.id == "nano-banana-pro-edit" { mut_nbp = m2.cost_usd_micros }
+            if m2.id == "google-nano-banana-2-edit" { assert m2.price_2k_micros == 130000 && m2.price_4k_micros == 175000 }
+            if m2.id == "p-image-edit" { assert m2.cost_usd_micros == 10000 && m2.max_identity_refs == 5 }
+            if m2.id == "black-forest-labs-flux-1-schnell" { assert m2.price_per_mp_micros == 2400 && m2.max_identity_refs == 0 }
+        }
+        assert mut_nbp == 140000
+        assert public_image_cost_micros("google-nano-banana-2-edit", 1024, 1024, "4k") == 175000
+        assert public_image_cost_micros("google-nano-banana-2-edit", 1024, 1024, "1k") == 87500
+        assert public_image_cost_micros("nano-banana-pro-edit", 1024, 1024, "2k") == 140000
+        assert public_image_cost_micros("black-forest-labs-flux-1-schnell", 1024, 1024, "1k") == 2517
+        assert fmt_f64_3(0.1) == "0.100" && fmt_f64_3(-0.25) == "-0.250" && fmt_f64_3(1.0) == "1.000"
+    }
+}
+
+test "RunPod public input JSON matches documented per-model fields and role prompt labels" {
+    let flux = build_public_image_input("black-forest-labs-flux-1-schnell", "boat", "blur", 42, 1000, 700, "16:9", "1k", "png", 0.8, [])
+    assert flux.contains("\"image_format\":\"png\"")
+    assert flux.contains("\"width\":960") && flux.contains("\"height\":640")
+    assert !flux.contains("\"images\"") && !flux.contains("\"size\"")
+
+    let flux1k = build_public_image_input("black-forest-labs-flux-1-dev", "scene", "", -1, 0, 0, "16:9", "1k", "jpeg", 0.8, [])
+    assert flux1k.contains("\"width\":1344") && flux1k.contains("\"height\":768")
+    assert !flux1k.contains("negative_prompt")
+    let sd2k = build_public_image_input("seedream-v4-t2i", "scene", "", -1, 0, 0, "16:9", "2k", "png", 0.8, [])
+    assert sd2k.contains("\"size\":\"2048*1152\"")
+
+    let q2511 = build_public_image_input("qwen-image-edit-2511", "edit", "neg", 7, 1300, 1000, "16:9", "1k", "png", 0.8, ["u0", "u1", "u2", "u3"])
+    assert q2511.contains("u0") && q2511.contains("u2") && !q2511.contains("u3")
+    assert q2511.contains("\"size\":\"1280*1024\"") && !q2511.contains("negative_prompt")
+
+    let sedit = build_public_image_input("seedream-v4-edit", "combine", "", 99, 2048, 1152, "16:9", "2k", "png", 0.8, ["a", "b"])
+    assert !sedit.contains("seed") && !sedit.contains("negative_prompt") && sedit.contains("\"images\"")
+
+    let nbp = build_public_image_input("nano-banana-pro-edit", "merge", "", 5, 0, 0, "21:9", "4k", "jpg", 0.8, ["a", "b"])
+    assert nbp.contains("\"resolution\":\"4k\"") && nbp.contains("\"aspect_ratio\":\"21:9\"")
+    assert nbp.contains("\"output_format\":\"jpeg\"") && !nbp.contains("seed")
+
+    let zt = build_public_image_input("z-image-turbo", "style shift", "", 3, 1024, 1024, "1:1", "1k", "png", 0.65, ["only_ref"])
+    assert zt.contains("\"image\":\"only_ref\"") && zt.contains("\"strength\":0.65")
+
+    let roles = ["base", "character", "outfit", "sketch"].to_vec()
+    let p_roles = public_prompt_with_ref_roles("change background", roles.view_of(), "edit")
+    assert p_roles.contains("Image 1 is the provided base image")
+    assert p_roles.contains("Image 2 is the provided character reference")
+    assert p_roles.contains("Keep the facial identity") && p_roles.contains("provided outfit reference")
+
+    let gp = StageItemIn { prompt: "girl at station", style_prompt_override: "", edit_mode: "" }
+    let plain = compose_public_send_prompt("girl at station", gp, "Kodachrome reds", [])
+    assert plain.contains("Kodachrome reds")
+    let ep = StageItemIn { prompt: "make coat red", edit_mode: "edit" }
+    let editp = compose_public_send_prompt("make coat red", ep, "Kodachrome reds", [])
+    assert !editp.contains("Kodachrome reds") && editp.contains("Only change:")
+}
+
+test "Image HTTP routes cover favorites, style refs/clear, non-clobber character paths, char refs, prop states" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let rp = http.call(.Post, "/api/v1/projects", "Content-Type: application/json", "{\"name\":\"Image Routes Film\",\"act_mode\":\"preset3\"}")
+        assert rp.status == 201u16
+        let p = jdec<ProjectRow>(t_body_str(rp))?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. STUDIO - DAY" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let ops: Vec<CanvasOpItem> = [CanvasOpItem { op: "add", id: "nd_fav_test", kind: "gen_frame", title: .Some("Card"), x: .Some(0.0), y: .Some(0.0) }]
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops })?
+        let fops: Vec<CanvasOpItem> = [CanvasOpItem { op: "update", id: "nd_fav_test", favorite: .Some(1) }]
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: fops })?
+        assert get_node_extra("nd_fav_test")?.favorite == 1
+
+        let bst = http.call(.Post, "/api/v1/projects/${p.id}/styles", "Content-Type: application/json", "{\"name\":\"Neon Test Style\",\"prompt\":\"neon magenta teal\",\"ref_paths\":[\"/media/s1.png\",\"/media/s2.png\"],\"apply_to_project\":false}")
+        assert bst.status == 201u16
+        let st_row = jdec<StyleRow>(t_body_str(bst))?
+        assert st_row.ref_paths_json.contains("s2.png")
+        assert get_project(p.id)?.style_name != "Neon Test Style"
+
+        let ap_r = http.call(.Post, "/api/v1/styles/${st_row.id}/apply", "Content-Type: application/json", "{}")
+        assert ap_r.status == 200u16 && jdec<ProjectRow>(t_body_str(ap_r))?.style_name == "Neon Test Style"
+        assert get_kv("active_style_${p.id}")? == st_row.id
+
+        let clr_r = http.call(.Post, "/api/v1/projects/${p.id}/clear-style", "Content-Type: application/json", "{}")
+        assert clr_r.status == 200u16 && jdec<ProjectRow>(t_body_str(clr_r))?.style_name == ""
+
+        let ch = create_character_full(p.id, CharacterBody { name: "Test Mara", appearance: "short dark bob" })?
+        update_character_paths(ch.id, "/media/turnaround.png", "")?
+        let fp_r = http.call(.Post, "/api/v1/characters/${ch.id}/paths", "Content-Type: application/json", "{\"face_path\":\"/media/portrait.png\"}")
+        assert fp_r.status == 200u16
+        let ch_after = jdec<CharacterRow>(t_body_str(fp_r))?
+        assert ch_after.sheet_path == "/media/turnaround.png" && ch_after.face_path == "/media/portrait.png"
+        let clr_fp = http.call(.Post, "/api/v1/characters/${ch.id}/paths", "Content-Type: application/json", "{\"face_path\":\"\"}")
+        assert jdec<CharacterRow>(t_body_str(clr_fp))?.face_path == ""
+
+        let add_cr = http.call(.Post, "/api/v1/characters/${ch.id}/refs", "Content-Type: application/json", "{\"kind\":\"character_sheet\",\"asset_path\":\"/media/sheet2.png\",\"label\":\"Alt sheet\"}")
+        assert add_cr.status == 201u16
+        let cr_row = jdec<CharacterRefRow>(t_body_str(add_cr))?
+        let sel_cr = http.call(.Post, "/api/v1/characters/${ch.id}/refs/select", "Content-Type: application/json", "{\"ref_id\":\"${cr_row.id}\",\"target\":\"sheet\"}")
+        assert jdec<CharacterRow>(t_body_str(sel_cr))?.sheet_path == "/media/sheet2.png"
+
+        let prop = create_prop_full(p.id, PropBody { name: "Dagger", description: "steel blade" })?
+        let ps_add = http.call(.Post, "/api/v1/props/${prop.id}/states", "Content-Type: application/json", "{\"name\":\"Sheathed\",\"prompt\":\"in leather sheath\"}")
+        assert ps_add.status == 201u16
+        let ps_row = jdec<PropStateRow>(t_body_str(ps_add))?
+        let ps_list = http.call(.Get, "/api/v1/props/${prop.id}/states", "", "")
+        assert t_body_str(ps_list).contains("Sheathed")
+        let ps_del = http.call(.Delete, "/api/v1/prop-states/${ps_row.id}", "", "")
+        assert ps_del.status == 200u16
+        let pr_patch = http.call(.Patch, "/api/v1/props/${prop.id}", "Content-Type: application/json", "{\"description\":\"notched steel blade\"}")
+        assert jdec<PropRow>(t_body_str(pr_patch))?.description == "notched steel blade"
+
+        let del_st = http.call(.Delete, "/api/v1/styles/${st_row.id}", "", "")
+        assert del_st.status == 200u16
+    }
+}
+
+test "RunPod public Flux placeholder panel run executes async submit/poll/ingest with exact cost micros and local grade/upscale" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rp_public_test_key" })?
+        let p = create_project_with_structure(CreateProjectBody { name: "Public Gen Film", act_mode: "preset3" })?
+        let _ = q_exec(sql"UPDATE projects SET approval_mode = 'auto' WHERE id = ${p.id}")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. CLIFF - DUSK" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let src_png = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAYklEQVR4nO3PQREAIBADMcC/Z1Bx5LMR0M7uu2btNftwRtc/KEArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0B7MlcCf2/t1vwAAAAASUVORK5CYII=")?
+        write_file_bytes("data/media/test_pub_src.png", src_png)?
+        let src_node_ops: Vec<CanvasOpItem> = [CanvasOpItem { op: "add", id: "nd_src_pub1", kind: "image_ref", ref_id: .Some("/media/test_pub_src.png"), body: .Some("/media/test_pub_src.png"), title: .Some("Source image"), x: .Some(0.0), y: .Some(0.0), w: .Some(320.0), h: .Some(240.0) }]
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: src_node_ops })?
+
+        // Placeholder via HTTP
+        let ph_body = "{\"project_id\":\"${p.id}\",\"scene_id\":\"${sc.id}\",\"title\":\"Image\",\"x\":900.0,\"y\":200.0}"
+        let ph_r = http.call(.Post, "/api/v1/generations/placeholder", "Content-Type: application/json", ph_body)
+        assert ph_r.status == 201u16
+        let ph = jdec<PlaceholderOut>(t_body_str(ph_r))?
+        assert ph.gen.status == "staged" && ph.gen.model == "black-forest-labs-flux-1-schnell" && ph.gen.provider == "runpod"
+
+        // Stub RunPod public async endpoints
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.ai/v2/black-forest-labs-flux-1-schnell/run" }, 200, "{\"id\":\"pub-flux-job-1\",\"status\":\"IN_QUEUE\"}")
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.ai/v2/black-forest-labs-flux-1-schnell/status/pub-flux-job-1" }, 200, "{\"id\":\"pub-flux-job-1\",\"status\":\"COMPLETED\",\"output\":{\"image_url\":\"https://image.runpod.ai/flux_out.png\",\"cost\":0.00251}}")
+        let out_bytes = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAX0lEQVR4nO3PQQ0AIBDAMMC/50MEj4ZkVbDtmfW1owNeNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaBdYxcCfrypRaAAAAAASUVORK5CYII=")?
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://image.runpod.ai/flux_out.png" }, 200, move out_bytes)
+
+        let run_body = "{\"prompt\":\"lighthouse in storm\",\"model\":\"black-forest-labs-flux-1-schnell\",\"aspect_ratio\":\"16:9\",\"count\":2,\"format\":\"png\"}"
+        let run_r = http.call(.Post, "/api/v1/generations/${ph.gen_id}/run-panel", "Content-Type: application/json", run_body)
+        assert run_r.status == 200u16
+        let res = jdec<StageBatchResult>(t_body_str(run_r))?
+        assert res.staged == 2 && res.node_ids.len() == 2
+        assert get_gen(ph.gen_id)?.status == "staged"
+        assert get_gen(ph.gen_id)?.prompt == "lighthouse in storm"
+
+        for k in 0..8 {
+            let n = advance_jobs(p.id, 4)?
+            if n == 0 { break }
+        }
+        for gid in res.gen_ids {
+            let gg = get_gen(gid)?
+            assert gg.status == "succeeded" && gg.provider_job_id == "pub-flux-job-1"
+            let t = get_take_by_id(gg.take_id)?
+            assert t.asset_path.starts_with("/media/rpub_") && t.asset_path.ends_with(".png")
+            assert std.sys.Fs.exists(local_path_from_url(t.asset_path))?
+            let te = q_one<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id, cost_micros FROM take_extras WHERE take_id = ${gg.take_id}")?
+            assert te.cost_micros == 2510
+            rm_quiet_t(local_path_from_url(t.asset_path))
+            rm_quiet_t(local_path_from_url(t.thumb_path))
+        }
+        // Verify actual HTTP calls went to RunPod public slug URLs (not private ComfyUI workflow)
+        let reqs = http.ClientStubCtrl.requests()
+        let saw_run_url = false
+        for rq in reqs {
+            if rq.url == "https://api.runpod.ai/v2/black-forest-labs-flux-1-schnell/run" { saw_run_url = true }
+        }
+        assert saw_run_url
+
+        // Local ffmpeg Adjust Color & Light and 2x Upscale routes (offline, $0, exact output dims)
+        let adj_r = http.call(.Post, "/api/v1/images/adjust", "Content-Type: application/json", "{\"node_id\":\"nd_src_pub1\",\"brightness\":0.1,\"contrast\":1.2,\"saturation\":1.1,\"gamma\":1.0,\"warmth\":0.2}")
+        assert adj_r.status == 200u16
+        let adj_out = jdec<ImageNodeOut>(t_body_str(adj_r))?
+        assert std.sys.Fs.exists(local_path_from_url(adj_out.asset_path))?
+        let up_r = http.call(.Post, "/api/v1/images/upscale", "Content-Type: application/json", "{\"node_id\":\"nd_src_pub1\",\"scale\":2}")
+        assert up_r.status == 200u16
+        let up_out = jdec<ImageNodeOut>(t_body_str(up_r))?
+        assert up_out.width == 128 && up_out.height == 128
+        rm_quiet_t(local_path_from_url(adj_out.asset_path))
+        rm_quiet_t(local_path_from_url(up_out.asset_path))
+        rm_quiet_t("data/media/test_pub_src.png")
+    }
+}
+
+test "RunPod public inpaint maskedmerge preserves outside pixels, remove_bg yields real alpha, camera single-image validation" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rp_edit_test_key" })?
+        let p = create_project_with_structure(CreateProjectBody { name: "Public Edit Film", act_mode: "preset3" })?
+        let _ = q_exec(sql"UPDATE projects SET approval_mode = 'auto' WHERE id = ${p.id}")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. LAB - NIGHT" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let src_png = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAYklEQVR4nO3PQREAIBADMcC/Z1Bx5LMR0M7uu2btNftwRtc/KEArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0B7MlcCf2/t1vwAAAAASUVORK5CYII=")?
+        write_file_bytes("data/media/test_edit_src.png", src_png)?
+        let src_ops: Vec<CanvasOpItem> = [CanvasOpItem { op: "add", id: "nd_edit_src1", kind: "image_ref", ref_id: .Some("/media/test_edit_src.png"), body: .Some("/media/test_edit_src.png"), title: .Some("Base"), x: .Some(0.0), y: .Some(0.0), w: .Some(320.0), h: .Some(240.0) }]
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: src_ops })?
+
+        // Camera angle Not Supported on missing source image
+        let bad_cam = http.call(.Post, "/api/v1/images/stage-edit", "Content-Type: application/json", "{\"project_id\":\"${p.id}\",\"scene_id\":\"${sc.id}\",\"edit_mode\":\"camera_angle\",\"source_node_id\":\"\",\"prompt\":\"rotate\"}")
+        assert bad_cam.status == 400u16 && t_body_str(bad_cam).contains("Not Supported")
+
+        // Local Concept Art cannot fake an image edit
+        let local_edit = http.call(.Post, "/api/v1/images/stage-edit", "Content-Type: application/json", "{\"project_id\":\"${p.id}\",\"source_node_id\":\"nd_edit_src1\",\"edit_mode\":\"edit\",\"model\":\"studio_concept\",\"prompt\":\"change hair\"}")
+        assert local_edit.status == 400u16
+
+        // Inpaint: left half masked white, edited image is yellow; result must be yellow left + blue right (untouched)
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.ai/v2/qwen-image-edit/run" }, 200, "{\"id\":\"job-inp-1\",\"status\":\"IN_QUEUE\"}")
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.ai/v2/qwen-image-edit/status/job-inp-1" }, 200, "{\"id\":\"job-inp-1\",\"status\":\"COMPLETED\",\"output\":{\"result\":\"https://image.runpod.ai/inp_out.png\",\"cost\":0.02}}")
+        let yel_bytes = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAX0lEQVR4nO3PQQ0AIBDAMMC/50MEj4ZkVbDtmfW1owNeNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaBdYxcCfrypRaAAAAAASUVORK5CYII=")?
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://image.runpod.ai/inp_out.png" }, 200, move yel_bytes)
+
+        let inp_body = "{\"project_id\":\"${p.id}\",\"scene_id\":\"${sc.id}\",\"source_node_id\":\"nd_edit_src1\",\"edit_mode\":\"inpaint\",\"model\":\"qwen-image-edit\",\"prompt\":\"make it yellow\",\"mask_data_b64\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAZElEQVR4nO3PQRGAAAzAMIZ/z0PFyKcR0LvO7j6XZua0/57Wf9CA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA9gECUwOAT3/L4wAAAABJRU5ErkJggg==\",\"format\":\"png\"}"
+        let inp_r = http.call(.Post, "/api/v1/images/stage-edit", "Content-Type: application/json", inp_body)
+        assert inp_r.status == 200u16
+        let inp_res = jdec<StageBatchResult>(t_body_str(inp_r))?
+        for k in 0..8 { let n = advance_jobs(p.id, 4)?; if n == 0 { break } }
+        let g_inp = get_gen(inp_res.gen_ids[0])?
+        assert g_inp.status == "succeeded"
+        let t_inp = get_take_by_id(g_inp.take_id)?
+        let inp_disk = local_path_from_url(t_inp.asset_path)
+        let rgb = read_rgb_pixels(inp_disk, "rgb24", 3)?
+        let left_off: u64 = (32 * 64 + 8) * 3
+        let right_off: u64 = (32 * 64 + 48) * 3
+        assert rgb[left_off].to_i64() > 200 && rgb[left_off + 1].to_i64() > 200 && rgb[left_off + 2].to_i64() < 60
+        assert rgb[right_off].to_i64() < 60 && rgb[right_off + 1].to_i64() < 60 && rgb[right_off + 2].to_i64() > 200
+
+        // Remove background: green screen plate converted to transparent alpha PNG via chromakey
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.ai/v2/p-image-edit/run" }, 200, "{\"id\":\"job-bg-1\",\"status\":\"IN_QUEUE\"}")
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.ai/v2/p-image-edit/status/job-bg-1" }, 200, "{\"id\":\"job-bg-1\",\"status\":\"COMPLETED\",\"output\":{\"result\":\"https://image.runpod.ai/bg_out.png\",\"cost\":0.01}}")
+        let gs_bytes = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAc0lEQVR4nO3aMQrAIBAAQQ35/5dNmVpCGISdXrjF6uDmWONolx7gqwK0ArQCtAK0ArQCtAK0e/fBmn+M8Zqb+8nxP1CAVoBWgFaAVoBWgFaAVoBWgFaAVoBWgFaAVoBWgDa7F8IK0ArQCtAK0ArQCtAK0B4xtAR/9EhdeAAAAABJRU5ErkJggg==")?
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: "https://image.runpod.ai/bg_out.png" }, 200, move gs_bytes)
+        let bg_body = "{\"project_id\":\"${p.id}\",\"scene_id\":\"${sc.id}\",\"source_node_id\":\"nd_edit_src1\",\"edit_mode\":\"remove_bg\",\"model\":\"p-image-edit\"}"
+        let bg_r = http.call(.Post, "/api/v1/images/stage-edit", "Content-Type: application/json", bg_body)
+        assert bg_r.status == 200u16
+        let bg_res = jdec<StageBatchResult>(t_body_str(bg_r))?
+        for k in 0..8 { let n = advance_jobs(p.id, 4)?; if n == 0 { break } }
+        let g_bg = get_gen(bg_res.gen_ids[0])?
+        assert g_bg.status == "succeeded"
+        let t_bg = get_take_by_id(g_bg.take_id)?
+        assert t_bg.asset_path.ends_with(".png")
+        let bg_disk = local_path_from_url(t_bg.asset_path)
+        let rgba = read_rgb_pixels(bg_disk, "rgba", 4)?
+        let bg_off: u64 = (2 * 64 + 2) * 4
+        let mid_off: u64 = (32 * 64 + 32) * 4
+        assert rgba[bg_off + 3].to_i64() < 20
+        assert rgba[mid_off + 3].to_i64() > 200
+
+        rm_quiet_t(inp_disk)
+        rm_quiet_t(local_path_from_url(t_inp.thumb_path))
+        rm_quiet_t(bg_disk)
+        rm_quiet_t(local_path_from_url(t_bg.thumb_path))
+        rm_quiet_t("data/media/test_edit_src.png")
+        let mp_inp = jdec<StageItemIn>(g_inp.params_json)?.mask_path
+        rm_quiet_t(mp_inp)
+        try { std.sys.Fs.remove("data/media/masks")? } catch { _ => {} }
+    }
+}

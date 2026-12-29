@@ -1,5 +1,7 @@
 import { api, esc, icon, toast, openModal, closeModal } from './api.js';
 import { S } from './state.js';
+import { modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros } from './cv_image_studio.js';
+import { refinePromptModal, ensureH3ImageTermsAccepted } from './prompt_refine_ui.js';
 
 export const genCache = { list: [], loadedAt: 0 };
 let sbRefreshHook = null;
@@ -61,12 +63,19 @@ export function defaultModelId(kind, preferId) {
 export function modelOptionsHtml(kind, selectedId) {
   const mk = kind === 'video' ? 'video' : 'frame';
   const list = (S.models || []).filter(m => m.kind === mk);
+  let effective = selectedId && list.some(m => m.id === selectedId && m.available) ? selectedId : '';
+  if (!effective) {
+    const av = list.find(m => m.available);
+    effective = av ? av.id : '';
+  }
   const opts = list.map(m => {
-    const sel = m.id === selectedId ? ' selected' : '';
+    const sel = m.id === effective ? ' selected' : '';
     const dis = !m.available ? ' disabled' : '';
-    const suffix = !m.available ? ' (needs key / endpoint)' : (m.est_cost_cents ? ` — ${m.est_cost_cents}¢` : ' — free');
-    const tip = !m.available ? (m.note || 'API key or endpoint not configured in Settings') : (m.note || m.label);
-    return `<option value="${esc(m.id)}" data-cost="${m.est_cost_cents || 0}" data-provider="${esc(m.provider)}" title="${esc(tip)}"${sel}${dis}>${esc(m.label + suffix)}</option>`;
+    const costTxt = mk === 'frame' ? modelCostRangeLabel(m) : (m.est_cost_cents ? `~$${(m.est_cost_cents / 100).toFixed(2)}` : 'Free');
+    const suffix = !m.available ? (m.provider === 'runpod' ? ' (needs RunPod key)' : ' (needs key)') : ` — ${costTxt}`;
+    const tip = !m.available ? (m.note || 'API key not configured in Settings') : (m.note || m.label);
+    const micros = m.cost_usd_micros || (m.price_per_mp_micros ? estimateModelCostMicros(m, { resolution: '1k' }) : (m.est_cost_cents || 0) * 10000);
+    return `<option value="${esc(m.id)}" data-cost="${m.est_cost_cents || 0}" data-micros="${micros}" data-provider="${esc(m.provider)}" title="${esc(tip)}"${sel}${dis}>${esc(m.label + suffix)}</option>`;
   });
   if (selectedId && !list.some(m => m.id === selectedId)) {
     opts.unshift(`<option value="${esc(selectedId)}" selected>${esc(selectedId)}</option>`);
@@ -77,6 +86,19 @@ export function modelOptionsHtml(kind, selectedId) {
 function fmtMoney(cents) {
   const c = Number(cents) || 0;
   return c === 0 ? '$0.00' : '$' + (c / 100).toFixed(2);
+}
+
+function itemUnitMicros(m, fallbackCents = 0) {
+  if (!m) return (Number(fallbackCents) || 0) * 10000;
+  if (m.provider === 'local') return 0;
+  if (m.cost_usd_micros || m.price_per_mp_micros) return estimateModelCostMicros(m, { resolution: '1k' });
+  return (Number(m.est_cost_cents) || 0) * 10000;
+}
+
+function fmtMicrosTotal(micros) {
+  const v = Number(micros) || 0;
+  if (v <= 0) return '$0 (local)';
+  return formatUsdMicros(v, '');
 }
 
 function findModelById(id) {
@@ -98,15 +120,22 @@ export function renderApprovalDecisionUI(av, title = 'Approve generations') {
   if (!av) { toast('No approval data available', true); return; }
   const avId = (av.row && av.row.id) || av.id || '';
   const avStatus = (av.row && av.row.status) || av.status || 'pending';
-  const items = (av.items || []).map(it => ({
-    gen_id: it.gen_id,
-    label: it.label || it.kind || 'Generation',
-    model: it.model || '',
-    prompt: it.prompt || '',
-    est_cost_cents: Number(it.est_cost_cents || 0),
-    checked: it.checked !== false,
-    kind: it.kind || 'frame',
-  }));
+  const items = (av.items || []).map(it => {
+    const m0 = findModelById(it.model || '');
+    const unitMic = m0 ? itemUnitMicros(m0, it.est_cost_cents) : Number(it.est_cost_cents || 0) * 10000;
+    return {
+      gen_id: it.gen_id,
+      label: it.label || it.kind || 'Generation',
+      model: it.model || '',
+      prompt: it.prompt || '',
+      est_cost_cents: Number(it.est_cost_cents || 0),
+      micros: unitMic,
+      costLabel: m0 && m0.provider !== 'local' ? modelCostRangeLabel(m0).replace('/img', '') : (unitMic > 0 ? fmtMicrosTotal(unitMic) : 'free'),
+      checked: it.checked !== false,
+      kind: it.kind || 'frame',
+      scene_id: it.scene_id || '',
+    };
+  });
 
   const rowsHtml = items.map((it, i) => {
     const mk = modelKindForStageKind(it.kind);
@@ -115,9 +144,12 @@ export function renderApprovalDecisionUI(av, title = 'Approve generations') {
       <div style="flex:1;min-width:0">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
           <div style="font-weight:600;font-size:12.5px;color:#181818;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.label)}<span class="sb-appr-kind">${esc(it.kind)}</span></div>
-          <span class="sb-appr-cost" style="font-size:11.5px;color:#5e5c58;font-variant-numeric:tabular-nums;flex-shrink:0">${it.est_cost_cents ? fmtMoney(it.est_cost_cents) : 'free'}</span>
+          <span class="sb-appr-cost" style="font-size:11.5px;color:#5e5c58;font-variant-numeric:tabular-nums;flex-shrink:0">${esc(it.costLabel)}</span>
         </div>
-        <textarea class="txt sb-appr-prompt" data-i="${i}" style="width:100%;min-height:46px;font-size:11.5px;margin-top:6px;line-height:1.4">${esc(it.prompt)}</textarea>
+        <div style="display:flex;align-items:center;justify-content:flex-end;margin-top:4px">
+          <button type="button" class="btn ghost sm sb-appr-refine" data-appr-refine="${i}" title="Refine this prompt with the model-aware prompt agent">✨ Refine</button>
+        </div>
+        <textarea class="txt sb-appr-prompt" data-i="${i}" style="width:100%;min-height:46px;font-size:11.5px;margin-top:4px;line-height:1.4">${esc(it.prompt)}</textarea>
         <div style="display:flex;align-items:center;gap:8px;margin-top:6px">
           <select class="sel sb-appr-model" data-i="${i}" title="Generation model (unavailable models need API keys or RunPod endpoints in Settings)" style="flex:1;font-size:12px;padding:5px 8px">${modelOptionsHtml(mk, it.model)}</select>
         </div>
@@ -147,23 +179,24 @@ export function renderApprovalDecisionUI(av, title = 'Approve generations') {
       const ta = el.querySelector('.sb-appr-prompt');
       const opt = sel.options[sel.selectedIndex];
       const modelInfo = findModelById(sel.value);
-      const cost = opt ? Number(opt.dataset.cost || 0) : items[i].est_cost_cents;
+      const micros = modelInfo ? itemUnitMicros(modelInfo, opt ? opt.dataset.cost : 0) : (opt ? Number(opt.dataset.cost || 0) * 10000 : items[i].est_cost_cents * 10000);
       const m = items[i];
-      return { gen_id: m.gen_id, checked: chk.checked, model: sel.value, provider: modelInfo ? modelInfo.provider : (opt ? opt.dataset.provider : ''), prompt: ta.value, cost, el };
+      return { gen_id: m.gen_id, checked: chk.checked, model: sel.value, provider: modelInfo ? modelInfo.provider : (opt ? opt.dataset.provider : ''), prompt: ta.value, micros, el };
     });
   };
 
   const recompute = () => {
     const st = readRowState();
-    let total = 0, n = 0;
+    let totalMicros = 0, n = 0;
     st.forEach(r => {
       r.el.classList.toggle('unchecked', !r.checked);
       const costEl = r.el.querySelector('.sb-appr-cost');
-      if (costEl) costEl.textContent = r.cost ? fmtMoney(r.cost) : 'free';
-      if (r.checked) { total += r.cost; n++; }
+      const mInfo = findModelById(r.model);
+      if (costEl) costEl.textContent = mInfo && mInfo.provider !== 'local' && mInfo.supports_resolution ? modelCostRangeLabel(mInfo).replace('/img', '') : fmtMicrosTotal(r.micros);
+      if (r.checked) { totalMicros += r.micros; n++; }
     });
     const totEl = scope.querySelector('#sb-appr-total');
-    if (totEl) totEl.textContent = `${n} of ${st.length} selected · est. total ${total ? fmtMoney(total) : '$0 (local)'}`;
+    if (totEl) totEl.textContent = `${n} of ${st.length} selected · est. total ${fmtMicrosTotal(totalMicros)}`;
   };
 
   scope.querySelectorAll('.sb-appr-model').forEach(sel => {
@@ -171,6 +204,35 @@ export function renderApprovalDecisionUI(av, title = 'Approve generations') {
   });
   scope.querySelectorAll('.sb-appr-chk').forEach(chk => {
     chk.addEventListener('change', recompute);
+  });
+
+  scope.querySelectorAll('.sb-appr-refine').forEach(btn => {
+    btn.onclick = () => {
+      const i = parseInt(btn.dataset.apprRefine, 10) || 0;
+      const itemEl = btn.closest('.sb-appr-item') || scope.querySelector(`.sb-appr-item[data-appr-i="${i}"]`);
+      if (!itemEl) return;
+      const ta = itemEl.querySelector('.sb-appr-prompt');
+      const rowModelSel = itemEl.querySelector('.sb-appr-model');
+      if (!ta) return;
+      const selModelInfo = rowModelSel ? findModelById(rowModelSel.value) : null;
+      const rKind = (items[i] && normalizeStageKind(items[i].kind) === 'video') || (selModelInfo && selModelInfo.kind === 'video') ? 'video' : 'image';
+      const g = genCache.list.find(x => x && x.id === items[i].gen_id);
+      const sceneId = items[i].scene_id || (g && g.scene_id) || '';
+      refinePromptModal({
+        kind: rKind,
+        getContext: () => ({
+          prompt: ta.value,
+          model: rowModelSel ? rowModelSel.value : '',
+          sceneId,
+          projectId: S.projectId,
+        }),
+        onApply: next => {
+          ta.value = next;
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+          recompute();
+        },
+      });
+    };
   });
 
   scope.querySelector('#sb-appr-skip').addEventListener('click', async () => {
@@ -193,8 +255,8 @@ export function renderApprovalDecisionUI(av, title = 'Approve generations') {
     runBtn.disabled = true;
     try {
       await api(`/api/v1/approvals/${avId}/decide`, 'POST', { decisions, skip_all: false });
-      const total = st.filter(r => r.checked).reduce((a, r) => a + r.cost, 0);
-      toast(`${checkedCount} generation(s) queued${total ? ' · est. ' + fmtMoney(total) : ' · free local'}`);
+      const totalMicros = st.filter(r => r.checked).reduce((a, r) => a + r.micros, 0);
+      toast(`${checkedCount} generation(s) queued${totalMicros ? ' · est. ' + fmtMicrosTotal(totalMicros) : ' · free local'}`);
       closeModal();
       await refreshAfterStageOrApprove({ reload: true });
     } catch (e) {
@@ -261,6 +323,9 @@ export async function stageItemsModal(items, title = 'Review staged generations'
 
   if (o.direct) {
     try {
+      if (items.some(it => it && it.model === 'minimax-h3-image')) {
+        if (!(await ensureH3ImageTermsAccepted())) return;
+      }
       return await submitStageBatch(items, title);
     } catch (e) { toast(e.message, true, 5500); return; }
   }
@@ -273,12 +338,29 @@ export async function stageItemsModal(items, title = 'Review staged generations'
   const vidInit = defaultModelId('video', firstVid && firstVid.model);
   const stillInit = defaultModelId('frame', firstStill && firstStill.model);
   const mixed = hasVideo && hasStill;
+  const itemPromptEdits = new Map();
+  const MAX_ITEM_BLOCKS = 40;
 
   const modelSelectHtml = (id, kind, selected) => `<select class="sel" id="${id}" style="width:100%">${modelOptionsHtml(kind, selected)}</select>`;
 
   const kindSummary = {};
   norm.forEach(it => { kindSummary[it.kind] = (kindSummary[it.kind] || 0) + 1; });
   const kindBadges = Object.entries(kindSummary).map(([k, n]) => `<span class="badge" style="padding:3px 8px;font-size:11px">${esc(k)} × ${n}</span>`).join(' ');
+
+  const itemLabelFor = (it, i) => it.label || (it.shot_id ? `Shot ${it.shot_number || i + 1}` : (it.target_id ? `Target ${it.target_id}` : `Item ${i + 1}`));
+  const initModelLabelFor = it => {
+    const mid = it.model || (modelKindForStageKind(it.kind) === 'video' ? vidInit : stillInit);
+    const m = findModelById(mid);
+    return m ? m.label : (mid || 'default model');
+  };
+  const itemBlocksHtml = norm.slice(0, MAX_ITEM_BLOCKS).map((it, i) => `
+    <div class="sb-stg-item-box" style="border-top:1px solid #ebe9e4;padding:9px 0">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;flex-wrap:wrap">
+        <div style="font-size:12px;font-weight:600;color:#222">${esc(itemLabelFor(it, i))}<span class="sb-appr-kind">${esc(it.kind)}</span><span class="sb-stg-item-model-hint" data-stg-item-model="${i}" style="font-weight:400;color:#777;font-size:11px;margin-left:6px">${esc(initModelLabelFor(it))}</span></div>
+        <button type="button" class="btn ghost sm sb-stg-item-refine" data-stg-item-refine="${i}" title="Refine this item's prompt with the prompt agent">✨ Refine</button>
+      </div>
+      <textarea class="txt sb-stg-item-prompt" data-stg-item-p="${i}" rows="3" style="width:100%;min-height:62px;font-size:12px">${esc(it.prompt || '')}</textarea>
+    </div>`).join('');
 
   openModal(title, `
     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:14px">${kindBadges}<span class="muted" style="font-size:12px;margin-left:auto">${norm.length} item(s)</span></div>
@@ -290,6 +372,12 @@ export async function stageItemsModal(items, title = 'Review staged generations'
     </div>` : ''}
     ${o.promptField ? `<div style="margin-top:12px"><label class="field-label"><span>${esc(o.promptLabel || 'Prompt override (applied to all items)')}</span></label><textarea class="txt" id="sb-stg-prompt" style="width:100%;min-height:74px;font-size:12px" placeholder="Leave blank to keep each item's compiled prompt">${esc(o.promptValue || '')}</textarea></div>` : ''}
     <div id="sb-stg-note" class="muted" style="font-size:11.5px;line-height:1.5;margin-top:10px"></div>
+    <details class="sb-stg-items-details" style="margin-top:12px;border:1px solid #e5e3de;border-radius:8px;background:#fff;padding:8px 12px" ${items.length <= 12 ? 'open' : ''}>
+      <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:#1d1d1f">Individual prompts &amp; AI refine (${items.length})</summary>
+      <div class="muted" style="font-size:11.5px;margin-top:6px;line-height:1.45">Per-item edits override batch prompt override above. Model selector above still applies to each item kind.</div>
+      ${itemBlocksHtml}
+      ${norm.length > MAX_ITEM_BLOCKS ? `<div class="muted" style="font-size:11.5px;padding:8px 0">Showing first ${MAX_ITEM_BLOCKS} of ${norm.length} — batch override applies to rest</div>` : ''}
+    </details>
     <div id="sb-stg-preview" style="margin-top:12px;border:1px solid #e7e5e1;border-radius:8px;background:#faf9f8;padding:9px 11px;font-size:11.5px;color:#4f4d48;max-height:150px;overflow-y:auto">
       ${norm.slice(0, 8).map(it => `<div style="padding:2px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">• ${esc(it.prompt || it.description || (it.target_id ? 'Target ' + it.target_id : (it.shot_id ? 'Shot ' + (it.shot_number || '') : it.kind)))}</div>`).join('')}
       ${norm.length > 8 ? `<div class="muted" style="margin-top:3px">…and ${norm.length - 8} more</div>` : ''}
@@ -314,32 +402,40 @@ export async function stageItemsModal(items, title = 'Review staged generations'
   const buildMergedItems = () => {
     const promptTa = scope.querySelector('#sb-stg-prompt');
     const pOverride = promptTa ? promptTa.value.trim() : '';
-    return norm.map(it => {
+    const out = norm.map(it => {
       const mk = modelKindForStageKind(it.kind);
       const mid = chosenFor(mk);
       const m = findModelById(mid);
-      const out = Object.assign({}, it, {
+      const item = Object.assign({}, it, {
         model: m ? m.id : (it.model || ''),
         provider: m ? m.provider : (it.provider || ''),
       });
       if (pOverride) {
-        out.prompt = pOverride;
-        if (out.kind === 'video') out.motion_prompt = pOverride;
+        item.prompt = pOverride;
+        if (item.kind === 'video') item.motion_prompt = pOverride;
       }
-      return out;
+      return item;
     });
+    itemPromptEdits.forEach((val, idx) => {
+      const i = Number(idx);
+      if (i >= 0 && i < out.length && val !== undefined && val !== null) {
+        out[i].prompt = String(val);
+        if (out[i].kind === 'video') out[i].motion_prompt = String(val);
+      }
+    });
+    return out;
   };
 
   const updateEstimate = () => {
     const merged = buildMergedItems();
-    let est = 0;
+    let estMicros = 0;
     merged.forEach(it => {
       const mk = modelKindForStageKind(it.kind);
       const m = findModelById(chosenFor(mk));
-      est += m ? Number(m.est_cost_cents || 0) : 0;
+      estMicros += itemUnitMicros(m, m ? m.est_cost_cents : 0);
     });
     const costEl = scope.querySelector('#sb-stg-cost');
-    if (costEl) costEl.textContent = `${merged.length} item(s) · est. ${est ? fmtMoney(est) : '$0 (local)'}`;
+    if (costEl) costEl.textContent = `${merged.length} item(s) · est. ${fmtMicrosTotal(estMicros)}`;
 
     const noteEl = scope.querySelector('#sb-stg-note');
     if (noteEl) {
@@ -353,17 +449,28 @@ export async function stageItemsModal(items, title = 'Review staged generations'
     }
   };
 
+  const refreshItemModelHints = () => {
+    norm.forEach((it, i) => {
+      const hint = scope.querySelector(`[data-stg-item-model="${i}"]`);
+      if (!hint) return;
+      const mid = chosenFor(modelKindForStageKind(it.kind));
+      const m = findModelById(mid);
+      hint.textContent = m ? m.label : (mid || '');
+    });
+  };
+
   const onChange = () => {
     updateEstimate();
+    refreshItemModelHints();
     clearTimeout(quoteTimer);
     quoteTimer = setTimeout(async () => {
       if (!scope.isConnected) return;
       try {
         const q = await api('/api/v1/generations/quote', 'POST', { project_id: S.projectId, items: buildMergedItems() });
         if (scope.isConnected && q && Array.isArray(q.items) && q.items.length) {
-          const tot = q.items.reduce((a, x) => a + Number(x.cost_cents || 0), 0);
+          const totMicros = q.items.reduce((a, x) => a + (x.cost_usd_micros !== undefined ? Number(x.cost_usd_micros) : Number(x.cost_cents || 0) * 10000), 0);
           const costEl = scope.querySelector('#sb-stg-cost');
-          if (costEl) costEl.textContent = `${q.items.length} item(s) · quote ${tot ? fmtMoney(tot) : '$0 (local)'}`;
+          if (costEl) costEl.textContent = `${q.items.length} item(s) · quote ${fmtMicrosTotal(totMicros)}`;
         }
       } catch {}
     }, 260);
@@ -372,6 +479,38 @@ export async function stageItemsModal(items, title = 'Review staged generations'
   if (fSel) fSel.addEventListener('change', onChange);
   const pTa = scope.querySelector('#sb-stg-prompt');
   if (pTa) pTa.addEventListener('input', updateEstimate);
+
+  scope.querySelectorAll('[data-stg-item-p]').forEach(ta => {
+    ta.oninput = () => {
+      const i = parseInt(ta.dataset.stgItemP, 10);
+      if (Number.isFinite(i)) itemPromptEdits.set(i, ta.value);
+    };
+  });
+  scope.querySelectorAll('[data-stg-item-refine]').forEach(btn => {
+    btn.onclick = () => {
+      const i = parseInt(btn.dataset.stgItemRefine, 10);
+      const it = norm[i];
+      const ta = scope.querySelector(`[data-stg-item-p="${i}"]`);
+      if (!it || !ta) return;
+      const kind = normalizeStageKind(it.kind) === 'video' ? 'video' : 'image';
+      refinePromptModal({
+        kind,
+        getContext: () => ({
+          prompt: ta.value,
+          model: chosenFor(modelKindForStageKind(it.kind)) || it.model || '',
+          sceneId: it.scene_id || '',
+          projectId: S.projectId,
+        }),
+        onApply: next => {
+          ta.value = next;
+          itemPromptEdits.set(i, next);
+          ta.dispatchEvent(new Event('input', { bubbles: true }));
+          updateEstimate();
+        },
+      });
+    };
+  });
+
   updateEstimate();
 
   scope.querySelector('#sb-stg-cancel').addEventListener('click', closeModal);
@@ -379,7 +518,12 @@ export async function stageItemsModal(items, title = 'Review staged generations'
     const btn = ev.currentTarget;
     btn.disabled = true;
     try {
-      await submitStageBatch(buildMergedItems(), title);
+      const merged = buildMergedItems();
+      if (merged.some(it => it.model === 'minimax-h3-image')) {
+        const ok = await ensureH3ImageTermsAccepted();
+        if (!ok) { btn.disabled = false; return; }
+      }
+      await submitStageBatch(merged, title);
     } catch (e) {
       btn.disabled = false;
       toast(e.message, true, 5500);

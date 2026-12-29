@@ -115,6 +115,14 @@ pub fn process_upload_full(body: UploadBody) -> UploadResult needs { sql.Db, std
     let id = new_id("up")
     let raw_path = "data/media/uploads/${id}_raw"
     write_file_bytes(raw_path, bytes)?
+    let is_png = bytes.len() > 8 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+    if is_png {
+        let png_disk = "data/media/uploads/upload_${id}.png"
+        convert_image_to_png(raw_path, png_disk, 1600)?
+        let _ = remove_quiet(raw_path)
+        if !(std.sys.Fs.exists(png_disk) ?? false) { fail api_err(400, "bad_image", "Could not decode uploaded PNG image") }
+        return UploadResult { url: "/media/uploads/upload_${id}.png", thumb_url: "/media/uploads/upload_${id}.png" }
+    }
     let jpg_disk = "data/media/uploads/upload_${id}.jpg"
     convert_image_to_jpg(raw_path, jpg_disk, 1600)?
     let _ = remove_quiet(raw_path)
