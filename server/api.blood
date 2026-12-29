@@ -100,6 +100,63 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Get, "/api/v1/chats/{cid}/messages", 222)?
         b.add(.Post, "/api/v1/projects/{id}/chat", 223)?
         b.add(.Post, "/api/v1/canvas/music-cue", 224)?
+
+        b.add(.Post, "/api/v1/canvases/{id}/batches", 301)?
+        b.add(.Get, "/api/v1/canvases/{id}/viewport", 302)?
+        b.add(.Post, "/api/v1/canvases/{id}/tidy", 303)?
+        b.add(.Post, "/api/v1/canvases/{id}/sections", 304)?
+        b.add(.Post, "/api/v1/canvases/{id}/edges", 305)?
+        b.add(.Delete, "/api/v1/canvas-edges/{id}", 306)?
+        b.add(.Get, "/api/v1/canvases/{id}/ops", 307)?
+        b.add(.Post, "/api/v1/canvases/{id}/nodes-by-ids", 308)?
+
+        b.add(.Post, "/api/v1/assets/upload", 330)?
+        b.add(.Get, "/api/v1/assets", 331)?
+        b.add(.Patch, "/api/v1/assets/{id}", 332)?
+        b.add(.Delete, "/api/v1/assets/{id}", 333)?
+        b.add(.Get, "/api/v1/projects/{id}/folders", 334)?
+        b.add(.Post, "/api/v1/projects/{id}/folders", 335)?
+        b.add(.Patch, "/api/v1/folders/{id}", 336)?
+        b.add(.Delete, "/api/v1/folders/{id}", 337)?
+        b.add(.Post, "/api/v1/extract-frame", 338)?
+        b.add(.Post, "/api/v1/assets/place-on-canvas", 339)?
+        b.add(.Post, "/api/v1/takes/{id}/detach", 340)?
+        b.add(.Get, "/api/v1/assets/{id}", 341)?
+
+        b.add(.Get, "/api/v1/projects/{id}/story-doc", 370)?
+        b.add(.Post, "/api/v1/projects/{id}/story-blocks", 371)?
+        b.add(.Patch, "/api/v1/story-blocks/{id}", 372)?
+        b.add(.Delete, "/api/v1/story-blocks/{id}", 373)?
+        b.add(.Post, "/api/v1/story-blocks/move", 374)?
+        b.add(.Post, "/api/v1/projects/{id}/import-script/preview", 375)?
+        b.add(.Post, "/api/v1/projects/{id}/import-script", 376)?
+        b.add(.Get, "/api/v1/projects/{id}/script-export", 377)?
+        b.add(.Get, "/api/v1/projects/{id}/script-pdf", 378)?
+        b.add(.Get, "/api/v1/memory/global", 379)?
+        b.add(.Post, "/api/v1/memory/global", 380)?
+        b.add(.Post, "/api/v1/characters/{id}/rename-everywhere", 381)?
+        b.add(.Post, "/api/v1/characters/{id}/merge-into", 382)?
+        b.add(.Post, "/api/v1/projects/{id}/script-docs", 383)?
+        b.add(.Patch, "/api/v1/script-docs/{id}", 384)?
+        b.add(.Delete, "/api/v1/script-docs/{id}", 385)?
+        b.add(.Post, "/api/v1/story-docs/blocks-batch", 386)?
+
+        b.add(.Patch, "/api/v1/generations/{id}", 400)?
+        b.add(.Post, "/api/v1/generations/{id}/retry", 401)?
+        b.add(.Post, "/api/v1/generations/dispatch", 402)?
+        b.add(.Post, "/api/v1/generations/quote", 403)?
+        b.add(.Post, "/api/v1/text-nodes/generate", 404)?
+        b.add(.Post, "/api/v1/shots/reorder", 405)?
+        b.add(.Post, "/api/v1/shots/{id}/reset-selection", 406)?
+        b.add(.Post, "/api/v1/storyboard/plan-all", 407)?
+        b.add(.Post, "/api/v1/shots/batch-patch", 408)?
+        b.add(.Post, "/api/v1/takes/{id}/trim", 409)?
+
+        b.add(.Delete, "/api/v1/projects/{id}", 430)?
+        b.add(.Post, "/api/v1/projects/{id}/duplicate", 431)?
+        b.add(.Get, "/api/v1/projects/{id}/sharing", 432)?
+        b.add(.Patch, "/api/v1/projects/{id}/sharing", 433)?
+        b.add(.Get, "/api/v1/shared/{token}", 434)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -110,11 +167,15 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
             if path.starts_with("/media/") {
                 return serve_media_url(path[7..].clone(), range_h)
             }
+            if path.starts_with("/api/") || path == "/mcp" || path.starts_with("/ws") {
+                return http.Response.json(404u16, api_err(404, "no_route", "API route not found"))
+            }
             return serve_web_asset(path)
         }
         if rid == 1 {
             return http.Response.text(200, "ok")
         }
+        if rid >= 300 { return route_ext(mut req) }
         if rid < 100 { return route_a(mut req) }
         if rid < 180 { return route_b(mut req) }
         route_c(mut req)
@@ -250,74 +311,145 @@ fn handle_mcp_jsonrpc(mut req: http.Request) -> http.Response needs { sql.Db, st
     http.Response.text(200, handle_mcp_body(txt)?).with_content_type("application/json; charset=utf-8")
 }
 
+fn mcp_raw_id(txt: str) -> str {
+    let ki = txt.find("\"id\"") ?? std.u64.MAX
+    if ki == std.u64.MAX { return "0" }
+    let after = txt[ki + 4..].clone()
+    let t0 = after.trim_start()
+    let trimmed = if t0.starts_with(":") { t0[1..].trim_start() } else { t0 }
+    if trimmed.is_empty() { return "0" }
+    if trimmed.byte(0) == 34u8 {
+        let blen = trimmed.len()
+        let i: u64 = 1
+        while i < blen {
+            if trimmed.byte(i) == 34u8 && trimmed.byte(i - 1) != 92u8 {
+                return trimmed[0..i + 1].clone()
+            }
+            i += 1
+        }
+        return "0"
+    }
+    let mut_end = std.bytes.Bytes.new()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 44u8 || b == 125u8 || b == 32u8 || b == 10u8 || b == 13u8 { break }
+        mut_end.push_byte(b)
+    }
+    let raw = mut_end.to_str() ?? "0"
+    if raw.is_empty() { "0" } else { raw }
+}
+
+fn mcp_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+fn mcp_rpc_error(id_json: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${std.json.encode(msg)}}}"
+}
+
+fn mcp_text_result(text: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}]}"
+}
+
+fn mcp_error_result(text: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":true}"
+}
+
+fn mcp_tool_catalog_json() -> str {
+    r#"{"tools":[{"name":"list_projects","description":"List films in this studio","inputSchema":{"type":"object","properties":{}}},{"name":"get_project_summary","description":"Get project bundle summary by project_id","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}},{"name":"read_story","description":"Read screenplay lines of a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"list_boards","description":"List scene boards (canvases) in a project","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}},{"name":"read_board_shots","description":"Read shots on a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"write_story","description":"Append screenplay lines to a scene","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"speaker":{"type":"string"}},"required":["kind","text"]}}},"required":["scene_id","lines"]}},{"name":"create_scene_board","description":"Create a scene and its 1:1 canvas","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"act_id":{"type":"string"},"heading":{"type":"string"}},"required":["project_id","act_id","heading"]}},{"name":"add_text_notes","description":"Add a text note node to a scene canvas","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"},"text":{"type":"string"},"title":{"type":"string"}},"required":["scene_id","text"]}},{"name":"plan_shots","description":"Plan shots for a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"plan_scene_shots","description":"Plan shots for a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"generate_images_on_board","description":"Stage image generations on a scene board","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"scene_id":{"type":"string"},"prompt":{"type":"string"}},"required":["project_id","scene_id"]}},{"name":"get_generation_status","description":"Get status of a generation job","inputSchema":{"type":"object","properties":{"generation_id":{"type":"string"}},"required":["generation_id"]}}]}"#
+}
+
 fn handle_mcp_body(txt: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
-    let req = try { std.json.decode<McpReqIn>(txt)? } catch { _ => fail api_err(400, "mcp_json", "Invalid JSON-RPC request") }
+    let id_json = mcp_raw_id(txt)
+    let req = try { std.json.decode<McpReqIn>(txt)? } catch { _ => return mcp_rpc_error(id_json, -32700, "Parse error") }
     if req.method == "initialize" {
-        return jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"flicklong","version":"0.1.0"}}"# })
+        return mcp_ok(id_json, r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"flicklong","version":"0.2.0"}}"#)
+    }
+    if req.method == "notifications/initialized" || req.method == "ping" {
+        return mcp_ok(id_json, "{}")
     }
     if req.method == "tools/list" {
-        let tl = r#"{"tools":[{"name":"list_projects","description":"List films in this studio","inputSchema":{"type":"object","properties":{}}},{"name":"plan_scene_shots","description":"Plan shots for a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}}]}"#
-        return jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: tl })
+        return mcp_ok(id_json, mcp_tool_catalog_json())
     }
-    if req.method == "tools/call" {
-        let p = jdec<McpCallParams>(req.params_raw)?
-        if p.name == "list_projects" {
-            let cards = project_summary_cards()?
-            let r = mcp_text_result(jenc(cards))
-            return jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: r })
-        }
-        if p.name == "plan_scene_shots" {
-            let args = jdec<McpPlanArgs>(p.arguments_raw)?
-            let sh = plan_shots_for_scene_full(args.scene_id, "standard")?
-            let r = mcp_text_result(jenc(sh))
-            return jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: r })
-        }
+    if req.method != "tools/call" {
+        return mcp_rpc_error(id_json, -32601, "Method not found: ${req.method}")
     }
-    let r = mcp_text_result("Unknown tool or method")
-    jenc(McpReply { jsonrpc: "2.0", id: req.id, result_raw: r })
+    let empty_args = McpToolArgs {}
+    let p = match req.params {
+        .Some(prm) => prm,
+        .None => McpCallParams {},
+    }
+    let a = p.arguments ?? empty_args
+    if p.name == "list_projects" {
+        let cards = project_summary_cards()?
+        return mcp_ok(id_json, mcp_text_result(jenc(cards)))
+    }
+    if p.name == "get_project_summary" {
+        return mcp_ok(id_json, mcp_text_result(jenc(project_bundle_full(a.project_id)?)))
+    }
+    if p.name == "read_story" {
+        return mcp_ok(id_json, mcp_text_result(jenc(list_scene_lines(a.scene_id)?)))
+    }
+    if p.name == "list_boards" {
+        return mcp_ok(id_json, mcp_text_result(jenc(list_all_scenes(a.project_id)?)))
+    }
+    if p.name == "read_board_shots" {
+        return mcp_ok(id_json, mcp_text_result(jenc(list_scene_shot_views(a.scene_id)?)))
+    }
+    if p.name == "write_story" {
+        let r = append_script_lines_full(project_id_for_scene(a.scene_id)?, AppendLinesBody { scene_id: a.scene_id.clone(), after_line_id: "", lines: a.lines.clone() })?
+        return mcp_ok(id_json, mcp_text_result(jenc(r)))
+    }
+    if p.name == "create_scene_board" {
+        let sc = create_scene_full(a.project_id, CreateSceneBody { act_id: a.act_id.clone(), heading: a.heading.clone() }, Vec.new())?
+        return mcp_ok(id_json, mcp_text_result(jenc(sc)))
+    }
+    if p.name == "add_text_notes" {
+        let cv = get_canvas_by_scene(a.scene_id)?
+        let res = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "add", kind: "text_note", title: .Some(if a.title.is_empty() { "MCP Note" } else { a.title.clone() }), body: .Some(a.text.clone()), x: .Some(0.0), y: .Some(0.0) }] })?
+        return mcp_ok(id_json, mcp_text_result(jenc(res)))
+    }
+    if p.name == "plan_shots" || p.name == "plan_scene_shots" {
+        let sh = plan_shots_for_scene_full(a.scene_id, "standard")?
+        return mcp_ok(id_json, mcp_text_result(jenc(sh)))
+    }
+    if p.name == "generate_images_on_board" {
+        let items: Vec<StageItemIn> = Vec.new()
+        items.push(StageItemIn { kind: "frame", scene_id: a.scene_id.clone(), prompt: a.prompt.clone() })
+        let res = stage_items_full(a.project_id, items, "")?
+        return mcp_ok(id_json, mcp_text_result(jenc(res)))
+    }
+    if p.name == "get_generation_status" {
+        return mcp_ok(id_json, mcp_text_result(jenc(get_gen(a.generation_id)?)))
+    }
+    mcp_ok(id_json, mcp_error_result("Unknown tool: ${p.name}"))
+}
+
+fn project_id_for_scene(scene_id: str) -> str needs { sql.Db } fails { ApiError } {
+    get_scene(scene_id)?.project_id
+}
+
+@derive(std.Json)
+pub struct McpToolArgs {
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub act_id: str = "",
+    pub generation_id: str = "",
+    pub heading: str = "",
+    pub title: str = "",
+    pub text: str = "",
+    pub prompt: str = "",
+    pub lines: Vec<LineInput> = [],
 }
 
 @derive(std.Json)
 pub struct McpReqIn {
     pub method: str = "",
-    pub id: i64 = 0,
-    @std.Json(raw)
-    pub params_raw: str = "{}",
+    pub params: Option<McpCallParams> = .None,
 }
 
 @derive(std.Json)
 pub struct McpCallParams {
     pub name: str = "",
-    @std.Json(raw)
-    pub arguments_raw: str = "{}",
-}
-
-@derive(std.Json)
-pub struct McpPlanArgs {
-    pub scene_id: str,
-}
-
-@derive(std.Json)
-pub struct McpToolResult {
-    pub content: Vec<McpTextItem> = [],
-}
-
-@derive(std.Json)
-pub struct McpTextItem {
-    pub kind: str = "text",
-    pub text: str,
-}
-
-@derive(std.Json)
-pub struct McpReply {
-    pub jsonrpc: str,
-    pub id: i64,
-    @std.Json(raw)
-    pub result_raw: str,
-}
-
-fn mcp_text_result(text: str) -> str {
-    let items: Vec<McpTextItem> = Vec.new()
-    items.push(McpTextItem { text: text.clone() })
-    jenc(McpToolResult { content: items })
+    pub arguments: Option<McpToolArgs> = .None,
 }

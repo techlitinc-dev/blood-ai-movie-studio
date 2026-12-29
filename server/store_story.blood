@@ -29,6 +29,7 @@ pub struct ScenePage {
 
 pub fn list_scenes_page(project_id: str, act_id: str, status: str, location: str, q: str, after_ord: i64, limit_in: i64) -> ScenePage needs { sql.Db } fails { ApiError } {
     let limit = clamp_limit(limit_in, 200, 500)
+    let fetch_lim = limit + 1
     let like_q = if q.is_empty() { "%" } else { "%${q}%" }
     let f_act = act_id.clone()
     let f_status = status.clone()
@@ -36,7 +37,7 @@ pub fn list_scenes_page(project_id: str, act_id: str, status: str, location: str
     let f_loc = location.clone()
     let has_q = if q.is_empty() { "" } else { "1" }
     let like_q2 = like_q.clone()
-    let rows = q_all<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE project_id = ${project_id} AND (${f_act} = '' OR act_id = ${act_id}) AND (${f_status} = '' OR status = ${st_bind2}) AND (${f_loc} = '' OR location_name = ${f_loc}) AND (${has_q} = '' OR heading LIKE ${like_q} OR synopsis LIKE ${like_q2}) AND ord > ${after_ord} ORDER BY ord ASC, id ASC LIMIT ${limit}")?
+    let rows = q_all<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE project_id = ${project_id} AND (${f_act} = '' OR act_id = ${act_id}) AND (${f_status} = '' OR status = ${st_bind2}) AND (${f_loc} = '' OR location_name = ${f_loc}) AND (${has_q} = '' OR heading LIKE ${like_q} OR synopsis LIKE ${like_q2}) AND ord > ${after_ord} ORDER BY ord ASC, id ASC LIMIT ${fetch_lim}")?
     let has_more = rows.len().to_i64() > limit
     let items = if has_more { rows.slice(0, limit.to_u64()) } else { rows }
     let next_cursor: Option<str> = if has_more && items.len() > 0 { .Some("${items[items.len() - 1].ord}") } else { .None }

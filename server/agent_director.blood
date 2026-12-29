@@ -23,6 +23,8 @@ pub struct AgentMeta {
     pub op_group_id: str = "",
     pub suggestions: Vec<str> = [],
     pub links: Vec<LinkChip> = [],
+    pub node_ids: Vec<str> = [],
+    pub gen_ids: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -105,7 +107,16 @@ pub fn create_thread_full(project_id: str, body: CreateThreadBody) -> ChatThread
 }
 
 pub fn list_messages_full(thread_id: str) -> Vec<ChatMessageRow> needs { sql.Db } fails { ApiError } {
-    q_all<ChatMessageRow>(sql"SELECT id, project_id, chat_id, role, persona, text, meta_json, status, created_ns FROM chat_messages WHERE chat_id = ${thread_id} ORDER BY created_ns ASC LIMIT 200")?
+    let desc = q_all<ChatMessageRow>(sql"SELECT id, project_id, chat_id, role, persona, text, meta_json, status, created_ns FROM chat_messages WHERE chat_id = ${thread_id} ORDER BY created_ns DESC, id DESC LIMIT 200")?
+    let out: Vec<ChatMessageRow> = Vec.new()
+    let n = desc.len()
+    let i: u64 = 0
+    while i < n {
+        let idx = n - 1 - i
+        out.push(desc[idx].clone())
+        i += 1
+    }
+    out
 }
 
 pub fn send_chat_full(project_id: str, body: SendChatBody) -> SendChatResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -173,6 +184,12 @@ fn run_director_intent(project_id: str, persona: str, text: str, ctx: ChatUserCt
     let scene_id = resolve_chat_scene_id(project_id, ctx.scene_id)?
     let meta = AgentMeta { actions: [], diffs: [], approval_id: "", op_group_id: "", suggestions: default_suggestions(), links: [] }
 
+    let extra_intent = try_agent_local_extra_intent(project_id, text.clone(), scene_id.clone(), ctx, meta.clone())?
+    match extra_intent {
+        .Some(out_turn) => return out_turn,
+        .None => (),
+    }
+
     if contains_any_str(t, ["write a scene", "create a scene", "add a scene", "write scene"]) {
         return write_new_scene_turn(project_id, text.clone(), t.clone(), scene_id, meta, ctx.node_ids.clone())?
     }
@@ -184,6 +201,8 @@ fn run_director_intent(project_id: str, persona: str, text: str, ctx: ChatUserCt
         if contains_any_str(t, ["make storyboard", "generate frames", "and frame", "and shoot", "render"]) {
             let stage_res = stage_scene_frames(project_id, sc_id, true)?
             mut_m2.approval_id = stage_res.approval_id.clone()
+            mut_m2.gen_ids = stage_res.gen_ids.clone()
+            mut_m2.node_ids = stage_res.node_ids.clone()
             mut_m2.actions.push(if !stage_res.approval_id.is_empty() { "Staged frames for your approval" } else { "Started rendering frames now" })
         }
         mut_m2.links = link_pair("canvas", sc_id, "Open Scene Canvas", "storyboard", sc_id, "View in Storyboard")
@@ -195,6 +214,8 @@ fn run_director_intent(project_id: str, persona: str, text: str, ctx: ChatUserCt
         let stage_res = stage_scene_frames(project_id, sc_id, t.contains("all") || t.contains("redo"))?
         let mut_m = meta.clone()
         mut_m.approval_id = stage_res.approval_id.clone()
+        mut_m.gen_ids = stage_res.gen_ids.clone()
+        mut_m.node_ids = stage_res.node_ids.clone()
         mut_m.actions = if !stage_res.approval_id.is_empty() {
             let v: Vec<str> = Vec.new()
             v.push("Staged ${stage_res.staged} frame generations on Scene Canvas")
@@ -209,7 +230,7 @@ fn run_director_intent(project_id: str, persona: str, text: str, ctx: ChatUserCt
         mut_m.links = craft_link_single("canvas", sc_id, "Open Scene Canvas")
         mut_m.suggestions = strs_pipe("Make storyboard for this scene|Animate shots in this scene|Check continuity")
         let msg_txt = if !stage_res.approval_id.is_empty() {
-            "I staged ${stage_res.staged} frame generations with character identity and location clean-plate references wired onto Scene Canvas. Review the approval card below — unchecked frames stay staged on the board so you can run them later."
+            "I staged ${stage_res.staged} frame generations on Scene Canvas (wired relevant character/plate references; each staged prompt and provenance is recorded). Review the approval card below — unchecked frames stay staged on the board so you can run them later."
         } else {
             "Rendering ${stage_res.enqueued} frames now. Watch Scene Canvas and Storyboard fill in live — each finished take records its full prompt, seed and reference set."
         }
@@ -227,6 +248,8 @@ fn run_director_intent(project_id: str, persona: str, text: str, ctx: ChatUserCt
         let r2 = stage_items_full(project_id, batch, "")?
         let mut_m = meta.clone()
         mut_m.approval_id = r2.approval_id.clone()
+        mut_m.gen_ids = r2.gen_ids.clone()
+        mut_m.node_ids = r2.node_ids.clone()
         mut_m.links = craft_link_single("canvas", sc_id, "Open Scene Canvas")
         let mtxt = if !r2.approval_id.is_empty() {
             "I prepared ${batch.len()} video motion prompts — each naming one camera move and its speed at the start. Review cost in the approval card below before running."
@@ -251,7 +274,7 @@ fn run_director_intent(project_id: str, persona: str, text: str, ctx: ChatUserCt
         let sum_lines: Vec<str> = Vec.new()
         let lim = if rep.findings.len() > 4 { 4 } else { rep.findings.len() }
         for i in 0..lim { sum_lines.push("• ${rep.findings[i].message}") }
-        let body = if sum_lines.len() == 0 { "No continuity issues found right now — wardrobes, time-of-day and dialogue timing look clean on the checked rules." } else { "Top findings:\n${std.text.join(sum_lines, "\n")}" }
+        let body = if sum_lines.len() == 0 { "No continuity issues on the checked rules (dialogue fit, OTS axis labels, done-shot media, and time-of-day jumps; per-character costume/prop state ledger is not yet tracked)." } else { "Top findings:\n${std.text.join(sum_lines, "\n")}" }
         let txt = "Continuity pass across the project found ${rep.open_count} item(s). ${body}"
         return TurnOut { text: txt, meta: mut_m }
     }

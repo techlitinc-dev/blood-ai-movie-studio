@@ -9,9 +9,18 @@ pub fn mime_for_path(p: str) -> str {
     if p.ends_with(".png") { return "image/png" }
     if p.ends_with(".jpg") || p.ends_with(".jpeg") { return "image/jpeg" }
     if p.ends_with(".webp") { return "image/webp" }
-    if p.ends_with(".mp4") { return "video/mp4" }
+    if p.ends_with(".mp4") || p.ends_with(".m4v") { return "video/mp4" }
+    if p.ends_with(".mov") { return "video/quicktime" }
+    if p.ends_with(".webm") { return "video/webm" }
+    if p.ends_with(".mkv") { return "video/x-matroska" }
     if p.ends_with(".wav") { return "audio/wav" }
     if p.ends_with(".mp3") { return "audio/mpeg" }
+    if p.ends_with(".m4a") { return "audio/mp4" }
+    if p.ends_with(".ogg") { return "audio/ogg" }
+    if p.ends_with(".flac") { return "audio/flac" }
+    if p.ends_with(".heic") || p.ends_with(".heif") { return "image/heic" }
+    if p.ends_with(".pdf") { return "application/pdf" }
+    if p.ends_with(".xml") || p.ends_with(".fdx") { return "application/xml; charset=utf-8" }
     if p.ends_with(".csv") { return "text/csv; charset=utf-8" }
     "application/octet-stream"
 }
@@ -56,6 +65,9 @@ pub fn serve_disk_file(disk_path: str, range_header: str, cache_secs: i64) -> ht
     let mt = mime_for_path(disk_path)
     let cache_val = "public, max-age=${cache_secs}"
     let pr = parse_range_spec(range_header, total)
+    if range_header.starts_with("bytes=") && !pr.2 {
+        return http.Response.text(416, "range not satisfiable").with_header("Content-Range", "bytes */${total}")
+    }
     if pr.2 {
         let slice_b = data.slice(pr.0, pr.1 + 1)
         return http.Response.bytes(206u16, slice_b)
@@ -166,11 +178,19 @@ pub fn analyze_image_to_prompt_full(body: ImageToPromptBody) -> ImageToPromptOut
     }
 }
 
-pub fn delete_take_full(take_id: str) -> () needs { sql.Db } fails { ApiError } {
+pub fn delete_take_full(take_id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let _t = get_take_by_id(take_id)?
-    let tid = take_id.clone()
-    let _ = q_exec(sql"UPDATE shots SET frame_take_id = '' WHERE frame_take_id = ${tid}")?
-    let _ = q_exec(sql"UPDATE shots SET video_take_id = '' WHERE video_take_id = ${tid}")?
-    let _ = q_exec(sql"UPDATE shots SET sketch_take_id = '' WHERE sketch_take_id = ${tid}")?
-    let _ = q_exec(sql"DELETE FROM takes WHERE id = ${tid}")?
+    let steps: Vec<UndoStep> = Vec.new()
+    steps.push(UndoStep { kind: "reinsert_row", table: "takes", id: _t.id.clone(), data_json: jenc(_t), target_rev: 0 })
+    if !_t.shot_id.is_empty() {
+        let sh = get_shot(_t.shot_id)?
+        steps.push(UndoStep { kind: "restore", table: "shots", id: sh.id.clone(), data_json: jenc(sh), target_rev: sh.rev + 1 })
+    }
+    let _ = q_exec(sql"UPDATE generations SET status = 'cancelled' WHERE take_id = ${take_id} AND status IN ('staged', 'queued', 'running')")?
+    let _ = q_exec(sql"UPDATE shots SET frame_take_id = '' WHERE frame_take_id = ${take_id}")?
+    let _ = q_exec(sql"UPDATE shots SET video_take_id = '' WHERE video_take_id = ${take_id}")?
+    let _ = q_exec(sql"UPDATE shots SET sketch_take_id = '' WHERE sketch_take_id = ${take_id}")?
+    let _ = q_exec(sql"DELETE FROM take_extras WHERE take_id = ${take_id}")?
+    let _ = q_exec(sql"DELETE FROM takes WHERE id = ${take_id}")?
+    if steps.len() > 0 { let _ = save_undo_group(_t.project_id, "Delete take", steps)? }
 }

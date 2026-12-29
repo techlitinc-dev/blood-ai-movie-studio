@@ -14,8 +14,16 @@ pub fn write_new_scene_turn(project_id: str, prompt: str, t: str, anchor_scene_i
     let sc = create_scene_full(project_id, cb, Vec.new())?
 
     let chars = list_characters(project_id)?
-    let c1_name = if chars.len() > 0 { core.up(first_name_token(chars[0].name)) } else { "ADA" }
-    let c2_name = if chars.len() > 1 { core.up(first_name_token(chars[1].name)) } else { "FERRYMAN" }
+    let mentioned_ids: Vec<u64> = Vec.new()
+    for ci in 0..chars.len() {
+        if t.contains(core.low(chars[ci].name)) || (chars[ci].name.split(" ")[0].len() >= 3 && t.contains(core.low(chars[ci].name.split(" ")[0]))) {
+            mentioned_ids.push(ci)
+        }
+    }
+    let pick0: u64 = if mentioned_ids.len() > 0 { mentioned_ids[0] } else { 0u64 }
+    let pick1: u64 = if mentioned_ids.len() > 1 { mentioned_ids[1] } else if chars.len() > 1 { 1u64 } else { 0u64 }
+    let c1_name = if chars.len() > 0 { core.up(first_name_token(chars[pick0].name)) } else { "ADA" }
+    let c2_name = if chars.len() > 1 { core.up(first_name_token(chars[pick1].name)) } else { "FERRYMAN" }
     let c1 = c1_name.replace(" ", "")
     let c2 = c2_name.replace(" ", "")
     let script = craft_scene_dialogue(c1, c2, loc_label, mood, t)
@@ -142,7 +150,7 @@ pub fn lens_turn(project_id: str, scene_id: str, t: str, meta: AgentMeta) -> Tur
     TurnOut { text: "Updated lens and framing on ${mut_changed} shot(s) — check the live prompt previews in Shot Inspector before staging new frames.", meta: mut_m }
 }
 
-pub fn creative_answer_turn(project_id: str, persona: str, text: str, scene_id: str, meta: AgentMeta) -> TurnOut needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+pub fn creative_answer_turn(project_id: str, persona: str, text: str, scene_id: str, meta: AgentMeta) -> TurnOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let keys = load_gen_keys()?
     let sc = get_scene(scene_id)?
     let chars = list_characters(project_id)?
@@ -151,13 +159,7 @@ pub fn creative_answer_turn(project_id: str, persona: str, text: str, scene_id: 
     let names_join = if char_names.len() > 0 { std.text.join(char_names, ", ") } else { "unassigned cast" }
 
     if !keys.llm_key.is_empty() {
-        let sys_prompt = "You are the ${persona} AI director on FLICKLONG, a film studio. Project style: ${proj_style(project_id)?}. Current scene: ${sc.heading}, mood ${sc.mood}. Cast: ${names_join}. Project memory: ${proj_memory(project_id)?}. Give concise, specific film direction — shot sizes, lens mm, lighting direction, acting beats and pacing. Do not claim you changed project files."
-        let answer = try { call_llm_chat(sys_prompt, text, keys)? } catch { _ => "" }
-        if !answer.is_empty() {
-            let mut_m = meta.clone()
-            mut_m.links = craft_link("canvas", scene_id.clone(), "Open Scene Canvas")
-            return TurnOut { text: answer, meta: mut_m }
-        }
+        return run_llm_agent_loop(project_id, persona, text, scene_id, meta, keys)?
     }
 
     let mut_m = meta.clone()

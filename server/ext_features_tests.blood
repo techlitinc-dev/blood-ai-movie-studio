@@ -1,0 +1,204 @@
+namespace server
+
+test "canvas partial update keeps ref_id, clears body text, and undoes edge/node changes" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Canvas Integrity Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. DECK - DUSK" }, Vec.new())?
+        let shot_v = create_manual_shot_full(sc.id, ShotInput { description: "Wide of harbor", after_shot_id: "" }, "")?
+        let cv = get_canvas_by_scene(sc.id)?
+        let nodes = list_canvas_nodes(cv.id)?
+        let sc_node: NodeRow = nodes[0].clone()
+        for n in nodes { if n.kind == "shot_card" { sc_node = n.clone() } }
+        assert sc_node.ref_id == shot_v.row.id
+
+        let r1 = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: cv.rev, ops: [CanvasOpItem { op: "update", id: sc_node.id.clone(), x: .Some(500.0), y: .Some(300.0) }] })?
+        assert r1.applied == 1
+        let after_nodes = list_canvas_nodes(cv.id)?
+        for n in after_nodes {
+            if n.id == sc_node.id {
+                assert n.ref_id == shot_v.row.id
+                assert n.x == 500.0
+            }
+        }
+        // Clear title/body to empty string and verify preserved when omitted
+        let r2 = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "update", id: sc_node.id.clone(), body: .Some(""), title: .Some("") }] })?
+        assert r2.applied == 1
+        let n_after2 = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${sc_node.id}")?
+        assert n_after2.body == "" && n_after2.title == "" && n_after2.ref_id == shot_v.row.id
+
+        // Add an edge then delete node and undo -> node and incident edges both restored
+        let txt_node_id = new_id("nd")
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "add", id: txt_node_id.clone(), kind: "text_note", x: .Some(0.0), y: .Some(0.0) }] })?
+        let r3 = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "edge_add", src_id: txt_node_id.clone(), dst_id: sc_node.id.clone(), role: "identity" }] })?
+        assert r3.applied == 1
+        let e_cnt_before = q_all<CountRow>(sql"SELECT count(*) AS n FROM canvas_edges WHERE dst_id = ${sc_node.id}")?
+        assert e_cnt_before[0].n >= 1
+
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "delete", id: txt_node_id.clone() }] })?
+        let edges_after_del = q_all<CountRow>(sql"SELECT count(*) AS n FROM canvas_edges WHERE src_id = ${txt_node_id}")?
+        assert edges_after_del[0].n == 0
+        let u = undo_latest_group(p.id)?
+        assert u.reverted >= 1
+        let edges_restored = q_all<CountRow>(sql"SELECT count(*) AS n FROM canvas_edges WHERE src_id = ${txt_node_id}")?
+        assert edges_restored[0].n >= 1
+
+        let tmp_id = new_id("nd")
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "add", id: tmp_id.clone(), kind: "text_note", body: .Some("undo me"), color: .Some("#d2ecec") }] })?
+        let ua = undo_latest_group(p.id)?
+        assert ua.reverted >= 1
+        let gone_cnt = q_all<CountRow>(sql"SELECT count(*) AS n FROM canvas_nodes WHERE id = ${tmp_id}")?
+        assert gone_cnt[0].n == 0
+        let ex_gone = q_all<CountRow>(sql"SELECT count(*) AS n FROM node_extras WHERE node_id = ${tmp_id}")?
+        assert ex_gone[0].n == 0
+
+        let tmp2 = new_id("nd")
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "add", id: tmp2.clone(), kind: "text_note" }, CanvasOpItem { op: "edge_add", src_id: tmp2.clone(), dst_id: sc_node.id.clone(), role: "lineage" }] })?
+        let ue = undo_latest_group(p.id)?
+        assert ue.reverted >= 2
+        let e_gone = q_all<CountRow>(sql"SELECT count(*) AS n FROM canvas_edges WHERE src_id = ${tmp2}")?
+        assert e_gone[0].n == 0
+    }
+}
+
+test "scene and shot keyset pages report has_more and advance without overlap" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Paging Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        for i in 0..7 {
+            let _ = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. ROOM ${i + 1} - DAY" }, Vec.new())?
+        }
+        let pg1 = list_scenes_page(p.id, "", "", "", "", 0, 3)?
+        assert pg1.items.len() == 3
+        assert pg1.has_more
+        assert pg1.next_cursor.is_some()
+        let cur1 = pg1.next_cursor ?? "0"
+        let pg2 = list_scenes_page(p.id, "", "", "", "", std.num.parse_i64(cur1)?, 3)?
+        assert pg2.items.len() == 3
+        assert pg2.items[0].id != pg1.items[0].id
+        for s2 in pg2.items {
+            for s1 in pg1.items { assert s1.id != s2.id }
+        }
+    }
+}
+
+test "text note prompt link syncs staged generation until Disconnect" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Note Prompt Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. PIER - DUSK" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+        let note_id = new_id("note")
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "add", id: note_id.clone(), kind: "text_note", body: .Some("Lantern in rain"), x: .Some(0.0), y: .Some(0.0) }] })?
+
+        let st = stage_items_full(p.id, [StageItemIn { kind: "frame", scene_id: sc.id.clone(), prompt: "Lantern in rain", source_node_id: note_id.clone() }], "")?
+        assert st.node_ids.len() == 1
+        let gnode = st.node_ids[0].clone()
+        let prompt_edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE src_id = ${note_id} AND dst_id = ${gnode} AND role = 'prompt'")?
+        assert prompt_edges.len() == 1
+
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "update", id: note_id.clone(), body: .Some("Lantern in heavy storm") }] })?
+        let g1 = q_one<GenRow>(sql"SELECT id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns FROM generations WHERE node_id = ${gnode}")?
+        assert g1.prompt == "Lantern in heavy storm"
+
+        // Disconnect removes prompt edge -> further note edits no longer change generation prompt
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "edge_del", id: prompt_edges[0].id.clone() }] })?
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "update", id: note_id, body: .Some("Completely different") }] })?
+        let g2 = q_one<GenRow>(sql"SELECT id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns FROM generations WHERE node_id = ${gnode}")?
+        assert g2.prompt == "Lantern in heavy storm"
+        assert st.gen_ids.len() == 1
+    }
+}
+
+test "Story blocks, PDF generator, line scene split, rename everywhere, project duplicate and share" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let rp = http.call(.Post, "/api/v1/projects", "Content-Type: application/json", "{\"name\":\"Story Ext Film\",\"act_mode\":\"preset3\"}")
+        assert rp.status == 201u16
+        let proj = std.json.decode<ProjectRow>(std.text.from_utf8_slice(rp.body.as_bytes()) ?? "")?
+        let acts = list_acts(proj.id)?
+        let sc = create_scene_full(proj.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. CABIN - NIGHT" }, Vec.new())?
+        let _ = append_lines_to_scene_pub(sc.id, [
+            LineInput { kind: "character", text: "MARA", speaker: "MARA", delivery: "" },
+            LineInput { kind: "dialogue", text: "We are late.", speaker: "", delivery: "" },
+            LineInput { kind: "action", text: "Door opens.", speaker: "", delivery: "" },
+        ], "")?
+
+        // Insert INT. line then PATCH kind scene -> creates a new scene
+        let anchor_lines = list_scene_lines(sc.id)?
+        let ar = append_script_lines_full(proj.id, AppendLinesBody { scene_id: sc.id.clone(), after_line_id: anchor_lines[1].id.clone(), lines: [LineInput { kind: "action", text: "INT. HOLD - NIGHT", speaker: "", delivery: "" }] })?
+        let line_id = ar.lines[0].id.clone()
+        let patched = patch_script_line_full(line_id, PatchLineBody { kind: .Some("scene"), text: .Some("INT. HOLD - NIGHT") })?
+        assert patched.kind == "scene"
+        assert patched.scene_id != sc.id
+        let new_sc = get_scene(patched.scene_id)?
+        assert new_sc.heading == "INT. HOLD - NIGHT"
+
+        // Character dialogue speaker inherited on insert (dialogue after MARA above had empty speaker -> now MARA)
+        let orig_lines = list_scene_lines(sc.id)?
+        let dlg_ok = false
+        for l in orig_lines { if l.kind == "dialogue" && l.speaker == "MARA" { dlg_ok = true } }
+        assert dlg_ok
+
+        // Story blocks batch table insert + undo single group
+        let rows_j = encode_row_json(["Name", "Role"])
+        let tj = table_json_string(true, [rows_j])
+        let binput = BlockInput { kind: "table", text: "", level: 0, table_json: tj }
+        let (brows, bgid) = insert_blocks_batch_inner(proj.id, "", [binput])?
+        assert brows.len() == 1
+        assert bgid != ""
+        let u_b = apply_undo_group(bgid)?
+        assert u_b.reverted == 1
+
+        // Rename MARA to LENA everywhere with undo
+        let ch = create_character_full(proj.id, CharacterBody { name: "Mara", role_tier: "lead", appearance: "tall" })? // check CharacterBody fields via decode below
+        let r_ch = rename_character_everywhere_full(ch.id, "LENA")?
+        assert r_ch.renamed_to == "LENA"
+        let updated_lines = list_scene_lines(sc.id)?
+        let has_lena = false
+        for l in updated_lines { if l.speaker == "LENA" { has_lena = true } }
+        assert has_lena
+
+        // Real PDF bytes generated in pure Blood
+        let pdf = build_screenplay_pdf(proj.id)?
+        assert pdf.len() > 400
+        let head_str = std.text.from_utf8_slice(pdf.slice(0, 8)) ?? ""
+        assert head_str == "%PDF-1.4"
+        let tail_s = (std.text.from_utf8_slice(pdf.slice(pdf.len() - 6, pdf.len())) ?? "").trim()
+        assert tail_s == "%%EOF"
+
+        // Project duplicate via HTTP
+        let dup_r = http.call(.Post, "/api/v1/projects/${proj.id}/duplicate")
+        assert dup_r.status == 201u16
+        let dup_p = std.json.decode<ProjectRow>(std.text.from_utf8_slice(dup_r.body.as_bytes()) ?? "")?
+        assert dup_p.id != proj.id
+        let dup_scenes = list_all_scenes(dup_p.id)?
+        assert dup_scenes.len() == list_all_scenes(proj.id)?.len()
+
+        // Share link flow via HTTP PATCH + GET
+        let sh_patch = http.call(.Patch, "/api/v1/projects/${proj.id}/sharing", "Content-Type: application/json", "{\"link_access\":\"view\"}")
+        assert sh_patch.status == 200u16
+        let sv = std.json.decode<SharingView>(std.text.from_utf8_slice(sh_patch.body.as_bytes()) ?? "")?
+        assert sv.link_access == "view" && !sv.share_token.is_empty()
+        let pub_r = http.call(.Get, "/api/v1/shared/${sv.share_token}")
+        assert pub_r.status == 200u16
+        let off_r = http.call(.Patch, "/api/v1/projects/${proj.id}/sharing", "Content-Type: application/json", "{\"link_access\":\"none\"}")
+        assert off_r.status == 200u16
+        let pub_after_off = http.call(.Get, "/api/v1/shared/${sv.share_token}")
+        assert pub_after_off.status == 404u16
+
+        // Unknown /api/ route returns JSON 404 (not SPA HTML) and MCP wire format has result + type text
+        let unk = http.call(.Get, "/api/v1/does-not-exist")
+        assert unk.status == 404u16
+        let mcp_r = http.call(.Post, "/mcp", "Content-Type: application/json", "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"tools/call\",\"params\":{\"name\":\"list_projects\",\"arguments\":{}}}")
+        assert mcp_r.status == 200u16
+        let mcp_txt = std.text.from_utf8_slice(mcp_r.body.as_bytes()) ?? ""
+        assert mcp_txt.contains("\"result\":")
+        assert mcp_txt.contains("\"type\":\"text\"")
+        assert mcp_txt.contains("\"id\":\"abc\"")
+        assert !mcp_txt.contains("result_raw")
+    }
+}

@@ -1,0 +1,68 @@
+namespace server
+
+pub fn dispatch_assets_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 330 { return ok_json(upload_reference_asset(req_json<AssetUploadBody>(req)?)?) }
+    if rid == 331 {
+        let pid = query_param(req, "project_id")
+        if pid.is_empty() { fail api_err(400, "project_required", "project_id query parameter is required") }
+        let items = query_assets_filtered(pid, query_param(req, "folder_id"), query_param(req, "filter"), query_param(req, "q"), query_param(req, "kind"))?
+        return ok_json(AssetListOut { items, folders: list_folders_for_project(pid)? })
+    }
+    if rid == 332 { return ok_json(patch_asset_row(param_or(req, 0), req_json<PatchAssetBody>(req)?)?) }
+    if rid == 333 {
+        delete_asset_row(param_or(req, 0))?
+        return ok_json(BoolOk { ok: true })
+    }
+    if rid == 334 { return ok_json(list_folders_for_project(param_or(req, 0))?) }
+    if rid == 335 {
+        let pid = param_or(req, 0)
+        let _ = get_project(pid)?
+        let b = req_json<FolderNameBody>(req)?
+        let nm = b.name.trim()
+        if nm.is_empty() { fail api_err(400, "name_required", "Folder name is required") }
+        let id = new_id("af")
+        let now = now_ns()
+        let _ = q_exec(sql"INSERT INTO asset_folders(id, project_id, name, created_ns) VALUES(${id}, ${pid}, ${nm}, ${now})")?
+        return created_json(q_one<AssetFolderRow>(sql"SELECT id, project_id, name, created_ns FROM asset_folders WHERE id = ${id}")?)
+    }
+    if rid == 336 {
+        let fid = param_or(req, 0)
+        let b = req_json<FolderNameBody>(req)?
+        if b.name.trim().is_empty() { fail api_err(400, "name_required", "Folder name is required") }
+        let nm = b.name.trim()
+        let _ = q_exec(sql"UPDATE asset_folders SET name = ${nm} WHERE id = ${fid}")?
+        return ok_json(q_one<AssetFolderRow>(sql"SELECT id, project_id, name, created_ns FROM asset_folders WHERE id = ${fid}")?)
+    }
+    if rid == 337 {
+        let fid = param_or(req, 0)
+        let qs: Vec<sql.Query> = Vec.new()
+        qs.push(sql"UPDATE reference_assets SET folder_id = '' WHERE folder_id = ${fid}")
+        qs.push(sql"DELETE FROM asset_folders WHERE id = ${fid}")
+        run_queries_tx(qs)?
+        return ok_json(BoolOk { ok: true })
+    }
+    if rid == 338 {
+        let req_b = req_json<ExtractFrameBody>(req)?
+        if req_b.canvas_id.is_empty() {
+            if req_b.project_id.is_empty() { fail api_err(400, "project_required", "project_id or canvas_id required") }
+            let p = get_project(req_b.project_id)?
+            let sid = if p.active_scene_id.is_empty() { (list_all_scenes(p.id)?)[0].id.clone() } else { p.active_scene_id.clone() }
+            let cv = get_canvas_by_scene(sid)?
+            req_b.canvas_id = cv.id.clone()
+            if req_b.source_url.is_empty() && req_b.video_node_id.is_empty() {
+                let nodes = list_canvas_nodes(cv.id)?
+                for n in nodes {
+                    if n.kind == "gen_video" || n.kind == "video_ref" { req_b.video_node_id = n.id.clone(); break }
+                }
+            }
+        }
+        return ok_json(extract_frame_asset(req_b)?)
+    }
+    if rid == 339 { return ok_json(place_asset_on_canvas(req_json<PlaceAssetBody>(req)?)?) }
+    if rid == 340 {
+        detach_take_from_shot(param_or(req, 0))?
+        return ok_json(BoolOk { ok: true })
+    }
+    if rid == 341 { return ok_json(asset_select_by_id(param_or(req, 0))?) }
+    http.Response.text(404, "unknown assets ext route")
+}

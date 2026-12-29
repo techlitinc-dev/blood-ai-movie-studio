@@ -1,0 +1,231 @@
+namespace server
+
+@derive(std.Json)
+pub struct PatchGenBody {
+    pub prompt: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    pub negative_prompt: Option<str> = .None,
+    pub width: Option<i64> = .None,
+    pub height: Option<i64> = .None,
+    pub seed: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct RetryGenBody {
+    pub reuse_seed: bool = true,
+    pub dispatch: bool = false,
+}
+
+@derive(std.Json)
+pub struct DispatchExtBody {
+    pub generation_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct QuoteExtBody {
+    pub project_id: str = "",
+    pub items: Vec<StageItemIn> = [],
+}
+
+@derive(std.Json)
+pub struct QuoteItem {
+    pub model: str,
+    pub provider: str,
+    pub cost_cents: i64,
+    pub eta_ms: i64,
+}
+
+@derive(std.Json)
+pub struct QuoteOut {
+    pub items: Vec<QuoteItem>,
+}
+
+@derive(std.Json)
+pub struct NoteGenBody {
+    pub text_node_id: str,
+    pub canvas_id: str = "",
+    pub kind: str = "frame",
+    pub model: str = "",
+    pub provider: str = "",
+    pub aspect_ratio: str = "16:9",
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+    pub motion_prompt: str = "",
+    pub prompt: str = "",
+}
+
+@derive(std.Json)
+pub struct ReorderShotsExtBody {
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub ordered_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct PlanAllExtBody {
+    pub project_id: str,
+    pub mode: str = "append",
+    pub make_frames: bool = false,
+    pub density: str = "standard",
+}
+
+@derive(std.Json)
+pub struct PlanAllOut {
+    pub scenes_planned: i64 = 0,
+    pub shots_created: i64 = 0,
+    pub approval_id: str = "",
+}
+
+@derive(std.Json)
+pub struct TrimTakeBody {
+    pub trim_in_ms: i64 = 0,
+    pub trim_out_ms: i64 = 0,
+}
+
+fn note_aspect_dims(ar: str) -> (i64, i64) {
+    if ar == "9:16" { return (720, 1280) }
+    if ar == "1:1" { return (1024, 1024) }
+    if ar == "21:9" { return (1344, 576) }
+    if ar == "4:3" { return (1024, 768) }
+    if ar == "3:4" { return (768, 1024) }
+    if ar == "5:4" { return (1024, 816) }
+    (1280, 720)
+}
+
+fn trim_take_into_new_take(tid: str, b: TrimTakeBody) -> TakeRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.trim_in_ms < 0 || b.trim_out_ms <= b.trim_in_ms { fail api_err(400, "bad_trim_range", "trim_out_ms must be greater than trim_in_ms and trim_in_ms >= 0") }
+    let t = get_take_by_id(tid)?
+    if !t.asset_path.ends_with(".mp4") { fail api_err(400, "not_video", "Only MP4 video takes can be trimmed") }
+    let src_disk = local_path_from_url(t.asset_path.clone())
+    if !(std.sys.Fs.exists(src_disk) ?? false) { fail api_err(404, "no_file", "Source video file not found") }
+    ensure_dir("data/media/takes_trim")?
+    let nid = new_id("trm")
+    let mp4_disk = "data/media/takes_trim/trim_${nid}.mp4"
+    let dur_ms = b.trim_out_ms - b.trim_in_ms
+    let args: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-ss", ms_to_secs_str(b.trim_in_ms), "-i", src_disk, "-t", ms_to_secs_str(dur_ms), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", mp4_disk.clone()] { args.push(a.clone()) }
+    run_cmd_args(args)?
+    let th_disk = "data/media/takes_trim/thumb_${nid}.jpg"
+    let ok_th = extract_video_frame_jpg(mp4_disk, th_disk, "first", 0)
+    let asset_url = "/media/takes_trim/trim_${nid}.mp4"
+    let th_url = if ok_th { "/media/takes_trim/thumb_${nid}.jpg".clone() } else { "" }
+    let label = "${t.label} (Trimmed)"
+    let now = now_ns()
+    let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${nid}, ${t.project_id}, ${t.shot_id}, ${t.kind}, 'succeeded', ${label}, ${asset_url}, ${th_url}, ${t.prompt}, ${t.negative_prompt}, ${t.seed}, ${t.model}, ${t.provider}, 0, ${dur_ms}, 0, '', ${now})")?
+    get_take_by_id(nid)?
+}
+
+pub fn dispatch_gen_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 400 { return ok_json(patch_staged_generation_full(param_or(req, 0), req_json<PatchGenBody>(req)?)?) }
+    if rid == 401 {
+        let b = req_json<RetryGenBody>(req)?
+        let cloned = clone_generation_staged(param_or(req, 0), b.reuse_seed)?
+        if b.dispatch {
+            let ids: Vec<str> = Vec.new()
+            ids.push(cloned.id.clone())
+            enqueue_generation_ids(ids.view_of())?
+        }
+        return ok_json(get_gen(cloned.id)?)
+    }
+    if rid == 402 {
+        let b = req_json<DispatchExtBody>(req)?
+        if b.generation_ids.len() == 0 { fail api_err(400, "empty_dispatch", "Provide generation_ids to dispatch") }
+        enqueue_generation_ids(b.generation_ids.view_of())?
+        return ok_json(CountOnly { n: b.generation_ids.len().to_i64() })
+    }
+    if rid == 403 {
+        let b = req_json<QuoteExtBody>(req)?
+        let keys = load_gen_keys()?
+        let catalog = models_catalog()?
+        let proj = if b.project_id.is_empty() { get_project(list_projects()?[0].id)? } else { get_project(b.project_id)? }
+        let out_q: Vec<QuoteItem> = Vec.new()
+        for it in b.items {
+            let prov = resolve_quote_provider(it, proj, keys, catalog.view_of())
+            let model = if !it.model.is_empty() { it.model.clone() } else if prov == "openai" { keys.openai_model.clone() } else if prov == "gemini" { keys.gemini_model.clone() } else { default_model_quote(prov, it.kind) }
+            let dur = if it.shot_id.is_empty() { 5000 } else { get_shot(it.shot_id)?.duration_ms }
+            let cost = estimate_item_cost_for(prov, model, it.kind, dur)
+            let eta: i64 = 8000
+            for m in catalog { if m.id == model { eta = m.eta_ms } }
+            out_q.push(QuoteItem { model, provider: prov, cost_cents: cost, eta_ms: eta })
+        }
+        return ok_json(QuoteOut { items: out_q })
+    }
+    if rid == 404 {
+        let b = req_json<NoteGenBody>(req)?
+        let note = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${b.text_node_id}")?
+        if note.kind != "text_note" { fail api_err(400, "not_text_note", "Target node is not a text note") }
+        let ptxt = if !b.prompt.is_empty() { b.prompt.trim() } else { note.body.trim() }
+        if ptxt.is_empty() { fail api_err(400, "empty_note", "Write a prompt in the text note first") }
+        let dims = note_aspect_dims(b.aspect_ratio)
+        let w = if b.width > 0 { b.width } else { dims.0 }
+        let h = if b.height > 0 { b.height } else { dims.1 }
+        let scene_id = if !note.scene_id.is_empty() { note.scene_id.clone() } else { get_canvas_by_id(note.canvas_id)?.scene_id }
+        let real_pid = if !scene_id.is_empty() { get_scene(scene_id)?.project_id } else { get_canvas_by_id(note.canvas_id)?.project_id }
+        let kind_v = if b.kind == "video" { "video" } else { "frame" }
+        let item = StageItemIn {
+            kind: kind_v.clone(), shot_id: "", scene_id: scene_id.clone(), prompt: ptxt.clone(),
+            motion_prompt: if kind_v == "video" { ptxt.clone() } else { "" },
+            model: b.model.clone(), provider: b.provider.clone(), place_node: true, width: w, height: h, source_node_id: note.id.clone(),
+        }
+        let res = stage_items_full(real_pid, [item], "")?
+        if note.canvas_id != "" { sync_linked_note_prompts(note.canvas_id)? }
+        return ok_json(res)
+    }
+    if rid == 405 {
+        let b = req_json<ReorderShotsExtBody>(req)?
+        let pid = if !b.project_id.is_empty() { b.project_id.clone() } else if b.ordered_ids.len() > 0 { get_shot(b.ordered_ids[0])?.project_id } else { fail api_err(400, "project_required", "project_id or non-empty ordered_ids required") }
+        let n = reorder_shots_full(pid, b.ordered_ids.view_of(), b.scene_id)?
+        return ok_json(CountOnly { n })
+    }
+    if rid == 406 { return ok_json(reset_take_selection_full(param_or(req, 0))?) }
+    if rid == 407 {
+        let b = req_json<PlanAllExtBody>(req)?
+        let scenes = list_all_scenes(b.project_id)?
+        let sc_planned: i64 = 0
+        let sh_created: i64 = 0
+        let all_created_ids: Vec<str> = Vec.new()
+        for sc in scenes {
+            let lines = list_scene_lines(sc.id)?
+            let existing_shots = list_scene_shots(sc.id)?
+            if lines.len() == 0 && existing_shots.len() == 0 { continue }
+            let made = if b.mode == "replace" { replace_scene_shots_full(sc.id, b.density)? } else { plan_shots_for_scene_full(sc.id, b.density)? }
+            sc_planned += 1
+            sh_created += made.len().to_i64()
+            for s in made { all_created_ids.push(s.id.clone()) }
+        }
+        let appr_id = ""
+        if b.make_frames && all_created_ids.len() > 0 {
+            let fitems: Vec<StageItemIn> = Vec.new()
+            for sid in all_created_ids {
+                fitems.push(StageItemIn { kind: "frame", shot_id: sid.clone(), scene_id: get_shot(sid.clone())?.scene_id })
+            }
+            let st = stage_items_full(b.project_id, fitems.view_of(), "")?
+            appr_id = st.approval_id.clone()
+        }
+        return ok_json(PlanAllOut { scenes_planned: sc_planned, shots_created: sh_created, approval_id: appr_id })
+    }
+    if rid == 408 {
+        let b = req_json<BatchPatchShotsExtBody>(req)?
+        return ok_json(CountOnly { n: batch_patch_shots_ext(b)? })
+    }
+    if rid == 409 { return created_json(trim_take_into_new_take(param_or(req, 0), req_json<TrimTakeBody>(req)?)?) }
+    http.Response.text(404, "unknown generation ext route")
+}
+
+fn resolve_quote_provider(it: StageItemIn, proj: ProjectRow, keys: GenKeys, catalog: [ModelInfoView]) -> str {
+    if !it.provider.is_empty() { return core.low(it.provider) }
+    for m in catalog { if !it.model.is_empty() && m.id == it.model { return m.provider.clone() } }
+    if proj.provider != "local" { return proj.provider.clone() }
+    if !keys.default_provider.is_empty() { return keys.default_provider.clone() }
+    "local"
+}
+
+fn default_model_quote(provider: str, kind: str) -> str {
+    if provider == "runpod" { return if kind == "video" { "wan22-i2v" } else { "flux1-dev" } }
+    if provider == "openai" { return "gpt-image-1" }
+    if provider == "gemini" { return "gemini-2.5-flash-image" }
+    if provider == "bfl" { return "bfl-flux-pro" }
+    if kind == "video" { return "studio_animatic" }
+    "studio_concept"
+}

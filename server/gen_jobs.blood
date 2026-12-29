@@ -17,6 +17,9 @@ pub struct StageItemIn {
     pub place_node: bool = true,
     pub width: i64 = 0,
     pub height: i64 = 0,
+    pub source_take_id: str = "",
+    pub source_node_id: str = "",
+    pub seed: i64 = -1,
 }
 
 @derive(std.Json)
@@ -43,6 +46,7 @@ pub struct StageBatchResult {
     pub approval_id: str = "",
     pub gen_ids: Vec<str> = [],
     pub total_cost_cents: i64 = 0,
+    pub node_ids: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -64,7 +68,7 @@ pub fn get_gen(id: str) -> GenRow needs { sql.Db } fails { ApiError } {
 }
 
 fn list_project_gens(project_id: str) -> Vec<GenRow> needs { sql.Db } fails { ApiError } {
-    q_all<GenRow>(sql"SELECT id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns FROM generations WHERE project_id = ${project_id} ORDER BY created_ns DESC LIMIT 120")?
+    q_all<GenRow>(sql"SELECT id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns FROM generations WHERE project_id = ${project_id} AND (status IN ('staged', 'queued', 'running') OR id IN (SELECT id FROM generations WHERE project_id = ${project_id} ORDER BY created_ns DESC LIMIT 150)) ORDER BY created_ns DESC")?
 }
 
 pub fn active_or_recent_gens(project_id: str) -> Vec<GenRow> needs { sql.Db } fails { ApiError } {
@@ -80,13 +84,23 @@ fn take_insert_q(t: TakeRow) -> sql.Query {
 }
 
 priv fn estimate_item_cost(provider: str, kind: str) -> i64 {
+    estimate_item_cost_for(provider, "", kind, 5000)
+}
+
+pub fn estimate_item_cost_for(provider: str, model: str, kind: str, dur_ms: i64) -> i64 {
     if provider == "local" { return 0 }
     if provider == "runpod" {
-        if kind == "video" { return 45 }
+        if kind == "video" {
+            let m = dur_ms / 5000
+            let mult: i64 = if m < 1 { 1 } else { m }
+            return 45 * mult
+        }
+        if model.contains("schnell") { return 2 }
         return 4
     }
     if provider == "openai" { return 6 }
     if provider == "gemini" { return 4 }
+    if provider == "bfl" { return 5 }
     4
 }
 
@@ -96,8 +110,9 @@ fn default_model_for(provider: str, kind: str, model_in: str) -> str {
         if kind == "video" { return "wan22-i2v" }
         return "flux1-dev"
     }
-    if provider == "openai" { return "openai-image" }
-    if provider == "gemini" { return "gemini-image" }
+    if provider == "openai" { return "gpt-image-1" }
+    if provider == "gemini" { return "gemini-2.5-flash-image" }
+    if provider == "bfl" { return "bfl-flux-pro" }
     if kind == "video" { return "studio_animatic" }
     "studio_concept"
 }
@@ -167,38 +182,103 @@ priv fn stage_place_node(canvas_id: str, scene_id: str, take_id: str, kind: str,
     let node = node_seed_row(canvas_id, scene_id, NodeSeed { kind: nkind.clone(), title: title.clone(), ref_id: take_id.clone(), body: prompt.clone(), parent_id: mut_sec_id.clone(), x: nx, y: ny, w: 390.0, h: 275.0 })
     let _ = q_exec(node_insert_q(node))?
 
-    let refs = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${canvas_id} AND (kind = 'character_card' OR kind = 'location_card') LIMIT 4")?
+    let refs = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${canvas_id} AND (kind = 'character_card' OR kind = 'location_card')")?
+    let scene_loc = if scene_id.is_empty() { "" } else { get_scene(scene_id)?.location_name }
+    let lp = core.low(prompt)
+    let wired_n: i64 = 0
     for r in refs {
+        if wired_n >= 5 { break }
+        if r.kind == "location_card" && wired_n >= 5 { continue }
+        if r.kind == "location_card" && !scene_loc.is_empty() {
+            let loc_nm = q_opt<LocationRow>(sql"SELECT id, project_id, name, kind, canonical_block, palette, rev FROM locations WHERE id = ${r.ref_id}")?
+            let matches_loc = match loc_nm {
+                .Some(l) => l.name == scene_loc,
+                .None => false,
+            }
+            if !matches_loc { continue }
+        }
+        if r.kind == "character_card" {
+            let ch_nm = q_opt<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE id = ${r.ref_id}")?
+            let ch_match = match ch_nm {
+                .Some(c) => lp.contains(core.low(c.name)) || (c.name.split(" ")[0].len() >= 3 && lp.contains(core.low(c.name.split(" ")[0]))),
+                .None => false,
+            }
+            if !ch_match { continue }
+        }
         let role = if r.kind == "character_card" { "identity" } else { "environment" }
         let eid = new_id("ed")
         let _ = q_exec(edge_insert_q(EdgeRow { id: eid, canvas_id: canvas_id.clone(), src_id: r.id.clone(), dst_id: node.id.clone(), role: role.clone(), label: "" }))?
+        wired_n += 1
     }
     node.id
 }
 
+fn resolve_item_provider(it: StageItemIn, proj: ProjectRow, keys: GenKeys, catalog: [ModelInfoView]) -> str {
+    if !it.provider.is_empty() { return core.low(it.provider) }
+    for m in catalog {
+        if !it.model.is_empty() && m.id == it.model { return m.provider.clone() }
+    }
+    if proj.provider != "local" { return proj.provider.clone() }
+    if !keys.default_provider.is_empty() && keys.default_provider != "local" { return keys.default_provider.clone() }
+    "local"
+}
+
+fn resolve_item_model(it: StageItemIn, provider: str, keys: GenKeys) -> str {
+    if !it.model.is_empty() { return it.model.clone() }
+    if provider == "openai" { return keys.openai_model.clone() }
+    if provider == "gemini" { return keys.gemini_model.clone() }
+    default_model_for(provider, if it.kind == "video" { "video" } else { "frame" }, "")
+}
+
+fn video_item_prompt(it: StageItemIn, s_opt: Option<ShotRow>) -> str {
+    let action_src = if !it.motion_prompt.is_empty() { it.motion_prompt.clone() } else if !it.prompt.is_empty() { it.prompt.clone() } else { match s_opt { .Some(s) => if s.action.is_empty() { s.description.clone() } else { s.action.clone() }, .None => "" } }
+    match s_opt {
+        .Some(s) => {
+            let cam = core.CameraSpec { size: core.parse_size(s.size), angle: core.parse_angle(s.angle), move_kind: core.parse_move(s.move_kind), focal_mm: s.focal_mm.to_u64(), aperture_tenths: s.aperture_tenths.to_u64(), camera_speed: s.move_speed.clone() }
+            core.compile_motion_prompt(action_src, cam, s.duration_ms.to_u64())
+        },
+        .None => action_src,
+    }
+}
+
 pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> StageBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let proj = get_project(project_id)?
-    let _keys = load_gen_keys()?
+    let keys = load_gen_keys()?
+    let catalog = models_catalog()?
     let staged_n: i64 = 0
     let total_cost_n: i64 = 0
     let has_video_n = false
     let gen_ids: Vec<str> = Vec.new()
+    let node_ids: Vec<str> = Vec.new()
     let item_views: Vec<ApprovalItem> = Vec.new()
 
     for idx in 0..items.len() {
         let it = items[idx].clone()
-        let provider = if !it.provider.is_empty() { it.provider } else if proj.provider != "local" { proj.provider } else { "local" }
-        let model = default_model_for(provider, it.kind, it.model)
+        let provider = resolve_item_provider(it, proj, keys, catalog.view_of())
+        let model = resolve_item_model(it, provider, keys)
+        for m in catalog {
+            if m.id == model {
+                if m.provider != provider { fail api_err(400, "model_provider_mismatch", "Model ${model} belongs to provider ${m.provider}, not ${provider}") }
+                if !m.available { fail api_err(400, "model_unavailable", "Model ${m.label} is unavailable — save its API key / RunPod endpoint IDs in Settings") }
+                if it.kind == "video" && m.kind != "video" { fail api_err(400, "model_kind_mismatch", "Model ${model} cannot generate video") }
+                if it.kind != "video" && m.kind == "video" { fail api_err(400, "model_kind_mismatch", "Video model ${model} cannot generate still frames") }
+            }
+        }
         let scene_id = resolve_item_scene_id(it)?
-        let prompt = if !it.prompt.is_empty() { it.prompt.clone() } else { compile_item_prompt(it, project_id, proj.style_prompt)? }
-        let neg = proj.style_negative.clone()
-        let w = if it.width > 0 { it.width } else { 1280 }
-        let h = if it.height > 0 { it.height } else if it.kind == "character_sheet" { 720 } else { 536 }
         let dur_ms = shot_duration_or(it.shot_id, 5000)?
-        let cost = estimate_item_cost(provider, it.kind)
+        let w = if it.width > 0 { it.width } else { if provider == "openai" { 1536 } else { 1280 } }
+        let h = if it.height > 0 { it.height } else { if it.kind == "character_sheet" { 720 } else if provider == "openai" { 1024 } else { 536 } }
+        let prompt = if it.kind == "video" {
+            if !it.prompt.is_empty() || !it.motion_prompt.is_empty() {
+                let s_opt: Option<ShotRow> = if !it.shot_id.is_empty() { .Some(get_shot(it.shot_id)?) } else { .None }
+                video_item_prompt(it, s_opt)
+            } else if !it.shot_id.is_empty() { shot_motion_text(get_shot(it.shot_id)?) } else { it.prompt.clone() }
+        } else if !it.prompt.is_empty() { it.prompt.clone() } else { compile_item_prompt(it, project_id, proj.style_prompt)? }
+        let neg = proj.style_negative.clone()
+        let cost = estimate_item_cost_for(provider, model, it.kind, dur_ms)
         let gid = new_id("gn")
         let tid = new_id("tk")
-        let seed = seed_for_gen(project_id, idx, prompt)
+        let seed = if it.seed >= 0 { it.seed } else { seed_for_gen(project_id, idx, prompt) }
         let now = now_ns()
         let scene_num_label = item_label_for(it.shot_id, it.kind, idx)?
         let tkind = take_kind_for(it.kind)
@@ -209,9 +289,32 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
         }
         let _ = q_exec(take_insert_q(trow))?
         let node_id: str = if it.place_node && !scene_id.is_empty() { stage_place_node(resolve_canvas_id(scene_id)?, scene_id.clone(), tid.clone(), it.kind.clone(), item_views_title(scene_num_label.clone(), model), prompt.clone())? } else { "" }
+        let final_node_id = node_id.clone()
+        if !node_id.is_empty() && !it.source_node_id.is_empty() {
+            let src_nd_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${it.source_node_id}")?
+            match src_nd_opt {
+                .Some(sn) => {
+                    let nx = sn.x + sn.w + 80.0
+                    let ny = sn.y
+                    let nparent = sn.parent_id.clone()
+                    let er = if sn.kind == "text_note" { "prompt" } else { "lineage" }
+                    let src_id_c = sn.id.clone()
+                    let ops2: Vec<CanvasOpItem> = Vec.new()
+                    ops2.push(CanvasOpItem { op: "update", id: node_id.clone(), x: .Some(nx), y: .Some(ny) })
+                    ops2.push(CanvasOpItem { op: "reparent", id: node_id.clone(), parent_id: nparent.clone(), node_ids: Vec.new() })
+                    ops2.push(CanvasOpItem { op: "edge_add", src_id: src_id_c, dst_id: node_id.clone(), role: er, label: "" })
+                    let _ = apply_canvas_batch(sn.canvas_id, CanvasBatchBody { base_rev: -1, ops: ops2 })?
+                    let _ = nparent
+                },
+                .None => (),
+            }
+            node_ids.push(node_id.clone())
+        } else if !node_id.is_empty() {
+            node_ids.push(node_id.clone())
+        }
         let params_json = jenc(it)
         let grow = GenRow {
-            id: gid.clone(), project_id: project_id.clone(), scene_id: scene_id.clone(), shot_id: it.shot_id.clone(), node_id,
+            id: gid.clone(), project_id: project_id.clone(), scene_id: scene_id.clone(), shot_id: it.shot_id.clone(), node_id: final_node_id,
             kind: it.kind.clone(), provider: provider.clone(), model: model.clone(), status: "staged", prompt: prompt.clone(),
             negative_prompt: neg.clone(), params_json, ref_paths_json: ref_paths_for(it, project_id)?, seed,
             est_cost_cents: cost, cost_cents: 0, provider_job_id: "", take_id: tid, error: "", progress: 0,
@@ -225,17 +328,21 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
         item_views.push(ApprovalItem { gen_id: gid.clone(), label: scene_num_label, model, prompt, est_cost_cents: cost, checked: true, kind: it.kind.clone() })
     }
 
-    let threshold: i64 = 150
-    let needs_approval = policy_requires_approval(proj.approval_mode, has_video_n, staged_n, total_cost_n, threshold) || (proj.daily_cap_cents > 0 && proj.spent_cents + total_cost_n > proj.daily_cap_cents)
+    let over_cap = proj.daily_cap_cents > 0 && total_cost_n > 0 && proj.spent_cents + total_cost_n > proj.daily_cap_cents
+    if over_cap && core.low(proj.approval_mode) == "autopilot" {
+        fail api_err(400, "budget_cap_exceeded", "Daily budget cap ($${proj.daily_cap_cents}cents) would be exceeded — lower batch or raise cap in Settings")
+    }
+    let threshold: i64 = 200
+    let needs_approval = policy_requires_approval(proj.approval_mode, has_video_n, staged_n, total_cost_n, threshold) || over_cap
     if needs_approval {
         let aid = new_id("ap")
         let now = now_ns()
         let items_json = jenc(item_views)
         let _ = q_exec(sql"INSERT INTO approvals(id, project_id, chat_id, mode, kind, items_json, total_cost_cents, status, created_ns) VALUES(${aid}, ${project_id}, ${chat_id}, ${proj.approval_mode}, 'generation_batch', ${items_json}, ${total_cost_n}, 'pending', ${now})")?
-        return StageBatchResult { staged: staged_n, enqueued: 0, approval_id: aid, gen_ids, total_cost_cents: total_cost_n }
+        return StageBatchResult { staged: staged_n, enqueued: 0, approval_id: aid, gen_ids, total_cost_cents: total_cost_n, node_ids }
     }
     enqueue_generation_ids(gen_ids)?
-    StageBatchResult { staged: staged_n, enqueued: staged_n, approval_id: "", gen_ids, total_cost_cents: total_cost_n }
+    StageBatchResult { staged: staged_n, enqueued: staged_n, approval_id: "", gen_ids, total_cost_cents: total_cost_n, node_ids }
 }
 
 fn item_views_title(label: str, model: str) -> str {
@@ -264,7 +371,7 @@ priv fn compile_item_prompt(it: StageItemIn, project_id: str, style_prompt: str)
         let s = get_shot(it.shot_id)?
         let scene = get_scene(s.scene_id)?
         let proj = get_project(project_id)?
-        let p = shot_prompt_text(s, proj, scene)
+        let p = shot_prompt_text(s, proj, scene)?
         if it.kind == "video" { return shot_motion_text(s) }
         if it.kind == "sketch" { return "storyboard line sketch, ${p}" }
         return p
@@ -272,13 +379,27 @@ priv fn compile_item_prompt(it: StageItemIn, project_id: str, style_prompt: str)
     if it.kind == "character_sheet" || it.kind == "face_closeup" {
         if !it.target_id.is_empty() {
             let c = get_character(it.target_id)?
-            return "${c.canonical_block}, ${it.kind}, ${style_prompt}"
+            let base_c = if !c.canonical_block.is_empty() { c.canonical_block } else { c.appearance }
+            if it.kind == "face_closeup" {
+                return "tight facial close-up portrait reference of ${c.name}, head and shoulders centered, neutral expression, looking straight into camera, even soft studio lighting, clean neutral grey background, sharp skin texture, ${base_c}, ${style_prompt}"
+            }
+            return "full-body character turnaround reference sheet of ${c.name}, three views side by side on one horizontal sheet (front view, side profile view, three-quarter view), standing straight in neutral A-pose, consistent proportions and wardrobe across all three views, plain neutral light grey studio background, evenly lit, no props, no text labels, ${base_c}, ${style_prompt}"
+        }
+    }
+    if it.kind == "prop_sheet" {
+        if !it.target_id.is_empty() {
+            let p_opt = q_opt<PropRow>(sql"SELECT id, project_id, name, description, asset_path FROM props WHERE id = ${it.target_id}")?
+            let pname = match p_opt { .Some(p) => p.name, .None => it.prompt }
+            return "product-style prop reference sheet of ${pname}, front, side and three-quarter orthographic views arranged neatly on plain neutral grey background, studio product lighting, crisp silhouette, no text labels, ${it.prompt}"
         }
     }
     if it.kind == "clean_plate" || it.kind == "plate_angle" {
         if !it.target_id.is_empty() {
             let l = get_location(it.target_id)?
-            return "empty clean background plate, ${l.name}, ${l.canonical_block}"
+            let tod = if !it.time_of_day.is_empty() { it.time_of_day } else { "day" }
+            let deg = "${it.angle_deg}"
+            let az_txt = if it.angle_deg > 0 { ", camera azimuth ${deg} degrees (${it.angle_code})" } else { ", master establishing camera angle" }
+            return "empty clean location plate of ${l.name}, completely empty of people and characters, wide 16:9 cinematic frame, ${tod} lighting${az_txt}, ${l.canonical_block}, ${style_prompt}"
         }
     }
     it.prompt.clone()
@@ -311,6 +432,19 @@ priv fn item_label_for(shot_id: str, kind: str, idx: u64) -> str needs { sql.Db 
 }
 
 pub fn enqueue_generation_ids(ids: [str]) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let sum_c: i64 = 0
+    for id in ids {
+        let g0 = get_gen(id)?
+        if g0.status == "staged" || g0.status == "failed" || g0.status == "cancelled" { sum_c += g0.est_cost_cents }
+    }
+    if sum_c > 0 {
+        if ids.len() > 0 {
+            let proj0 = get_project(get_gen(ids[0])?.project_id)?
+            if proj0.daily_cap_cents > 0 && proj0.spent_cents + sum_c > proj0.daily_cap_cents {
+                fail api_err(400, "budget_cap_exceeded", "Daily budget cap exceeded — raise daily cap in project Settings or approve a smaller batch")
+            }
+        }
+    }
     for id in ids {
         let g = get_gen(id)?
         if g.status == "staged" || g.status == "failed" || g.status == "cancelled" {
@@ -341,29 +475,53 @@ pub fn get_approval_view(id: str) -> ApprovalView needs { sql.Db } fails { ApiEr
 pub fn decide_approval_full(id: str, body: ApprovalDecideBody) -> ApprovalView needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let av = get_approval_view(id)?
     if av.row.status != "pending" { fail api_err(409, "already_decided", "This approval has already been resolved") }
+    let allowed_ids: Vec<str> = Vec.new()
+    for ai in av.items { allowed_ids.push(ai.gen_id.clone()) }
+    let catalog = models_catalog()?
+    let qs: Vec<sql.Query> = Vec.new()
     let now = now_ns()
     let checked_n: i64 = 0
+    let new_total_cost: i64 = 0
+    let first_pid = av.row.project_id.clone()
+
     for d in body.decisions {
-        let gid = d.gen_id
+        if !allowed_ids.contains(d.gen_id.clone()) { fail api_err(400, "bad_gen_id", "Generation ${d.gen_id} does not belong to this approval") }
         if !body.skip_all && d.checked {
             checked_n += 1
-            let m_up = d.model
-            let p_up = d.prompt
-            if !m_up.is_empty() {
-                let _ = q_exec(sql"UPDATE generations SET model = ${m_up} WHERE id = ${gid}")?
+            let g = get_gen(d.gen_id)?
+            let new_model = if !d.model.is_empty() { d.model.clone() } else { g.model.clone() }
+            let chosen_prov = g.provider.clone()
+            let chosen_kind = g.kind.clone()
+            for m in catalog {
+                if m.id == new_model {
+                    if !m.available { fail api_err(400, "model_unavailable", "Selected model ${m.label} is unavailable — check Settings for API keys / endpoint IDs") }
+                    if g.kind == "video" && m.kind != "video" { fail api_err(400, "model_kind_mismatch", "Model ${new_model} cannot generate video") }
+                    if g.kind != "video" && m.kind == "video" { fail api_err(400, "model_kind_mismatch", "Video model ${new_model} cannot generate stills") }
+                    chosen_prov = m.provider.clone()
+                    let _ = chosen_kind
+                }
             }
-            if !p_up.is_empty() {
-                let tid = get_gen(gid)?.take_id.clone()
-                let _ = q_exec(sql"UPDATE generations SET prompt = ${p_up} WHERE id = ${gid}")?
-                let _ = q_exec(sql"UPDATE takes SET prompt = ${p_up} WHERE id = ${tid}")?
+            if g.provider == "local" && chosen_prov != "local" && d.model.is_empty() {
+                chosen_prov = g.provider.clone()
             }
-            let _ = q_exec(sql"UPDATE generations SET status = 'queued', updated_ns = ${now} WHERE id = ${gid} AND status = 'staged'")?
-            let t2 = get_gen(gid)?.take_id.clone()
-            let _ = q_exec(sql"UPDATE takes SET status = 'queued' WHERE id = ${t2}")?
+            let final_cost = estimate_item_cost_for(chosen_prov, new_model, g.kind, g.duration_ms)
+            new_total_cost += final_cost
+            let nprompt = if !d.prompt.is_empty() { d.prompt.clone() } else { g.prompt.clone() }
+            let gid_c = g.id.clone()
+            let tid_c = g.take_id.clone()
+            qs.push(sql"UPDATE generations SET model = ${new_model}, provider = ${chosen_prov}, est_cost_cents = ${final_cost}, prompt = ${nprompt}, status = 'queued', error = '', progress = 2, updated_ns = ${now} WHERE id = ${gid_c} AND status = 'staged'")
+            qs.push(sql"UPDATE takes SET prompt = ${nprompt}, model = ${new_model}, provider = ${chosen_prov}, status = 'queued', error = '' WHERE id = ${tid_c} AND status = 'staged'")
         }
     }
+    if !body.skip_all && new_total_cost > 0 {
+        let proj_b = get_project(first_pid)?
+        if proj_b.daily_cap_cents > 0 && proj_b.spent_cents + new_total_cost > proj_b.daily_cap_cents {
+            fail api_err(400, "budget_cap_exceeded", "Approving these items exceeds the daily budget cap — reduce selection or raise daily cap")
+        }
+    }
+    if qs.len() > 0 { run_queries_tx(qs)? }
     let new_status = if body.skip_all || checked_n == 0 { "rejected" } else if checked_n >= av.items.len().to_i64() { "approved" } else { "partially_approved" }
-    let _ = q_exec(sql"UPDATE approvals SET status = ${new_status} WHERE id = ${id}")?
+    let _ = q_exec(sql"UPDATE approvals SET status = ${new_status}, total_cost_cents = ${new_total_cost} WHERE id = ${id}")?
     get_approval_view(id)?
 }
 
@@ -377,18 +535,39 @@ pub fn mark_gen_failed_count(id: str, msg: str) -> i64 needs { sql.Db, std.sys.C
 
 pub fn advance_jobs(project_id: str, max_jobs: i64) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let lim = if max_jobs <= 0 { 4 } else { max_jobs }
-    let rows = q_all<GenRow>(sql"SELECT id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns FROM generations WHERE status IN ('queued', 'running') AND (${project_id} = '' OR project_id = ${project_id}) ORDER BY created_ns ASC LIMIT ${lim}")?
+    let rows = q_all<GenRow>(sql"SELECT id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns FROM generations WHERE status IN ('queued', 'running') AND (${project_id} = '' OR project_id = ${project_id}) ORDER BY updated_ns ASC LIMIT ${lim}")?
     let done: i64 = 0
     for g in rows {
-        let r = try {
-            let _ = step_one_generation(g.clone())?
+        let r: i64 = try {
+            step_one_generation(g.clone())?
+            let rk = "gen_retry_${g.id}"
+            let _ = q_exec(sql"DELETE FROM settings_kv WHERE k = ${rk}")?
             1
         } catch {
-            err => mark_gen_failed_count(g.id, err.detail)?
+            err => handle_gen_step_error(g.id, err)?
         }
         done += r
     }
     done
+}
+
+fn is_transient_gen_err(err: ApiError) -> bool {
+    if err.code == "model_unavailable" || err.code == "no_start_frame" || err.code == "runpod_key_missing" || err.code == "runpod_ep_missing" || err.code == "openai_key_missing" || err.code == "gemini_key_missing" || err.code == "budget_cap_exceeded" { return false }
+    if err.status == 400 || err.status == 401 || err.status == 403 || err.status == 404 || err.status == 422 { return false }
+    true
+}
+
+fn handle_gen_step_error(gid: str, err: ApiError) -> i64 needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let key = "gen_retry_${gid}"
+    let rc = std.num.parse_i64(get_kv(key)?) ?? 0
+    if is_transient_gen_err(err) && rc < 2 {
+        let nrc = rc + 1
+        put_kv(key, "${nrc}")?
+        let _ = q_exec(sql"UPDATE generations SET status = 'queued', progress = 2 WHERE id = ${gid} AND status = 'running'")?
+        return 1
+    }
+    let _ = q_exec(sql"DELETE FROM settings_kv WHERE k = ${key}")?
+    mark_gen_failed_count(gid, err.detail)?
 }
 
 priv fn step_one_generation(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
@@ -486,8 +665,9 @@ priv fn prepare_local_video(g: GenRow) -> i64 needs { sql.Db, std.sys.Clock, std
     let params = jdec<StageItemIn>(g.params_json)?
     let dur_ms = if params.kind == "video" && s.duration_ms > 500 { s.duration_ms } else { 5000 }
     let frame_local = ""
-    if !s.frame_take_id.is_empty() {
-        let ft = get_take_by_id(s.frame_take_id)?
+    let start_tid = if !params.source_take_id.is_empty() { params.source_take_id.clone() } else { s.frame_take_id.clone() }
+    if !start_tid.is_empty() {
+        let ft = get_take_by_id(start_tid)?
         if !ft.asset_path.is_empty() {
             let cand = local_path_from_url(ft.asset_path)
             if file_exists_safe(cand) { frame_local = cand }
@@ -505,7 +685,7 @@ priv fn prepare_local_video(g: GenRow) -> i64 needs { sql.Db, std.sys.Clock, std
     let frames = (dur_ms * 24 / 1000)
     let fcount = if frames < 24 { 24 } else { frames }
     let fstr = "${fcount}"
-    let vf = "scale=2560:1072,zoompan=z='min(zoom+0.0009,1.15)':d=${fstr}:s=1280x536:fps=24,format=yuv420p"
+    let vf = local_motion_vf_for_move(s.move_kind, fcount)
     let args: Vec<str> = Vec.new()
     args.push("ffmpeg")
     args.push("-y")
@@ -544,15 +724,21 @@ priv fn file_exists_safe(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) ?? false
 }
 
-pub fn finalize_gen_success(gen_id: str, asset_path: str, thumb_path: str, dur_ms: i64, cost_cents: i64) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+pub fn finalize_gen_success(gen_id: str, asset_path: str, thumb_path: str, dur_ms: i64, cost_cents: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Process } fails { ApiError } {
     let g = get_gen(gen_id)?
-    let take_id = g.take_id
+    let take_id = g.take_id.clone()
     let tkind = take_kind_for(g.kind)
     let base_label = take_label_prefix(g)?
     let cnt = succeeded_take_count(g.shot_id, tkind)?
     let letter = letter_for_index(cnt)
     let label = "${base_label} · ${letter}"
     let _ = q_exec(sql"UPDATE takes SET status = 'succeeded', label = ${label}, asset_path = ${asset_path}, thumb_path = ${thumb_path}, cost_cents = ${cost_cents}, duration_ms = ${dur_ms}, error = '' WHERE id = ${take_id}")?
+
+    let still_t = q_all<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE id = ${take_id}")?
+    if still_t[0].n == 0 {
+        let _ = q_exec(sql"UPDATE generations SET status = 'cancelled', error = 'Take was deleted before generation completed', updated_ns = ${now_ns()} WHERE id = ${gen_id}")?
+        return
+    }
 
     if !g.shot_id.is_empty() {
         let s = get_shot(g.shot_id)?
@@ -573,28 +759,33 @@ pub fn finalize_gen_success(gen_id: str, asset_path: str, thumb_path: str, dur_m
 
     let params = jdec<StageItemIn>(g.params_json)?
     if g.kind == "character_sheet" && !params.target_id.is_empty() {
-        let c = get_character(params.target_id)?
-        let face_p = c.face_path.clone()
         let _ = q_exec(sql"UPDATE characters SET sheet_path = ${asset_path}, rev = rev + 1 WHERE id = ${params.target_id}")?
-        let _ = face_p
     } else if g.kind == "face_closeup" && !params.target_id.is_empty() {
         let _ = q_exec(sql"UPDATE characters SET face_path = ${asset_path}, rev = rev + 1 WHERE id = ${params.target_id}")?
     } else if (g.kind == "clean_plate" || g.kind == "plate_angle") && !params.target_id.is_empty() {
-        let code = if g.kind == "clean_plate" { "master_clean" } else if params.angle_code.is_empty() { "compass_${params.angle_deg}" } else { params.angle_code }
+        let code = if g.kind == "clean_plate" { "master_clean" } else if params.angle_code.is_empty() { "compass_${params.angle_deg}".clone() } else { params.angle_code.clone() }
         let az = params.angle_deg
-        let tod = if params.time_of_day.is_empty() { "night" } else { params.time_of_day }
+        let tod = if params.time_of_day.is_empty() { "night" } else { params.time_of_day.clone() }
         let lbl = "${code} · ${tod}"
         insert_plate_row(new_id("pl"), params.target_id, code, az, tod, asset_path, lbl)?
     } else if g.kind == "prop_sheet" && !params.target_id.is_empty() {
         update_prop_asset(params.target_id, asset_path)?
     }
 
+    let probe = probe_media_info(local_path_from_url(asset_path.clone()))
+    if tkind == "video" && probe.2 > 0 {
+        let _ = q_exec(sql"UPDATE takes SET duration_ms = ${probe.2} WHERE id = ${take_id}")?
+    }
+    let is_draft: i64 = if g.model.contains("schnell") || core.low(g.model).contains("draft") { 1 } else { 0 }
+    let refs_j = g.ref_paths_json.clone()
+    let tid_e = take_id.clone()
+    let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height, references_json, is_draft, script_line_id) VALUES(${tid_e}, ${probe.0}, ${probe.1}, ${refs_j}, ${is_draft}, '') ON CONFLICT(take_id) DO UPDATE SET width = ${probe.0}, height = ${probe.1}, references_json = ${refs_j}, is_draft = ${is_draft}")?
+
     let _ = q_exec(sql"UPDATE generations SET status = 'succeeded', take_id = ${take_id}, cost_cents = ${cost_cents}, progress = 100, updated_ns = ${now_ns()} WHERE id = ${gen_id}")?
     if cost_cents > 0 {
         let _ = q_exec(sql"UPDATE projects SET spent_cents = spent_cents + ${cost_cents} WHERE id = ${g.project_id}")?
     }
 }
-
 
 fn take_label_prefix(g: GenRow) -> str needs { sql.Db } fails { ApiError } {
     if !g.shot_id.is_empty() {
@@ -617,88 +808,160 @@ fn letter_for_index(idx: i64) -> str {
     letters[n].clone()
 }
 
+@derive(sql.Row, std.Json)
+pub struct AssetPathOnly {
+    pub asset_path: str,
+}
+
+fn start_frame_url_for_video(g: GenRow, params: StageItemIn) -> str needs { sql.Db } fails { ApiError } {
+    if !params.source_take_id.is_empty() {
+        let t = get_take_by_id(params.source_take_id)?
+        if !t.asset_path.is_empty() { return t.asset_path.clone() }
+    }
+    if !g.shot_id.is_empty() {
+        let s = get_shot(g.shot_id)?
+        if !s.frame_take_id.is_empty() {
+            let t2 = get_take_by_id(s.frame_take_id)?
+            if !t2.asset_path.is_empty() { return t2.asset_path.clone() }
+        }
+        let latest = q_all<AssetPathOnly>(sql"SELECT asset_path FROM takes WHERE shot_id = ${g.shot_id} AND kind = 'frame' AND status = 'succeeded' AND asset_path != '' ORDER BY created_ns DESC LIMIT 1")?
+        if latest.len() > 0 { return latest[0].asset_path.clone() }
+    }
+    ""
+
+}
+
+fn push_runpod_ref_image(move imgs: Vec<RunPodInputImage>, name: str, disk_path: str, tag: str) -> Vec<RunPodInputImage> needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let bytes = prepare_ref_jpeg_bytes(disk_path, tag)?
+    imgs.push(RunPodInputImage { name: name.clone(), image: b64_encode(bytes.view_of()) })
+    imgs
+}
+
+@derive(std.Json)
+pub struct GenProvMeta {
+    pub workflow: str,
+    pub model: str,
+    pub provider: str,
+}
+
 priv fn step_runpod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let keys = load_gen_keys()?
     if keys.runpod_key.is_empty() {
-        fail api_err(400, "runpod_key_missing", "RunPod API key is not configured — open Settings → Generation or switch this node to Local Studio provider")
+        fail api_err(400, "runpod_key_missing", "RunPod API key is not configured — open Settings → Providers & API Keys or switch provider to Local")
     }
     if g.status == "queued" {
-        let ep_id = if g.kind == "video" { keys.runpod_vid_ep } else { keys.runpod_img_ep }
+        let ep_id = if g.kind == "video" { keys.runpod_vid_ep.clone() } else { keys.runpod_img_ep.clone() }
         if ep_id.is_empty() {
-            fail api_err(400, "runpod_ep_missing", "RunPod endpoint ID for this pool is not configured in Settings → Generation")
+            fail api_err(400, "runpod_ep_missing", "RunPod endpoint ID for this model pool is not configured in Settings")
         }
-        let wf = if g.kind == "video" {
-            let frames = 49
-            build_wan_api_workflow(g.prompt, g.negative_prompt, g.seed, 832, 480, frames, "start_frame.jpg", "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors")
-        } else if !keys.runpod_image_template.is_empty() {
-            apply_custom_template(keys.runpod_image_template, g.prompt, g.negative_prompt, g.seed, g.width, g.height)
-        } else {
-            let ckpt = if g.model.contains("schnell") { "flux1-schnell-fp8.safetensors" } else { "flux1-dev-fp8.safetensors" }
-            let steps = if g.model.contains("schnell") { 4 } else { 28 }
-            build_flux_api_workflow(g.prompt, g.negative_prompt, g.seed, g.width, g.height, steps, ckpt)
-        }
+        let params = jdec<StageItemIn>(g.params_json)?
         let imgs: Vec<RunPodInputImage> = Vec.new()
-        if g.kind == "video" {
-            if !g.shot_id.is_empty() {
-                let s = get_shot(g.shot_id)?
-                if !s.frame_take_id.is_empty() {
-                    let ft = get_take_by_id(s.frame_take_id)?
-                    if !ft.asset_path.is_empty() {
-                        let disk = local_path_from_url(ft.asset_path)
-                        let bytes = read_bytes_safe(disk)
-                        if bytes.len() > 0 {
-                            imgs.push(RunPodInputImage { name: "start_frame.jpg", image: b64_encode(bytes.view_of()) })
+        let wf: str = if g.kind == "video" {
+            let w16_raw = (g.width / 16) * 16
+            let h16_raw = (g.height / 16) * 16
+            let w16 = if w16_raw < 320 { 832 } else { w16_raw }
+            let h16 = if h16_raw < 320 { 480 } else { h16_raw }
+            let frames = wan_frames_for_duration(g.duration_ms)
+            let su = start_frame_url_for_video(g, params)?
+            if su.is_empty() { fail api_err(400, "no_start_frame", "RunPod video requires a start frame image — select or render a frame take on the shot first") }
+            let sdisk = local_path_from_url(su)
+            let imgs2 = push_runpod_ref_image(move imgs, "start_frame.jpg", sdisk, "rpstart_${g.id}")?
+            imgs = imgs2
+            build_wan_api_workflow(g.prompt.clone(), g.negative_prompt.clone(), g.seed, w16, h16, frames, "start_frame.jpg", "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors")
+        } else {
+            let refs = resolve_refs_for_gen(g)?
+            let ref_names: Vec<str> = Vec.new()
+            if !keys.runpod_image_template.is_empty() {
+                let patched0 = patch_custom_template_safe(keys.runpod_image_template.clone(), g.prompt.clone(), g.negative_prompt.clone(), g.seed, g.width, g.height, [if refs.len() > 0 { "ref_image_1.jpg" } else { "" }])?
+                // Attach LoadImage inputs by discovered name in workflow, or __REF_IMAGE__ convention
+                let acc_imgs = imgs.clone()
+                if refs.len() > 0 {
+                    ref_names.push("ref_image_1.jpg")
+                    let has_placeholder = keys.runpod_image_template.contains("__REF_IMAGE__")
+                    if has_placeholder {
+                        acc_imgs = push_runpod_ref_image(move acc_imgs, "ref_image_1.jpg", refs[0].path.clone(), "rpr0_${g.id}")?
+                    } else {
+                        let load_names = extract_workflow_image_names(patched0)
+                        for j in 0..load_names.len() {
+                            if j < refs.len() {
+                                acc_imgs = push_runpod_ref_image(move acc_imgs, load_names[j].clone(), refs[j].path.clone(), "rprj_${g.id}_${j}")?
+                            }
                         }
                     }
                 }
+                imgs = acc_imgs
+                patched0
+            } else if refs.len() > 0 {
+                ref_names.push("ref_start.jpg")
+                let imgs3 = push_runpod_ref_image(move imgs, "ref_start.jpg", refs[0].path.clone(), "rpf_${g.id}")?
+                imgs = imgs3
+                let ckpt0 = if g.model.contains("schnell") { "flux1-schnell-fp8.safetensors" } else { "flux1-dev-fp8.safetensors" }
+                let steps0 = if g.model.contains("schnell") { 4 } else { 28 }
+                build_flux_ref_workflow(g.prompt.clone(), g.negative_prompt.clone(), g.seed, g.width, g.height, steps0, ckpt0, "ref_start.jpg")
+            } else {
+                let ckpt = if g.model.contains("schnell") { "flux1-schnell-fp8.safetensors" } else { "flux1-dev-fp8.safetensors" }
+                let steps = if g.model.contains("schnell") { 4 } else { 28 }
+                build_flux_api_workflow(g.prompt.clone(), g.negative_prompt.clone(), g.seed, g.width, g.height, steps, ckpt)
             }
         }
-        let reply = runpod_submit_with_images(ep_id, wf, imgs, keys.runpod_key)?
+        let reply = runpod_submit_with_images(ep_id, wf.clone(), imgs.clone(), keys.runpod_key)?
         if reply.id.is_empty() { fail api_err(502, "runpod_no_id", "RunPod did not return a job ID") }
+        // Save workflow & input image names to take provenance metadata
+        let prov_json = jenc(GenProvMeta { workflow: wf.clone(), model: g.model.clone(), provider: "runpod" })
+        let _ = q_exec(sql"UPDATE takes SET meta_json = ${prov_json} WHERE id = ${g.take_id}")?
         let _ = q_exec(sql"UPDATE generations SET status = 'running', provider_job_id = ${reply.id}, progress = 12, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         return
     }
     if g.status == "running" {
-        let ep_id = if g.kind == "video" { keys.runpod_vid_ep } else { keys.runpod_img_ep }
-        let reply = runpod_poll(ep_id, g.provider_job_id, keys.runpod_key)?
-        let st = reply.status
+        let ep_id = if g.kind == "video" { keys.runpod_vid_ep.clone() } else { keys.runpod_img_ep.clone() }
+        let reply = runpod_poll(ep_id, g.provider_job_id.clone(), keys.runpod_key)?
+        let st = reply.status.clone()
         if st == "COMPLETED" {
             ingest_runpod_completed(g, reply.output)?
         } else if st == "FAILED" || st == "CANCELLED" || st == "TIMED_OUT" {
             fail api_err(502, "runpod_failed", "RunPod job ended with status ${st}")
+        } else if st == "IN_PROGRESS" || st == "RUNNING" {
+            let _ = q_exec(sql"UPDATE generations SET progress = 60, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+        } else if st == "IN_QUEUE" || st == "QUEUED" || st == "THROTTLED" || st == "PENDING" {
+            let _ = q_exec(sql"UPDATE generations SET progress = 15, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         } else {
-            let p: i64 = if st == "IN_PROGRESS" { 60 } else { 15 }
-            let _ = q_exec(sql"UPDATE generations SET progress = ${p}, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+            fail api_err(502, "runpod_protocol", "Unexpected RunPod status string: ${st}")
         }
     }
 }
 
-fn apply_custom_template(tpl: str, prompt: str, negative: str, seed: i64, w: i64, h: i64) -> str {
-    tpl.replace("__PROMPT__", prompt)
-        .replace("__NEG__", negative)
-        .replace("__SEED__", "${seed}")
-        .replace("__WIDTH__", "${w}")
-        .replace("__HEIGHT__", "${h}")
-}
-
-priv fn read_bytes_safe(path: str) -> Vec<u8> needs { std.sys.Fs } {
-    try { std.sys.Fs.read(path)? } catch { _ => Vec.new() }
-}
-
 priv fn ingest_runpod_completed(g: GenRow, out: Option<RunPodOutput>) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     if out.is_none() { fail api_err(502, "runpod_empty_out", "RunPod completed without output payload") }
-    let o = out ?? RunPodOutput {}
-    let o = o.clone()
+    let o: RunPodOutput = (out ?? RunPodOutput {}).clone()
     if g.kind == "video" {
-        for f in o.files {
-            let disk = "data/media/rpvid_${g.id}_${f.filename}"
+        let cands: Vec<RunPodOutputImage> = Vec.new()
+        for f in o.files { cands.push(f.clone()) }
+        for gf in o.gifs { cands.push(gf.clone()) }
+        for f in cands {
+            if f.data.is_empty() { continue }
+            let safe = safe_filename(f.filename)
+            let raw_disk = "data/media/rpvid_${g.id}_${safe}"
             let bytes = fetch_output_item_bytes(f)?
-            write_file_bytes(disk, bytes)?
-            if !disk.ends_with(".mp4") { fail api_err(502, "runpod_video_ext", "Expected MP4 output file from ComfyUI worker") }
-            let url = "/media/rpvid_${g.id}_${f.filename}"
-            finalize_gen_success(g.id, url, url, 5000, g.est_cost_cents)?
+            write_file_bytes(raw_disk, bytes)?
+            let mp4_disk = "data/media/rpvid_${g.id}.mp4"
+            if safe.ends_with(".mp4") {
+                write_file_bytes(mp4_disk, bytes)?
+                let _ = remove_quiet(raw_disk)
+            } else {
+                let c_args: Vec<str> = Vec.new()
+                for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_disk.clone(), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", mp4_disk.clone()] { c_args.push(a.clone()) }
+                run_cmd_args(c_args)?
+                let _ = remove_quiet(raw_disk)
+            }
+            let th_disk = "data/media/rpvid_${g.id}_thumb.jpg"
+            let ok_th = extract_video_frame_jpg(mp4_disk, th_disk, "first", 0)
+            let th_url = if ok_th { "/media/rpvid_${g.id}_thumb.jpg".clone() } else { "" }
+            let pr = probe_media_info(mp4_disk)
+            let dur = if pr.2 > 0 { pr.2 } else { g.duration_ms }
+            finalize_gen_success(g.id, "/media/rpvid_${g.id}.mp4", th_url, dur, g.est_cost_cents)?
             return
         }
+        fail api_err(502, "runpod_no_video_file", "RunPod completed video job without downloadable MP4 output in files/gifs")
     }
     if o.images.len() == 0 { fail api_err(502, "runpod_no_images", "RunPod output contained no images") }
     let item = o.images[0].clone()
@@ -737,15 +1000,64 @@ pub fn convert_image_to_jpg(in_path: str, out_path: str, max_w: i64) -> () needs
     run_cmd_args(args)?
 }
 
+priv fn external_size_str(w: i64, h: i64) -> str {
+    if w > 0 && h > 0 {
+        if (w * 10) / h < 9 { return "1024x1536" }
+        if (w * 10) / h > 12 { return "1536x1024" }
+        if (w * 100) / h > 105 && (w * 100) / h < 95 { return "1024x1024" }
+        if w > h { return "1536x1024" }
+        if h > w { return "1024x1536" }
+    }
+    "1536x1024"
+}
+
+priv fn step_bfl_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let keys = load_gen_keys()?
+    if keys.bfl_key.is_empty() { fail api_err(400, "bfl_key_missing", "Black Forest Labs API key is not configured in Settings") }
+    if g.status == "queued" {
+        let task_id = bfl_submit_job(g.prompt.clone(), g.width, g.height, g.seed, keys.bfl_key)?
+        let _ = q_exec(sql"UPDATE generations SET status = 'running', provider_job_id = ${task_id}, progress = 20, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+        return
+    }
+    if g.status == "running" {
+        let (st, sample_url) = bfl_poll_job(g.provider_job_id.clone(), keys.bfl_key)?
+        if st == "Ready" && !sample_url.is_empty() {
+            let bytes = download_url_bytes(sample_url)?
+            let raw_disk = "data/media/bfl_raw_${g.id}.bin"
+            write_file_bytes(raw_disk, bytes)?
+            let jpg_disk = "data/media/bfl_${g.id}.jpg"
+            let thumb_disk = "data/media/bfl_${g.id}_thumb.jpg"
+            convert_image_to_jpg(raw_disk, jpg_disk, 1280)?
+            convert_image_to_jpg(raw_disk, thumb_disk, 480)?
+            let _ = remove_quiet(raw_disk)
+            finalize_gen_success(g.id, "/media/bfl_${g.id}.jpg", "/media/bfl_${g.id}_thumb.jpg", g.duration_ms, g.est_cost_cents)?
+        } else if st == "Error" || st == "Failed" || st == "Cancelled" || st.contains("Moderated") {
+            fail api_err(502, "bfl_failed", "BFL generation ended with status ${st}")
+        } else {
+            let _ = q_exec(sql"UPDATE generations SET progress = 45, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+        }
+    }
+}
+
 priv fn step_external_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if g.provider == "bfl" {
+        step_bfl_gen(g)?
+        return
+    }
     if g.status != "queued" { return }
     let keys = load_gen_keys()?
+    let refs = resolve_refs_for_gen(g)?
+    let ref_paths: Vec<str> = Vec.new()
+    for r in refs { ref_paths.push(r.path.clone()) }
+    let size_s = external_size_str(g.width, g.height)
     let bytes = if g.provider == "openai" {
-        if keys.openai_key.is_empty() { fail api_err(400, "openai_key_missing", "OpenAI API key not configured — open Settings → Generation") }
-        openai_gen_image(g.prompt, keys.openai_model, keys.openai_key)?
+        if keys.openai_key.is_empty() { fail api_err(400, "openai_key_missing", "OpenAI API key not configured — open Settings → Providers & API Keys") }
+        let oa_model = if !g.model.is_empty() && g.model != "openai-image" { g.model.clone() } else { keys.openai_model.clone() }
+        openai_gen_image_full(g.prompt.clone(), oa_model, keys.openai_key, g.negative_prompt.clone(), size_s, ref_paths.view_of(), g.id.clone())?
     } else if g.provider == "gemini" {
-        if keys.gemini_key.is_empty() { fail api_err(400, "gemini_key_missing", "Gemini API key not configured — open Settings → Generation") }
-        gemini_gen_image(g.prompt, keys.gemini_model, keys.gemini_key)?
+        if keys.gemini_key.is_empty() { fail api_err(400, "gemini_key_missing", "Gemini API key not configured — open Settings → Providers & API Keys") }
+        let gm_model = if !g.model.is_empty() && g.model != "gemini-image" { g.model.clone() } else { keys.gemini_model.clone() }
+        gemini_gen_image_full(g.prompt.clone(), gm_model, keys.gemini_key, g.negative_prompt.clone(), ref_paths.view_of())?
     } else {
         fail api_err(400, "unknown_provider", "Unknown external image provider ${g.provider}")
     }
@@ -755,6 +1067,7 @@ priv fn step_external_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, 
     let thumb_disk = "data/media/ext_${g.id}_thumb.jpg"
     convert_image_to_jpg(raw_disk, jpg_disk, 1280)?
     convert_image_to_jpg(raw_disk, thumb_disk, 480)?
+    let _ = remove_quiet(raw_disk)
     finalize_gen_success(g.id, "/media/ext_${g.id}.jpg", "/media/ext_${g.id}_thumb.jpg", g.duration_ms, g.est_cost_cents)?
 }
 
@@ -784,7 +1097,7 @@ pub fn render_local_take_now(shot_id: str, kind: str, seed: u64, custom_prompt: 
     let s = get_shot(shot_id)?
     let scene = get_scene(s.scene_id)?
     let proj = get_project(s.project_id)?
-    let prompt = if !custom_prompt.is_empty() { custom_prompt.clone() } else { shot_prompt_text(s, proj, scene) }
+    let prompt = if !custom_prompt.is_empty() { custom_prompt.clone() } else { shot_prompt_text(s, proj, scene)? }
     let base = "seed_${new_id("tk")}"
     let full_disk = "data/media/${base}.jpg"
     let thumb_disk = "data/media/${base}_thumb.jpg"
@@ -802,7 +1115,7 @@ pub fn render_local_take_now(shot_id: str, kind: str, seed: u64, custom_prompt: 
         let frames = dur_ms * 24 / 1000
         let fcount = if frames < 24 { 24 } else { frames }
         let fstr = "${fcount}"
-        let vf = "scale=2560:1072,zoompan=z='min(zoom+0.0009,1.15)':d=${fstr}:s=1280x536:fps=24,format=yuv420p"
+        let vf = local_motion_vf_for_move(s.move_kind, fcount)
         let args: Vec<str> = Vec.new()
         args.push("ffmpeg")
         args.push("-y")
@@ -885,3 +1198,97 @@ priv fn save_direct_take(s: ShotRow, spec: SaveTakeSpec) -> TakeRow needs { sql.
     }
     get_take_by_id(tid)?
 }
+
+
+pub fn sync_linked_note_prompts(canvas_id: str) -> () needs { sql.Db } fails { ApiError } {
+    let edges = list_canvas_edges(canvas_id)?
+    for e in edges {
+        if e.role != "prompt" { continue }
+        let src_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${e.src_id}")?
+        let dst_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${e.dst_id}")?
+        match src_opt {
+            .Some(src) => {
+                if src.kind == "text_note" {
+                    let np = src.body.clone()
+                    let dst_id = e.dst_id.clone()
+                    let _ = q_exec(sql"UPDATE generations SET prompt = ${np} WHERE node_id = ${dst_id} AND status = 'staged'")?
+                    let _ = q_exec(sql"UPDATE takes SET prompt = ${np} WHERE id IN (SELECT take_id FROM generations WHERE node_id = ${dst_id} AND status = 'staged')")?
+                    let _ = q_exec(sql"UPDATE canvas_nodes SET body = ${np} WHERE id = ${dst_id} AND kind IN ('gen_frame', 'gen_video', 'gen_image')")?
+                }
+            },
+            .None => (),
+        }
+        let _ = dst_opt
+    }
+}
+
+pub fn clone_generation_staged(gid: str, reuse_seed: bool) -> GenRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let g = get_gen(gid)?
+    let new_gid = new_id("gn")
+    let new_tid = new_id("tk")
+    let seed = if reuse_seed { g.seed } else { seed_for_gen(g.project_id, 77, "${g.prompt}_clone_${new_gid}") }
+    let now = now_ns()
+    let new_node_id = new_id("nd")
+    let nkind = if g.kind == "video" { "gen_video" } else { "gen_frame" }
+    let placed_node_id: str = if !g.node_id.is_empty() {
+        let old_nd_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${g.node_id}")?
+        match old_nd_opt {
+            .Some(ond) => {
+                let ops: Vec<CanvasOpItem> = Vec.new()
+                ops.push(CanvasOpItem { op: "add", id: new_node_id.clone(), kind: ond.kind.clone(), ref_id: .Some(new_tid.clone()), title: .Some("Retry · ${g.model}".clone()), body: .Some(g.prompt.clone()), parent_id: ond.parent_id.clone(), x: .Some(ond.x + ond.w + 40.0), y: .Some(ond.y), w: .Some(ond.w), h: .Some(ond.h) })
+                let _ = apply_canvas_batch(ond.canvas_id, CanvasBatchBody { base_rev: -1, ops })?
+                new_node_id.clone()
+            },
+            .None => "",
+        }
+    } else { "" }
+    let _ = nkind
+    let trow = TakeRow { id: new_tid.clone(), project_id: g.project_id.clone(), shot_id: g.shot_id.clone(), kind: take_kind_for(g.kind), status: "staged", label: g.take_id.clone(), asset_path: "", thumb_path: "", prompt: g.prompt.clone(), negative_prompt: g.negative_prompt.clone(), seed, model: g.model.clone(), provider: g.provider.clone(), cost_cents: 0, duration_ms: g.duration_ms, in_use: 0, error: "", created_ns: now }
+    let _ = q_exec(take_insert_q(trow))?
+    let row = GenRow {
+        id: new_gid.clone(), project_id: g.project_id.clone(), scene_id: g.scene_id.clone(), shot_id: g.shot_id.clone(), node_id: placed_node_id,
+        kind: g.kind.clone(), provider: g.provider.clone(), model: g.model.clone(), status: "staged", prompt: g.prompt.clone(),
+        negative_prompt: g.negative_prompt.clone(), params_json: g.params_json.clone(), ref_paths_json: g.ref_paths_json.clone(), seed,
+        est_cost_cents: g.est_cost_cents, cost_cents: 0, provider_job_id: "", take_id: new_tid, error: "", progress: 0,
+        width: g.width, height: g.height, duration_ms: g.duration_ms, created_ns: now, updated_ns: now,
+    }
+    let _ = q_exec(gen_insert_q(row))?
+    get_gen(new_gid)?
+}
+
+pub fn patch_staged_generation_full(gid: str, b: PatchGenBody) -> GenRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let g = get_gen(gid)?
+    if g.status != "staged" { fail api_err(409, "not_staged", "Only staged generations can be edited before Run — use Retry to create a new draft") }
+    let catalog = models_catalog()?
+    let final_m: str = if b.model.is_some() { (b.model ?? g.model).clone() } else if b.provider.is_some() { default_model_for((b.provider ?? g.provider).clone(), if g.kind == "video" { "video" } else { "frame" }, "") } else { g.model.clone() }
+    let prov_final = resolve_provider_for_model(b, final_m, catalog.view_of(), g.provider)
+    for m in catalog {
+        if m.id == final_m {
+            if m.provider != prov_final { fail api_err(400, "model_provider_mismatch", "Model ${final_m} belongs to provider ${m.provider}, not ${prov_final}") }
+            if !m.available { fail api_err(400, "model_unavailable", "Model ${m.label} is unavailable — check Settings for API keys / endpoints") }
+            if g.kind == "video" && m.kind != "video" { fail api_err(400, "model_kind_mismatch", "Model ${final_m} cannot generate video") }
+            if g.kind != "video" && m.kind == "video" { fail api_err(400, "model_kind_mismatch", "Video model ${final_m} cannot generate stills") }
+        }
+    }
+    let final_cost = estimate_item_cost_for(prov_final, final_m, g.kind, g.duration_ms)
+    let prompt = (b.prompt ?? g.prompt).clone()
+    let neg = (b.negative_prompt ?? g.negative_prompt).clone()
+    let w = b.width ?? g.width
+    let h = b.height ?? g.height
+    let sd = b.seed ?? g.seed
+    let now = now_ns()
+    let qs: Vec<sql.Query> = Vec.new()
+    qs.push(sql"UPDATE generations SET prompt = ${prompt}, negative_prompt = ${neg}, model = ${final_m}, provider = ${prov_final}, est_cost_cents = ${final_cost}, width = ${w}, height = ${h}, seed = ${sd}, updated_ns = ${now} WHERE id = ${gid}")
+    qs.push(sql"UPDATE takes SET prompt = ${prompt}, model = ${final_m}, provider = ${prov_final}, seed = ${sd} WHERE id = ${g.take_id}")
+    run_queries_tx(qs)?
+    get_gen(gid)?
+}
+
+fn resolve_provider_for_model(b: PatchGenBody, model: str, catalog: [ModelInfoView], fallback: str) -> str {
+    if b.provider.is_some() { return (b.provider ?? fallback).clone() }
+    for m in catalog {
+        if m.id == model { return m.provider.clone() }
+    }
+    fallback.clone()
+}
+

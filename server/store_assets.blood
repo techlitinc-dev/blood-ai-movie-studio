@@ -1,0 +1,487 @@
+namespace server
+
+@derive(std.Json)
+pub struct AssetUploadBody {
+    pub project_id: str,
+    pub filename: str = "upload.bin",
+    pub data_b64: str,
+    pub kind: str = "auto",
+    pub folder_id: str = "",
+}
+
+@derive(std.Json)
+pub struct PatchAssetBody {
+    pub name: Option<str> = .None,
+    pub favorite: Option<i64> = .None,
+    pub archived: Option<i64> = .None,
+    pub saved: Option<i64> = .None,
+    pub folder_id: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct AssetListOut {
+    pub items: Vec<AssetRow>,
+    pub folders: Vec<AssetFolderRow>,
+}
+
+@derive(std.Json)
+pub struct FolderNameBody {
+    pub name: str = "",
+}
+
+@derive(std.Json)
+pub struct ExtractFrameBody {
+    pub project_id: str = "",
+    pub source_url: str = "",
+    pub video_node_id: str = "",
+    pub canvas_id: str = "",
+    pub position: str = "at",
+    pub time_ms: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct ExtractFrameOut {
+    pub asset: AssetRow,
+    pub node: Option<NodeRow>,
+    pub url: str,
+}
+
+@derive(std.Json)
+pub struct PlaceAssetBody {
+    pub canvas_id: str,
+    pub asset_id: str,
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+    pub title: str = "",
+}
+
+@derive(std.Json)
+pub struct ProbeStreamLite {
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct ProbeFormatLite {
+    pub duration: str = "",
+}
+
+@derive(std.Json)
+pub struct ProbeLiteOut {
+    pub streams: Vec<ProbeStreamLite> = [],
+    pub format: Option<ProbeFormatLite> = .None,
+}
+
+pub fn asset_cols_sql() -> str {
+    "id, project_id, kind, name, asset_path, thumb_path, mime, width, height, duration_ms, size_bytes, sha256, folder_id, favorite, archived, saved, peaks_json, created_ns"
+}
+
+pub fn asset_select_by_id(id: str) -> AssetRow needs { sql.Db } fails { ApiError } {
+    q_one<AssetRow>(sql"SELECT id, project_id, kind, name, asset_path, thumb_path, mime, width, height, duration_ms, size_bytes, sha256, folder_id, favorite, archived, saved, peaks_json, created_ns FROM reference_assets WHERE id = ${id}")?
+}
+
+pub fn list_folders_for_project(project_id: str) -> Vec<AssetFolderRow> needs { sql.Db } fails { ApiError } {
+    q_all<AssetFolderRow>(sql"SELECT id, project_id, name, created_ns FROM asset_folders WHERE project_id = ${project_id} ORDER BY name ASC, id ASC")?
+}
+
+pub fn strip_b64_prefix(s: str) -> str {
+    if s.starts_with("data:") {
+        let idx = s.find("base64,") ?? std.u64.MAX
+        if idx != std.u64.MAX { return s[idx + 7..].clone() }
+    }
+    s.clone()
+}
+
+pub fn decode_b64_clean(s: str) -> Vec<u8> fails { ApiError } {
+    b64_decode(strip_b64_prefix(s))?
+}
+
+fn ext_of_name(name: str) -> str {
+    let safe = safe_filename(name)
+    if !safe.contains(".") { return "" }
+    let parts = safe.split(".")
+    if parts.len() == 0 { return "" }
+    let last = parts[parts.len() - 1].clone()
+    core.low(last)
+}
+
+pub fn kind_for_asset_file(filename: str, explicit_kind: str) -> str {
+    if explicit_kind == "image" || explicit_kind == "video" || explicit_kind == "audio" { return explicit_kind.clone() }
+    let ext = ext_of_name(filename)
+    if ",jpg,jpeg,png,webp,gif,heic,heif,bmp,tiff,".contains(",${ext},") { return "image" }
+    if ",mp4,mov,mkv,m4v,".contains(",${ext},") { return "video" }
+    if ",wav,mp3,m4a,ogg,flac,aac,".contains(",${ext},") { return "audio" }
+    if ext == "webm" {
+        if explicit_kind == "audio" { return "audio" }
+        return "video"
+    }
+    ""
+}
+
+fn mime_for_asset(filename: str, kind: str) -> str {
+    let ext = ext_of_name(filename)
+    if ext == "png" { return "image/png" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "heic" || ext == "heif" { return "image/heic" }
+    if ext == "mp4" { return "video/mp4" }
+    if ext == "mov" { return "video/quicktime" }
+    if ext == "webm" { return "video/webm" }
+    if ext == "wav" { return "audio/wav" }
+    if ext == "mp3" { return "audio/mpeg" }
+    if ext == "m4a" { return "audio/mp4" }
+    if ext == "ogg" { return "audio/ogg" }
+    if ext == "flac" { return "audio/flac" }
+    if kind == "image" { return "image/jpeg" }
+    if kind == "video" { return "video/mp4" }
+    "application/octet-stream"
+}
+
+pub fn probe_media_info(path: str) -> (i64, i64, i64) needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    for pa in ["-v", "error", "-show_entries", "stream=width,height:format=duration", "-of", "json", path.clone()] {
+        std.sys.arg(mut cmd, pa.clone())
+    }
+    let res = try { std.sys.Process.run(cmd)? } catch {
+        _ => { return (0, 0, 0) }
+    }
+    let info = std.json.decode<ProbeLiteOut>(res.stdout) ?? ProbeLiteOut {}
+    let w = if info.streams.len() > 0 { info.streams[0].width } else { 0 }
+    let h = if info.streams.len() > 0 { info.streams[0].height } else { 0 }
+    let dur_f: f64 = 0.0
+    match info.format {
+        .Some(f) => { dur_f = std.num.parse_f64(f.duration) ?? 0.0 },
+        .None => (),
+    }
+    let dur_ms = (dur_f * 1000.0).to_i64()
+    (w, h, dur_ms)
+}
+
+pub fn ms_to_secs_str(ms: i64) -> str {
+    let t = if ms < 0 { 0 } else { ms }
+    let secs = t / 1000
+    let rem = t % 1000
+    if rem < 10 { "${secs}.00${rem}" } else if rem < 100 { "${secs}.0${rem}" } else { "${secs}.${rem}" }
+}
+
+fn run_ffmpeg_try(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(args)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn extract_video_frame_jpg(src_disk: str, out_disk: str, position: str, time_ms: i64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = Vec.new()
+    args.push("ffmpeg")
+    args.push("-y")
+    args.push("-loglevel")
+    args.push("error")
+    if position == "last" {
+        args.push("-sseof")
+        args.push("-0.5")
+        args.push("-i")
+        args.push(src_disk.clone())
+        args.push("-an")
+        args.push("-update")
+        args.push("1")
+    } else {
+        if position == "at" {
+            args.push("-ss")
+            args.push(ms_to_secs_str(time_ms))
+        }
+        args.push("-i")
+        args.push(src_disk.clone())
+        args.push("-an")
+        args.push("-frames:v")
+        args.push("1")
+        args.push("-update")
+        args.push("1")
+    }
+    args.push("-q:v")
+    args.push("2")
+    args.push(out_disk.clone())
+    let ok = run_ffmpeg_try(args)
+    ok && (std.sys.Fs.exists(out_disk) ?? false)
+}
+
+fn remove_file_quiet_local(p: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(p)? } catch { _ => {} }
+}
+
+fn insert_asset_row_sql(a: AssetRow) -> sql.Query {
+    sql"INSERT INTO reference_assets(id, project_id, kind, name, asset_path, thumb_path, mime, width, height, duration_ms, size_bytes, sha256, folder_id, favorite, archived, saved, peaks_json, created_ns) VALUES(${a.id}, ${a.project_id}, ${a.kind}, ${a.name}, ${a.asset_path}, ${a.thumb_path}, ${a.mime}, ${a.width}, ${a.height}, ${a.duration_ms}, ${a.size_bytes}, ${a.sha256}, ${a.folder_id}, ${a.favorite}, ${a.archived}, ${a.saved}, ${a.peaks_json}, ${a.created_ns})"
+}
+
+pub fn insert_asset_row(a: AssetRow) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(insert_asset_row_sql(a))?
+}
+
+pub fn upload_reference_asset(b: AssetUploadBody) -> AssetRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let _ = get_project(b.project_id)?
+    let bytes = decode_b64_clean(b.data_b64)?
+    if bytes.len() > 240 * 1024 * 1024 { fail api_err(400, "too_large", "File exceeds local upload size limit (240 MB)") }
+    if bytes.len() == 0 { fail api_err(400, "empty_upload", "Uploaded file is empty") }
+    let kind = kind_for_asset_file(b.filename, b.kind)
+    if kind.is_empty() { fail api_err(400, "bad_upload_type", "Unsupported format — upload common image, video, or audio files (HEIC/HEIF supported for images)") }
+    ensure_dir("data/media/assets")?
+    let id = new_id("as")
+    let file_ext = ext_of_name(b.filename)
+    let ext = if file_ext.is_empty() { if kind == "image" { "jpg" } else if kind == "video" { "mp4" } else { "wav" } } else { file_ext }
+    let orig_rel = "data/media/assets/asset_${id}.${ext}"
+    write_file_bytes(orig_rel, bytes)?
+    let url_path = "/media/assets/asset_${id}.${ext}"
+    let size_b = bytes.len().to_i64()
+    let thumb_rel = url_path.clone()
+    let thumb_disk = orig_rel.clone()
+    let peaks_js = "[]"
+
+    let dims = probe_media_info(orig_rel)
+    let pd0 = dims.2
+    if kind == "image" {
+        let th_disk = "data/media/assets/thumb_${id}.jpg"
+        let args: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", orig_rel.clone(), "-frames:v", "1", "-vf", "scale='min(1600,iw)':-2", "-q:v", "3", th_disk.clone()] { args.push(a.clone()) }
+        let ok_th = run_ffmpeg_try(args)
+        if ok_th {
+            thumb_disk = th_disk
+            thumb_rel = "/media/assets/thumb_${id}.jpg"
+        } else if ext != "jpg" && ext != "jpeg" && ext != "png" && ext != "webp" {
+            thumb_rel = ""
+        }
+    } else if kind == "video" {
+        let th_disk = "data/media/assets/thumb_${id}.jpg"
+        let ok_p = extract_video_frame_jpg(orig_rel, th_disk, "first", 0)
+        if ok_p {
+            thumb_disk = th_disk
+            thumb_rel = "/media/assets/thumb_${id}.jpg"
+        } else {
+            thumb_rel = ""
+        }
+    } else {
+        thumb_rel = ""
+        // Compute real waveform peaks from decoded PCM at 8 kHz mono.
+        let pcm_disk = "data/media/assets/peaks_${id}.pcm"
+        let p_args: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", orig_rel.clone(), "-f", "s16le", "-ac", "1", "-ar", "8000", pcm_disk.clone()] { p_args.push(a.clone()) }
+        let ok_pcm = run_ffmpeg_try(p_args)
+        if ok_pcm {
+            let pcm_bytes = std.sys.Fs.read(pcm_disk) ?? Vec.new()
+            if pcm_bytes.len() >= 32 {
+                let peaks = compute_peaks_from_pcm(pcm_bytes.view_of(), 80)
+                peaks_js = jenc(peaks)
+                if pd0 <= 0 { pd0 = (pcm_bytes.len().to_i64() / 2) * 1000 / 8000 }
+            }
+            remove_file_quiet_local(pcm_disk)
+        }
+    }
+    let _ = thumb_disk
+    let row = AssetRow {
+        id: id.clone(), project_id: b.project_id.clone(), kind: kind.clone(), name: b.filename.clone(),
+        asset_path: url_path, thumb_path: thumb_rel, mime: mime_for_asset(b.filename, kind), width: dims.0, height: dims.1,
+        duration_ms: pd0, size_bytes: size_b, sha256: "", folder_id: b.folder_id.clone(),
+        favorite: 0, archived: 0, saved: 0, peaks_json: peaks_js, created_ns: now_ns(),
+    }
+    insert_asset_row(row.clone())?
+    asset_select_by_id(id)?
+}
+
+pub fn query_assets_filtered(project_id: str, folder_id: str, filter: str, q: str, kind: str) -> Vec<AssetRow> needs { sql.Db } fails { ApiError } {
+    let like_q = if q.is_empty() { "%" } else { "%${q}%" }
+    let has_q: i64 = if q.is_empty() { 0 } else { 1 }
+    let has_folder: i64 = if folder_id.is_empty() { 0 } else { 1 }
+    let has_kind: i64 = if kind.is_empty() { 0 } else { 1 }
+    let want_arch: i64 = if filter == "archived" { 1 } else { 0 }
+    let not_arch: i64 = if filter == "archived" || filter == "all_with_archived" { 0 } else { 1 }
+    let want_fav: i64 = if filter == "favorites" { 1 } else { 0 }
+    let want_sav: i64 = if filter == "saved" { 1 } else { 0 }
+    let want_ung: i64 = if filter == "ungrouped" { 1 } else { 0 }
+    q_all<AssetRow>(sql"SELECT id, project_id, kind, name, asset_path, thumb_path, mime, width, height, duration_ms, size_bytes, sha256, folder_id, favorite, archived, saved, peaks_json, created_ns FROM reference_assets WHERE project_id = ${project_id} AND (${not_arch} = 0 OR archived = 0) AND (${want_arch} = 0 OR archived = 1) AND (${want_fav} = 0 OR favorite = 1) AND (${want_sav} = 0 OR saved = 1) AND (${want_ung} = 0 OR folder_id = '') AND (${has_folder} = 0 OR folder_id = ${folder_id}) AND (${has_kind} = 0 OR kind = ${kind}) AND (${has_q} = 0 OR name LIKE ${like_q}) ORDER BY created_ns DESC, id DESC LIMIT 2000")?
+}
+
+pub fn patch_asset_row(id: str, b: PatchAssetBody) -> AssetRow needs { sql.Db } fails { ApiError } {
+    let cur = asset_select_by_id(id)?
+    let nm = (b.name ?? cur.name).clone()
+    let fv = b.favorite ?? cur.favorite
+    let ar = b.archived ?? cur.archived
+    let sv = b.saved ?? cur.saved
+    let fo = (b.folder_id ?? cur.folder_id).clone()
+    let _ = q_exec(sql"UPDATE reference_assets SET name = ${nm}, favorite = ${fv}, archived = ${ar}, saved = ${sv}, folder_id = ${fo} WHERE id = ${id}")?
+    asset_select_by_id(id)?
+}
+
+pub fn delete_asset_row(id: str) -> () needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let cur = asset_select_by_id(id)?
+    let _ = q_exec(sql"DELETE FROM reference_assets WHERE id = ${id}")?
+    let ap = cur.asset_path.clone()
+    let tp = cur.thumb_path.clone()
+    if ap.starts_with("/media/assets/") {
+        let other_cnt = q_all<CountRow>(sql"SELECT count(*) AS n FROM reference_assets WHERE asset_path = ${ap}")?
+        let in_takes = q_all<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE asset_path = ${ap}")?
+        if other_cnt[0].n == 0 && in_takes[0].n == 0 {
+            let p = "data/media${ap[7..].clone()}"
+            remove_file_quiet_local(p)
+        }
+    }
+    if !tp.is_empty() && tp != ap && tp.starts_with("/media/assets/thumb_") {
+        let shared_th = q_all<CountRow>(sql"SELECT count(*) AS n FROM reference_assets WHERE thumb_path = ${tp}")?
+        if shared_th[0].n == 0 {
+            let p2 = "data/media${tp[7..].clone()}"
+            remove_file_quiet_local(p2)
+        }
+    }
+}
+
+pub fn detach_take_from_shot(take_id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let t = get_take_by_id(take_id)?
+    let qs: Vec<sql.Query> = Vec.new()
+    let steps: Vec<UndoStep> = Vec.new()
+    steps.push(UndoStep { kind: "restore", table: "takes", id: t.id.clone(), data_json: jenc(t), target_rev: 0 })
+    if !t.shot_id.is_empty() {
+        let s = get_shot(t.shot_id)?
+        steps.push(UndoStep { kind: "restore", table: "shots", id: s.id.clone(), data_json: jenc(s), target_rev: s.rev + 1 })
+    }
+    qs.push(sql"UPDATE shots SET frame_take_id = '' WHERE frame_take_id = ${take_id}")
+    qs.push(sql"UPDATE shots SET video_take_id = '' WHERE video_take_id = ${take_id}")
+    qs.push(sql"UPDATE shots SET sketch_take_id = '' WHERE sketch_take_id = ${take_id}")
+    qs.push(sql"UPDATE takes SET shot_id = '', in_use = 0 WHERE id = ${take_id}")
+    run_queries_tx(qs)?
+    if steps.len() > 0 { let _ = save_undo_group(t.project_id, "Remove take from shot", steps)? }
+}
+
+pub fn extract_frame_asset(body: ExtractFrameBody) -> ExtractFrameOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if body.position != "first" && body.position != "last" && body.position != "at" {
+        fail api_err(400, "bad_position", "position must be first, last, or at")
+    }
+    let url: str = ""
+    let source_node_id: str = ""
+    let pos_x: f64 = 0.0
+    let pos_y: f64 = 0.0
+    let canvas_id = body.canvas_id.clone()
+    if !body.video_node_id.is_empty() {
+        let nd = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${body.video_node_id}")?
+        match nd {
+            .Some(n) => {
+                source_node_id = n.id.clone()
+                pos_x = n.x + n.w + 80.0
+                pos_y = n.y
+                if !body.source_url.starts_with("/media/") {
+                    if n.ref_id.starts_with("/media/") { url = n.ref_id.clone() }
+                    else {
+                        let t_opt = q_opt<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE id = ${n.ref_id}")?
+                        match t_opt {
+                            .Some(t) => url = t.asset_path.clone(),
+                            .None => url = (if n.body.starts_with("/media/") { n.body } else { "" }).clone(),
+                        }
+                    }
+                }
+                if canvas_id.is_empty() {
+                    let c_opt = q_opt<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE id = ${n.canvas_id}")?
+                    match c_opt {
+                        .Some(c) => canvas_id = c.id.clone(),
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let src_url = if body.source_url.starts_with("/media/") { body.source_url.clone() } else { url }
+    if !src_url.starts_with("/media/") { fail api_err(400, "bad_source", "Extract Frame needs a local video on /media/ or a video node") }
+    if src_url.contains("..") { fail api_err(400, "bad_path", "Invalid media path") }
+    let src_disk = local_path_from_url(src_url)
+    if !(std.sys.Fs.exists(src_disk) ?? false) { fail api_err(404, "no_video", "Source video file not found on disk") }
+
+    ensure_dir("data/media/assets")?
+    let id = new_id("fr")
+    let out_disk = "data/media/assets/extract_${id}.jpg"
+    let ok_ex = extract_video_frame_jpg(src_disk, out_disk, body.position, body.time_ms)
+    if !ok_ex { fail api_err(400, "extract_failed", "ffmpeg could not extract a frame from this video") }
+    let url_path = "/media/assets/extract_${id}.jpg"
+    let dims = probe_media_info(out_disk)
+    let label = if body.position == "first" { "First frame" } else if body.position == "last" { "Last frame" } else { "Frame at ${body.time_ms}ms".clone() }
+    let row = AssetRow { id: id.clone(), project_id: body.project_id.clone(), kind: "image", name: label.clone(), asset_path: url_path.clone(), thumb_path: url_path.clone(), mime: "image/jpeg", width: dims.0, height: dims.1, duration_ms: 0, size_bytes: 0, sha256: "", folder_id: "", favorite: 0, archived: 0, saved: 0, peaks_json: "[]", created_ns: now_ns() }
+    insert_asset_row(row)?
+
+    let out_node: Option<NodeRow> = .None
+    if !canvas_id.is_empty() {
+        let new_nid = new_id("nd")
+        let ops: Vec<CanvasOpItem> = Vec.new()
+        ops.push(CanvasOpItem { op: "add", id: new_nid.clone(), kind: "image_ref", ref_id: .Some(url_path.clone()), title: .Some(label.clone()), body: .Some(url_path.clone()), x: .Some(pos_x), y: .Some(pos_y), w: .Some(360.0), h: .Some(240.0) })
+        if !source_node_id.is_empty() {
+            ops.push(CanvasOpItem { op: "edge_add", src_id: source_node_id.clone(), dst_id: new_nid.clone(), role: "lineage" })
+        }
+        let res = apply_canvas_batch(canvas_id, CanvasBatchBody { base_rev: -1, ops })?
+        for n in res.nodes {
+            if n.id == new_nid { out_node = .Some(n.clone()) }
+        }
+    }
+    let fresh_asset = asset_select_by_id(id)?
+    ExtractFrameOut { asset: fresh_asset, node: out_node, url: url_path }
+}
+
+pub fn place_asset_on_canvas(b: PlaceAssetBody) -> NodeRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let a = asset_select_by_id(b.asset_id)?
+    let cv = get_canvas_by_id(b.canvas_id)?
+    let nkind = if a.kind == "video" { "video_ref" } else if a.kind == "audio" { "audio_ref" } else { "image_ref" }
+    let title = if b.title.is_empty() { a.name.clone() } else { b.title.clone() }
+    let nid = new_id("nd")
+    let nx = b.x ?? 40.0
+    let ny = b.y ?? 40.0
+    let nw: f64 = if a.kind == "audio" { 340.0 } else { 360.0 }
+    let nh: f64 = if a.kind == "audio" { 140.0 } else { 240.0 }
+    let ops: Vec<CanvasOpItem> = Vec.new()
+    ops.push(CanvasOpItem { op: "add", id: nid.clone(), kind: nkind, ref_id: .Some(a.asset_path.clone()), title: .Some(title), body: .Some(a.asset_path.clone()), x: .Some(nx), y: .Some(ny), w: .Some(nw), h: .Some(nh) })
+    let res = apply_canvas_batch(b.canvas_id, CanvasBatchBody { base_rev: -1, ops })?
+    let _ = cv
+    for n in res.nodes {
+        if n.id == nid { return n.clone() }
+    }
+    q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${nid}")?
+}
+
+pub fn delete_project_cascade_full(pid: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = get_project(pid)?
+    let qs: Vec<sql.Query> = Vec.new()
+    qs.push(sql"DELETE FROM script_line_docs WHERE line_id IN (SELECT id FROM script_lines WHERE project_id = ${pid})")
+    qs.push(sql"DELETE FROM script_line_docs WHERE doc_id IN (SELECT id FROM script_docs WHERE project_id = ${pid})")
+    qs.push(sql"DELETE FROM shot_cast WHERE shot_id IN (SELECT id FROM shots WHERE project_id = ${pid})")
+    qs.push(sql"DELETE FROM shot_lines WHERE shot_id IN (SELECT id FROM shots WHERE project_id = ${pid})")
+    qs.push(sql"DELETE FROM take_extras WHERE take_id IN (SELECT id FROM takes WHERE project_id = ${pid})")
+    let proj_cvs = q_all<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE project_id = ${pid}")?
+    for pcv in proj_cvs {
+        let pcid = pcv.id.clone()
+        qs.push(sql"DELETE FROM node_extras WHERE node_id IN (SELECT id FROM canvas_nodes WHERE canvas_id = ${pcid})")
+        qs.push(sql"DELETE FROM canvas_edges WHERE canvas_id = ${pcid}")
+        qs.push(sql"DELETE FROM canvas_nodes WHERE canvas_id = ${pcid}")
+    }
+    qs.push(sql"DELETE FROM canvases WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM takes WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM generations WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM approvals WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM shots WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM script_lines WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM scenes WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM wardrobe WHERE act_id IN (SELECT id FROM acts WHERE project_id = ${pid}) OR character_id IN (SELECT id FROM characters WHERE project_id = ${pid})")
+    qs.push(sql"DELETE FROM costumes WHERE character_id IN (SELECT id FROM characters WHERE project_id = ${pid})")
+    qs.push(sql"DELETE FROM characters WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM location_plates WHERE location_id IN (SELECT id FROM locations WHERE project_id = ${pid})")
+    qs.push(sql"DELETE FROM locations WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM props WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM styles WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM story_blocks WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM script_docs WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM reference_assets WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM asset_folders WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM exports WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM chat_messages WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM chat_threads WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM op_groups WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM project_extras WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM acts WHERE project_id = ${pid}")
+    qs.push(sql"DELETE FROM projects WHERE id = ${pid}")
+    run_queries_tx(qs)?
+}

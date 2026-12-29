@@ -32,7 +32,7 @@ pub fn runpod_submit_with_images(endpoint_id: str, workflow_json: str, images: V
 
 pub fn runpod_poll(endpoint_id: str, job_id: str, api_key: str) -> RunPodJobReply needs { http.Client } fails { ApiError } {
     let url = "https://api.runpod.ai/v2/${endpoint_id}/status/${job_id}"
-    let req = bearer_req(url, api_key)?.with_timeout(http_timeout_fast())
+    let req = bearer_req(url, api_key)?.with_timeout(http_timeout_fast()).with_max_response_bytes(256 * 1024 * 1024)
     let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_poll", "RunPod status poll failed") }
     if resp.status < 200 || resp.status >= 300 {
         fail api_err(502, "runpod_poll_status", "RunPod status returned HTTP ${resp.status}")
@@ -182,4 +182,180 @@ pub fn gemini_gen_image(prompt: str, model: str, api_key: str) -> Vec<u8> needs 
         }
     }
     fail api_err(502, "gemini_empty", "Gemini returned no inline image data")
+}
+
+fn with_idem_header(move req: http.ClientRequest, idem: str) -> http.ClientRequest {
+    if idem.is_empty() { return req }
+    try { req.clone().with_header("OpenAI-Idempotency-Key", idem)? } catch { _ => req }
+}
+
+fn upstream_err_message(resp: http.ClientResponse, fallback: str) -> str {
+    let txt = try { resp.text()? } catch { _ => "" }
+    let env = std.json.decode<OaErrEnvelope>(txt) ?? OaErrEnvelope {}
+    if !env.error.message.is_empty() { return env.error.message }
+    if !txt.is_empty() { return txt[0..(if txt.len() > 180 { 180 } else { txt.len() })].clone() }
+    fallback.clone()
+}
+
+@derive(std.Json)
+pub struct OaErrInner {
+    pub message: str = "",
+}
+
+@derive(std.Json)
+pub struct OaErrEnvelope {
+    pub error: OaErrInner = OaErrInner {},
+}
+
+fn bytes_to_vec(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for x in b { out.push(x) }
+    out
+}
+
+fn multipart_push_field(mut buf: std.bytes.Bytes, boundary: str, name: str, val: str) {
+    buf.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"${name}\"\r\n\r\n${val}\r\n")
+}
+
+fn multipart_push_jpg(mut buf: std.bytes.Bytes, boundary: str, idx: i64, bytes: [u8]) {
+    buf.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"ref_${idx}.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n")
+    buf.push_bytes(bytes)
+    buf.push_str("\r\n")
+}
+
+pub fn openai_gen_image_full(prompt: str, model: str, api_key: str, negative: str, size: str, ref_paths: [str], idem_key: str) -> Vec<u8> needs { http.Client, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let sz = if size.is_empty() { "1536x1024" } else { size.clone() }
+    let full_p = if negative.trim().is_empty() { prompt.clone() } else { "${prompt}. Keep consistent with references; avoid: ${negative}" }
+    let max_refs = if ref_paths.len() > 4 { 4 } else { ref_paths.len() }
+    let resp = if max_refs > 0 {
+        let boundary = "----FlickLongBoundary9f3a7c21e4b8"
+        let mp = std.bytes.Bytes.new()
+        multipart_push_field(mut mp, boundary, "model", model)
+        multipart_push_field(mut mp, boundary, "prompt", full_p)
+        multipart_push_field(mut mp, boundary, "size", sz)
+        multipart_push_field(mut mp, boundary, "n", "1")
+        for i in 0..max_refs {
+            let rp = ref_paths[i]
+            let tag = "oa_${i}_${rp.len()}"
+            let jpg_bytes = prepare_ref_jpeg_bytes(rp, tag)?
+            multipart_push_jpg(mut mp, boundary, i.to_i64(), jpg_bytes.view_of())
+        }
+        mp.push_str("--${boundary}--\r\n")
+        let body_vec = std.bytes.Bytes.into_vec(move mp)
+        let base_req = post_bearer_json("https://api.openai.com/v1/images/edits", api_key, "{}", http_timeout_read())?
+        let req0 = base_req.with_bytes_body(move body_vec).with_max_response_bytes(128 * 1024 * 1024)
+        let req1 = try { req0.with_header("Content-Type", "multipart/form-data; boundary=${boundary}")? } catch { _ => fail api_err(500, "header", "Multipart header failed") }
+        let req2 = with_idem_header(move req1, idem_key)
+        try { http.Client.execute(req2)? } catch { _ => fail api_err(502, "openai_http", "OpenAI image edit request failed (network error)") }
+    } else {
+        let body = OpenAiImageReq { model: model.clone(), prompt: full_p, size: sz, n: 1 }
+        let base_r = post_bearer_json("https://api.openai.com/v1/images/generations", api_key, jenc(body), http_timeout_read())?
+        let base_r2 = base_r.with_max_response_bytes(128 * 1024 * 1024)
+        let req3 = with_idem_header(move base_r2, idem_key)
+        try { http.Client.execute(req3)? } catch { _ => fail api_err(502, "openai_http", "OpenAI Images request failed (network error)") }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let msg = upstream_err_message(resp, "OpenAI image request failed")
+        fail api_err(if resp.status >= 400 && resp.status < 500 { resp.status } else { 502u16 }, "openai_status", "OpenAI API: ${msg}")
+    }
+    let parsed = try { resp.json<OpenAiImageResp>()? } catch { _ => fail api_err(502, "openai_json", "OpenAI response JSON did not match expected format") }
+    if parsed.data.len() == 0 { fail api_err(502, "openai_empty", "OpenAI returned no images") }
+    let first = parsed.data[0]
+    if first.b64_json.is_some() { return b64_decode((first.b64_json ?? "").clone())? }
+    if first.url.is_some() { return download_url_bytes((first.url ?? "").clone())? }
+    fail api_err(502, "openai_no_payload", "OpenAI image item had neither b64_json nor url")
+}
+
+pub fn gemini_gen_image_full(prompt: str, model: str, api_key: str, negative: str, ref_paths: [str]) -> Vec<u8> needs { http.Client, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let legend = if ref_paths.len() > 0 {
+        "Use the attached reference images to guide character identity, costume, environment, and style consistency. Keep identities faithful to references."
+    } else { "" }
+    let neg_txt = if negative.trim().is_empty() { "" } else { " Avoid elements such as: ${negative}." }
+    let prompt_full = if ref_paths.len() > 0 { "${legend}\n\n${prompt}.${neg_txt}" } else { if negative.trim().is_empty() { prompt.clone() } else { "${prompt}.${neg_txt}" } }
+    let parts: Vec<GeminiPart> = Vec.new()
+    parts.push(GeminiPart { text: .Some(prompt_full), inlineData: .None })
+    let cap_r = if ref_paths.len() > 8 { 8 } else { ref_paths.len() }
+    for i in 0..cap_r {
+        let jpg_bytes = prepare_ref_jpeg_bytes(ref_paths[i], "gm_${i}")?
+        parts.push(GeminiPart { text: .None, inlineData: .Some(GeminiInlineData { mimeType: "image/jpeg", data: b64_encode(jpg_bytes.view_of()) }) })
+    }
+    let body = GeminiReq { contents: [GeminiContent { role: "user", parts }], generationConfig: GeminiConfig { responseModalities: ["IMAGE"] } }
+    let url = "https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent"
+    let base = http.ClientRequest.post(url).with_json_body(jenc(body)).with_timeout(http_timeout_read()).with_max_response_bytes(128 * 1024 * 1024)
+    let req = (try { base.with_header("x-goog-api-key", api_key)? } catch { _ => fail api_err(400, "header", "Invalid Gemini key header") })
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "gemini_http", "Gemini request failed (network error)") }
+    if resp.status < 200 || resp.status >= 300 {
+        let msg = upstream_err_message(resp, "Gemini API error")
+        fail api_err(if resp.status >= 400 && resp.status < 500 { resp.status } else { 502u16 }, "gemini_status", "Gemini API: ${msg}")
+    }
+    let parsed = try { resp.json<GeminiResp>()? } catch { _ => fail api_err(502, "gemini_json", "Gemini response JSON did not match expected shape") }
+    for cand in parsed.candidates {
+        let c_opt = cand.content.clone()
+        if c_opt.is_some() {
+            let c = c_opt ?? GeminiRespContent {}
+            for p in c.parts {
+                let pd = p.inlineData.clone()
+                if pd.is_some() {
+                    let d = (pd ?? GeminiInlineData {}).data.clone()
+                    if !d.is_empty() { return b64_decode(d)? }
+                }
+            }
+        }
+    }
+    fail api_err(502, "gemini_empty", "Gemini returned no inline image data")
+}
+
+@derive(std.Json)
+pub struct BflSubmitReq {
+    pub prompt: str,
+    pub width: i64,
+    pub height: i64,
+    pub seed: i64,
+}
+
+@derive(std.Json)
+pub struct BflSubmitResp {
+    pub id: str = "",
+}
+
+@derive(std.Json)
+pub struct BflInnerResult {
+    pub sample: str = "",
+}
+
+@derive(std.Json)
+pub struct BflPollResp {
+    pub status: str = "",
+    pub result: Option<BflInnerResult> = .None,
+}
+
+pub fn bfl_submit_job(prompt: str, w: i64, h: i64, seed: i64, api_key: str) -> str needs { http.Client } fails { ApiError } {
+    let bw = if w < 256 { 1024 } else { (w / 32) * 32 }
+    let bh = if h < 256 { 576 } else { (h / 32) * 32 }
+    let body = BflSubmitReq { prompt: prompt.clone(), width: bw, height: bh, seed }
+    let req = post_bearer_json("https://api.bfl.ai/v1/flux-pro-1.1", api_key, jenc(body), http_timeout_read())?
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "bfl_http", "BFL API submit failed (network error)") }
+    if resp.status < 200 || resp.status >= 300 {
+        let msg = upstream_err_message(resp, "BFL submit failed")
+        fail api_err(502, "bfl_status", "BFL API: ${msg}")
+    }
+    let parsed = try { resp.json<BflSubmitResp>()? } catch { _ => fail api_err(502, "bfl_json", "BFL submit response missing job id") }
+    if parsed.id.is_empty() { fail api_err(502, "bfl_no_id", "BFL submit returned empty id") }
+    parsed.id
+}
+
+pub fn bfl_poll_job(task_id: str, api_key: str) -> (str, str) needs { http.Client } fails { ApiError } {
+    let url = "https://api.bfl.ai/v1/get-result?id=${task_id}"
+    let req = bearer_req(url, api_key)?.with_timeout(http_timeout_fast()).with_max_response_bytes(16 * 1024 * 1024)
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "bfl_poll", "BFL status poll failed (network error)") }
+    if resp.status < 200 || resp.status >= 300 {
+        let msg = upstream_err_message(resp, "BFL poll failed")
+        fail api_err(502, "bfl_poll_status", "BFL poll: ${msg}")
+    }
+    let parsed = try { resp.json<BflPollResp>()? } catch { _ => fail api_err(502, "bfl_poll_json", "BFL poll returned unexpected JSON") }
+    let sample = match parsed.result {
+        .Some(r) => r.sample.clone(),
+        .None => "",
+    }
+    (parsed.status.clone(), sample)
 }

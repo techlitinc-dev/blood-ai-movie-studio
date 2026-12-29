@@ -1,0 +1,224 @@
+namespace server
+
+@derive(std.Json)
+pub struct CreateSectionBody {
+    pub title: str = "Section",
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+    pub w: Option<f64> = .None,
+    pub h: Option<f64> = .None,
+    pub color: str = "",
+    pub node_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct CreateSectionOut {
+    pub section: NodeRow,
+    pub nodes: Vec<NodeRow>,
+    pub canvas_rev: i64,
+}
+
+@derive(std.Json)
+pub struct AddEdgeBody {
+    pub src_id: str,
+    pub dst_id: str,
+    pub role: str = "lineage",
+    pub label: str = "",
+}
+
+@derive(std.Json)
+pub struct AddEdgeOut {
+    pub edge: EdgeRow,
+    pub canvas_rev: i64,
+}
+
+@derive(std.Json)
+pub struct ViewportOut {
+    pub canvas_id: str,
+    pub rev: i64,
+    pub nodes: Vec<NodeRow>,
+    pub edges: Vec<EdgeRow>,
+    pub extras: Vec<NodeExtraRow>,
+}
+
+@derive(std.Json)
+pub struct CanvasNodeIdsBody {
+    pub ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct CanvasIdsOut {
+    pub nodes: Vec<NodeRow>,
+}
+
+@derive(std.Json)
+pub struct TidyExtBody {
+    pub mode: str = "grid",
+    pub node_ids: Vec<str> = [],
+}
+
+fn viewport_for(canvas_id: str, x0: f64, y0: f64, x1: f64, y1: f64) -> ViewportOut needs { sql.Db } fails { ApiError } {
+    let cv = get_canvas_by_id(canvas_id)?
+    let all_nodes = list_canvas_nodes(canvas_id)?
+    let all_edges = list_canvas_edges(canvas_id)?
+    let picked: Vec<NodeRow> = Vec.new()
+    let ids: Vec<str> = Vec.new()
+    for n in all_nodes {
+        let hit = n.x + n.w >= x0 && n.x <= x1 && n.y + n.h >= y0 && n.y <= y1
+        if hit {
+            picked.push(n.clone())
+            ids.push(n.id.clone())
+        }
+    }
+    let more = true
+    while more {
+        more = false
+        let snap = picked.clone()
+        for n in all_nodes {
+            if n.kind == "section" && !ids.contains(n.id.clone()) {
+                for p in snap {
+                    if p.parent_id == n.id {
+                        picked.push(n.clone())
+                        ids.push(n.id.clone())
+                        more = true
+                    }
+                }
+            }
+        }
+    }
+    let edges_out: Vec<EdgeRow> = Vec.new()
+    for e in all_edges {
+        if ids.contains(e.src_id.clone()) && ids.contains(e.dst_id.clone()) { edges_out.push(e.clone()) }
+    }
+    let extras_all = list_canvas_node_extras(canvas_id)?
+    let extras: Vec<NodeExtraRow> = Vec.new()
+    for ex in extras_all {
+        if ids.contains(ex.node_id.clone()) { extras.push(ex.clone()) }
+    }
+    ViewportOut { canvas_id: canvas_id.clone(), rev: cv.rev, nodes: picked, edges: edges_out, extras }
+}
+
+fn f64_query(req: http.Request, key: str, fallback: f64) -> f64 {
+    let s = query_param(req, key)
+    if s.is_empty() { return fallback }
+    std.num.parse_f64(s) ?? fallback
+}
+
+pub fn dispatch_canvas_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 301 {
+        let b = req_json<CanvasBatchBody>(req)?
+        return ok_json(apply_canvas_batch(param_or(req, 0), b)?)
+    }
+    if rid == 302 {
+        let cid = param_or(req, 0)
+        let out = viewport_for(cid, f64_query(req, "x0", -100000000.0), f64_query(req, "y0", -100000000.0), f64_query(req, "x1", 100000000.0), f64_query(req, "y1", 100000000.0))?
+        return ok_json(out)
+    }
+    if rid == 303 {
+        let cid = param_or(req, 0)
+        let b = req_json<TidyExtBody>(req)?
+        let res = apply_canvas_batch(cid, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "tidy", mode: b.mode.clone(), node_ids: b.node_ids }] })?
+        return ok_json(res)
+    }
+    if rid == 304 {
+        let cid = param_or(req, 0)
+        let cv = get_canvas_by_id(cid)?
+        let b = req_json<CreateSectionBody>(req)?
+        let members = list_canvas_nodes(cid)?
+        let minx: f64 = 0.0
+        let miny: f64 = 0.0
+        let maxx: f64 = 0.0
+        let maxy: f64 = 0.0
+        let has_m = false
+        for n in members {
+            if n.kind == "section" { continue }
+            if b.node_ids.len() > 0 && !b.node_ids.contains(n.id.clone()) { continue }
+            if !has_m {
+                minx = n.x
+                miny = n.y
+                maxx = n.x + n.w
+                maxy = n.y + n.h
+                has_m = true
+            } else {
+                if n.x < minx { minx = n.x }
+                if n.y < miny { miny = n.y }
+                if n.x + n.w > maxx { maxx = n.x + n.w }
+                if n.y + n.h > maxy { maxy = n.y + n.h }
+            }
+        }
+        let bx = b.x ?? if has_m { minx - 40.0 } else { 0.0 }
+        let by = b.y ?? if has_m { miny - 80.0 } else { 0.0 }
+        let bw = b.w ?? if has_m { (maxx - minx) + 80.0 } else { 640.0 }
+        let bh = b.h ?? if has_m { (maxy - miny) + 120.0 } else { 420.0 }
+        let sec_title = if b.title.trim().is_empty() { "Section" } else { b.title.trim().clone() }
+        let sec_row = NodeRow { id: new_id("sec"), canvas_id: cid.clone(), scene_id: cv.scene_id.clone(), kind: "section", ref_id: "", parent_id: "", x: bx, y: by, w: bw, h: bh, locked: 0, title: sec_title, body: "", rev: 1 }
+        let sec_id = sec_row.id.clone()
+        let qs: Vec<sql.Query> = Vec.new()
+        let sec_undo = UndoStep { kind: "delete_row", table: "canvas_nodes", id: sec_id.clone(), data_json: "{}", target_rev: 1 }
+        let undo_steps: Vec<UndoStep> = Vec.new()
+        undo_steps.push(sec_undo)
+        qs.push(node_insert_q(sec_row.clone()))
+        let col = b.color.clone()
+        let cid0 = sec_id.clone()
+        qs.push(sql"INSERT INTO node_extras(node_id, color, collapsed) VALUES(${cid0}, ${col}, 0) ON CONFLICT(node_id) DO UPDATE SET color = ${col}")
+        for n in members {
+            if n.kind == "section" { continue }
+            if b.node_ids.len() > 0 && !b.node_ids.contains(n.id.clone()) { continue }
+            if n.locked == 1 { continue }
+            let nid = n.id.clone()
+            qs.push(sql"UPDATE canvas_nodes SET parent_id = ${sec_id}, rev = rev + 1 WHERE id = ${nid}")
+            undo_steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: n.id.clone(), data_json: jenc(n), target_rev: n.rev + 1 })
+        }
+        qs.push(sql"UPDATE canvases SET rev = rev + 1 WHERE id = ${cid}")
+        run_queries_tx(qs)?
+        let _ = save_undo_group(cv.project_id, "Create section", undo_steps)?
+        let fresh_cv = get_canvas_by_id(cid)?
+        let fresh_sec = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${sec_id}")?
+        return created_json(CreateSectionOut { section: fresh_sec, nodes: list_canvas_nodes(cid)?, canvas_rev: fresh_cv.rev })
+    }
+    if rid == 305 {
+        let b = req_json<AddEdgeBody>(req)?
+        let cid = param_or(req, 0)
+        let res = apply_canvas_batch(cid, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "edge_add", src_id: b.src_id.clone(), dst_id: b.dst_id.clone(), role: b.role.clone(), label: b.label.clone() }] })?
+        let rlow = core.low(b.role)
+        for e in res.edges {
+            if e.src_id == b.src_id && e.dst_id == b.dst_id && e.role == rlow {
+                return created_json(AddEdgeOut { edge: e.clone(), canvas_rev: res.canvas_rev })
+            }
+        }
+        fail api_err(400, "edge_rejected", "Edge rejected: duplicate, cycle, locked target, or cardinality limit")
+    }
+    if rid == 306 {
+        let eid = param_or(req, 0)
+        let e_opt = q_opt<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE id = ${eid}")?
+        match e_opt {
+            .None => return ok_json(BoolOk { ok: true }),
+            .Some(e) => {
+                let cv = get_canvas_by_id(e.canvas_id)?
+                let qs: Vec<sql.Query> = Vec.new()
+                qs.push(sql"DELETE FROM canvas_edges WHERE id = ${eid}")
+                qs.push(sql"UPDATE canvases SET rev = rev + 1 WHERE id = ${cv.id}")
+                run_queries_tx(qs)?
+                let steps: Vec<UndoStep> = Vec.new()
+                steps.push(UndoStep { kind: "reinsert_row", table: "canvas_edges", id: e.id.clone(), data_json: jenc(e), target_rev: 0 })
+                let _ = save_undo_group(cv.project_id, "Remove wire", steps)?
+                return ok_json(BoolOk { ok: true })
+            },
+        }
+    }
+    if rid == 307 {
+        let cid = param_or(req, 0)
+        return ok_json(viewport_for(cid, -100000000.0, -100000000.0, 100000000.0, 100000000.0)?)
+    }
+    if rid == 308 {
+        let cid = param_or(req, 0)
+        let b = req_json<CanvasNodeIdsBody>(req)?
+        let all = list_canvas_nodes(cid)?
+        let picked: Vec<NodeRow> = Vec.new()
+        for n in all {
+            if b.ids.contains(n.id.clone()) { picked.push(n.clone()) }
+        }
+        return ok_json(CanvasIdsOut { nodes: picked })
+    }
+    http.Response.text(404, "unknown canvas ext route")
+}

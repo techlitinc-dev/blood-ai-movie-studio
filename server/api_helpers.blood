@@ -299,7 +299,8 @@ pub fn patch_project_full(id: str, body: PatchProjectBody) -> ProjectRow needs {
     let logline = body.logline.clone() ?? cur.logline
     let style_name = body.style_name.clone() ?? cur.style_name
     let style_prompt = body.style_prompt.clone() ?? cur.style_prompt
-    let memory_text = body.memory_text.clone() ?? cur.memory_text
+    let raw_mem: str = (body.memory_text ?? cur.memory_text).clone()
+    let memory_text: str = if raw_mem.len() > 16000 { raw_mem[0..raw_mem.floor_char_boundary(16000)].clone() } else { raw_mem }
     let approval_mode = body.approval_mode.clone() ?? cur.approval_mode
     let provider = body.provider.clone() ?? cur.provider
     let daily_cap = body.daily_cap_cents ?? cur.daily_cap_cents
@@ -316,10 +317,7 @@ pub fn list_project_media_assets(project_id: str) -> Vec<TakeRow> needs { sql.Db
     q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE project_id = ${project_id} AND status = 'succeeded' AND asset_path != '' ORDER BY created_ns DESC LIMIT 300")?
 }
 
-pub fn build_poll_payload(project_id: str, working_project: str) -> PollPayload needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
-    let _ = advance_jobs(working_project, 1)?
-    let _ = advance_exports(working_project)?
-    let _ = advance_agent_messages(working_project)?
+pub fn build_poll_payload(project_id: str, working_project: str) -> PollPayload needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let gens = if project_id.is_empty() { Vec.new() } else { active_or_recent_gens(project_id)? }
     let appr = if project_id.is_empty() { Vec.new() } else { list_approval_views(project_id, true)? }
     let exps = if project_id.is_empty() { Vec.new() } else { list_exports(project_id)? }

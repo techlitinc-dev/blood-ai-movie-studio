@@ -1,7 +1,7 @@
 namespace server
 
 pub fn edge_insert_q(e: EdgeRow) -> sql.Query {
-    sql"INSERT INTO canvas_edges(id, canvas_id, src_id, dst_id, role, label) VALUES(${e.id}, ${e.canvas_id}, ${e.src_id}, ${e.dst_id}, ${e.role}, ${e.label})"
+    sql"INSERT OR REPLACE INTO canvas_edges(id, canvas_id, src_id, dst_id, role, label) VALUES(${e.id}, ${e.canvas_id}, ${e.src_id}, ${e.dst_id}, ${e.role}, ${e.label})"
 }
 
 pub fn get_canvas_by_id(id: str) -> CanvasRow needs { sql.Db } fails { ApiError } {
@@ -9,7 +9,7 @@ pub fn get_canvas_by_id(id: str) -> CanvasRow needs { sql.Db } fails { ApiError 
 }
 
 pub fn list_canvas_nodes(canvas_id: str) -> Vec<NodeRow> needs { sql.Db } fails { ApiError } {
-    q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${canvas_id} ORDER BY CASE WHEN kind = 'section' THEN 0 ELSE 1 END, y ASC, x ASC, id ASC LIMIT 5000")?
+    q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${canvas_id} ORDER BY CASE WHEN kind = 'section' THEN 0 ELSE 1 END, y ASC, x ASC, id ASC LIMIT 20000")?
 }
 
 pub fn list_canvas_edges(canvas_id: str) -> Vec<EdgeRow> needs { sql.Db } fails { ApiError } {
@@ -23,6 +23,8 @@ pub struct CanvasPayload {
     pub edges: Vec<EdgeRow>,
     pub shots: Vec<ShotView> = [],
     pub takes: Vec<TakeRow> = [],
+    pub extras: Vec<NodeExtraRow> = [],
+    pub take_extras: Vec<TakeExtraRow> = [],
 }
 
 pub fn canvas_payload(canvas_id: str) -> CanvasPayload needs { sql.Db } fails { ApiError } {
@@ -32,7 +34,10 @@ pub fn canvas_payload(canvas_id: str) -> CanvasPayload needs { sql.Db } fails { 
     let shots = if cv.scene_id.is_empty() { Vec.new() } else { list_scene_shot_views(cv.scene_id)? }
     let sid = cv.scene_id.clone()
     let takes = if sid.is_empty() { Vec.new() } else { q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ${sid})")? }
-    CanvasPayload { canvas: cv, nodes, edges, shots, takes }
+    let extras = list_canvas_node_extras(canvas_id)?
+    let pid = cv.project_id.clone()
+    let take_extras = q_all<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id FROM take_extras WHERE take_id IN (SELECT id FROM takes WHERE project_id = ${pid})")?
+    CanvasPayload { canvas: cv, nodes, edges, shots, takes, extras, take_extras }
 }
 
 @derive(std.Json)
@@ -40,15 +45,18 @@ pub struct CanvasOpItem {
     pub op: str,
     pub id: str = "",
     pub kind: str = "text_note",
-    pub ref_id: str = "",
-    pub title: str = "",
-    pub body: str = "",
+    pub ref_id: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub body: Option<str> = .None,
     pub parent_id: str = "",
     pub x: Option<f64> = .None,
     pub y: Option<f64> = .None,
     pub w: Option<f64> = .None,
     pub h: Option<f64> = .None,
     pub locked: Option<i64> = .None,
+    pub color: Option<str> = .None,
+    pub collapsed: Option<i64> = .None,
+    pub clear_ref: bool = false,
     pub src_id: str = "",
     pub dst_id: str = "",
     pub role: str = "lineage",
@@ -64,6 +72,7 @@ pub struct CanvasOpItem {
 pub struct CanvasBatchBody {
     pub base_rev: i64 = -1,
     pub ops: Vec<CanvasOpItem> = [],
+    pub client_op_id: str = "",
 }
 
 @derive(std.Json)
@@ -73,11 +82,59 @@ pub struct CanvasBatchResult {
     pub skipped: i64,
     pub nodes: Vec<NodeRow>,
     pub edges: Vec<EdgeRow>,
+    pub skipped_ids: Vec<str> = [],
+    pub extras: Vec<NodeExtraRow> = [],
+}
+
+fn is_ref_cardinality_one(role: str) -> bool {
+    role == "start_frame"
 }
 
 fn valid_edge_role(role: str) -> bool {
     let r = core.low(role)
-    r == "identity" || r == "environment" || r == "style" || r == "composition" || r == "start_frame" || r == "end_frame" || r == "motion_ref" || r == "audio_ref" || r == "edit_target" || r == "lineage" || r == "pose" || r == "costume"
+    r == "identity" || r == "environment" || r == "style" || r == "composition" || r == "start_frame" || r == "end_frame" || r == "motion_ref" || r == "audio_ref" || r == "edit_target" || r == "lineage" || r == "pose" || r == "costume" || r == "lighting" || r == "prompt"
+}
+
+fn is_in_locked_section(node: NodeRow, nodes: [NodeRow]) -> bool {
+    if node.parent_id.is_empty() { return false }
+    for n in nodes {
+        if n.id == node.parent_id && n.kind == "section" && n.locked == 1 { return true }
+    }
+    false
+}
+
+priv fn node_changed(a: NodeRow, b: NodeRow) -> bool {
+    !(a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h && a.locked == b.locked && a.title == b.title && a.body == b.body && a.ref_id == b.ref_id && a.parent_id == b.parent_id)
+}
+
+priv fn current_nodes_vec(order_ids: [str], nmap: Map<str, NodeRow>) -> Vec<NodeRow> {
+    let res: Vec<NodeRow> = Vec.new()
+    for id in order_ids {
+        match nmap.lookup(id.clone()) {
+            .Some(n) => res.push(n.clone()),
+            .None => (),
+        }
+    }
+    res
+}
+
+priv fn current_edges_vec(edge_ids: [str], emap: Map<str, EdgeRow>) -> Vec<EdgeRow> {
+    let res: Vec<EdgeRow> = Vec.new()
+    for id in edge_ids {
+        match emap.lookup(id.clone()) {
+            .Some(e) => res.push(e.clone()),
+            .None => (),
+        }
+    }
+    res
+}
+
+priv fn map_has_node(nmap: Map<str, NodeRow>, id: str) -> bool {
+    nmap.lookup(id).is_some()
+}
+
+priv fn map_has_edge(emap: Map<str, EdgeRow>, id: str) -> bool {
+    emap.lookup(id).is_some()
 }
 
 priv fn node_by_id_in(nodes: [NodeRow], id: str) -> Option<NodeRow> {
@@ -87,12 +144,120 @@ priv fn node_by_id_in(nodes: [NodeRow], id: str) -> Option<NodeRow> {
     .None
 }
 
-priv fn is_in_locked_section(node: NodeRow, all_nodes: [NodeRow]) -> bool {
-    if node.parent_id.is_empty() { return false }
-    for n in all_nodes {
-        if n.id == node.parent_id && n.kind == "section" && n.locked == 1 { return true }
+priv fn edge_creates_cycle(src_id: str, dst_id: str, edges: [EdgeRow]) -> bool {
+    if src_id == dst_id { return true }
+    let queue: Vec<str> = Vec.new()
+    queue.push(dst_id.clone())
+    let visited: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < queue.len() {
+        let cur = queue[i].clone()
+        if cur == src_id { return true }
+        if !visited.contains(cur.clone()) {
+            visited.push(cur.clone())
+            for e in edges {
+                if e.src_id == cur && !visited.contains(e.dst_id.clone()) {
+                    queue.push(e.dst_id.clone())
+                }
+            }
+        }
+        i += 1
     }
     false
+}
+
+priv fn slice_has_str(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn one_id_vec(id: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    v.push(id.clone())
+    v
+}
+
+priv fn tidy_group_rank(n: NodeRow, mode: str) -> i64 {
+    if mode == "group_by_setup" {
+        if n.kind == "location_card" { return 0 }
+        if n.kind == "character_card" { return 1 }
+        if n.kind == "prop_card" { return 2 }
+        if n.kind == "shot_card" { return 3 }
+        if n.kind == "text_note" { return 4 }
+        return 5
+    }
+    if mode == "group_by_beat" {
+        if n.kind == "shot_card" { return 0 }
+        if n.kind == "text_note" { return 1 }
+        return 2
+    }
+    0
+}
+
+priv fn tidy_less(a: NodeRow, b: NodeRow, mode: str) -> bool {
+    let ra = tidy_group_rank(a, mode)
+    let rb = tidy_group_rank(b, mode)
+    if ra != rb { return ra < rb }
+    if a.y != b.y { return a.y < b.y }
+    a.x < b.x
+}
+
+priv fn tidy_sorted_nodes(items: [NodeRow], mode: str) -> Vec<NodeRow> {
+    let rem: Vec<NodeRow> = items.to_vec()
+    let out: Vec<NodeRow> = Vec.new()
+    let count = rem.len()
+    let step: u64 = 0
+    while step < count {
+        let best: i64 = -1
+        for k in 0..rem.len() {
+            if best < 0 || tidy_less(rem[k], rem[best.to_u64()], mode) {
+                best = k.to_i64()
+            }
+        }
+        let bi = best.to_u64()
+        if bi < rem.len() { out.push(rem[bi].clone()) }
+        let next: Vec<NodeRow> = Vec.new()
+        for k in 0..rem.len() {
+            if k != bi { next.push(rem[k].clone()) }
+        }
+        rem = next
+        step += 1
+    }
+    out
+}
+
+priv fn compute_tidy_map(base_nodes: [NodeRow], mode: str, filter_ids: [str]) -> Map<str, NodeRow> {
+    let movable: Vec<NodeRow> = Vec.new()
+    for n in base_nodes {
+        if n.kind == "section" { continue }
+        if n.locked == 1 || is_in_locked_section(n, base_nodes) { continue }
+        if filter_ids.len() > 0 && !slice_has_str(filter_ids, n.id) { continue }
+        movable.push(n.clone())
+    }
+    let sorted = tidy_sorted_nodes(movable.view_of(), mode)
+    let count = sorted.len()
+    let mut_cols: u64 = 2
+    while mut_cols * mut_cols < count {
+        mut_cols += 1
+    }
+    let cols: u64 = if mut_cols < 2 { 2 } else if mut_cols > 6 { 6 } else { mut_cols }
+    let out_map: Map<str, NodeRow> = Map.new<str, NodeRow>()
+    for i in 0..count {
+        let col = (i % cols).to_f64()
+        let row = (i / cols).to_f64()
+        let n = sorted[i].clone()
+        let nx = -120.0 + col * 420.0
+        let ny = 80.0 + row * 340.0
+        let upd = NodeRow { id: n.id.clone(), canvas_id: n.canvas_id.clone(), scene_id: n.scene_id.clone(), kind: n.kind.clone(), ref_id: n.ref_id.clone(), parent_id: n.parent_id.clone(), x: nx, y: ny, w: n.w, h: n.h, locked: n.locked, title: n.title.clone(), body: n.body.clone(), rev: n.rev }
+        out_map.insert(upd.id.clone(), upd)
+    }
+    out_map
+}
+
+fn extras_upsert_q(node_id: str, color: str, collapsed: i64) -> sql.Query {
+    sql"INSERT INTO node_extras(node_id, color, collapsed) VALUES(${node_id}, ${color}, ${collapsed}) ON CONFLICT(node_id) DO UPDATE SET color = ${color}, collapsed = ${collapsed}"
 }
 
 pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -100,140 +265,307 @@ pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchR
     if body.base_rev >= 0 && body.base_rev != cv.rev {
         fail api_err(409, "rev_conflict", "Canvas rev mismatch — expected ${body.base_rev}, current ${cv.rev}")
     }
-    let all_nodes = list_canvas_nodes(canvas_id)?
-    let undo_steps: Vec<UndoStep> = Vec.new()
-    let applied: i64 = 0
+    let coid_key = "cv_last_coid_${canvas_id}"
+    if !body.client_op_id.is_empty() {
+        let last = get_kv(coid_key)?
+        if last == body.client_op_id {
+            let cur_cv = get_canvas_by_id(canvas_id)?
+            return CanvasBatchResult { canvas_rev: cur_cv.rev, applied: 0, skipped: 0, nodes: list_canvas_nodes(canvas_id)?, edges: list_canvas_edges(canvas_id)?, extras: list_canvas_node_extras(canvas_id)? }
+        }
+    }
+
+    let base_nodes = list_canvas_nodes(canvas_id)?
+    let base_edges = list_canvas_edges(canvas_id)?
+    let orig_map: Map<str, NodeRow> = Map.new<str, NodeRow>()
+    let nmap: Map<str, NodeRow> = Map.new<str, NodeRow>()
+    let order_ids: Vec<str> = Vec.new()
+    for n in base_nodes {
+        orig_map.insert(n.id.clone(), n.clone())
+        nmap.insert(n.id.clone(), n.clone())
+        order_ids.push(n.id.clone())
+    }
+    let orig_emap: Map<str, EdgeRow> = Map.new<str, EdgeRow>()
+    let emap: Map<str, EdgeRow> = Map.new<str, EdgeRow>()
+    let edge_ids: Vec<str> = Vec.new()
+    for e in base_edges {
+        orig_emap.insert(e.id.clone(), e.clone())
+        emap.insert(e.id.clone(), e.clone())
+        edge_ids.push(e.id.clone())
+    }
+
+    let extra_qs: Vec<sql.Query> = Vec.new()
+    let skipped_ids: Vec<str> = Vec.new()
     let skipped: i64 = 0
-    let view_only = body.ops.len() > 0
+    let applied: i64 = 0
+    let structural_change: bool = false
+    let note_prompt_touched: bool = false
+    let mut_counter: i64 = 0
+    let _ = mut_counter
+
     for op in body.ops {
         if op.op == "set_view" {
-            let _ = q_exec(sql"UPDATE canvases SET cam_x = ${op.cam_x}, cam_y = ${op.cam_y}, cam_zoom = ${op.cam_zoom} WHERE id = ${canvas_id}")?
-        } else if op.op == "add" {
-            let nid = if op.id.is_empty() { new_id("nd") } else { op.id }
-            let nx = op.x ?? 0.0
-            let ny = op.y ?? 0.0
-            let nw = op.w ?? 320.0
-            let nh = op.h ?? 250.0
-            let lk = op.locked ?? 0
-            let row = NodeRow { id: nid.clone(), canvas_id: canvas_id.clone(), scene_id: cv.scene_id.clone(), kind: op.kind.clone(), ref_id: op.ref_id.clone(), parent_id: op.parent_id.clone(), x: nx, y: ny, w: nw, h: nh, locked: lk, title: op.title.clone(), body: op.body.clone(), rev: 1 }
-            let _ = q_exec(node_insert_q(row))?
-            undo_steps.push(UndoStep { kind: "delete_row", table: "canvas_nodes", id: nid, data_json: "", target_rev: 1 })
+            let cx = op.cam_x
+            let cy = op.cam_y
+            let cz = op.cam_zoom
+            extra_qs.push(sql"UPDATE canvases SET cam_x = ${cx}, cam_y = ${cy}, cam_zoom = ${cz} WHERE id = ${canvas_id}")
             applied += 1
-        } else if op.op == "update" {
-            match node_by_id_in(all_nodes, op.id) {
-                .None => skipped += 1,
+        } else if op.op == "add" {
+            let nid = if op.id.is_empty() { new_id("nd") } else { op.id.clone() }
+            if map_has_node(nmap, nid) {
+                fail api_err(400, "dup_node", "Node ID already exists in batch")
+            }
+            let row = NodeRow {
+                id: nid.clone(), canvas_id: canvas_id.clone(), scene_id: cv.scene_id.clone(), kind: op.kind.clone(),
+                ref_id: (op.ref_id ?? "").clone(), parent_id: op.parent_id.clone(), x: op.x ?? 0.0, y: op.y ?? 0.0,
+                w: op.w ?? 320.0, h: op.h ?? 250.0, locked: op.locked ?? 0,
+                title: (op.title ?? "").clone(), body: (op.body ?? "").clone(), rev: 1,
+            }
+            nmap.insert(nid.clone(), row)
+            order_ids.push(nid.clone())
+            if op.color.is_some() || op.collapsed.is_some() {
+                let c0 = get_node_extra(nid)?
+                extra_qs.push(extras_upsert_q(nid, (op.color ?? c0.color).clone(), op.collapsed ?? c0.collapsed))
+            }
+            applied += 1
+            structural_change = true
+        } else if op.op == "update" || op.op == "section_props" {
+            match nmap.lookup(op.id.clone()) {
+                .None => {
+                    skipped += 1
+                    skipped_ids.push(op.id.clone())
+                },
                 .Some(cur) => {
-                    if is_in_locked_section(cur, all_nodes) {
-                        skipped += 1
-                    } else if cur.locked == 1 && (op.x.is_some() || op.y.is_some() || op.w.is_some() || op.h.is_some()) {
-                        skipped += 1
-                    } else {
-                        let nx = op.x ?? cur.x
-                        let ny = op.y ?? cur.y
-                        let nw = op.w ?? cur.w
-                        let nh = op.h ?? cur.h
-                        let lk = op.locked ?? cur.locked
-                        let title = if op.title.is_empty() { cur.title } else { op.title }
-                        let body_t = if op.body.is_empty() { cur.body } else { op.body }
-                        undo_steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: cur.id.clone(), data_json: jenc(cur), target_rev: cur.rev + 1 })
-let _ = q_exec(sql"UPDATE canvas_nodes SET x = ${nx}, y = ${ny}, w = ${nw}, h = ${nh}, locked = ${lk}, title = ${title}, body = ${body_t}, ref_id = ${op.ref_id}, rev = rev + 1 WHERE id = ${cur.id}")?
-                        applied += 1
+                    let cur_arr = current_nodes_vec(order_ids.view_of(), nmap)
+                    let geom_locked = cur.locked == 1 || is_in_locked_section(cur, cur_arr.view_of())
+                    let want_geom = op.x.is_some() || op.y.is_some() || op.w.is_some() || op.h.is_some()
+                    let allow_g = !geom_locked
+                    let nx = if allow_g { op.x ?? cur.x } else { cur.x }
+                    let ny = if allow_g { op.y ?? cur.y } else { cur.y }
+                    let nw = if allow_g { op.w ?? cur.w } else { cur.w }
+                    let nh = if allow_g { op.h ?? cur.h } else { cur.h }
+                    if geom_locked && want_geom { skipped += 1 }
+                    let nref: str = if op.clear_ref { "" } else { (op.ref_id ?? cur.ref_id).clone() }
+                    let ntitle: str = (op.title ?? cur.title).clone()
+                    let nbody: str = (op.body ?? cur.body).clone()
+                    let next = NodeRow { id: cur.id.clone(), canvas_id: cur.canvas_id.clone(), scene_id: cur.scene_id.clone(), kind: cur.kind.clone(), ref_id: nref, parent_id: cur.parent_id.clone(), x: nx, y: ny, w: nw, h: nh, locked: op.locked ?? cur.locked, title: ntitle, body: nbody, rev: cur.rev }
+                    nmap.insert(cur.id.clone(), next)
+                    if cur.kind == "text_note" && op.body.is_some() {
+                        note_prompt_touched = true
                     }
-                }
+                    if op.color.is_some() || op.collapsed.is_some() {
+                        let ex = get_node_extra(cur.id.clone())?
+                        let cid = cur.id.clone()
+                        extra_qs.push(extras_upsert_q(cid, (op.color ?? ex.color).clone(), op.collapsed ?? ex.collapsed))
+                    }
+                    applied += 1
+                    structural_change = true
+                },
             }
         } else if op.op == "move_section" {
             let dx = op.x ?? 0.0
             let dy = op.y ?? 0.0
-            for n in all_nodes {
+            let cur_arr = current_nodes_vec(order_ids.view_of(), nmap)
+            for n in cur_arr {
                 if n.id == op.id || n.parent_id == op.id {
-                    undo_steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: n.id.clone(), data_json: jenc(n), target_rev: n.rev + 1 })
-                    let _ = q_exec(sql"UPDATE canvas_nodes SET x = x + ${dx}, y = y + ${dy}, rev = rev + 1 WHERE id = ${n.id}")?
+                    let moved = NodeRow { id: n.id.clone(), canvas_id: n.canvas_id.clone(), scene_id: n.scene_id.clone(), kind: n.kind.clone(), ref_id: n.ref_id.clone(), parent_id: n.parent_id.clone(), x: n.x + dx, y: n.y + dy, w: n.w, h: n.h, locked: n.locked, title: n.title.clone(), body: n.body.clone(), rev: n.rev }
+                    nmap.insert(n.id.clone(), moved)
                 }
             }
             applied += 1
-        } else if op.op == "section_props" {
-            match node_by_id_in(all_nodes, op.id) {
-                .None => skipped += 1,
-                .Some(cur) => {
-                    undo_steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: cur.id.clone(), data_json: jenc(cur), target_rev: cur.rev + 1 })
-                    let lk = op.locked ?? cur.locked
-                    let title = if op.title.is_empty() { cur.title } else { op.title }
-                    let _ = q_exec(sql"UPDATE canvas_nodes SET locked = ${lk}, title = ${title}, body = ${op.body}, rev = rev + 1 WHERE id = ${cur.id}")?
-                    applied += 1
+            structural_change = true
+        } else if op.op == "reparent" {
+            let tids: Vec<str> = if op.node_ids.len() > 0 { op.node_ids } else { one_id_vec(op.id) }
+            let cur_arr = current_nodes_vec(order_ids.view_of(), nmap)
+            for tid in tids {
+                match node_by_id_in(cur_arr.view_of(), tid) {
+                    .Some(cur) => {
+                        if is_in_locked_section(cur, cur_arr.view_of()) {
+                            skipped += 1
+                            skipped_ids.push(tid.clone())
+                        } else {
+                            let moved = NodeRow { id: cur.id.clone(), canvas_id: cur.canvas_id.clone(), scene_id: cur.scene_id.clone(), kind: cur.kind.clone(), ref_id: cur.ref_id.clone(), parent_id: op.parent_id.clone(), x: cur.x, y: cur.y, w: cur.w, h: cur.h, locked: cur.locked, title: cur.title.clone(), body: cur.body.clone(), rev: cur.rev }
+                            nmap.insert(tid.clone(), moved)
+                            applied += 1
+                            structural_change = true
+                        }
+                    },
+                    .None => (),
                 }
             }
         } else if op.op == "delete" {
-            let target_ids = if op.node_ids.len() > 0 { op.node_ids } else { ids_one(op.id) }
+            let target_ids = if op.node_ids.len() > 0 { op.node_ids } else { one_id_vec(op.id) }
+            let cur_arr = current_nodes_vec(order_ids.view_of(), nmap)
             for tid in target_ids {
-                match node_by_id_in(all_nodes, tid) {
-                    .None => ()
+                match node_by_id_in(cur_arr.view_of(), tid) {
+                    .None => {
+                        skipped += 1
+                        skipped_ids.push(tid.clone())
+                    },
                     .Some(cur) => {
-                        if cur.locked == 1 || is_in_locked_section(cur, all_nodes) {
+                        if cur.locked == 1 || is_in_locked_section(cur, cur_arr.view_of()) {
                             skipped += 1
+                            skipped_ids.push(tid.clone())
                         } else {
-                            undo_steps.push(UndoStep { kind: "reinsert_row", table: "canvas_nodes", id: cur.id.clone(), data_json: jenc(cur), target_rev: 0 })
-                            let _ = q_exec(sql"DELETE FROM canvas_edges WHERE src_id = ${cur.id} OR dst_id = ${cur.id}")?
-                            let _ = q_exec(sql"DELETE FROM canvas_nodes WHERE id = ${cur.id}")?
+                            if cur.kind == "text_note" { note_prompt_touched = true }
+                            let _ = nmap.remove(tid.clone())
+                            let edges_now = current_edges_vec(edge_ids.view_of(), emap)
+                            for e in edges_now {
+                                if e.src_id == tid || e.dst_id == tid {
+                                    let _ = emap.remove(e.id.clone())
+                                }
+                            }
                             applied += 1
+                            structural_change = true
                         }
-                    }
+                    },
                 }
             }
         } else if op.op == "edge_add" {
-            let role = if valid_edge_role(op.role) { core.low(op.role) } else { "lineage" }
-            let src_exists = node_by_id_in(all_nodes, op.src_id).is_some()
-            let dst_exists = node_by_id_in(all_nodes, op.dst_id).is_some()
-            if src_exists && dst_exists && op.src_id != op.dst_id {
-                let eid = if op.id.is_empty() { new_id("ed") } else { op.id }
-                let _ = q_exec(edge_insert_q(EdgeRow { id: eid, canvas_id: canvas_id.clone(), src_id: op.src_id.clone(), dst_id: op.dst_id.clone(), role: role.clone(), label: op.label.clone() }))?
-                applied += 1
-            } else {
+            let role = core.low(op.role)
+            if !valid_edge_role(role) {
+                fail api_err(400, "bad_edge_role", "Unknown edge role: ${op.role}")
+            }
+            let cur_edges = current_edges_vec(edge_ids.view_of(), emap)
+            let src_node = nmap.lookup(op.src_id.clone())
+            let dst_node = nmap.lookup(op.dst_id.clone())
+            let dst_is_sec = dst_kind_check_is_sec(dst_node)
+            if op.src_id == op.dst_id || src_node.is_none() || dst_node.is_none() || dst_is_sec || edge_creates_cycle(op.src_id, op.dst_id, cur_edges.view_of()) {
                 skipped += 1
+            } else {
+                let ok_edge = true
+                for e in cur_edges {
+                    if e.src_id == op.src_id && e.dst_id == op.dst_id && e.role == role {
+                        ok_edge = false
+                    }
+                }
+                if ok_edge && is_ref_cardinality_one(role) {
+                    for e in cur_edges {
+                        if e.dst_id == op.dst_id && e.role == role && e.src_id != op.src_id { ok_edge = false }
+                    }
+                }
+                if !ok_edge {
+                    skipped += 1
+                } else {
+                    if role == "prompt" {
+                        let all_edges_now = current_edges_vec(edge_ids.view_of(), emap)
+                        for e in all_edges_now {
+                            if e.dst_id == op.dst_id && e.role == "prompt" {
+                                let _ = emap.remove(e.id.clone())
+                            }
+                        }
+                    }
+                    let eid = if op.id.is_empty() { new_id("ed") } else { op.id.clone() }
+                    if !map_has_edge(emap, eid) {
+                        edge_ids.push(eid.clone())
+                    }
+                    let enew = EdgeRow { id: eid.clone(), canvas_id: canvas_id.clone(), src_id: op.src_id.clone(), dst_id: op.dst_id.clone(), role: role.clone(), label: op.label.clone() }
+                    emap.insert(eid, enew)
+                    applied += 1
+                    structural_change = true
+                }
             }
         } else if op.op == "edge_del" {
-            let _ = q_exec(sql"DELETE FROM canvas_edges WHERE id = ${op.id} AND canvas_id = ${canvas_id}")?
-            applied += 1
-        } else if op.op == "tidy" {
-            let prior_tidy = tidy_shot_cards(canvas_id)?
-            for st in prior_tidy { undo_steps.push(st.clone()) }
-            applied += 1
-        }
-    }
-    let group_id = save_undo_group(cv.project_id, "Canvas edits", undo_steps)?
-    let _ = group_id
-    let rev_inc: i64 = if view_only { 1 } else { 0 }
-    if rev_inc > 0 {
-        let _ = q_exec(sql"UPDATE canvases SET rev = rev + 1 WHERE id = ${canvas_id}")?
-    }
-    let fresh_cv = get_canvas_by_id(canvas_id)?
-    let nodes = list_canvas_nodes(canvas_id)?
-    let edges = list_canvas_edges(canvas_id)?
-    CanvasBatchResult { canvas_rev: fresh_cv.rev, applied, skipped, nodes, edges }
-}
-
-fn ids_one(id: str) -> Vec<str> {
-    let v: Vec<str> = Vec.new()
-    v.push(id.clone())
-    v
-}
-
-priv fn tidy_shot_cards(canvas_id: str) -> Vec<UndoStep> needs { sql.Db } fails { ApiError } {
-    let cv = get_canvas_by_id(canvas_id)?
-    let shots = list_scene_shots(cv.scene_id)?
-    let all_nodes = list_canvas_nodes(canvas_id)?
-    let steps: Vec<UndoStep> = Vec.new()
-    for i in 0..shots.len() {
-        let shot_id = shots[i].id.clone()
-        for nd in all_nodes {
-            if nd.kind == "shot_card" && nd.ref_id == shot_id {
-                let col = i.to_f64() % 4.0
-                let row_i = (i / 4).to_f64()
-                let nx = -120.0 + col * 390.0
-                let ny = 260.0 + row_i * 350.0
-                steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: nd.id.clone(), data_json: jenc(nd), target_rev: nd.rev + 1 })
-                let _ = q_exec(sql"UPDATE canvas_nodes SET x = ${nx}, y = ${ny}, rev = rev + 1 WHERE id = ${nd.id}")?
+            let edges_now = current_edges_vec(edge_ids.view_of(), emap)
+            for e in edges_now {
+                let match_del = if !op.id.is_empty() { e.id == op.id } else { !op.src_id.is_empty() && e.src_id == op.src_id && (op.dst_id.is_empty() || e.dst_id == op.dst_id) }
+                if match_del {
+                    let _ = emap.remove(e.id.clone())
+                    applied += 1
+                    structural_change = true
+                }
             }
+        } else if op.op == "tidy" {
+            let cur_arr = current_nodes_vec(order_ids.view_of(), nmap)
+            let tmap = compute_tidy_map(cur_arr.view_of(), op.mode, op.node_ids.view_of())
+            for n in cur_arr {
+                match tmap.lookup(n.id.clone()) {
+                    .Some(tn) => nmap.insert(n.id.clone(), tn),
+                    .None => (),
+                }
+            }
+            applied += 1
+            structural_change = true
         }
     }
-    steps
+
+    let cur_arr_final = current_nodes_vec(order_ids.view_of(), nmap)
+    let cur_edges_final = current_edges_vec(edge_ids.view_of(), emap)
+
+    let qs: Vec<sql.Query> = Vec.new()
+    for q0 in extra_qs { qs.push(q0.clone()) }
+    let undo_steps: Vec<UndoStep> = Vec.new()
+
+    for n in cur_arr_final {
+        let fresh_n = n.clone()
+        match orig_map.lookup(n.id.clone()) {
+            .None => {
+                qs.push(node_insert_q(fresh_n))
+                undo_steps.push(UndoStep { kind: "delete_row", table: "canvas_nodes", id: n.id.clone(), data_json: "{}", target_rev: 1 })
+            },
+            .Some(orig) => {
+                if node_changed(orig, n) {
+                    let id0 = n.id.clone()
+                    let nx = n.x
+                    let ny = n.y
+                    let nw = n.w
+                    let nh = n.h
+                    let lk = n.locked
+                    let t = n.title.clone()
+                    let b = n.body.clone()
+                    let r = n.ref_id.clone()
+                    let pid0 = n.parent_id.clone()
+                    qs.push(sql"UPDATE canvas_nodes SET x = ${nx}, y = ${ny}, w = ${nw}, h = ${nh}, locked = ${lk}, title = ${t}, body = ${b}, ref_id = ${r}, parent_id = ${pid0}, rev = rev + 1 WHERE id = ${id0}")
+                    undo_steps.push(UndoStep { kind: "restore", table: "canvas_nodes", id: n.id.clone(), data_json: jenc(orig), target_rev: orig.rev + 1 })
+                }
+            },
+        }
+    }
+    for orig in base_nodes {
+        if !map_has_node(nmap, orig.id.clone()) {
+            qs.push(sql"DELETE FROM canvas_edges WHERE src_id = ${orig.id} OR dst_id = ${orig.id}")
+            qs.push(sql"DELETE FROM canvas_nodes WHERE id = ${orig.id}")
+            undo_steps.push(UndoStep { kind: "reinsert_row", table: "canvas_nodes", id: orig.id.clone(), data_json: jenc(orig), target_rev: 0 })
+        }
+    }
+    for e in cur_edges_final {
+        if !map_has_edge(orig_emap, e.id.clone()) {
+            qs.push(edge_insert_q(e.clone()))
+            undo_steps.push(UndoStep { kind: "delete_row", table: "canvas_edges", id: e.id.clone(), data_json: "{}", target_rev: 0 })
+        }
+    }
+    for oe in base_edges {
+        if !map_has_edge(emap, oe.id.clone()) {
+            qs.push(sql"DELETE FROM canvas_edges WHERE id = ${oe.id}")
+            undo_steps.push(UndoStep { kind: "reinsert_row", table: "canvas_edges", id: oe.id.clone(), data_json: jenc(oe), target_rev: 0 })
+        }
+    }
+
+    if structural_change {
+        let cid = canvas_id.clone()
+        qs.push(sql"UPDATE canvases SET rev = rev + 1 WHERE id = ${cid}")
+    }
+    if qs.len() > 0 {
+        run_queries_tx(qs)?
+    }
+    if undo_steps.len() > 0 {
+        let _ = save_undo_group(cv.project_id.clone(), "Canvas edit", undo_steps)?
+    }
+    if !body.client_op_id.is_empty() {
+        put_kv(coid_key, body.client_op_id)?
+    }
+    if note_prompt_touched {
+        sync_linked_note_prompts(canvas_id)?
+    }
+
+    let fresh_cv = get_canvas_by_id(canvas_id)?
+    CanvasBatchResult { canvas_rev: fresh_cv.rev, applied, skipped, nodes: list_canvas_nodes(canvas_id)?, edges: list_canvas_edges(canvas_id)?, skipped_ids, extras: list_canvas_node_extras(canvas_id)? }
 }
+
+fn dst_kind_check_is_sec(n: Option<NodeRow>) -> bool {
+    match n {
+        .Some(x) => x.kind == "section",
+        .None => false,
+    }
+}
+
+

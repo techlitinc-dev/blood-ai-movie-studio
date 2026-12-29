@@ -1,0 +1,206 @@
+namespace server
+
+fn remove_temp_file_local(p: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(p)? } catch { _ => {} }
+}
+
+fn run_cmd_capture_stdout(prog: str, args: [str]) -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    try {
+        let out = std.sys.Process.run(cmd)?
+        (true, out.stdout)
+    } catch {
+        _ => (false, "")
+    }
+}
+
+pub fn rename_character_everywhere_full(char_id: str, new_name: str) -> RenameCharOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let nn = new_name.trim()
+    if nn.is_empty() || nn.len() > 120 { fail api_err(400, "bad_name", "Provide a non-empty character name up to 120 characters") }
+    let c = get_character(char_id)?
+    let pid = c.project_id.clone()
+    let old_name = c.name.clone()
+    let up_old = core.up(old_name)
+    let up_new = core.up(nn)
+
+    let line_rows = q_all<ScriptLineRow>(sql"SELECT id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev FROM script_lines WHERE project_id = ${pid} AND (UPPER(speaker) = ${up_old} OR (kind = 'character' AND UPPER(text) = ${up_old}))")?
+    let like_old = "%${old_name}%"
+    let shot_rows = q_all<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE project_id = ${pid} AND (subject LIKE ${like_old} OR description LIKE ${like_old} OR action LIKE ${like_old})")?
+
+    let qs: Vec<sql.Query> = Vec.new()
+    let steps: Vec<UndoStep> = Vec.new()
+    for l in line_rows {
+        steps.push(UndoStep { kind: "restore", table: "script_lines", id: l.id.clone(), data_json: jenc(l), target_rev: l.rev + 1 })
+    }
+    for s in shot_rows {
+        steps.push(UndoStep { kind: "restore", table: "shots", id: s.id.clone(), data_json: jenc(s), target_rev: s.rev + 1 })
+    }
+    qs.push(sql"UPDATE characters SET name = ${nn}, rev = rev + 1 WHERE id = ${char_id}")
+    qs.push(sql"UPDATE script_lines SET speaker = ${up_new}, text = CASE WHEN kind = 'character' AND UPPER(text) = ${up_old} THEN ${up_new} ELSE text END, rev = rev + 1 WHERE project_id = ${pid} AND UPPER(speaker) = ${up_old}")
+    qs.push(sql"UPDATE shots SET subject = replace(subject, ${old_name}, ${nn}), description = replace(description, ${old_name}, ${nn}), action = replace(action, ${old_name}, ${nn}), rev = rev + 1 WHERE project_id = ${pid} AND (subject LIKE ${like_old} OR description LIKE ${like_old} OR action LIKE ${like_old})")
+    run_queries_tx(qs)?
+    let gid = save_undo_group(pid, "Rename character everywhere", steps)?
+    RenameCharOut { ok: true, renamed_to: nn.clone(), lines_updated: line_rows.len().to_i64(), op_group_id: gid }
+}
+
+pub fn merge_character_into_full(src_id: str, target_id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if src_id == target_id { fail api_err(400, "same_character", "Choose a different target character to merge into") }
+    let src = get_character(src_id)?
+    let dst = get_character(target_id)?
+    if src.project_id != dst.project_id { fail api_err(400, "different_project", "Characters must belong to the same film to merge") }
+    let up_src = core.up(src.name)
+    let up_dst = core.up(dst.name)
+    let qs: Vec<sql.Query> = Vec.new()
+    qs.push(sql"UPDATE script_lines SET speaker = ${up_dst}, text = CASE WHEN kind = 'character' AND UPPER(text) = ${up_src} THEN ${up_dst} ELSE text END, rev = rev + 1 WHERE project_id = ${src.project_id} AND (UPPER(speaker) = ${up_src} OR (kind = 'character' AND UPPER(text) = ${up_src}))")
+    qs.push(sql"INSERT OR REPLACE INTO wardrobe(act_id, character_id, costume_id) SELECT act_id, ${target_id}, costume_id FROM wardrobe WHERE character_id = ${src_id}")
+    qs.push(sql"DELETE FROM wardrobe WHERE character_id = ${src_id}")
+    qs.push(sql"INSERT OR IGNORE INTO shot_cast(shot_id, character_id) SELECT shot_id, ${target_id} FROM shot_cast WHERE character_id = ${src_id}")
+    qs.push(sql"DELETE FROM shot_cast WHERE character_id = ${src_id}")
+    qs.push(sql"DELETE FROM characters WHERE id = ${src_id}")
+    run_queries_tx(qs)?
+}
+
+@derive(std.Json)
+pub struct ParsedImportData {
+    pub format: str = "",
+    pub is_md: bool = false,
+    pub lines: Vec<core.FountainLine> = [],
+    pub blocks: Vec<BlockInput> = [],
+}
+
+fn format_from_body(b: ImportScriptBody) -> str {
+    if b.format != "auto" && !b.format.is_empty() { return core.low(b.format) }
+    let fnm = core.low(b.filename)
+    if fnm.ends_with(".fdx") { return "fdx" }
+    if fnm.ends_with(".pdf") { return "pdf" }
+    if fnm.ends_with(".docx") { return "docx" }
+    if fnm.ends_with(".md") || fnm.ends_with(".markdown") { return "md" }
+    if fnm.ends_with(".fountain") { return "fountain" }
+    if fnm.ends_with(".txt") { return "txt" }
+    if b.file_b64.is_empty() { return "fountain" }
+    "txt"
+}
+
+pub fn parse_import_payload(project_id: str, body: ImportScriptBody) -> ParsedImportData needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let _ = get_project(project_id)?
+    let fmt = format_from_body(body)
+    if fmt == "pdf" || fmt == "docx" {
+        if body.file_b64.is_empty() { fail api_err(400, "file_required", "Upload the binary ${fmt} file to import it") }
+        let bytes = decode_b64_clean(body.file_b64)?
+        ensure_dir("data/media/imports")?
+        let tid = new_id("imp")
+        let in_path = "data/media/imports/${tid}.${fmt}"
+        write_file_bytes(in_path, bytes)?
+        if fmt == "pdf" {
+            let out_path = "data/media/imports/${tid}.txt"
+            let r1 = run_cmd_capture_stdout("pdftotext", ["-layout", in_path.clone(), out_path.clone()])
+            if !r1.0 {
+                fail api_err(422, "pdf_extract_failed", "pdftotext could not extract text from this PDF — ensure text layer exists (not scanned images)")
+            }
+            let txt = std.sys.Fs.read_text(out_path) ?? ""
+            let lines = parse_layout_screenplay_text(txt)
+            remove_temp_file_local(in_path)
+            remove_temp_file_local(out_path)
+            return ParsedImportData { format: fmt.clone(), is_md: false, lines, blocks: Vec.new() }
+        } else {
+            let r2 = run_cmd_capture_stdout("unzip", ["-p", in_path.clone(), "word/document.xml"])
+            if !r2.0 || r2.1.is_empty() {
+                fail api_err(422, "docx_extract_failed", "Could not read word/document.xml from this DOCX file")
+            }
+            let lines = parse_docx_document_xml(r2.1)
+            remove_temp_file_local(in_path)
+            return ParsedImportData { format: fmt.clone(), is_md: false, lines, blocks: Vec.new() }
+        }
+    }
+    let txt = if body.text.trim().is_empty() && !body.file_b64.is_empty() {
+        (std.text.from_utf8(decode_b64_clean(body.file_b64)?) ?? "").clone()
+    } else { body.text.clone() }
+    if txt.trim().is_empty() { fail api_err(400, "empty_import", "Paste screenplay/Markdown text or choose a file first") }
+    if fmt == "md" {
+        let bs = parse_markdown_to_blocks(txt)
+        return ParsedImportData { format: "md", is_md: true, lines: Vec.new(), blocks: bs }
+    }
+    let lines = if fmt == "fdx" { parse_fdx_lines(txt) } else if fmt == "txt" { parse_layout_screenplay_text(txt) } else { core.parse_fountain(txt) }
+    ParsedImportData { format: fmt.clone(), is_md: false, lines, blocks: Vec.new() }
+}
+
+pub fn preview_import_script(project_id: str, body: ImportScriptBody) -> ImportPreviewOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let parsed = parse_import_payload(project_id, body)?
+    if parsed.is_md {
+        return ImportPreviewOut { format: parsed.format.clone(), blocks: parsed.blocks.clone(), block_count: parsed.blocks.len().to_i64(), warnings: md_import_warnings(parsed.blocks.view_of()) }
+    }
+    let scenes_out: Vec<PreviewScene> = Vec.new()
+    let cur_heading = ""
+    let cur_act = ""
+    let cur_lines: Vec<PreviewLine> = Vec.new()
+    let scene_count: i64 = 0
+    let line_count: i64 = 0
+    let warnings: Vec<str> = Vec.new()
+    let last_speaker = ""
+    let no_speaker_dialogue: i64 = 0
+
+    for ln in parsed.lines {
+        if ln.kind == "act" {
+            cur_act = clean_act_title(ln.text)
+        } else if ln.kind == "scene" {
+            if !cur_heading.is_empty() || cur_lines.len() > 0 {
+                scenes_out.push(PreviewScene { heading: cur_heading.clone(), act_title: cur_act.clone(), line_count: cur_lines.len().to_i64(), sample: sample_preview_lines(cur_lines.view_of(), 6) })
+            }
+            cur_heading = ln.text.clone()
+            cur_lines = Vec.new()
+            scene_count += 1
+        } else {
+            if cur_heading.is_empty() {
+                cur_heading = "INT. OPENING SCENE - DAY"
+            }
+            if ln.kind == "character" { last_speaker = core.up(ln.text) }
+            if ln.kind == "dialogue" {
+                if last_speaker.is_empty() { no_speaker_dialogue += 1 }
+            }
+            cur_lines.push(PreviewLine { kind: ln.kind.clone(), text: ln.text.clone(), speaker: if ln.kind == "dialogue" { last_speaker.clone() } else { ln.speaker.clone() } })
+            line_count += 1
+        }
+    }
+    if !cur_heading.is_empty() || cur_lines.len() > 0 {
+        scenes_out.push(PreviewScene { heading: cur_heading, act_title: cur_act, line_count: cur_lines.len().to_i64(), sample: sample_preview_lines(cur_lines.view_of(), 6) })
+    }
+    if scenes_out.is_empty() && line_count == 0 {
+        warnings.push("No screenplay lines were detected in this file.")
+    }
+    if no_speaker_dialogue > 0 {
+        warnings.push("${no_speaker_dialogue} dialogue line(s) have no character cue before them — speaker left blank.".clone())
+    }
+    ImportPreviewOut { format: parsed.format.clone(), scene_count: scenes_out.len().to_i64(), line_count, block_count: 0, blocks: Vec.new(), scenes: scenes_out, warnings }
+}
+
+fn md_import_warnings(blocks: [BlockInput]) -> Vec<str> {
+    let ws: Vec<str> = Vec.new()
+    for b in blocks {
+        if core.is_scene_heading_text(b.text) {
+            ws.push("Markdown contains screenplay scene headings — they will be imported as headings/blocks, not scenes. Use screenplay format for scene creation.")
+            break
+        }
+    }
+    ws
+}
+
+fn sample_preview_lines(items: [PreviewLine], cap: u64) -> Vec<PreviewLine> {
+    let out: Vec<PreviewLine> = Vec.new()
+    for i in 0..items.len() {
+        if i >= cap { break }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+pub fn commit_import_script(project_id: str, body: ImportScriptBody) -> ImportScriptOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let parsed = parse_import_payload(project_id, body)?
+    if parsed.is_md {
+        let (rows, gid) = insert_blocks_batch_inner(project_id, "", parsed.blocks.view_of())?
+        return ImportScriptOut { blocks_created: rows.len().to_i64(), op_group_id: gid }
+    }
+    if parsed.lines.is_empty() { fail api_err(422, "no_lines_imported", "No screenplay lines found to import — check file format or scene headings") }
+    let r = import_fountain_lines_full(project_id, parsed.lines.view_of(), body.target_act_id)?
+    ImportScriptOut { scenes_created: r.scenes_created, lines_created: r.lines_created, acts_created: r.acts_created }
+}

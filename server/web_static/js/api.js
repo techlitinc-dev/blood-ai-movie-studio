@@ -1,3 +1,5 @@
+import { S } from './state.js';
+
 export async function api(path, method = 'GET', body = null) {
   const opts = { method, headers: { 'X-Requested-With': 'fetch' } };
   if (body !== null && body !== undefined) {

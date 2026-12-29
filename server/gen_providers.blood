@@ -170,6 +170,8 @@ pub struct RunPodOutput {
     pub images: Vec<RunPodOutputImage> = [],
     @std.Json(omit_empty: true)
     pub files: Vec<RunPodOutputImage> = [],
+    @std.Json(omit_empty: true)
+    pub gifs: Vec<RunPodOutputImage> = [],
 }
 
 @derive(std.Json)
@@ -219,17 +221,19 @@ pub struct ModelInfoView {
     pub supports_seed: bool,
     pub available: bool,
     pub note: str,
+    pub eta_ms: i64 = 8000,
 }
 
 pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError } {
     let k = load_gen_keys()?
     let out_list: Vec<ModelInfoView> = Vec.new()
-    out_list.push(ModelInfoView { id: "studio_concept", label: "Studio Concept Art (Local)", provider: "local", kind: "frame", est_cost_cents: 0, max_identity_refs: 8, supports_start_frame: true, supports_end_frame: false, supports_negative: true, supports_seed: true, available: true, note: "Instant offline painter — runs on this machine" })
-    out_list.push(ModelInfoView { id: "studio_animatic", label: "Studio Motion Clip (Local MP4)", provider: "local", kind: "video", est_cost_cents: 0, max_identity_refs: 4, supports_start_frame: true, supports_end_frame: false, supports_negative: false, supports_seed: true, available: true, note: "Renders animated MP4 motion clips locally via ffmpeg" })
-    out_list.push(ModelInfoView { id: "flux1-dev", label: "RunPod · Flux.1 Dev", provider: "runpod", kind: "frame", est_cost_cents: 4, max_identity_refs: 3, supports_start_frame: false, supports_end_frame: false, supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_img_ep.len() > 0, note: "ComfyUI workflow on RunPod Serverless" })
-    out_list.push(ModelInfoView { id: "flux1-schnell", label: "RunPod · Flux.1 Schnell (Draft)", provider: "runpod", kind: "frame", est_cost_cents: 2, max_identity_refs: 2, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_img_ep.len() > 0, note: "Fast draft stills on your RunPod pool" })
-    out_list.push(ModelInfoView { id: "wan22-i2v", label: "RunPod · Wan 2.2 I2V Video", provider: "runpod", kind: "video", est_cost_cents: 45, max_identity_refs: 1, supports_start_frame: true, supports_end_frame: false, supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_vid_ep.len() > 0, note: "Image-to-video on RunPod ComfyUI" })
-    out_list.push(ModelInfoView { id: k.openai_model, label: "OpenAI Image API", provider: "openai", kind: "frame", est_cost_cents: 6, max_identity_refs: 10, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: false, available: k.openai_key.len() > 0, note: "External OpenAI image generation" })
-    out_list.push(ModelInfoView { id: k.gemini_model, label: "Gemini Image (Nano Banana)", provider: "gemini", kind: "frame", est_cost_cents: 4, max_identity_refs: 9, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: false, available: k.gemini_key.len() > 0, note: "Multi-reference consistency via Gemini API" })
+    out_list.push(ModelInfoView { id: "studio_concept", label: "Studio Concept Art (Local)", provider: "local", kind: "frame", est_cost_cents: 0, max_identity_refs: 8, supports_start_frame: true, supports_end_frame: false, supports_negative: true, supports_seed: true, available: true, note: "Instant offline painter — runs on this machine", eta_ms: 800 })
+    out_list.push(ModelInfoView { id: "studio_animatic", label: "Studio Motion Clip (Local MP4)", provider: "local", kind: "video", est_cost_cents: 0, max_identity_refs: 4, supports_start_frame: true, supports_end_frame: false, supports_negative: false, supports_seed: true, available: true, note: "Renders motion MP4 clips locally via ffmpeg following shot camera move", eta_ms: 5000 })
+    out_list.push(ModelInfoView { id: "flux1-dev", label: "RunPod · Flux.1 Dev", provider: "runpod", kind: "frame", est_cost_cents: 4, max_identity_refs: 4, supports_start_frame: false, supports_end_frame: false, supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_img_ep.len() > 0, note: "ComfyUI Flux on RunPod (uses wired reference images via img2img init when attached)", eta_ms: 15000 })
+    out_list.push(ModelInfoView { id: "flux1-schnell", label: "RunPod · Flux.1 Schnell (Draft)", provider: "runpod", kind: "frame", est_cost_cents: 2, max_identity_refs: 4, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_img_ep.len() > 0, note: "Fast draft stills on your RunPod pool", eta_ms: 8000 })
+    out_list.push(ModelInfoView { id: "wan22-i2v", label: "RunPod · Wan 2.2 I2V Video", provider: "runpod", kind: "video", est_cost_cents: 45, max_identity_refs: 1, supports_start_frame: true, supports_end_frame: false, supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_vid_ep.len() > 0, note: "Image-to-video on RunPod ComfyUI (start frame required)", eta_ms: 180000 })
+    out_list.push(ModelInfoView { id: k.openai_model, label: "OpenAI Image API", provider: "openai", kind: "frame", est_cost_cents: 6, max_identity_refs: 4, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: false, available: k.openai_key.len() > 0, note: "OpenAI images generation; uses /images/edits multipart when references are wired", eta_ms: 25000 })
+    out_list.push(ModelInfoView { id: k.gemini_model, label: "Gemini Image (Nano Banana)", provider: "gemini", kind: "frame", est_cost_cents: 4, max_identity_refs: 8, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: false, available: k.gemini_key.len() > 0, note: "Multi-reference consistency via Gemini inlineData parts", eta_ms: 18000 })
+    out_list.push(ModelInfoView { id: "bfl-flux-pro", label: "BFL · Flux Pro (Black Forest Labs)", provider: "bfl", kind: "frame", est_cost_cents: 5, max_identity_refs: 0, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: true, available: k.bfl_key.len() > 0, note: "Official Black Forest Labs Flux Pro HTTP API", eta_ms: 15000 })
     out_list
 }

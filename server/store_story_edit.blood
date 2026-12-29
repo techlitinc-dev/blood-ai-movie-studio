@@ -98,31 +98,59 @@ pub fn append_script_lines_full(project_id: str, body: AppendLinesBody) -> Appen
     let anchor_scene_id = resolve_anchor_scene(project_id, body.scene_id, body.after_line_id)?
     let anchor_scene = get_scene(anchor_scene_id)?
     let cur_target = anchor_scene_id.clone()
+    let cur_act_id = anchor_scene.act_id.clone()
+    let cur_after = body.after_line_id.clone()
+    let after_scene_anchor = anchor_scene_id.clone()
     let chunk: Vec<LineInput> = Vec.new()
     let all_lines: Vec<ScriptLineRow> = Vec.new()
     let created_scenes: Vec<SceneRow> = Vec.new()
+    let doc_id = body.doc_id.clone()
+
     for line in body.lines {
         if line.kind == "scene" {
-            let flushed = flush_line_chunk(cur_target.clone(), chunk, body.after_line_id)?
-            for l in flushed { all_lines.push(l.clone()) }
-            let cb = CreateSceneBody { act_id: anchor_scene.act_id.clone(), heading: line.text.clone(), after_scene_id: cur_target.clone() }
+            if chunk.len() > 0 {
+                let flushed = insert_lines_inner(cur_target.clone(), chunk.view_of(), cur_after.clone(), doc_id)?
+                for l in flushed { all_lines.push(l.clone()) }
+                if flushed.len() > 0 { cur_after = flushed[flushed.len() - 1].id.clone() }
+                chunk.clear()
+            }
+            let cb = CreateSceneBody { act_id: cur_act_id.clone(), heading: line.text.clone(), after_scene_id: if after_scene_anchor.is_empty() { cur_target.clone() } else { after_scene_anchor.clone() } }
             let ns = create_scene_full(project_id, cb, Vec.new())?
             cur_target = ns.id.clone()
-            created_scenes.push(ns)
-            chunk = Vec.new()
+            cur_after = ""
+            after_scene_anchor = cur_target.clone()
+            created_scenes.push(ns.clone())
+        } else if line.kind == "act" {
+            if chunk.len() > 0 && !cur_target.is_empty() {
+                let flushed_a = insert_lines_inner(cur_target.clone(), chunk.view_of(), cur_after.clone(), doc_id)?
+                for l in flushed_a { all_lines.push(l.clone()) }
+                chunk.clear()
+            }
+            let clean_t = clean_act_title(line.text)
+            let title_only = if core.low(clean_t).starts_with("act ") { clean_t[4..].trim() } else { clean_t }
+            let na = create_act_record(project_id, title_only, "", cur_act_id)?
+            cur_act_id = na.id.clone()
+            cur_target = ""
+            cur_after = ""
+            after_scene_anchor = ""
         } else {
+            if cur_target.is_empty() {
+                let cb0 = CreateSceneBody { act_id: cur_act_id.clone(), heading: "INT. NEW SCENE - DAY", after_scene_id: after_scene_anchor.clone() }
+                let ns0 = create_scene_full(project_id, cb0, Vec.new())?
+                cur_target = ns0.id.clone()
+                created_scenes.push(ns0.clone())
+                cur_after = ""
+                after_scene_anchor = cur_target.clone()
+            }
             chunk.push(line.clone())
         }
     }
-    let last_flushed = flush_line_chunk(cur_target.clone(), chunk, body.after_line_id)?
-    for l in last_flushed { all_lines.push(l.clone()) }
+    if chunk.len() > 0 && !cur_target.is_empty() {
+        let flushed2 = insert_lines_inner(cur_target.clone(), chunk.view_of(), cur_after.clone(), doc_id)?
+        for l in flushed2 { all_lines.push(l.clone()) }
+    }
     run_queries_tx(normalize_story_queries(project_id)?)?
     AppendLinesResult { lines: all_lines, created_scenes, op_group_id: "" }
-}
-
-priv fn flush_line_chunk(scene_id: str, items: [LineInput], after_line_id: str) -> Vec<ScriptLineRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
-    if items.len() == 0 { return Vec.new() }
-    append_lines_to_scene_pub(scene_id, items, after_line_id)?
 }
 
 priv fn resolve_anchor_scene(project_id: str, scene_id: str, after_line_id: str) -> str needs { sql.Db } fails { ApiError } {
@@ -136,27 +164,61 @@ priv fn resolve_anchor_scene(project_id: str, scene_id: str, after_line_id: str)
     fail api_err(404, "no_scene", "No scenes exist in project")
 }
 
-pub fn append_lines_to_scene_pub(scene_id: str, inputs: [LineInput], after_line_id: str) -> Vec<ScriptLineRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+priv fn insert_lines_inner(scene_id: str, inputs: [LineInput], after_line_id: str, doc_id: str) -> Vec<ScriptLineRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let scene = get_scene(scene_id)?
     let existing = list_scene_lines(scene_id)?
     let existing_ids: Vec<str> = Vec.new()
-    for e in existing { existing_ids.push(e.id.clone()) }
+    let anchor_idx: i64 = existing.len().to_i64() - 1
+    if !after_line_id.is_empty() {
+        anchor_idx = -1
+        for i in 0..existing.len() {
+            if existing[i].id == after_line_id { anchor_idx = i.to_i64() }
+        }
+    }
+    let last_speaker = ""
+    for i in 0..existing.len() {
+        let e = existing[i]
+        existing_ids.push(e.id.clone())
+        if i.to_i64() <= anchor_idx && e.kind == "character" {
+            last_speaker = if e.speaker.is_empty() { core.up(e.text) } else { e.speaker.clone() }
+        }
+    }
     let new_ids: Vec<str> = Vec.new()
+    let inserted_rows: Vec<ScriptLineRow> = Vec.new()
     let undo_steps: Vec<UndoStep> = Vec.new()
     let qs: Vec<sql.Query> = Vec.new()
     for inp in inputs {
         let lid = new_id("ln")
         new_ids.push(lid.clone())
         undo_steps.push(UndoStep { kind: "delete_row", table: "script_lines", id: lid.clone(), data_json: "{}", target_rev: 1 })
-        let speaker_clean = if inp.kind == "character" { core.up(inp.speaker.clone()) } else { inp.speaker.clone() }
-        qs.push(line_row_insert_q(ScriptLineRow { id: lid, project_id: scene.project_id.clone(), scene_id: scene_id.clone(), act_id: scene.act_id.clone(), line_ord: 1, scene_line_ord: 1, kind: inp.kind.clone(), speaker: speaker_clean, text: inp.text.clone(), delivery: inp.delivery.clone(), audio_path: "", audio_duration_ms: 0, rev: 1 }))
+        let speaker_clean = if inp.kind == "character" {
+            if inp.speaker.is_empty() { core.up(inp.text) } else { core.up(inp.speaker) }
+        } else if inp.kind == "dialogue" {
+            if inp.speaker.is_empty() { last_speaker.clone() } else { inp.speaker.clone() }
+        } else {
+            inp.speaker.clone()
+        }
+        if inp.kind == "character" { last_speaker = speaker_clean.clone() }
+        let txt_clean = if inp.kind == "character" && inp.text.is_empty() { speaker_clean.clone() } else { inp.text.clone() }
+        let row = ScriptLineRow { id: lid.clone(), project_id: scene.project_id.clone(), scene_id: scene_id.clone(), act_id: scene.act_id.clone(), line_ord: 1, scene_line_ord: 1, kind: inp.kind.clone(), speaker: speaker_clean, text: txt_clean, delivery: inp.delivery.clone(), audio_path: "", audio_duration_ms: 0, rev: 1 }
+        qs.push(line_row_insert_q(row.clone()))
+        inserted_rows.push(row.clone())
+        if !doc_id.is_empty() {
+            qs.push(sql"INSERT OR REPLACE INTO script_line_docs(line_id, doc_id) VALUES(${lid}, ${doc_id})")
+        }
     }
+    if qs.len() == 0 { return Vec.new() }
     run_queries_tx(qs)?
     let final_ids = order_ids_with_moves(existing_ids, new_ids, after_line_id, after_line_id.is_empty())
     run_line_ord_in_scene(final_ids)?
     if undo_steps.len() > 0 {
         let _ = save_undo_group(scene.project_id.clone(), "Insert script lines", undo_steps)?
     }
+    inserted_rows
+}
+
+pub fn append_lines_to_scene_pub(scene_id: str, inputs: [LineInput], after_line_id: str) -> Vec<ScriptLineRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = insert_lines_inner(scene_id, inputs, after_line_id, "")?
     list_scene_lines(scene_id)?
 }
 
@@ -172,6 +234,12 @@ fn run_line_ord_in_scene(final_ids: [str]) -> () needs { sql.Db } fails { ApiErr
 
 pub fn patch_script_line_full(id: str, body: PatchLineBody) -> ScriptLineRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let cur = get_line(id)?
+    let want_kind = body.kind ?? cur.kind
+    let want_text = body.text ?? cur.text
+    if cur.kind != "scene" && want_kind == "scene" {
+        if body.base_rev.is_some() && (body.base_rev ?? 0) != cur.rev { fail api_err(409, "rev_conflict", "Line was edited by someone else") }
+        return split_scene_at_line(cur, want_text)?
+    }
     if body.base_rev.is_some() && (body.base_rev ?? 0) != cur.rev {
         fail api_err(409, "rev_conflict", "Line was edited by someone else")
     }
@@ -220,4 +288,39 @@ pub fn delete_script_line_full(id: str) -> UndoResult needs { sql.Db, std.sys.Cl
         run_line_ord_in_scene(ids)?
     }
     UndoResult { group_id: gid, label: "Delete script line", reverted: 0, skipped: 0 }
+}
+
+priv fn split_scene_at_line(cur: ScriptLineRow, heading_text: str) -> ScriptLineRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let sc = get_scene(cur.scene_id)?
+    let lines = list_scene_lines(cur.scene_id)?
+    let cur_idx: i64 = 0
+    for i in 0..lines.len() {
+        if lines[i].id == cur.id { cur_idx = i.to_i64() }
+    }
+    let cb = CreateSceneBody { act_id: sc.act_id.clone(), heading: heading_text.clone(), after_scene_id: sc.id.clone() }
+    let ns = create_scene_full(cur.project_id, cb, Vec.new())?
+    let nsid = ns.id.clone()
+    let qs: Vec<sql.Query> = Vec.new()
+    let undo_steps: Vec<UndoStep> = Vec.new()
+
+    qs.push(sql"UPDATE script_lines SET kind = 'scene', text = ${heading_text}, scene_id = ${nsid}, act_id = ${ns.act_id}, scene_line_ord = 1000, rev = rev + 1 WHERE id = ${cur.id}")
+    undo_steps.push(UndoStep { kind: "restore", table: "script_lines", id: cur.id.clone(), data_json: jenc(cur), target_rev: cur.rev + 1 })
+
+    let seq: i64 = 2
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if i.to_i64() > cur_idx {
+            undo_steps.push(UndoStep { kind: "restore", table: "script_lines", id: l.id.clone(), data_json: jenc(l), target_rev: l.rev + 1 })
+            let lo = seq * 1000
+            seq += 1
+            qs.push(sql"UPDATE script_lines SET scene_id = ${nsid}, act_id = ${ns.act_id}, scene_line_ord = ${lo}, rev = rev + 1 WHERE id = ${l.id}")
+        } else if i.to_i64() < cur_idx {
+            let ro = (i.to_i64() + 1) * 1000
+            qs.push(sql"UPDATE script_lines SET scene_line_ord = ${ro} WHERE id = ${l.id}")
+        }
+    }
+    run_queries_tx(qs)?
+    run_queries_tx(normalize_story_queries(cur.project_id)?)?
+    let _ = save_undo_group(cur.project_id, "Create scene from INT./EXT. line", undo_steps)?
+    get_line(cur.id.clone())?
 }

@@ -30,10 +30,10 @@ pub fn starter_canvas_queries_for(canvas_id: str, scene_id: str) -> Vec<sql.Quer
     let scene = get_scene(scene_id)?
     let project_id = scene.project_id.clone()
     let out: Vec<sql.Query> = Vec.new()
-    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "section", title: "Scene References", body: "Locked reference strip — characters, clean plate, lighting & props", x: -120.0, y: -580.0, w: 1620.0, h: 350.0, locked: 1 }))
 
-    let summary_body = if scene.synopsis.is_empty() { "${scene.time_of_day} · ${scene.weather} · ${scene.mood}" } else { scene.synopsis }
-    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "text_note", title: scene.heading, body: summary_body, x: -120.0, y: -195.0, w: 390.0, h: 405.0 }))
+    let sec_row = node_seed_row(canvas_id, scene_id, NodeSeed { kind: "section", title: "Scene References", body: "Locked reference board — characters, clean plate, props", x: 40.0, y: 40.0, w: 1180.0, h: 360.0, locked: 1 })
+    out.push(node_insert_q(sec_row.clone()))
+    let sid_sec = sec_row.id.clone()
 
     let locs = q_all<LocationRow>(sql"SELECT id, project_id, name, kind, canonical_block, palette, rev FROM locations WHERE project_id = ${project_id} ORDER BY name ASC")?
     let found_loc: str = ""
@@ -42,29 +42,56 @@ pub fn starter_canvas_queries_for(canvas_id: str, scene_id: str) -> Vec<sql.Quer
             found_loc = l.id.clone()
         }
     }
-    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "location_card", title: scene.location_name, body: "${scene.time_of_day} · ${scene.weather}", ref_id: found_loc, x: -95.0, y: -530.0, w: 250.0, h: 270.0 }))
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "location_card", title: scene.location_name, body: "${scene.time_of_day} · ${scene.weather}", ref_id: found_loc, parent_id: sid_sec.clone(), x: 70.0, y: 100.0, w: 250.0, h: 270.0 }))
 
     let chars = q_all<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE project_id = ${project_id} ORDER BY name ASC LIMIT 2")?
     for i in 0..chars.len() {
-        let x = 170.0 + i.to_f64() * 265.0
-        out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "character_card", title: chars[i].name.clone(), body: chars[i].role_tier.clone(), ref_id: chars[i].id.clone(), x, y: -530.0, w: 250.0, h: 270.0 }))
+        let x = 340.0 + i.to_f64() * 270.0
+        out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "character_card", title: chars[i].name.clone(), body: chars[i].role_tier.clone(), ref_id: chars[i].id.clone(), parent_id: sid_sec.clone(), x, y: 100.0, w: 250.0, h: 270.0 }))
     }
-
-    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "lighting_plot", title: "Lighting Plot", body: "Key ${scene.time_of_day} · ${scene.mood}", x: 700.0, y: -530.0, w: 250.0, h: 270.0 }))
-    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "blocking", title: "2D Blocking / 180° Axis", body: "Plan positions, eyelines and cameras", x: 965.0, y: -530.0, w: 250.0, h: 270.0 }))
 
     let props = list_props(project_id)?
     if props.len() > 0 {
-        out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "prop_card", title: props[0].name.clone(), body: props[0].description.clone(), ref_id: props[0].id.clone(), x: 1230.0, y: -530.0, w: 250.0, h: 270.0 }))
+        out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "prop_card", title: props[0].name.clone(), body: props[0].description.clone(), ref_id: props[0].id.clone(), parent_id: sid_sec, x: 880.0, y: 100.0, w: 250.0, h: 270.0 }))
     } else {
-        out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "text_note", title: "Weather & Light", body: "${scene.weather} · ${scene.time_of_day}", x: 1230.0, y: -530.0, w: 250.0, h: 270.0 }))
+        out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "lighting_plot", title: "Lighting Plot", body: "Key ${scene.time_of_day} · ${scene.mood}", parent_id: sid_sec, x: 880.0, y: 100.0, w: 250.0, h: 270.0 }))
     }
-    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "text_note", title: "Soundscape", body: "${scene.weather} ambience · dialogue cues · practicals & room tone", x: 290.0, y: -195.0, w: 390.0, h: 405.0 }))
+
+    let summary_body = if scene.synopsis.is_empty() { "${scene.time_of_day} · ${scene.weather} · ${scene.mood}" } else { scene.synopsis }
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "text_note", title: scene.heading, body: summary_body, x: 40.0, y: 760.0, w: 360.0, h: 280.0 }))
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "text_note", title: "Soundscape", body: "${scene.weather} ambience · dialogue cues · practicals & room tone", x: 430.0, y: 760.0, w: 360.0, h: 280.0 }))
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "lighting_plot", title: "Lighting Plot", body: "Key ${scene.time_of_day} · ${scene.mood}", x: 820.0, y: 760.0, w: 270.0, h: 280.0 }))
+    out.push(node_seed_q(canvas_id, scene_id, NodeSeed { kind: "blocking", title: "2D Blocking / 180° Axis", body: "Plan positions, eyelines and cameras", x: 1120.0, y: 760.0, w: 270.0, h: 280.0 }))
 
     out
 }
 
 pub fn get_canvas_by_scene(scene_id: str) -> CanvasRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let s = get_scene(scene_id)?
-    ensure_canvas_for_scene(s.id, s.project_id)?
+    let cv = ensure_canvas_for_scene(s.id, s.project_id)?
+    let flag_key = "starter_layout_v3_${cv.id}"
+    if get_kv(flag_key)?.is_empty() {
+        put_kv(flag_key, "1")?
+        let shot_nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${cv.id} AND kind = 'shot_card'")?
+        let all_nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${cv.id}")?
+        let sec_nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${cv.id} AND kind = 'section'")?
+        let overlap = false
+        for sn in shot_nodes {
+            for sec in sec_nodes {
+                if sec.title == "Scene References" && sn.x < sec.x + sec.w && sn.x + sn.w > sec.x && sn.y < sec.y + sec.h && sn.y + sn.h > sec.y {
+                    overlap = true
+                }
+            }
+        }
+        for n in all_nodes {
+            if n.kind == "section" || n.rev > 1 || !n.parent_id.is_empty() || n.kind == "shot_card" { continue }
+            for sec in sec_nodes {
+                if n.x < sec.x + sec.w && n.x + n.w > sec.x && n.y < sec.y + sec.h && n.y + n.h > sec.y {
+                    overlap = true
+                }
+            }
+        }
+        if overlap { relayout_scene_shot_cards(scene_id)? }
+    }
+    get_canvas_by_id(cv.id)?
 }

@@ -1,0 +1,13 @@
+namespace server
+
+pub fn worker_tick_step(db_path: str) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, http.Client } {
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let _ = advance_jobs("", 2) catch { _ => 0 }
+            let _ = advance_exports("") catch { _ => 0 }
+            let _ = advance_agent_messages("") catch { _ => 0 }
+        }
+    } catch {
+        _ => {}
+    }
+}

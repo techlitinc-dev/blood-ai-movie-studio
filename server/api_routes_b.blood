@@ -8,7 +8,9 @@ fn route_b_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
     let rid = req.route_id()
     if rid == 100 {
         let pid = param_or(req, 0)
-        return ok_json(list_shots_view_page(pid, query_param(req, "act_id"), query_param(req, "scene_id"), query_param(req, "status"), query_param(req, "size"), query_param(req, "q"), query_i64(req, "after_ord", 0), query_i64(req, "limit", 150))?)
+        let cur_q = query_param(req, "cursor")
+        let after_o = if cur_q.is_empty() { query_i64(req, "after_ord", 0) } else { std.num.parse_i64(cur_q) ?? query_i64(req, "after_ord", 0) }
+        return ok_json(list_shots_view_page(pid, query_param(req, "act_id"), query_param(req, "scene_id"), query_param(req, "status"), query_param(req, "size"), query_param(req, "q"), after_o, query_i64(req, "limit", 150))?)
     }
     if rid == 101 { return ok_json(list_scene_shot_views(param_or(req, 0))?) }
     if rid == 102 {
@@ -20,7 +22,7 @@ fn route_b_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
         let sid = param_or(req, 0)
         let b = req_json<PlanShotsBody>(req)?
         let sc = get_scene(sid)?
-        let created = plan_shots_for_scene_full(sid, b.density)?
+        let created = if b.mode == "replace" { replace_scene_shots_full(sid, b.density)? } else { plan_shots_for_scene_full(sid, b.density)? }
         let views: Vec<ShotView> = Vec.new()
         for s in created { views.push(build_shot_view(s)?) }
 

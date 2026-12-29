@@ -1,49 +1,547 @@
-import { api, esc, icon, toast, openModal, closeModal, mediaUrl, SIZE_OPTS, ANGLE_OPTS, MOVE_OPTS, labelFrom, statusSelectHtml, fmtDur, showCtxMenu, hideCtxMenu, readFileAsB64 } from './api.js';
-import { S } from './state.js';
-import { stageItemsModal, openTakesModal, openPlanModal, openShotDetailsModal } from './views_storyboard.js';
+import { api, esc, icon, toast, openModal, closeModal, mediaUrl, readFileAsB64, STATUS_META, SIZE_OPTS, ANGLE_OPTS, MOVE_OPTS, labelFrom, fmtDur } from './api.js';
+import { S, isInputFocused } from './state.js';
+import { showExtMenu, showAnchoredMenu, closeExtMenus, openColorRow, closeColorRows, downloadUrl } from './ui_ext.js';
+import { openTakesModal, openPlanModal, openShotDetailsModal, stageItemsModal } from './views_storyboard.js';
 import { openCharacterDetailModal } from './views_bibles.js';
+import {
+  CV, VALID_ROLES, ROLE_LABELS, WIRE_COLORS, PRESET_COLORS, ASPECT_DIMS, ASPECT_LIST,
+  uuid, nodeUid, getPrefs, setPref, cvFilters, allSceneRows, visibleSceneRows, extraFor,
+  nodeColor, isSectionCollapsed, isHiddenByCollapse, isGeomLocked, descendantIds,
+  takeForNode, genForNode, reindexGens, reindexAssets, modelInfo, modelLabel, modelOptionsHtml,
+  pickModel, costLabel, sizeLabel, nodePrompt, nodeDisplayTitle, visibleNodesForRender,
+  screenToWorld, worldToScreen, viewportCenterWorld, runBatch, runBatchAndSync,
+  runBatchesByCanvas, undoCanvasLocal, toastWithUndo, openColorRowAt, copyText, copyImageToClipboard,
+  downloadNodeAsset, handleStageResult, stageItems, runGenById, retryNodeGen, extractFrameFromNode,
+  openCharacterModalSafe, openShotTakesSafe, openShotDetailsSafe, openPlanModalSafe, svgIconRaw,
+  SVG_CURSOR, SVG_SECTION, SVG_LABEL, SVG_BUBBLE, resolveImageSrc, resolveVideoSrc,
+} from './cv_util.js';
+import {
+  syncNodesDom, syncHandles, syncMediaPositions, cleanupMediaPools, flushAllNoteSaves,
+  initNodesLayerEvents, toggleAudioNode, seekAudioNode,
+} from './cv_nodes.js';
+import {
+  renderInspector, bindInspectorEvents, toggleInspector, syncInspectorVisibility, syncGenPanel,
+  openGenPanelFor, syncSelectionToolbar, syncWirePill, syncPickBanner, toggleSettingsPopover,
+  bindSettingsPopover,
+} from './cv_panels.js';
 
-const imgCache = new Map();
-let renderItems = [];
-let renderGroups = [];
-let groupTabHits = [];
-let runPills = [];
 let rafPending = false;
-let hoverNodeId = null;
-let dragState = null;
-let canvasAudio = null;
+let globalListenersBound = false;
+let mmRectCache = null;
 
-const collapsedGroups = new Set();
+const UPLOAD_IC = svgIconRaw('<path d="M12 16V4M7 9l5-5 5 5M5 16v4h14v-4"/>', 16);
+const PLUS_BOX_IC = svgIconRaw('<path d="M12 5v14M5 12h14"/>', 16);
 
-const GROUP_COLORS = {
-  characters: '#4f5550',
-  setting: '#4a5243',
-  light: '#4c5147',
-  props: '#5a4f49',
-  refs: '#4f4b56',
-  notes: '#545849',
-  shots: '#4b5241',
-  takes: '#4d504d',
-  audio: '#414f4e',
-  scenes: '#464b45',
-};
-const SCENE_FRAME_COLORS = ['#3f473c', '#46433f', '#3d454a', '#484049'];
-
-function filters() {
-  if (!S.cvFilters) {
-    S.cvFilters = { actId: '', sceneMode: 'active', customSceneIds: [], shotMode: 'all', shotStatus: '', customShotIds: [], shotQuery: '', sizeFilter: '' };
-  }
-  return S.cvFilters;
+function fmtShortScene(s) {
+  if (!s) return 'Canvas';
+  const h = (s.heading || '').replace(/^(INT\.|EXT\.|INT\/EXT\.|I\/E\.)\s*/i, '').slice(0, 22);
+  return `Sc ${s.scene_num} · ${h || 'Scene'}`;
 }
 
-function getImg(url) {
-  if (!url) return null;
-  if (imgCache.has(url)) return imgCache.get(url);
-  const im = new Image();
-  im.src = url;
-  im.onload = () => requestCanvasDraw();
-  imgCache.set(url, im);
-  return im;
+function defaultCanvasId() {
+  const b = CV.bundles.find(x => x.scene && x.scene.id === S.activeSceneId) || CV.bundles[0];
+  return b && b.canvas ? b.canvas.id : '';
+}
+
+// ---------------- Index & data loading ----------------
+
+function rebuildIndex() {
+  const nodes = new Map(), edges = new Map(), shots = new Map(), takes = new Map(), extras = new Map(), takeExtras = new Map();
+  for (const b of CV.bundles) {
+    const d = b.data || {};
+    for (const n of (d.nodes || [])) if (n && n.id && !nodes.has(n.id)) nodes.set(n.id, n);
+    for (const e of (d.edges || [])) if (e && e.id && !edges.has(e.id)) edges.set(e.id, e);
+    for (const sv of (d.shots || [])) if (sv && sv.row && sv.row.id && !shots.has(sv.row.id)) shots.set(sv.row.id, sv);
+    for (const t of (d.takes || [])) if (t && t.id && !takes.has(t.id)) takes.set(t.id, t);
+    for (const ex of (d.extras || [])) if (ex && ex.node_id) extras.set(ex.node_id, ex);
+    for (const te of (d.take_extras || [])) if (te && te.take_id) takeExtras.set(te.take_id, te);
+  }
+  // Supplemental succeeded takes from /projects/{id}/assets (covers shot_id='' takes)
+  for (const t of (CV.suppTakes || [])) {
+    if (!t || !t.id) continue;
+    if (takes.has(t.id)) {
+      const cur = takes.get(t.id);
+      if (!cur.asset_path && t.asset_path) takes.set(t.id, t);
+    } else takes.set(t.id, t);
+  }
+  CV.nodes = nodes;
+  CV.allNodes = Array.from(nodes.values());
+  CV.edges = Array.from(edges.values());
+  CV.edgeMap = edges;
+  CV.shots = shots;
+  CV.takes = takes;
+  CV.extras = extras;
+  CV.takeExtras = takeExtras;
+
+  // Synthesize take views from gens for staged/fresh gen cards whose take row wasn't in payload
+  for (const g of CV.gensList) {
+    if (!g || !g.take_id || takes.has(g.take_id)) continue;
+    takes.set(g.take_id, {
+      id: g.take_id, project_id: g.project_id, shot_id: g.shot_id || '',
+      kind: g.kind === 'video' ? 'video' : 'frame',
+      status: g.status || 'staged', label: '', asset_path: '', thumb_path: '',
+      prompt: g.prompt || '', negative_prompt: g.negative_prompt || '', seed: g.seed,
+      model: g.model || '', provider: g.provider || '', cost_cents: 0,
+      duration_ms: g.duration_ms || 5000, in_use: 0, error: g.error || '', created_ns: g.created_ns || 0,
+      _synth: true,
+    });
+  }
+
+  // Protect in-progress inline note text from stale server responses until server confirms it
+  if (CV.localNoteText) {
+    for (const [nid, txt] of CV.localNoteText) {
+      const n = nodes.get(nid);
+      if (!n) { CV.localNoteText.delete(nid); continue; }
+      const hasPendingBatch = (CV.pendingNoteOps.get(n.canvas_id) && CV.pendingNoteOps.get(n.canvas_id).has(nid)) || CV.noteSaveTimers.has(nid);
+      if (!hasPendingBatch && n.body === txt) CV.localNoteText.delete(nid);
+      else n.body = txt;
+    }
+  }
+
+  // Drop selection entries for deleted nodes
+  let selChanged = false;
+  for (const id of Array.from(S.canvasSel)) {
+    if (!nodes.has(id)) { S.canvasSel.delete(id); selChanged = true; }
+  }
+  if (CV.selectedEdgeId && !edges.has(CV.selectedEdgeId)) CV.selectedEdgeId = '';
+
+  // Publish a coherent S.canvasData for other modules (chat context etc.)
+  const primary = CV.bundles.find(b => b.scene && b.scene.id === S.activeSceneId) || CV.bundles[0];
+  if (primary) {
+    S.canvasData = {
+      canvas: primary.canvas,
+      nodes: Array.from(nodes.values()),
+      edges: Array.from(edges.values()),
+      shots: Array.from(shots.values()),
+      takes: Array.from(takes.values()),
+      extras: Array.from(extras.values()),
+      take_extras: Array.from(takeExtras.values()),
+    };
+    S.multiCanvasBundles = CV.bundles.map(b => ({ scene: b.scene, data: b.data }));
+  } else {
+    S.canvasData = null;
+    S.multiCanvasBundles = [];
+  }
+}
+
+function mergeGensList(a, b) {
+  const m = new Map();
+  for (const g of (b || [])) if (g && g.id) m.set(g.id, g);
+  for (const g of (a || [])) if (g && g.id) m.set(g.id, g); // a = fresher S.gens first
+  return Array.from(m.values());
+}
+
+let loadSeq = 0;
+
+export async function loadCanvasData(sceneIdOrOpts) {
+  let opts = {};
+  if (typeof sceneIdOrOpts === 'string') {
+    if (sceneIdOrOpts) S.activeSceneId = sceneIdOrOpts;
+  } else if (sceneIdOrOpts && typeof sceneIdOrOpts === 'object') {
+    opts = sceneIdOrOpts;
+    if (opts.sceneId) S.activeSceneId = opts.sceneId;
+  }
+  const seq = ++loadSeq;
+  if (!S.projectId) return S.canvasData;
+
+  const scenes = visibleSceneRows();
+  if (!scenes.length) {
+    CV.bundles = [];
+    rebuildIndex();
+    if (!opts.quiet) return S.canvasData;
+    return S.canvasData;
+  }
+
+  const gensP = api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/generations`)
+    .then(r => Array.isArray(r) ? r : ((r && r.items) || []))
+    .catch(() => null);
+
+  const wantAssets = !CV.assetsLoaded || !opts.quiet || (Date.now() - CV.lastAssetsFetch > 3500);
+  const assetsP = wantAssets
+    ? api(`/api/v1/assets?project_id=${encodeURIComponent(S.projectId)}`).then(r => {
+      reindexAssets((r && r.items) || [], (r && r.folders) || []);
+      CV.lastAssetsFetch = Date.now();
+    }).catch(() => {})
+    : Promise.resolve();
+
+  const mediaTakesP = (!opts.quiet || Date.now() - (CV.lastSuppTakesFetch || 0) > 3000)
+    ? api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/assets`).then(r => {
+      CV.suppTakes = Array.isArray(r) ? r : ((r && r.items) || []);
+      CV.lastSuppTakesFetch = Date.now();
+    }).catch(() => {})
+    : Promise.resolve();
+
+  const payloads = await Promise.all(scenes.map(sc =>
+    api(`/api/v1/canvases/by-scene/${encodeURIComponent(sc.id)}`)
+      .then(d => ({ scene: sc, canvas: d.canvas, data: d }))
+      .catch(() => null)
+  ));
+
+  if (seq !== loadSeq) return S.canvasData; // superseded by a newer load
+
+  CV.bundles = payloads.filter(Boolean);
+  const [gens] = await Promise.all([gensP, assetsP, mediaTakesP]);
+  if (seq !== loadSeq) return S.canvasData;
+
+  if (gens) reindexGens(mergeGensList(S.gens || [], gens));
+  else reindexGens(mergeGensList(S.gens || [], CV.gensList));
+
+  // Ensure scene_id present on nodes (backend sets it on NodeRow)
+  rebuildIndex();
+
+  // Initial camera from primary canvas DB cam_* once per scene context
+  const primary = CV.bundles.find(b => b.scene && b.scene.id === S.activeSceneId) || CV.bundles[0];
+  if (primary && primary.canvas && CV.camLoadedFor !== primary.canvas.id) {
+    CV.camLoadedFor = primary.canvas.id;
+    const c = primary.canvas;
+    if (!opts.keepCam && typeof c.cam_x === 'number' && typeof c.cam_y === 'number' && c.cam_zoom > 0 && (c.cam_x !== 0 || c.cam_y !== 0)) {
+      S.canvasCam.x = c.cam_x; S.canvasCam.y = c.cam_y; S.canvasCam.zoom = c.cam_zoom;
+    }
+  }
+
+  // Lazily fetch location plates for visible location cards
+  ensureLocationPlatesLoaded();
+  return S.canvasData;
+}
+
+function ensureLocationPlatesLoaded() {
+  if (!S.locPlatesCache) S.locPlatesCache = {};
+  const need = [];
+  for (const n of CV.nodes.values()) {
+    if (n.kind !== 'location_card' || !n.ref_id) continue;
+    if (S.locPlatesCache[n.ref_id]) continue;
+    if (CV._locPlateInflight && CV._locPlateInflight.has(n.ref_id)) continue;
+    need.push(n.ref_id);
+  }
+  if (!need.length) return;
+  if (!CV._locPlateInflight) CV._locPlateInflight = new Set();
+  Promise.all(need.map(id => {
+    CV._locPlateInflight.add(id);
+    return api(`/api/v1/locations/${encodeURIComponent(id)}/plates`)
+      .then(r => {
+        const plates = (r && r.plates) || [];
+        S.locPlatesCache[id] = plates;
+        if (!S.platesByLoc) S.platesByLoc = {};
+        S.platesByLoc[id] = plates;
+      })
+      .catch(() => { S.locPlatesCache[id] = []; })
+      .finally(() => { CV._locPlateInflight.delete(id); });
+  })).then(() => {
+    if (S.tab === 'canvas' && document.getElementById('cv-world')) syncNodesDom();
+  });
+}
+
+export async function updateCanvasFromServer() {
+  if (S.tab !== 'canvas') return S.canvasData;
+  const shell = document.getElementById('canvas-shell');
+  if (!shell || CV.shellEl !== shell) return S.canvasData;
+  // Preserve any active inline text input content (already debounce-saved); preserve camera & selection
+  try {
+    await loadCanvasData({ quiet: true });
+    syncNodesDom();
+    syncGenPanel();
+    renderInspector({ force: false });
+    requestCanvasDraw();
+    updateTopBarMeta();
+  } catch (e) {
+    // polling errors are non-fatal
+  }
+  return S.canvasData;
+}
+
+// ---------------- Camera & zoom ----------------
+
+let camSaveTimer = null;
+
+export function applyCamera(opts = {}) {
+  const shell = document.getElementById('canvas-shell');
+  if (!shell) return;
+  const cam = S.canvasCam;
+  cam.zoom = Math.max(0.05, Math.min(4, cam.zoom || 1));
+  const tx = -cam.x * cam.zoom, ty = -cam.y * cam.zoom;
+  const tf = `translate(${tx}px, ${ty}px) scale(${cam.zoom})`;
+  const world = document.getElementById('cv-world');
+  if (world) world.style.transform = tf;
+  const ml = document.getElementById('cv-media-layer');
+  if (ml) ml.style.transform = tf;
+  shell.style.setProperty('--cv-z', String(cam.zoom));
+  shell.style.setProperty('--invz', String(1 / cam.zoom));
+  const zp = document.getElementById('cv-zoom-pct');
+  if (zp) zp.textContent = `${Math.round(cam.zoom * 100)}%`;
+  syncHandles();
+  syncSelectionToolbar();
+  syncWirePill();
+  if (CV.genPanel.open) syncGenPanel();
+  requestCanvasDraw();
+  if (!opts.noSave) {
+    clearTimeout(camSaveTimer);
+    camSaveTimer = setTimeout(() => {
+      const cid = defaultCanvasId();
+      if (!cid || S.tab !== 'canvas') return;
+      const c = S.canvasCam;
+      runBatch(cid, [{ op: 'set_view', cam_x: c.x, cam_y: c.y, cam_zoom: c.zoom }]).catch(() => {});
+    }, 1800);
+  }
+}
+
+export function zoomAtScreen(mx, my, factor) {
+  const cam = S.canvasCam;
+  const wx = cam.x + mx / cam.zoom, wy = cam.y + my / cam.zoom;
+  const nz = Math.max(0.06, Math.min(4, cam.zoom * factor));
+  cam.zoom = nz;
+  cam.x = wx - mx / nz;
+  cam.y = wy - my / nz;
+  applyCamera();
+}
+
+export function zoomStep(factor) {
+  const shell = document.getElementById('canvas-shell');
+  if (!shell) return;
+  zoomAtScreen(shell.clientWidth / 2, shell.clientHeight / 2, factor);
+}
+
+export function fitNodes(nodesIn) {
+  const shell = document.getElementById('canvas-shell');
+  if (!shell) return;
+  const list = nodesIn || visibleNodesForRender();
+  if (!list.length) return;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const n of list) {
+    const h = n.kind === 'section' && isSectionCollapsed(n.id) ? 48 : n.h;
+    if (n.x < minX) minX = n.x;
+    if (n.y < minY) minY = n.y;
+    if (n.x + n.w > maxX) maxX = n.x + n.w;
+    if (n.y + h > maxY) maxY = n.y + h;
+  }
+  const bw = Math.max(40, maxX - minX), bh = Math.max(40, maxY - minY);
+  const vw = Math.max(200, shell.clientWidth - 150), vh = Math.max(160, shell.clientHeight - 170);
+  const z = Math.max(0.08, Math.min(2.2, Math.min(vw / bw, vh / bh)));
+  S.canvasCam.zoom = z;
+  S.canvasCam.x = minX - (shell.clientWidth / z - bw) / 2 + 10;
+  S.canvasCam.y = minY - (shell.clientHeight / z - bh) / 2 + 10;
+  applyCamera();
+}
+
+export function centerOnWorld(wx, wy) {
+  const shell = document.getElementById('canvas-shell');
+  if (!shell) return;
+  S.canvasCam.x = wx - shell.clientWidth / (2 * S.canvasCam.zoom);
+  S.canvasCam.y = wy - shell.clientHeight / (2 * S.canvasCam.zoom);
+  applyCamera();
+}
+
+export function focusNodeById(nodeId, select = true) {
+  const n = CV.nodes.get(nodeId);
+  if (!n) return false;
+  if (select) S.canvasSel = new Set([nodeId]);
+  centerOnWorld(n.x + n.w / 2, n.y + n.h / 2);
+  CV.highlight = { nodeId, until: Date.now() + 2000 };
+  syncNodesDom();
+  runFlashLoop();
+  return true;
+}
+
+function runFlashLoop() {
+  if (CV._flashRaf) cancelAnimationFrame(CV._flashRaf);
+  const step = () => {
+    if (!CV.highlight || Date.now() > CV.highlight.until) {
+      CV.highlight = null;
+      CV._flashRaf = null;
+      if (S.tab === 'canvas' && document.getElementById('cv-world')) syncNodesDom();
+      requestCanvasDraw();
+      return;
+    }
+    requestCanvasDraw();
+    CV._flashRaf = requestAnimationFrame(step);
+  };
+  CV._flashRaf = requestAnimationFrame(step);
+}
+
+// ---------------- 2D canvas drawing (grid, wires, marquee) ----------------
+
+function edgeEndpoints(a, b) {
+  const acx = a.x + a.w / 2, bcx = b.x + b.w / 2;
+  const acy = a.y + (a.kind === 'section' && isSectionCollapsed(a.id) ? 24 : a.h / 2);
+  const bcy = b.y + (b.kind === 'section' && isSectionCollapsed(b.id) ? 24 : b.h / 2);
+  const forward = bcx >= acx;
+  const x1 = forward ? a.x + a.w : a.x;
+  const x2 = forward ? b.x : b.x + b.w;
+  const c = Math.max(36, Math.abs(x2 - x1) * 0.42);
+  return {
+    x1, y1: acy, x2, y2: bcy,
+    cp1x: x1 + (forward ? c : -c), cp1y: acy,
+    cp2x: x2 - (forward ? c : -c), cp2y: bcy,
+  };
+}
+
+function bezPoint(t, p) {
+  const mt = 1 - t;
+  const mt2 = mt * mt, t2 = t * t;
+  const a = mt2 * mt, b = 3 * mt2 * t, c = 3 * mt * t2, d = t2 * t;
+  return {
+    x: a * p.x1 + b * p.cp1x + c * p.cp2x + d * p.x2,
+    y: a * p.y1 + b * p.cp1y + c * p.cp2y + d * p.y2,
+  };
+}
+
+function drawBoard() {
+  const shell = document.getElementById('canvas-shell');
+  const cvs = document.getElementById('scene-canvas-el');
+  if (!shell || !cvs || CV.shellEl !== shell) return;
+  const w = shell.clientWidth, h = shell.clientHeight;
+  if (!w || !h) return;
+  const dpr = window.devicePixelRatio || 1;
+  const bw = Math.round(w * dpr), bh = Math.round(h * dpr);
+  if (cvs.width !== bw || cvs.height !== bh) { cvs.width = bw; cvs.height = bh; }
+  const ctx = cvs.getContext('2d');
+  const cam = S.canvasCam, z = cam.zoom;
+  const dark = getPrefs().theme === 'dark';
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = dark ? '#1b1b1b' : '#f7f6f2';
+  ctx.fillRect(0, 0, w, h);
+
+  // Dot grid
+  const worldStep = 32;
+  const step = worldStep * z;
+  if (step >= 11) {
+    const startX = ((-cam.x * z) % step + step) % step;
+    const startY = ((-cam.y * z) % step + step) % step;
+    ctx.fillStyle = dark ? 'rgba(255,255,255,0.10)' : 'rgba(30,28,24,0.10)';
+    const r = z < 0.6 ? 0.9 : 1.2;
+    for (let x = startX; x < w; x += step) {
+      for (let y = startY; y < h; y += step) {
+        ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+  }
+
+  const vis = visibleNodesForRender();
+  const visMap = new Map(vis.map(n => [n.id, n]));
+
+  // Wires
+  CV._wireHits = [];
+  if (S.linesMode !== 'none') {
+    for (const e of CV.edges) {
+      const a = visMap.get(e.src_id), b = visMap.get(e.dst_id);
+      if (!a || !b) continue;
+      if (S.linesMode === 'selected' && !(S.canvasSel.has(e.src_id) || S.canvasSel.has(e.dst_id) || CV.selectedEdgeId === e.id)) continue;
+      const p = edgeEndpoints(a, b);
+      const sx1 = (p.x1 - cam.x) * z, sy1 = (p.y1 - cam.y) * z;
+      const sx2 = (p.x2 - cam.x) * z, sy2 = (p.y2 - cam.y) * z;
+      const scp1x = (p.cp1x - cam.x) * z, scp1y = (p.cp1y - cam.y) * z;
+      const scp2x = (p.cp2x - cam.x) * z, scp2y = (p.cp2y - cam.y) * z;
+
+      const isSel = CV.selectedEdgeId === e.id;
+      const isHover = CV.hoverWireId === e.id;
+      const col = isSel ? '#7c3aed' : (WIRE_COLORS[e.role] || (dark ? '#7d7d7d' : '#a6a39c'));
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(sx1, sy1);
+      ctx.bezierCurveTo(scp1x, scp1y, scp2x, scp2y, sx2, sy2);
+      if (isSel) { ctx.strokeStyle = dark ? '#1b1b1b' : '#ffffff'; ctx.lineWidth = 6; ctx.stroke(); }
+      ctx.strokeStyle = col;
+      ctx.lineWidth = isSel ? 2.6 : (e.role === 'prompt' ? 2.0 : 1.5);
+      if (isHover && !isSel) ctx.lineWidth += 0.8;
+      if (e.role === 'prompt') ctx.setLineDash([]);
+      ctx.stroke();
+      ctx.restore();
+
+      const pts = [];
+      for (let i = 0; i <= 20; i++) {
+        const q = bezPoint(i / 20, { x1: sx1, y1: sy1, cp1x: scp1x, cp1y: scp1y, cp2x: scp2x, cp2y: scp2y, x2: sx2, y2: sy2 });
+        pts.push(q);
+      }
+      CV._wireHits.push({ id: e.id, pts });
+
+      // Midpoint dot & label for prompt or hovered/selected wires
+      const mid = bezPoint(0.5, { x1: sx1, y1: sy1, cp1x: scp1x, cp1y: scp1y, cp2x: scp2x, cp2y: scp2y, x2: sx2, y2: sy2 });
+      if (e.role === 'prompt' || isSel || isHover || z > 0.75) {
+        ctx.beginPath(); ctx.arc(mid.x, mid.y, isSel ? 5 : 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = col; ctx.fill();
+      }
+      if ((e.role === 'prompt' || isSel || isHover) && z > 0.35) {
+        const label = e.label || e.role;
+        ctx.font = '600 10px Inter, system-ui, sans-serif';
+        const tw = ctx.measureText(label).width + 12;
+        ctx.fillStyle = dark ? '#262626' : '#ffffff';
+        ctx.strokeStyle = col; ctx.lineWidth = 1;
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(mid.x - tw / 2, mid.y + 7, tw, 17, 8); else ctx.rect(mid.x - tw / 2, mid.y + 7, tw, 17);
+        ctx.fill(); ctx.stroke();
+        ctx.fillStyle = dark ? '#eee' : '#333';
+        ctx.textBaseline = 'middle'; ctx.textAlign = 'center';
+        ctx.fillText(label, mid.x, mid.y + 16);
+        ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+      }
+    }
+  }
+
+  // Drop-target highlight section during move drag
+  if (CV.drag && CV.drag.type === 'move' && CV.drag.hoverSecId) {
+    const hs = visMap.get(CV.drag.hoverSecId);
+    if (hs) {
+      const rx = (hs.x - cam.x) * z, ry = (hs.y - cam.y) * z;
+      ctx.save();
+      ctx.strokeStyle = '#7c3aed'; ctx.lineWidth = 2; ctx.setLineDash([7, 4]);
+      ctx.strokeRect(rx, ry, hs.w * z, hs.h * z);
+      ctx.restore();
+    }
+  }
+
+  // Wire draft from port drag or click-armed wire
+  if (CV.wireDraft) {
+    const src = CV.nodes.get(CV.wireDraft.srcId);
+    if (src) {
+      const forward = CV.wireDraft.x >= (src.x + src.w);
+      const x1 = (src.x + (forward ? src.w : 0) - cam.x) * z, y1 = (src.y + src.h / 2 - cam.y) * z;
+      const x2 = (CV.wireDraft.x - cam.x) * z, y2 = (CV.wireDraft.y - cam.y) * z;
+      const c = Math.max(40, Math.abs(x2 - x1) * 0.45);
+      ctx.save();
+      ctx.strokeStyle = '#7c3aed'; ctx.lineWidth = 2.2; ctx.setLineDash([6, 4]);
+      ctx.beginPath(); ctx.moveTo(x1, y1);
+      ctx.bezierCurveTo(x1 + (forward ? c : -c), y1, x2 - (forward ? c : -c), y2, x2, y2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath(); ctx.arc(x2, y2, 5, 0, Math.PI * 2); ctx.fillStyle = '#7c3aed'; ctx.fill();
+      if (CV.wireHoverId && CV.wireHoverId !== src.id) {
+        const t = visMap.get(CV.wireHoverId);
+        if (t) {
+          ctx.strokeStyle = '#7c3aed'; ctx.lineWidth = 2.5;
+          ctx.strokeRect((t.x - cam.x) * z - 3, (t.y - cam.y) * z - 3, t.w * z + 6, t.h * z + 6);
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  // Marquee box
+  if (CV.marquee) {
+    const m = CV.marquee;
+    const rx = (Math.min(m.x0, m.x1) - cam.x) * z, ry = (Math.min(m.y0, m.y1) - cam.y) * z;
+    const rw = Math.abs(m.x1 - m.x0) * z, rh = Math.abs(m.y1 - m.y0) * z;
+    ctx.fillStyle = 'rgba(124, 92, 255, 0.10)';
+    ctx.strokeStyle = 'rgba(124, 92, 255, 0.75)';
+    ctx.lineWidth = 1;
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.strokeRect(rx, ry, rw, rh);
+  }
+
+  // Flash ring for locate
+  if (CV.highlight && Date.now() < CV.highlight.until) {
+    const n = CV.nodes.get(CV.highlight.nodeId);
+    if (n) {
+      const rx = (n.x - cam.x) * z, ry = (n.y - cam.y) * z;
+      const pulse = 0.5 + 0.5 * Math.sin(Date.now() / 140);
+      ctx.save();
+      ctx.strokeStyle = `rgba(124, 92, 255, ${0.55 + 0.45 * pulse})`;
+      ctx.lineWidth = 4;
+      ctx.strokeRect(rx - 6, ry - 6, n.w * z + 12, n.h * z + 12);
+      ctx.restore();
+    }
+  }
+
+  drawMinimap(vis);
 }
 
 export function requestCanvasDraw() {
@@ -52,1499 +550,2706 @@ export function requestCanvasDraw() {
   requestAnimationFrame(() => { rafPending = false; drawBoard(); });
 }
 
-function allSceneRows() {
-  return (S.sceneTiles || []).map(t => t.row || t);
-}
+// ---------------- Minimap ----------------
 
-function visibleSceneRows() {
-  const f = filters();
-  const all = allSceneRows();
-  let list = all.slice();
-  if (f.actId && f.sceneMode !== 'active') list = list.filter(s => s.act_id === f.actId);
-  if (f.sceneMode === 'active') {
-    const cur = all.find(s => s.id === S.activeSceneId) || all[0];
-    list = cur ? [cur] : [];
-  } else if (f.sceneMode === 'act') {
-    const aid = f.actId || (all.find(s => s.id === S.activeSceneId) || {}).act_id || '';
-    list = all.filter(s => s.act_id === aid);
-  } else if (f.sceneMode === 'custom') {
-    const set = new Set(f.customSceneIds || []);
-    list = all.filter(s => set.has(s.id) && (!f.actId || s.act_id === f.actId));
+function minimapMetrics() {
+  const cvs = document.getElementById('cv-minimap-canvas');
+  if (!cvs) return null;
+  const cssW = cvs.clientWidth || 200, cssH = cvs.clientHeight || 130;
+  const vis = visibleNodesForRender();
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const n of vis) {
+    if (n.x < minX) minX = n.x;
+    if (n.y < minY) minY = n.y;
+    if (n.x + n.w > maxX) maxX = n.x + n.w;
+    if (n.y + n.h > maxY) maxY = n.y + n.h;
   }
-  return list.sort((a, b) => (a.ord || 0) - (b.ord || 0));
-}
-
-function passesShotFilter(sr, f) {
-  if (!sr) return true;
-  if (f.shotMode === 'custom' && f.customShotIds.length) {
-    if (!f.customShotIds.includes(sr.id)) return false;
-  } else if (f.shotMode === 'status' && f.shotStatus) {
-    if (sr.status !== f.shotStatus) return false;
+  if (!isFinite(minX)) {
+    minX = S.canvasCam.x; minY = S.canvasCam.y;
+    maxX = minX + (cvs.parentElement.clientWidth || 800) / S.canvasCam.zoom;
+    maxY = minY + (cvs.parentElement.clientHeight || 500) / S.canvasCam.zoom;
   }
-  if (f.sizeFilter && sr.size !== f.sizeFilter) return false;
-  if (f.shotQuery) {
-    const q = f.shotQuery.toLowerCase();
-    const hay = `${sr.shot_number} ${sr.description} ${sr.dialogue} ${sr.action} ${sr.size}`.toLowerCase();
-    if (!hay.includes(q)) return false;
-  }
-  return true;
+  const pad = Math.max(120, Math.max(maxX - minX, maxY - minY) * 0.08);
+  minX -= pad; minY -= pad; maxX += pad; maxY += pad;
+  const bw = Math.max(1, maxX - minX), bh = Math.max(1, maxY - minY);
+  const s = Math.min((cssW - 16) / bw, (cssH - 16) / bh);
+  const ox = 8 + ((cssW - 16) - bw * s) / 2 - minX * s;
+  const oy = 8 + ((cssH - 16) - bh * s) / 2 - minY * s;
+  return { cvs, cssW, cssH, vis, s, ox, oy };
 }
 
-function shotMatchesNode(n, sm, f) {
-  if (n.kind !== 'shot_card') return true;
-  return passesShotFilter(sm[n.ref_id] && sm[n.ref_id].row, f);
-}
+function drawMinimap(visOpt) {
+  const mmEl = document.getElementById('cv-minimap');
+  const p = getPrefs();
+  if (mmEl) mmEl.style.display = p.minimap ? 'block' : 'none';
+  const showBtn = document.getElementById('cv-mm-show');
+  if (showBtn) showBtn.style.display = p.minimap ? 'none' : 'flex';
+  if (!p.minimap) return;
+  const m = minimapMetrics();
+  if (!m) return;
+  const dpr = window.devicePixelRatio || 1;
+  const bw = Math.round(m.cssW * dpr), bh = Math.round(m.cssH * dpr);
+  if (m.cvs.width !== bw || m.cvs.height !== bh) { m.cvs.width = bw; m.cvs.height = bh; }
+  const ctx = m.cvs.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const dark = p.theme === 'dark';
+  ctx.clearRect(0, 0, m.cssW, m.cssH);
+  ctx.fillStyle = dark ? '#202020' : '#fbfaf8';
+  ctx.fillRect(0, 0, m.cssW, m.cssH);
+  const { s, ox, oy, vis } = m;
 
-function genMatchesTake(n, tm, f) {
-  const t = tm[n.ref_id];
-  if (!t) return true;
-  if (f.shotMode === 'custom' && f.customShotIds.length && !f.customShotIds.includes(t.shot_id)) return false;
-  if (f.shotQuery) {
-    const q = f.shotQuery.toLowerCase();
-    const sv = (S.canvasData && (S.canvasData.shots || []).find(s => s.row.id === t.shot_id));
-    const hay = `${t.label} ${t.prompt} ${sv ? sv.row.description : ''}`.toLowerCase();
-    if (!hay.includes(q)) return false;
-  }
-  return true;
-}
-
-async function fetchSceneCanvasBundle(sceneRow) {
-  const data = await api(`/api/v1/canvases/by-scene/${sceneRow.id}`);
-  const locIds = new Set(data.nodes.filter(n => n.kind === 'location_card' && n.ref_id).map(n => n.ref_id));
-  await Promise.all(Array.from(locIds).map(async lid => {
-    if (S.locPlatesCache[lid]) return;
-    try {
-      const r = await api(`/api/v1/locations/${lid}/plates`);
-      S.locPlatesCache[lid] = r.plates || [];
-      (r.plates || []).forEach(p => getImg(mediaUrl(p.asset_path)));
-    } catch { S.locPlatesCache[lid] = []; }
-  }));
-  data.nodes.forEach(n => preloadNodeImgs(n, data));
-  return { scene: sceneRow, data };
-}
-
-function nodeImageUrl(n, data) {
-  const tm = {}; (data.takes || []).forEach(t => { tm[t.id] = t; });
-  if (n.kind === 'shot_card') {
-    const sv = (data.shots || []).find(s => s.row.id === n.ref_id);
-    if (sv) {
-      const t = tm[sv.row.frame_take_id] || tm[sv.row.sketch_take_id];
-      if (t && t.thumb_path) return mediaUrl(t.thumb_path);
-      return mediaUrl(sv.frame_asset || sv.video_asset);
+  for (const n of vis) {
+    const rx = n.x * s + ox, ry = n.y * s + oy;
+    const rw = Math.max(2, n.w * s), rh = Math.max(2, (n.kind === 'section' && isSectionCollapsed(n.id) ? 48 : n.h) * s);
+    if (n.kind === 'section') {
+      ctx.fillStyle = dark ? 'rgba(255,255,255,0.07)' : (nodeColor(n.id) || '#f4d7bf');
+      ctx.globalAlpha = dark ? 1 : 0.65;
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.globalAlpha = 1;
     }
-    return '';
   }
-  if (n.kind === 'gen_frame' || n.kind === 'gen_video') { const t = tm[n.ref_id]; return t ? mediaUrl(t.thumb_path || t.asset_path) : ''; }
-  if (n.kind === 'location_card') { const pl = S.locPlatesCache[n.ref_id] || []; const p0 = pl.find(p => p.angle_code === 'master_clean') || pl[0]; return p0 ? mediaUrl(p0.asset_path) : ''; }
-  if (n.kind === 'character_card') { const c = ((S.bundle && S.bundle.characters) || []).find(c => c.id === n.ref_id); return c ? mediaUrl(c.sheet_path || c.face_path) : ''; }
-  if (n.kind === 'prop_card') { const p = ((S.bundle && S.bundle.props) || []).find(p => p.id === n.ref_id); return p ? mediaUrl(p.asset_path) : ''; }
-  if (n.kind === 'image_ref' || n.kind === 'sketch') return mediaUrl(n.ref_id || n.body);
-  return '';
-}
-
-function preloadNodeImgs(n, data) {
-  const u = nodeImageUrl(n, data);
-  if (u) getImg(u);
-}
-
-async function loadMultiSceneBundles(sceneRows) {
-  const bundles = await Promise.all(sceneRows.map(fetchSceneCanvasBundle));
-  S.multiCanvasBundles = bundles;
-  S.canvasData = bundles.length ? bundles[0].data : null;
-  if (bundles.length) {
-    try {
-      const sd = await api(`/api/v1/scenes/${S.activeSceneId}`);
-      sceneDetail = sd;
-      sceneShotsCache = sd.shots || [];
-    } catch {}
+  for (const n of vis) {
+    if (n.kind === 'section') continue;
+    const rx = n.x * s + ox, ry = n.y * s + oy;
+    const rw = Math.max(2, n.w * s), rh = Math.max(2, n.h * s);
+    ctx.fillStyle = S.canvasSel.has(n.id) ? '#7c3aed' : (dark ? '#a3a09a' : '#8d8b86');
+    ctx.fillRect(rx, ry, rw, rh);
   }
-  return bundles;
+
+  // Camera viewport rectangle: visible world size = cssSize / zoom
+  const shell = document.getElementById('canvas-shell');
+  const viewWorldW = (shell ? shell.clientWidth : 800) / S.canvasCam.zoom;
+  const viewWorldH = (shell ? shell.clientHeight : 500) / S.canvasCam.zoom;
+  const vx = S.canvasCam.x * s + ox, vy = S.canvasCam.y * s + oy;
+  const vw = viewWorldW * s, vh = viewWorldH * s;
+  ctx.fillStyle = 'rgba(124,92,255,0.07)';
+  ctx.strokeStyle = '#6d28d9';
+  ctx.lineWidth = 1.5;
+  ctx.fillRect(vx, vy, vw, vh);
+  ctx.strokeRect(vx, vy, vw, vh);
+  mmRectCache = { vx, vy, vw, vh, s, ox, oy };
 }
 
-let sceneDetail = null;
-let sceneShotsCache = [];
+// ---------------- Shell HTML & render ----------------
 
-export async function loadCanvasData(sceneId) {
-  if (sceneId) S.activeSceneId = sceneId;
-  const rows = visibleSceneRows();
-  await loadMultiSceneBundles(rows);
-  return S.canvasData;
+function railHtml() {
+  return `<aside class="cv-flick-rail" aria-label="Canvas tools">
+    <div class="cv-rail-grip" aria-hidden="true">⋮⋮</div>
+    <button type="button" class="cv-plus-btn" id="cv-plus-btn" title="Add to canvas" data-exm-anchor="1">+</button>
+    <div class="cv-rail-sep"></div>
+    <button type="button" class="cv-rail-tool ${S.canvasTool !== 'hand' ? 'active' : ''}" data-tool="select" title="Select / Marquee (V)">${SVG_CURSOR}</button>
+    <button type="button" class="cv-rail-tool ${S.canvasTool === 'hand' ? 'active' : ''}" data-tool="hand" title="Pan hand tool (H or Space+drag)">${icon('hand', 17)}</button>
+    <div class="cv-rail-sep"></div>
+    <button type="button" class="cv-rail-tool" data-rail-act="add-note" title="Text Note (T / N)">${icon('type', 17)}</button>
+    <button type="button" class="cv-rail-tool" data-rail-act="add-section" title="Add Section (S)">${SVG_SECTION}</button>
+    <button type="button" class="cv-rail-tool" data-rail-act="add-label" title="Plain Text Label (Shift+T)">${SVG_LABEL}</button>
+    <button type="button" class="cv-rail-tool" data-rail-act="wires-menu" title="Lines between nodes">${icon('link', 16)}</button>
+    <div class="cv-rail-spacer"></div>
+    <button type="button" class="cv-rail-tool" id="cv-assets-btn" title="Assets library">${icon('folder', 17)}</button>
+    <button type="button" class="cv-rail-tool" id="cv-rail-insp" title="Toggle Inspector">${icon('panel', 17)}</button>
+    <button type="button" class="cv-rail-tool" id="cv-rail-settings-btn" title="Canvas settings">${icon('settings', 17)}</button>
+    <div class="cv-rail-sep"></div>
+    <button type="button" class="cv-rail-zoom" data-zoom="out" title="Zoom out">−</button>
+    <button type="button" class="cv-zoom-pct" id="cv-zoom-pct" title="Zoom & fit options">${Math.round(S.canvasCam.zoom * 100)}%</button>
+    <button type="button" class="cv-rail-zoom" data-zoom="in" title="Zoom in">+</button>
+  </aside>`;
+}
+
+function filterBarHtml() {
+  const acts = ((S.bundle && S.bundle.acts) || []).map(a => a.row || a);
+  const f = cvFilters();
+  return `<div class="cv-filter-bar cv-top-filter-bar" id="cv-filter-bar">
+    <span class="cv-tb-scene-lbl" id="cv-tb-scene-lbl">Scene Canvas</span>
+    <span class="cv-tb-count" id="cv-tb-count">0</span>
+    <span class="cv-filter-sep"></span>
+    <select class="cv-filter-sel" id="cv-f-act" title="Filter by Act">
+      <option value="" ${!f.actId ? 'selected' : ''}>All acts</option>
+      ${acts.map(a => `<option value="${esc(a.id)}" ${f.actId === a.id ? 'selected' : ''}>${esc(a.title || 'Act')}</option>`).join('')}
+    </select>
+    <select class="cv-filter-sel" id="cv-f-mode" title="Scene scope">
+      <option value="active" ${f.sceneMode === 'active' ? 'selected' : ''}>Current scene</option>
+      <option value="act" ${f.sceneMode === 'act' ? 'selected' : ''}>All scenes in act</option>
+      <option value="all" ${f.sceneMode === 'all' ? 'selected' : ''}>All scenes in film</option>
+      <option value="custom" ${f.sceneMode === 'custom' ? 'selected' : ''}>Custom scenes…</option>
+    </select>
+    ${f.sceneMode === 'custom' ? `<button type="button" class="cv-top-btn" id="cv-custom-scenes-btn" title="Pick visible scenes">${icon('layers', 12)} <span>${(f.customSceneIds || []).length}</span></button>` : ''}
+    <select class="cv-filter-sel" id="cv-f-status" title="Shot status filter">
+      <option value="" ${!f.shotStatus ? 'selected' : ''}>All statuses</option>
+      ${Object.entries(STATUS_META).map(([k, m]) => `<option value="${k}" ${f.shotStatus === k ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}
+    </select>
+    <select class="cv-filter-sel" id="cv-f-size" title="Shot size filter">
+      <option value="" ${!f.sizeFilter ? 'selected' : ''}>All sizes</option>
+      ${SIZE_OPTS.map(([v, l]) => `<option value="${esc(v)}" ${f.sizeFilter === v ? 'selected' : ''}>${esc(l)}</option>`).join('')}
+    </select>
+    <input class="cv-filter-input" id="cv-f-query" placeholder="Search" title="Search cards by text or prompt" value="${esc(f.query || '')}" />
+    <span class="cv-filter-sep"></span>
+    <div class="cv-wires-split">
+      <button type="button" class="cv-top-btn" id="cv-wires-btn" title="Show / hide wires (quick toggle)">${icon('link', 13)} <span id="cv-wires-label">All</span></button>
+      <button type="button" class="cv-top-btn cv-caret-btn" id="cv-wires-menu-btn" title="Lines mode: All / Selected / Off">${icon('chevD', 11)}</button>
+    </div>
+    <div class="cv-wires-split">
+      <button type="button" class="cv-top-btn" id="cv-tidy-btn" title="Tidy canvas layout">${icon('grid', 13)} Tidy</button>
+      <button type="button" class="cv-top-btn cv-caret-btn" id="cv-tidy-menu-btn" title="Tidy mode">${icon('chevD', 11)}</button>
+    </div>
+    <span class="cv-top-flex"></span>
+    <button type="button" class="cv-top-btn" id="cv-local-undo" title="Undo canvas change">${icon('undo', 13)}</button>
+    <button type="button" class="cv-top-btn" id="cv-fit-btn" title="Fit all nodes in view (0)">${icon('compass', 14)}</button>
+    <button type="button" class="cv-top-btn" id="cv-focus-btn" title="Focus mode (Esc exits)">${icon('frame', 13)}</button>
+    <button type="button" class="cv-top-btn ${S.inspectorOpen ? 'cv-active' : ''}" id="cv-insp-toggle" title="Toggle Inspector panel">${icon('panel', 13)} <span>Inspector</span></button>
+    <button type="button" class="cv-top-btn cv-icon-only" id="cv-gear-btn" title="Canvas settings">${icon('settings', 14)}</button>
+  </div>`;
+}
+
+function selToolbarHtml() {
+  return `<div class="cv-sel-toolbar" id="cv-sel-toolbar" data-stop-drag="1" style="display:none">
+    <span class="cv-sel-count" data-sel-count>0 selected</span>
+    <button type="button" class="cv-sel-btn" data-sel-act="group" title="Group selection into a section">${icon('layers', 13)} Group</button>
+    <button type="button" class="cv-sel-btn" data-sel-act="tidy" title="Tidy selection">${icon('grid', 13)} Tidy</button>
+    <button type="button" class="cv-sel-btn" data-sel-act="color" title="Apply color to notes/sections">${icon('sun', 13)} Color</button>
+    <button type="button" class="cv-sel-btn" data-sel-act="lock" title="Lock / Unlock selected">${icon('lock', 13)} Lock</button>
+    <button type="button" class="cv-sel-btn" data-sel-act="dup" title="Duplicate selection (Ctrl+D)">${icon('plus', 13)}</button>
+    <button type="button" class="cv-sel-btn" data-sel-act="download" title="Download selected media">${icon('download', 13)}</button>
+    <span class="cv-tb-sep"></span>
+    <button type="button" class="cv-sel-btn danger" data-sel-act="del" title="Delete selected (Del)">${icon('x', 14)}</button>
+    <button type="button" class="cv-sel-btn" data-sel-act="clear" title="Clear selection (Esc)">${icon('x', 11)}</button>
+  </div>`;
+}
+
+function buildShellHtml() {
+  return `<div class="canvas-shell flick-canvas-shell cv-shell" id="canvas-shell" data-cv-built="1">
+    <canvas id="scene-canvas-el"></canvas>
+    <div class="cv-world" id="cv-world"></div>
+    <div class="cv-media-layer" id="cv-media-layer"></div>
+    <div class="cv-handles-layer" id="cv-handles-layer"></div>
+    ${railHtml()}
+    ${filterBarHtml()}
+    <aside class="flick-insp cv-inspector" id="cv-inspector" style="display:${S.inspectorOpen ? 'flex' : 'none'}"></aside>
+    <div class="cv-genpanel" id="cv-genpanel" data-stop-drag="1" style="display:none"></div>
+    ${selToolbarHtml()}
+    <div class="cv-wire-pill" id="cv-wire-pill" data-stop-drag="1" style="display:none">
+      ${icon('link', 13)} <span data-wire-role>Wire</span>
+      <button type="button" class="cv-wire-del-btn" data-wire-act="del">Disconnect</button>
+      <button type="button" class="cv-tb-btn" data-wire-act="close" title="Deselect wire">×</button>
+    </div>
+    <div class="cv-pick-banner" id="cv-pick-banner" data-stop-drag="1" style="display:none">
+      ${icon('link', 14)} <span data-pick-text></span>
+      <button type="button" class="cv-pick-cancel" data-pick-cancel="1">Cancel (Esc)</button>
+    </div>
+    <div class="cv-settings-pop" id="cv-settings-pop" style="display:none"></div>
+    <div class="minimap flick-minimap cv-minimap-br" id="cv-minimap">
+      <canvas id="cv-minimap-canvas" width="400" height="260"></canvas>
+      <button type="button" class="cv-mm-hide" id="cv-mm-hide" title="Hide minimap">×</button>
+    </div>
+    <button type="button" class="cv-mm-show" id="cv-mm-show" style="display:none" title="Show minimap">${icon('map', 13)}</button>
+    <div class="cv-drop-overlay" id="cv-drop-overlay">
+      <div class="cv-drop-card">${icon('image', 30)}<b>Drop files to place on canvas</b><span>Images, videos and audio · multiple files group into a section</span></div>
+    </div>
+    <div class="cv-upload-status" id="cv-upload-status" style="display:none"></div>
+    <div class="cv-pick-drop-hint" id="cv-empty-canvas-hint" style="display:none">Canvas is empty in this view — press <b>T</b> for a Text Note, <b>S</b> for a Section, or <b>0</b> to fit all.</div>
+    <input type="file" id="cv-file-input" accept="image/*,video/*,audio/*" multiple style="display:none" />
+    <div id="cv-audio-pool-host" style="display:none"></div>
+  </div>`;
+}
+
+export function applyTheme() {
+  const shell = document.getElementById('canvas-shell');
+  const p = getPrefs();
+  if (!shell) return;
+  shell.classList.toggle('cv-theme-dark', p.theme === 'dark');
+  shell.classList.toggle('cv-theme-light', p.theme !== 'dark');
+  requestCanvasDraw();
+}
+
+function updateSelectionClassesFast() {
+  for (const [id, el] of CV.domNodes) el.classList.toggle('cv-selected', S.canvasSel.has(id));
+}
+
+function updateTopBarMeta() {
+  const f = cvFilters();
+  const cur = allSceneRows().find(s => s.id === S.activeSceneId) || visibleSceneRows()[0];
+  const lbl = document.getElementById('cv-tb-scene-lbl');
+  if (lbl) {
+    if (f.sceneMode === 'all') lbl.textContent = 'All scenes';
+    else if (f.sceneMode === 'act') lbl.textContent = 'Scene scope: Act';
+    else if (f.sceneMode === 'custom') lbl.textContent = `Custom (${f.customSceneIds.length} scenes)`;
+    else lbl.textContent = cur ? fmtShortScene(cur) : 'Scene Canvas';
+    lbl.title = cur ? cur.heading : 'Scene Canvas';
+  }
+  const cnt = document.getElementById('cv-tb-count');
+  if (cnt) cnt.textContent = `${visibleNodesForRender().length}`;
+  const qInp = document.getElementById('cv-f-query');
+  if (qInp && document.activeElement !== qInp && qInp.value !== (f.query || '')) qInp.value = f.query || '';
+  syncWiresLabel();
+
+  const emptyHint = document.getElementById('cv-empty-canvas-hint');
+  if (emptyHint) {
+    const empty = visibleNodesForRender().length === 0 && CV.bundles.length > 0 && !CV._loading;
+    emptyHint.style.display = empty ? 'block' : 'none';
+  }
+}
+
+function syncWiresLabel() {
+  const el = document.getElementById('cv-wires-label');
+  if (el) el.textContent = S.linesMode === 'all' ? 'Lines: All' : S.linesMode === 'selected' ? 'Selected' : 'Off';
+}
+
+function syncAll() {
+  syncNodesDom();
+  syncInspectorVisibility();
+  renderInspector({ force: false });
+  syncGenPanel();
+  syncSelectionToolbar();
+  syncWirePill();
+  syncPickBanner();
+  updateTopBarMeta();
+  requestCanvasDraw();
 }
 
 export async function renderSceneCanvasView() {
   const host = document.getElementById('view');
-  const f = filters();
-  if (!S.activeSceneId && S.sceneTiles.length) S.activeSceneId = S.sceneTiles[0].row.id;
-  if (!S.activeSceneId) { host.innerHTML = `<div class="empty-state"><div class="empty-title">No scenes yet</div></div>`; return; }
+  if (!host) return;
+  bindGlobalListenersOnce();
 
-  const scRow = allSceneRows().find(s => s.id === S.activeSceneId) || { heading: 'Scene Canvas' };
-  host.innerHTML = `
-    <div class="canvas-shell flick-canvas-shell" id="canvas-shell">
-      <canvas id="scene-canvas-el"></canvas>
-
-      <div class="cv-flick-rail" id="cv-flick-rail">
-        <button class="cv-plus-btn" id="cv-plus-btn" title="Add to canvas">+</button>
-        <div class="cv-rail-sep"></div>
-        <button class="cv-rail-tool ${S.canvasTool === 'select' ? 'active' : ''}" data-ctool="select" title="Select & move">${icon('frame', 16)}</button>
-        <button class="cv-rail-tool ${S.canvasTool === 'hand' ? 'active' : ''}" data-ctool="hand" title="Pan hand (or Space + drag)">${icon('hand', 16)}</button>
-        <button class="cv-rail-tool" id="cv-rail-text" title="Text Note">${icon('type', 16)}</button>
-        <button class="cv-rail-tool" id="cv-rail-img" title="Generate Image">${icon('image', 16)}</button>
-        <button class="cv-rail-tool" id="cv-rail-audio" title="Generate Voice">${icon('mic', 16)}</button>
-        <button class="cv-rail-tool ${S.linesMode !== 'none' ? 'active' : ''}" id="cv-rail-wires" title="Toggle reference wires">${icon('link', 16)}</button>
-        <div class="cv-rail-spacer"></div>
-        <button class="cv-rail-tool" id="cv-rail-fit" title="Fit view">${icon('layers', 14)}</button>
-        <button class="cv-zoom-pct" id="cv-rail-zoom" title="Zoom options (click for 100%)">${Math.round(S.canvasCam.zoom * 100)}%</button>
-      </div>
-
-      <div class="cv-add-menu hidden" id="cv-add-menu">
-        <button class="cv-menu-item" data-cm="upload">${icon('export', 15)}<span>Upload</span></button>
-        <button class="cv-menu-item" data-cm="note">${icon('type', 15)}<span>Text Note</span></button>
-        <button class="cv-menu-item" data-cm="image">${icon('image', 15)}<span>Generate Image</span></button>
-        <button class="cv-menu-item" data-cm="video">${icon('film', 15)}<span>Generate Video</span></button>
-        <button class="cv-menu-item" data-cm="voice">${icon('mic', 15)}<span style="flex:1;text-align:left">Generate Voice</span><span class="muted">›</span></button>
-        <button class="cv-menu-item" data-cm="music">${icon('audio', 15)}<span>Generate Music</span></button>
-        <button class="cv-menu-item" data-cm="emotion">${icon('spark', 15)}<span>Generate Emotion</span></button>
-      </div>
-      <input type="file" id="cv-asset-file" accept="image/*,audio/*" style="display:none">
-
-      <div class="cv-filter-bar" id="cv-filter-bar">
-        <span class="cv-filter-label">Act</span>
-        <select class="cv-filter-sel" id="cv-f-act">
-          <option value="">All acts</option>
-          ${(S.bundle.acts || []).map(a => `<option value="${esc(a.row.id)}" ${f.actId === a.row.id ? 'selected' : ''}>${esc(a.row.title)}</option>`).join('')}
-        </select>
-        <span class="cv-filter-sep"></span>
-        <span class="cv-filter-label">Scene</span>
-        <select class="cv-filter-sel" id="cv-f-scenes">
-          <option value="active" ${f.sceneMode === 'active' ? 'selected' : ''}>Current scene</option>
-          <option value="act" ${f.sceneMode === 'act' ? 'selected' : ''}>All scenes in act</option>
-          <option value="all" ${f.sceneMode === 'all' ? 'selected' : ''}>All scenes (film)</option>
-          <option value="custom" ${f.sceneMode === 'custom' ? 'selected' : ''}>Picked scenes (${(f.customSceneIds || []).length})…</option>
-        </select>
-        <span class="cv-filter-sep"></span>
-        <span class="cv-filter-label">Shot</span>
-        <select class="cv-filter-sel" id="cv-f-shots">
-          <option value="all" ${f.shotMode === 'all' ? 'selected' : ''}>All shots</option>
-          <option value="status" ${f.shotMode === 'status' && f.shotStatus === 'todo' ? 'selected' : ''}>To do</option>
-          <option value="status_in_progress" ${f.shotMode === 'status' && f.shotStatus === 'in_progress' ? 'selected' : ''}>In progress</option>
-          <option value="status_needs_review" ${f.shotMode === 'status' && f.shotStatus === 'needs_review' ? 'selected' : ''}>Needs review</option>
-          <option value="status_done" ${f.shotMode === 'status' && f.shotStatus === 'done' ? 'selected' : ''}>Done</option>
-          <option value="custom" ${f.shotMode === 'custom' ? 'selected' : ''}>Picked shots (${(f.customShotIds || []).length})…</option>
-        </select>
-        <select class="cv-filter-sel" id="cv-f-size" style="max-width:96px">
-          <option value="">All sizes</option>
-          ${SIZE_OPTS.map(([k, l]) => `<option value="${k}" ${f.sizeFilter === k ? 'selected' : ''}>${l}</option>`).join('')}
-        </select>
-        <input class="cv-filter-input" id="cv-f-query" placeholder="Filter shots…" value="${esc(f.shotQuery)}" style="width:105px">
-        <span class="cv-filter-sep"></span>
-        <button class="btn ghost sm" id="cv-story-btn" title="Floating script">${icon('story', 12)} Story</button>
-        <button class="btn ghost sm" id="cv-fit-btn" title="Fit all visible groups">Fit</button>
-        <button class="btn ghost sm" id="cv-tidy-btn" title="Reset custom positions to tidy groups">Tidy</button>
-        <button class="btn ghost sm" id="cv-2d-btn" title="Top-down blocking & lighting">2D</button>
-        <button class="btn ghost sm" id="cv-board-btn" title="Stage storyboard frames for visible scenes">Board</button>
-      </div>
-
-      <div class="minimap flick-minimap" id="canvas-minimap"><canvas id="minimap-cv" width="328" height="184" style="width:100%;height:100%"></canvas></div>
-      <div id="inspector-slot"></div>
-    </div>`;
-
-  await loadMultiSceneBundles(visibleSceneRows());
-  bindFlickCanvasEvents();
-  renderInspector();
-  fitInitialCamera();
-}
-
-function fitInitialCamera(fitAll = false) {
-  buildBoardModel();
-  const cvs = document.getElementById('scene-canvas-el');
-  if (!cvs) { requestCanvasDraw(); return; }
-  const visG = renderGroups.filter(g => !g.suppressed && !g.collapsed);
-  if (!visG.length) { requestCanvasDraw(); return; }
-  let pool = visG.filter(g => !g.outer);
-  if (!fitAll && pool.length) {
-    const multiOuter = visG.filter(g => g.outer);
-    if (multiOuter.length) pool = visG.filter(g => g.sceneId === multiOuter[0].sceneId);
+  let shell = document.getElementById('canvas-shell');
+  if (shell && CV.shellEl === shell && shell.dataset.cvBuilt === '1') {
+    // Re-entry while shell still mounted (e.g. force refresh / undo) — keep DOM & camera
+    applyTheme();
+    await loadCanvasData({ quiet: true, keepCam: true });
+    CV._loading = false;
+    applyCamera({ noSave: true });
+    syncAll();
+    return;
   }
-  if (!pool.length) pool = visG;
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  pool.forEach(g => {
-    minX = Math.min(minX, g.x); minY = Math.min(minY, g.y);
-    maxX = Math.max(maxX, g.x + g.w); maxY = Math.max(maxY, g.y + g.h);
-  });
-  // Also include label tabs above groups
-  minY -= 26;
-  const W = cvs.clientWidth, H = cvs.clientHeight;
-  const availW = Math.max(260, W - (S.inspectorOpen ? 340 : 0) - 105);
-  const availH = Math.max(200, H - 130);
-  const z = Math.min(0.92, Math.max(0.18, Math.min(availW / (maxX - minX + 40), availH / (maxY - minY + 40))));
-  S.canvasCam.zoom = z;
-  S.canvasCam.x = minX - 64 / z;
-  S.canvasCam.y = minY - 58 / z;
-  updateZoomLabels();
-  requestCanvasDraw();
-}
 
-function updateZoomLabels() {
-  const l = document.getElementById('cv-rail-zoom');
-  if (l) l.textContent = `${Math.round(S.canvasCam.zoom * 100)}%`;
-}
+  // Fresh mount or returning from another tab
+  if (CV.shellEl && CV.shellEl !== shell) cleanupMediaPools();
+  else if (!shell) cleanupMediaPools();
+  CV.domNodes.clear();
 
-// ---------- Layout & group model ----------
-
-const CATEGORY_SPECS = [
-  { key: 'setting', title: 'Story Setting', kinds: ['location_card'], w: 290, h: 168, cols: 2, gap: 12, pad: 16 },
-  { key: 'characters', title: 'Character Design', kinds: ['character_card'], w: 240, h: 200, cols: 3, gap: 12, pad: 16 },
-  { key: 'shots', title: 'Scene Generation', kinds: ['shot_card'], w: 250, h: 140, cols: 4, gap: 12, pad: 16 },
-  { key: 'light', title: 'Lighting & Blocking', kinds: ['lighting_plot', 'blocking'], w: 260, h: 180, cols: 2, gap: 12, pad: 16 },
-  { key: 'props', title: 'Props', kinds: ['prop_card'], w: 230, h: 180, cols: 3, gap: 12, pad: 16 },
-  { key: 'refs', title: 'References', kinds: ['image_ref', 'sketch'], w: 240, h: 165, cols: 3, gap: 12, pad: 16 },
-  { key: 'notes', title: 'Notes', kinds: ['text_note'], w: 150, h: 200, cols: 4, gap: 14, pad: 16 },
-  { key: 'takes', title: 'Generated Takes', kinds: ['gen_frame', 'gen_video'], w: 250, h: 148, cols: 4, gap: 12, pad: 16 },
-  { key: 'audio', title: 'Audio & Music', kinds: ['audio_ref'], w: 270, h: 140, cols: 3, gap: 12, pad: 16 },
-];
-
-function customPosMap() {
-  if (!S.canvasCustomPos) {
-    try { S.canvasCustomPos = JSON.parse(localStorage.getItem('cv_custom_pos') || '{}') || {}; } catch { S.canvasCustomPos = {}; }
+  if (!S.canvasData || CV.camLoadedFor === '' || !CV.bundles.length || optsFreshFilter()) {
+    CV._loading = true;
   }
-  return S.canvasCustomPos;
-}
+  host.innerHTML = buildShellHtml();
+  shell = document.getElementById('canvas-shell');
+  CV.shellEl = shell;
+  CV.settingsOpen = false;
+  CV.wireDraft = null;
+  CV.marquee = null;
+  CV.drag = null;
 
-function saveCustomPosMap() {
-  try { localStorage.setItem('cv_custom_pos', JSON.stringify(S.canvasCustomPos || {})); } catch {}
-}
+  applyTheme();
+  bindShellEvents(shell);
+  initNodesLayerEvents(shell);
+  const insp = document.getElementById('cv-inspector');
+  if (insp) bindInspectorEvents(insp);
+  const pop = document.getElementById('cv-settings-pop');
+  if (pop) bindSettingsPopover(pop);
 
-function packInnerGroups(sceneRow, data, f) {
-  const tm = {}; (data.takes || []).forEach(t => { tm[t.id] = t; });
-  const sm = {}; (data.shots || []).forEach(sv => { sm[sv.row.id] = sv; });
-  const visNodes = (data.nodes || []).filter(n => n.kind !== 'section' && !n.__hiddenByGroup);
-  const groups = [];
-  for (const spec of CATEGORY_SPECS) {
-    const members = visNodes.filter(n => spec.kinds.includes(n.kind) && shotMatchesNode(n, sm, f) && genMatchesTake(n, tm, f));
-    if (!members.length) continue;
-    const collapsed = collapsedGroups.has(`inner:${sceneRow.id}:${spec.key}`);
-    const count = members.length;
-    const cols = Math.max(1, Math.min(spec.cols, count));
-    const rows = Math.ceil(count / cols);
-    const boxW = collapsed ? Math.max(250, spec.w) : (cols * spec.w + (cols - 1) * spec.gap + spec.pad * 2);
-    const boxH = collapsed ? 36 : (spec.pad + 26 + rows * spec.h + (rows - 1) * spec.gap + spec.pad - 8);
-    const items = members.map((n, i) => {
-      const c = Math.min(i % cols, cols - 1);
-      const r = Math.floor(i / cols);
-      const baseX = c * (spec.w + spec.gap) + spec.pad;
-      const baseY = spec.pad + 30 + r * (spec.h + spec.gap);
-      const cw = customPosMap();
-      const over = cw[n.id];
-      const item = {
-        node: n, scene: sceneRow, canvasId: data.canvas.id, data,
-        x: over ? over.x : baseX, y: over ? over.y : baseY, w: spec.w, h: spec.h,
-        kind: n.kind, sv: sm[n.ref_id], take: tm[n.ref_id], tm, sm, spec,
-        localBaseX: baseX, localBaseY: baseY,
-      };
-      return item;
-    });
-    groups.push({ key: `inner:${sceneRow.id}:${spec.key}`, title: spec.title, color: GROUP_COLORS[spec.key] || GROUP_COLORS.props, w: boxW, h: boxH, collapsed, items, memberCount: count, spec });
+  applyCamera({ noSave: true });
+  syncAll();
+
+  await loadCanvasData({ quiet: true });
+  if (S.tab !== 'canvas' || !shell.isConnected) return;
+  CV._loading = false;
+
+  // If first time and DB cam wasn't meaningful (0,0 or default), fit nodes into view nicely
+  const primary = CV.bundles.find(b => b.scene && b.scene.id === S.activeSceneId) || CV.bundles[0];
+  const dbCamUsable = primary && primary.canvas && (primary.canvas.cam_x || primary.canvas.cam_y) && primary.canvas.cam_zoom > 0;
+  if (!dbCamUsable && CV._fittedFor !== (primary && primary.canvas.id)) {
+    CV._fittedFor = primary && primary.canvas.id;
+    const vis = visibleNodesForRender();
+    if (vis.length) fitNodes(vis);
+    else {
+      S.canvasCam.x = -200; S.canvasCam.y = -160; S.canvasCam.zoom = 1;
+    }
   }
-  return groups;
+  applyCamera({ noSave: true });
+  syncAll();
 }
 
-function buildBoardModel() {
-  renderItems = [];
-  renderGroups = [];
-  groupTabHits = [];
-  runPills = [];
-  const bundles = S.multiCanvasBundles || (S.canvasData ? [{ scene: allSceneRows().find(s => s.id === S.activeSceneId) || { id: S.activeSceneId, heading: 'Scene' }, data: S.canvasData }] : []);
-  const f = filters();
-  if (!bundles.length) return;
+function optsFreshFilter() {
+  return false;
+}
 
-  const singleScene = bundles.length === 1;
-  let sceneCursorY = 0;
+// ---------------- Geometry helpers for moves, marquee, sections ----------------
 
-  bundles.forEach((b, bIdx) => {
-    const inner = packInnerGroups(b.scene, b.data, f);
-    if (!inner.length) return;
-    const maxRowW = singleScene ? 1420 : 1340;
-    const colGap = 40, rowGap = 50;
-    let cx = 0, cy = 0, rowMaxH = 0, contentW = 0;
+function findSectionAtPoint(wx, wy, excludeIds = null, mustUnlocked = true) {
+  let best = null, bestArea = Infinity;
+  for (const n of CV.nodes.values()) {
+    if (n.kind !== 'section') continue;
+    if (excludeIds && excludeIds.has(n.id)) continue;
+    if (mustUnlocked && Number(n.locked) === 1) continue;
+    if (isHiddenByCollapse(n)) continue;
+    if (wx >= n.x && wx <= n.x + n.w && wy >= n.y && wy <= n.y + n.h) {
+      const area = n.w * n.h;
+      if (area < bestArea) { bestArea = area; best = n; }
+    }
+  }
+  return best;
+}
 
-    inner.forEach(g => {
-      if (cx > 0 && cx + g.w > maxRowW) { cy += rowMaxH + rowGap; cx = 0; rowMaxH = 0; }
-      g.localX = cx; g.localY = cy;
-      cx += g.w + colGap;
-      rowMaxH = Math.max(rowMaxH, g.h);
-      contentW = Math.max(contentW, g.localX + g.w);
-    });
-    const localH = cy + rowMaxH;
+function computeMovableMoveSet(selIds) {
+  const exp = new Set(selIds);
+  // Include descendants of any selected section
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const n of CV.nodes.values()) {
+      if (n.parent_id && exp.has(n.parent_id) && !exp.has(n.id)) { exp.add(n.id); changed = true; }
+    }
+  }
+  // If a node has an ancestor section in set that is locked? Sections in set move; members inside a locked section
+  // that is NOT itself moved must not move.
+  const out = [];
+  for (const id of exp) {
+    const n = CV.nodes.get(id);
+    if (!n) continue;
+    if (n.kind === 'section') { out.push(id); continue; }
+    if (Number(n.locked) === 1) continue; // locked node itself stays
+    if (isGeomLocked(n, exp)) continue;   // inside an unmoved locked section
+    out.push(id);
+  }
+  return out;
+}
 
-    if (singleScene) {
-      inner.forEach(g => { renderGroups.push({ ...g, x: g.localX, y: g.localY, sceneId: b.scene.id, inner: true }); });
-      sceneCursorY = localH + 40;
+function computeMarqueeHits(x0, y0, x1, y1) {
+  const minX = Math.min(x0, x1), maxX = Math.max(x0, x1);
+  const minY = Math.min(y0, y1), maxY = Math.max(y0, y1);
+  const hits = new Set();
+  const vis = visibleNodesForRender();
+  for (const n of vis) {
+    const w = n.w, h = n.kind === 'section' && isSectionCollapsed(n.id) ? 48 : n.h;
+    if (n.kind === 'section') {
+      if (n.x >= minX && n.x + w <= maxX && n.y >= minY && n.y + h <= maxY) hits.add(n.id);
     } else {
-      const ox = -22, oy = sceneCursorY - 52;
-      const outerKey = `outer:${b.scene.id}`;
-      const oc = collapsedGroups.has(outerKey);
-      const ow = contentW + 44, oh = oc ? 34 : (localH + 52 + 22);
-      const outerG = { key: outerKey, title: `Sc ${b.scene.scene_num} · ${b.scene.heading}`, color: SCENE_FRAME_COLORS[bIdx % SCENE_FRAME_COLORS.length], x: ox, y: oy, w: ow, h: oh, collapsed: oc, items: [], outer: true, sceneId: b.scene.id };
-      renderGroups.push(outerG);
-      inner.forEach(g => {
-        renderGroups.push({ ...g, x: ox + 22 + g.localX, y: oy + 52 + g.localY, sceneId: b.scene.id, inner: true, suppressed: oc });
-      });
-      sceneCursorY = oy + oh + 120;
-    }
-  });
-
-  // Position items and size non-collapsed inner group boxes from final item positions
-  renderGroups.filter(g => !g.outer).forEach(g => {
-    if (g.suppressed) return;
-    if (g.collapsed) { g.items = []; return; }
-    g.items.forEach(it => {
-      it.x = g.x + it.localBaseX;
-      it.y = g.y + it.localBaseY;
-      const over = customPosMap()[it.node.id];
-      if (over) { it.x = over.x; it.y = over.y; }
-    });
-    const hasOver = g.items.some(it => customPosMap()[it.node.id]);
-    if (hasOver && g.items.length) {
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      g.items.forEach(it => { minX = Math.min(minX, it.x); minY = Math.min(minY, it.y); maxX = Math.max(maxX, it.x + it.w); maxY = Math.max(maxY, it.y + it.h); });
-      g.x = minX - g.spec.pad; g.y = minY - 48; g.w = maxX - minX + g.spec.pad * 2; g.h = maxY - minY + 48 + g.spec.pad;
-    }
-  });
-
-  renderItems = renderGroups.filter(g => !g.outer && !g.suppressed).flatMap(g => g.items);
-}
-
-// ---------- Drawing ----------
-
-function drawRoundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
-  ctx.closePath();
-}
-
-function drawCoverIm(ctx, im, x, y, w, h) {
-  if (!im || !im.complete || !im.naturalWidth) return false;
-  const ir = im.naturalWidth / im.naturalHeight, br = w / h;
-  let sw = im.naturalWidth, sh = im.naturalHeight, sx = 0, sy = 0;
-  if (ir > br) { sw = im.naturalHeight * br; sx = (im.naturalWidth - sw) / 2; }
-  else { sh = im.naturalWidth / br; sy = Math.max(0, (im.naturalHeight - sh) * 0.18); }
-  ctx.drawImage(im, sx, sy, sw, sh, x, y, w, h);
-  return true;
-}
-
-function wrapText(ctx, text, maxW) {
-  const words = (text || '').split(/\s+/);
-  const lines = [];
-  let line = '';
-  for (const w of words) {
-    const t = line ? line + ' ' + w : w;
-    if (ctx.measureText(t).width > maxW && line) { lines.push(line); line = w; }
-    else line = t;
-  }
-  if (line) lines.push(line);
-  return lines;
-}
-
-function drawBoard() {
-  const cvs = document.getElementById('scene-canvas-el');
-  if (!cvs || S.tab !== 'canvas') return;
-  const dpr = window.devicePixelRatio || 1;
-  const cw = cvs.clientWidth, ch = cvs.clientHeight;
-  if (cvs.width !== Math.round(cw * dpr) || cvs.height !== Math.round(ch * dpr)) {
-    cvs.width = Math.round(cw * dpr); cvs.height = Math.round(ch * dpr);
-  }
-  const ctx = cvs.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = '#1b1b1b';
-  ctx.fillRect(0, 0, cw, ch);
-
-  buildBoardModel();
-
-  const cam = S.canvasCam, z = cam.zoom;
-  ctx.save();
-  ctx.translate(-cam.x * z, -cam.y * z);
-  ctx.scale(z, z);
-
-  groupTabHits = [];
-  const drawOrder = [...renderGroups.filter(g => g.outer), ...renderGroups.filter(g => !g.outer)];
-
-  // Group boxes + label tabs (outer behind inner)
-  drawOrder.forEach(g => {
-    if (g.suppressed) return;
-    ctx.fillStyle = g.color;
-    ctx.fillRect(g.x, g.y, g.w, g.h);
-    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-    ctx.lineWidth = 1 / z;
-    ctx.strokeRect(g.x, g.y, g.w, g.h);
-    drawGroupTab(ctx, g, z);
-  });
-
-  // Subtle wires (off by default like Flick)
-  if (S.linesMode !== 'none' && renderItems.length) {
-    const posById = {};
-    renderItems.forEach(it => { posById[it.node.id] = it; });
-    const edges = [];
-    (S.multiCanvasBundles || []).forEach(b => (b.data.edges || []).forEach(e => edges.push(e)));
-    const roleColor = { identity: '#b39df7', environment: '#6fd0c0', style: '#e2b35e', composition: '#e8ab4b', lineage: 'rgba(190,190,190,0.3)' };
-    edges.forEach(e => {
-      const a = posById[e.src_id], b = posById[e.dst_id];
-      if (!a || !b) return;
-      if (S.linesMode === 'selected' && !(S.canvasSel.has(a.node.id) || S.canvasSel.has(b.node.id))) return;
-      ctx.beginPath();
-      ctx.moveTo(a.x + a.w, a.y + a.h / 2);
-      ctx.bezierCurveTo(a.x + a.w + 50, a.y + a.h / 2, b.x - 50, b.y + b.h / 2, b.x, b.y + b.h / 2);
-      ctx.strokeStyle = roleColor[e.role] || 'rgba(200,200,200,0.3)';
-      ctx.lineWidth = 1.2 / z;
-      ctx.stroke();
-    });
-  }
-
-  renderItems.forEach(it => drawFlickCard(ctx, it, z));
-
-  // Empty onboarding hint on barren canvases
-  if (!renderItems.length) {
-    ctx.fillStyle = 'rgba(255,255,255,0.35)';
-    ctx.font = '15px Inter, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Click + on the left to upload or generate, or tell the AI Director on the right to create a scene', cam.x + cw / 2 / z, cam.y + ch / 2 / z);
-    ctx.textAlign = 'left';
-  }
-
-  ctx.restore();
-  drawMinimap();
-}
-
-function drawGroupTab(ctx, g, z) {
-  ctx.font = '500 12px Inter, -apple-system, sans-serif';
-  const label = `${g.title}`;
-  const tw = ctx.measureText(label).width + 44 + (g.collapsed ? 40 : 0);
-  const th = 25;
-  const tx = g.x, ty = g.y - th;
-  ctx.fillStyle = '#171717';
-  ctx.fillRect(tx, ty, tw, th);
-  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-  ctx.lineWidth = 1 / z;
-  ctx.strokeRect(tx, ty, tw, th);
-  ctx.fillStyle = '#cfcfcf';
-  ctx.fillText(g.collapsed ? '›' : '⌄', tx + 8, ty + 17);
-  ctx.fillStyle = g.outer ? '#f0e6d2' : '#d8d8d8';
-  ctx.fillText(label, tx + 25, ty + 17);
-  if (g.collapsed) {
-    ctx.fillStyle = '#9a9a9a'; ctx.font = '10.5px Inter, sans-serif';
-    ctx.fillText(`${g.memberCount !== undefined ? g.memberCount : g.items.length}`, tx + tw - 22, ty + 16.5);
-  }
-  groupTabHits.push({ x: tx, y: ty, w: tw, h: th, g });
-}
-
-function drawParchment(ctx, it, z) {
-  const { x, y, w, h } = it;
-  const n = it.node;
-  ctx.fillStyle = '#d6cab4';
-  ctx.fillRect(x, y, w, h);
-  ctx.strokeStyle = '#b5a78e';
-  ctx.lineWidth = 1 / z;
-  ctx.strokeRect(x, y, w, h);
-
-  const inkDark = '#433927';
-  ctx.fillStyle = inkDark;
-  ctx.font = '600 10.5px Georgia, serif';
-  const titleLines = wrapText(ctx, n.title || 'Note', w - 18).slice(0, 3);
-  let ty = y + 20;
-  titleLines.forEach(l => { if (ty < y + h - 16) { ctx.fillText(l, x + 9, ty); ty += 13; } });
-
-  if (z >= 0.55) {
-    ctx.fillStyle = '#4d4232';
-    ctx.font = '10px Inter, sans-serif';
-    const lines = wrapText(ctx, n.body || '', w - 18);
-    let ly = ty + 6;
-    lines.forEach(l => { if (ly < y + h - 12) { ctx.fillText(l, x + 9, ly); ly += 13; } });
-  } else {
-    // Flick-like dense ruled text bars when zoomed out
-    const seed = (n.title || '').length + (n.body || '').length;
-    let by = ty + 4;
-    let k = 0;
-    while (by < y + h - 12) {
-      const frac = 0.5 + (((seed * 13 + k * 29) % 37) / 37) * 0.45;
-      ctx.fillStyle = 'rgba(105, 90, 66, 0.42)';
-      ctx.fillRect(x + 9, by, (w - 18) * frac, 1.4);
-      by += 5.5; k += 1;
+      const cx = n.x + w / 2, cy = n.y + h / 2;
+      if (cx >= minX && cx <= maxX && cy >= minY && cy <= maxY) hits.add(n.id);
     }
   }
+  return hits;
 }
 
-function cardImgUrl(it) {
-  return nodeImageUrl(it.node, it.data);
-}
-
-function drawFlickCard(ctx, it, z) {
-  const n = it.node, x = it.x, y = it.y, w = it.w, h = it.h;
-  const selected = S.canvasSel.has(n.id);
-  const hovered = hoverNodeId === n.id;
-
-  if (it.kind === 'text_note') {
-    drawParchment(ctx, it, z);
-    if (selected || hovered) { ctx.strokeStyle = '#f0c76e'; ctx.lineWidth = 2.5 / z; ctx.strokeRect(x, y, w, h); }
-    return;
-  }
-
-  // Lighting & blocking schematic cards
-  if (it.kind === 'lighting_plot' || it.kind === 'blocking') {
-    ctx.fillStyle = '#20242b'; ctx.fillRect(x, y, w, h);
-    ctx.strokeStyle = selected ? '#f0c76e' : 'rgba(255,255,255,0.1)';
-    ctx.lineWidth = (selected ? 2.2 : 1) / z; ctx.strokeRect(x, y, w, h);
-    drawMiniSchematic(ctx, x + 8, y + 26, w - 16, h - 34, it.kind, it.sv && it.sv.row);
-    ctx.fillStyle = 'rgba(235,235,235,0.75)'; ctx.font = '10px Inter, sans-serif';
-    ctx.fillText(n.title || 'Plan', x + 10, y + 17);
-    return;
-  }
-
-  // Audio & Music cards
-  if (it.kind === 'audio_ref') {
-    ctx.fillStyle = '#20302f'; ctx.fillRect(x, y, w, h);
-    ctx.strokeStyle = selected ? '#f0c76e' : 'rgba(255,255,255,0.12)';
-    ctx.lineWidth = (selected ? 2.2 : 1) / z; ctx.strokeRect(x, y, w, h);
-    ctx.fillStyle = '#6fd0c0';
-    for (let i = 0; i < 36; i++) {
-      const bh = 8 + Math.abs(Math.sin(i * 0.7 + n.title.length)) * (h * 0.36);
-      ctx.fillRect(x + 14 + i * ((w - 28) / 36), y + h / 2 - bh / 2 + 8, Math.max(1.5, (w - 28) / 72), bh);
-    }
-    ctx.beginPath(); ctx.moveTo(x + w - 34, y + 16); ctx.lineTo(x + w - 34, y + 34); ctx.lineTo(x + w - 20, y + 25); ctx.closePath();
-    ctx.fillStyle = '#f0c76e'; ctx.fill();
-    ctx.fillStyle = '#e9e4d8'; ctx.font = '600 11px Inter, sans-serif';
-    ctx.fillText((n.title || 'Audio').slice(0, 28), x + 12, y + 24);
-    return;
-  }
-
-  // Flat chrome-free image card (Flick style)
-  ctx.fillStyle = '#111315';
-  ctx.fillRect(x, y, w, h);
-  const imgUrl = cardImgUrl(it);
-  const im = getImg(imgUrl);
-  const drew = drawCoverIm(ctx, im, x, y, w, h);
-  if (!drew) {
-    ctx.fillStyle = '#26292e'; ctx.fillRect(x, y, w, h);
-    ctx.fillStyle = 'rgba(240,199,110,0.7)'; ctx.font = '11px Inter, sans-serif';
-    const tStatus = it.take && it.take.status;
-    const label = tStatus === 'staged' ? 'Staged render — click Run' : (tStatus === 'running' ? 'Rendering…' : (it.kind === 'image_ref' ? 'Loading image…' : 'Click to generate frame'));
-    ctx.fillText(label, x + 14, y + h / 2);
-  }
-
-  // Subtle bottom-left label chip (shot # or name)
-  let chip = '';
-  if (it.kind === 'shot_card' && it.sv) chip = `S#${it.sv.row.shot_number} · ${labelFrom(SIZE_OPTS, it.sv.row.size)}`;
-  else if (it.kind === 'character_card' || it.kind === 'prop_card') chip = n.title || '';
-  else if (it.kind === 'gen_video' || it.kind === 'gen_frame') chip = `${it.kind === 'gen_video' ? 'Motion' : 'Take'} · ${it.take ? it.take.model : ''}`;
-  if (chip) {
-    ctx.font = '10px Inter, sans-serif';
-    const cw = Math.min(w - 12, ctx.measureText(chip).width + 14);
-    ctx.fillStyle = 'rgba(14,14,14,0.72)';
-    ctx.fillRect(x + 6, y + h - 24, cw, 18);
-    ctx.fillStyle = '#e8e2d5';
-    ctx.fillText(chip, x + 13, y + h - 11);
-  }
-
-  // Progress bar when running
-  const t = it.take;
-  const running = t && (t.status === 'running' || t.status === 'queued') || (S.gens || []).some(g => t && g.take_id === t.id && ['running', 'queued', 'submitted'].includes(g.status));
-  if (running) {
-    ctx.fillStyle = '#65a8f2'; ctx.fillRect(x, y + h - 4, w * 0.55, 4);
-  }
-
-  // Run pill for staged generations
-  if (t && t.status === 'staged' && (it.kind === 'gen_frame' || it.kind === 'gen_video')) {
-    const bw = 62, bh = 24, bx = x + w - bw - 10, by = y + h - bh - 10;
-    drawRoundRect(ctx, bx, by, bw, bh, 12);
-    ctx.fillStyle = '#f0c76e'; ctx.fill();
-    ctx.fillStyle = '#1a1306'; ctx.font = '700 11px Inter, sans-serif';
-    ctx.fillText('▶ Run', bx + 13, by + 16);
-    runPills.push({ x: bx, y: by, w: bw, h: bh, node: n, item: it });
-  }
-
-  ctx.strokeStyle = selected ? '#f0c76e' : hovered ? 'rgba(240,199,110,0.55)' : 'rgba(0,0,0,0.35)';
-  ctx.lineWidth = (selected ? 2.5 : 1) / z;
-  ctx.strokeRect(x, y, w, h);
-}
-
-function drawMiniSchematic(ctx, x, y, w, h, kind, shot) {
-  ctx.save();
-  if (kind === 'lighting_plot') {
-    const cx = x + w * 0.45, cy = y + h * 0.52, r = Math.min(w, h) * 0.34;
-    ctx.strokeStyle = 'rgba(255,255,255,0.16)'; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
-    ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI * 2); ctx.fillStyle = '#e8e2d4'; ctx.fill();
-    ctx.strokeStyle = 'rgba(255,190,102,0.65)'; ctx.lineWidth = 9;
-    ctx.beginPath(); ctx.moveTo(cx - r, cy - r * 0.5); ctx.lineTo(cx, cy); ctx.stroke();
-    ctx.beginPath(); ctx.arc(cx - r, cy - r * 0.5, 6, 0, Math.PI * 2); ctx.fillStyle = '#ffbe66'; ctx.fill();
-    ctx.beginPath(); ctx.arc(cx + r, cy - r * 0.2, 5, 0, Math.PI * 2); ctx.fillStyle = '#6ab6e8'; ctx.fill();
-    ctx.fillStyle = '#e2b35e'; ctx.font = '10px sans-serif'; ctx.fillText(`${shot ? shot.kelvin : 3200}K`, x + 4, y + h - 4);
-  } else {
-    ctx.strokeStyle = 'rgba(232,171,75,0.7)'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(x + 8, y + h * 0.42); ctx.lineTo(x + w - 8, y + h * 0.42); ctx.stroke(); ctx.setLineDash([]);
-    [[-24, '#a38cf7'], [24, '#5cc4b6']].forEach(([dx, col]) => { ctx.beginPath(); ctx.arc(x + w * 0.5 + dx, y + h * 0.42, 7, 0, Math.PI * 2); ctx.fillStyle = col; ctx.fill(); });
-    [-42, 0, 42].forEach(dx => { ctx.beginPath(); ctx.moveTo(x + w * 0.5 + dx, y + h * 0.76); ctx.lineTo(x + w * 0.5 + dx - 6, y + h * 0.88); ctx.lineTo(x + w * 0.5 + dx + 6, y + h * 0.88); ctx.closePath(); ctx.fillStyle = '#e2b35e'; ctx.fill(); });
-  }
-  ctx.restore();
-}
-
-function drawMinimap() {
-  const mc = document.getElementById('minimap-cv');
-  if (!mc) return;
-  const ctx = mc.getContext('2d');
-  ctx.fillStyle = '#141414'; ctx.fillRect(0, 0, mc.width, mc.height);
-  const cvs = document.getElementById('scene-canvas-el');
-  const all = renderGroups.filter(g => !g.suppressed);
-  if (!all.length) return;
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  all.forEach(g => { minX = Math.min(minX, g.x); minY = Math.min(minY, g.y); maxX = Math.max(maxX, g.x + g.w); maxY = Math.max(maxY, g.y + g.h); });
-  const pad = 140;
-  const s = Math.min(mc.width / (maxX - minX + pad * 2), mc.height / (maxY - minY + pad * 2));
-  const ox = (mc.width - (maxX - minX) * s) / 2 - minX * s;
-  const oy = (mc.height - (maxY - minY) * s) / 2 - minY * s;
-  all.forEach(g => {
-    ctx.fillStyle = g.outer ? 'rgba(200,190,160,0.16)' : 'rgba(190,190,180,0.38)';
-    ctx.fillRect(g.x * s + ox, g.y * s + oy, Math.max(2, g.w * s), Math.max(2, g.h * s));
-  });
-  const cam = S.canvasCam;
-  ctx.strokeStyle = '#e8e2d5'; ctx.lineWidth = 2.5;
-  ctx.strokeRect(cam.x * s + ox, cam.y * s + oy, cvs.clientWidth * s, cvs.clientHeight * s);
-  mc.__mapInfo = { s, ox, oy };
-}
-
-// ---------- Hit testing & events ----------
-
-function screenToWorld(clientX, clientY) {
-  const cvs = document.getElementById('scene-canvas-el');
-  const r = cvs.getBoundingClientRect();
-  return { x: (clientX - r.left) / S.canvasCam.zoom + S.canvasCam.x, y: (clientY - r.top) / S.canvasCam.zoom + S.canvasCam.y };
-}
-
-function hitTest(wx, wy) {
-  for (let i = groupTabHits.length - 1; i >= 0; i--) {
-    const t = groupTabHits[i];
-    if (wx >= t.x && wx <= t.x + t.w && wy >= t.y && wy <= t.y + t.h) return { type: 'tab', g: t.g };
-  }
-  for (let i = renderItems.length - 1; i >= 0; i--) {
-    const it = renderItems[i];
-    if (wx >= it.x && wx <= it.x + it.w && wy >= it.y && wy <= it.y + it.h) return { type: 'card', it };
-  }
-  return null;
-}
-
-function closeAddMenu() {
-  const m = document.getElementById('cv-add-menu');
-  if (m) m.classList.add('hidden');
-}
-
-function placeNearCenterSize(w, h) {
-  const cvs = document.getElementById('scene-canvas-el');
-  const cx = cvs ? S.canvasCam.x + (cvs.clientWidth / 2) / S.canvasCam.zoom : 0;
-  const cy = cvs ? S.canvasCam.y + (cvs.clientHeight / 2) / S.canvasCam.zoom : 0;
-  return { x: Math.round(cx - w / 2 + (Math.random() * 60 - 30)), y: Math.round(cy - h / 2 + (Math.random() * 40 - 20)) };
-}
-
-async function canvasBatchFor(canvasId, ops) {
-  await api(`/api/v1/canvases/${canvasId}/batch`, 'POST', { base_rev: -1, ops });
-  await loadMultiSceneBundles(visibleSceneRows());
-  requestCanvasDraw();
-}
-
-async function addNodeToActiveCanvas(op) {
-  const targetSceneId = filters().sceneMode === 'active' ? S.activeSceneId : (visibleSceneRows()[0] || {}).id || S.activeSceneId;
-  const data = await api(`/api/v1/canvases/by-scene/${targetSceneId}`);
-  await canvasBatchFor(data.canvas.id, [op]);
-}
-
-function bindFlickCanvasEvents() {
+function nodeAtPoint(clientX, clientY, opts = {}) {
   const shell = document.getElementById('canvas-shell');
-  const cvs = document.getElementById('scene-canvas-el');
-
-  // + menu toggle
-  document.getElementById('cv-plus-btn').onclick = (e) => { e.stopPropagation(); document.getElementById('cv-add-menu').classList.toggle('hidden'); };
-  shell.querySelectorAll('[data-cm]').forEach(b => {
-    b.onclick = (e) => {
-      e.stopPropagation();
-      const kind = b.dataset.cm;
-      if (kind === 'voice') { openVoiceSubmenu(e.clientX, e.clientY); return; }
-      closeAddMenu();
-      handleCreateMenu(kind);
-    };
-  });
-  document.getElementById('cv-asset-file').onchange = async (e) => {
-    const f = e.target.files[0]; if (!f) return;
-    e.target.value = '';
-    try {
-      if (f.type.startsWith('audio/') || /\.(wav|mp3|webm|ogg|m4a)$/i.test(f.name)) {
-        const dataB64 = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(String(fr.result).split(',')[1]); fr.readAsDataURL(f); });
-        const res = await api('/api/v1/audio/upload', 'POST', { project_id: S.projectId, filename: f.name, data_b64: dataB64, scene_id: S.activeSceneId, character_name: '' });
-        await addNodeToActiveCanvas({ op: 'add', kind: 'audio_ref', ref_id: res.take.asset_path, title: f.name, body: res.take.asset_path, w: 280, h: 150 });
-        toast('Audio added to canvas — click card to play');
-      } else {
-        const b64 = await readFileAsB64(f);
-        const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
-        await addNodeToActiveCanvas({ op: 'add', kind: 'image_ref', ref_id: up.url, title: f.name, w: 280, h: 190 });
-        toast('Reference image added to canvas');
-      }
-    } catch (err) { toast(err.message, true, 5000); }
-  };
-
-  document.querySelectorAll('[data-ctool]').forEach(b => {
-    b.onclick = () => {
-      S.canvasTool = b.dataset.ctool;
-      shell.querySelectorAll('[data-ctool]').forEach(x => x.classList.toggle('active', x.dataset.ctool === S.canvasTool));
-    };
-  });
-  document.getElementById('cv-rail-text').onclick = () => handleCreateMenu('note');
-  document.getElementById('cv-rail-img').onclick = () => handleCreateMenu('image');
-  document.getElementById('cv-rail-audio').onclick = () => openAudioStudioModalForScene();
-  document.getElementById('cv-rail-wires').onclick = () => {
-    S.linesMode = S.linesMode === 'none' ? 'selected' : S.linesMode === 'selected' ? 'all' : 'none';
-    document.getElementById('cv-rail-wires').classList.toggle('active', S.linesMode !== 'none');
-    requestCanvasDraw();
-  };
-  document.getElementById('cv-rail-fit').onclick = fitInitialCamera;
-  document.getElementById('cv-rail-zoom').onclick = (e) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    showCtxMenu(r.right + 6, r.top, [
-      { label: 'Fit all visible groups', action: () => fitInitialCamera(true) },
-      { label: '100% zoom', action: () => { zoomToFactor(1); } },
-      { label: '75% zoom', action: () => { zoomToFactor(0.75); } },
-      { label: '50% zoom', action: () => { zoomToFactor(0.5); } },
-      { label: '25% zoom', action: () => { zoomToFactor(0.25); } },
-    ]);
-  };
-
-  // Filter controls
-  document.getElementById('cv-f-act').onchange = async (e) => {
-    const f = filters();
-    f.actId = e.target.value;
-    if (f.actId) f.sceneMode = 'act';
-    else if (f.sceneMode === 'act') f.sceneMode = 'active';
-    S.activeActFilter = f.actId;
-    document.getElementById('cv-f-scenes').value = f.sceneMode;
-    await reloadForFilters(false);
-  };
-  document.getElementById('cv-f-scenes').onchange = async (e) => {
-    const v = e.target.value;
-    const f = filters();
-    if (v === 'custom') { openScenePickerModal(); return; }
-    f.sceneMode = v;
-    await reloadForFilters(false);
-  };
-  document.getElementById('cv-f-shots').onchange = (e) => {
-    const f = filters();
-    const v = e.target.value;
-    if (v === 'custom') { openShotPickerModal(); return; }
-    if (v.startsWith('status_')) { f.shotMode = 'status'; f.shotStatus = v.slice('status_'.length); }
-    else { f.shotMode = 'all'; f.shotStatus = ''; }
-    requestCanvasDraw();
-  };
-  document.getElementById('cv-f-size').onchange = (e) => { filters().sizeFilter = e.target.value; requestCanvasDraw(); };
-  const qInp = document.getElementById('cv-f-query');
-  qInp.oninput = () => { filters().shotQuery = qInp.value; requestCanvasDraw(); };
-
-  document.getElementById('cv-story-btn').onclick = () => window.__appActions.toggleFloatingStory();
-  document.getElementById('cv-fit-btn').onclick = () => fitInitialCamera(true);
-  document.getElementById('cv-tidy-btn').onclick = () => {
-    S.canvasCustomPos = {}; saveCustomPosMap(); fitInitialCamera(); toast('Canvas tidied into groups');
-  };
-  document.getElementById('cv-2d-btn').onclick = open2DPlanModal;
-  document.getElementById('cv-board-btn').onclick = async () => {
-    const f = filters();
-    const items = [];
-    for (const b of (S.multiCanvasBundles || [])) {
-      (b.data.shots || []).forEach(sv => { if (passesShotFilter(sv.row, f)) items.push({ kind: 'frame', shot_id: sv.row.id, scene_id: b.scene.id, place_node: true }); });
-    }
-    stageItemsModal(items, 'Storyboard — visible shots on canvas');
-  };
-
-  const mmEl = document.getElementById('canvas-minimap');
-  mmEl.addEventListener('mousedown', (e) => {
-    const info = mmEl.querySelector('canvas').__mapInfo; if (!info) return;
-    const r = mmEl.getBoundingClientRect();
-    const mx = (e.clientX - r.left) * 2, my = (e.clientY - r.top) * 2;
-    S.canvasCam.x = (mx - info.ox) / info.s - cvs.clientWidth / 2 / S.canvasCam.zoom;
-    S.canvasCam.y = (my - info.oy) / info.s - cvs.clientHeight / 2 / S.canvasCam.zoom;
-    requestCanvasDraw();
-  });
-
-  cvs.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    zoomAtPoint(e.clientX, e.clientY, e.deltaY < 0 ? 1.12 : 0.89);
-  }, { passive: false });
-
-  cvs.addEventListener('mousedown', (e) => {
-    if (e.target !== cvs) return;
-    closeAddMenu();
-    const w = screenToWorld(e.clientX, e.clientY);
-    if (e.button === 1 || S.canvasTool === 'hand' || window.__spaceDown) {
-      dragState = { type: 'pan', sx: e.clientX, sy: e.clientY, cx: S.canvasCam.x, cy: S.canvasCam.y };
-      return;
-    }
-    // Run pill?
-    for (const rp of runPills) {
-      if (w.x >= rp.x && w.x <= rp.x + rp.w && w.y >= rp.y && w.y <= rp.y + rp.h) { runStagedItem(rp); return; }
-    }
-    const hit = hitTest(w.x, w.y);
-    if (!hit) {
-      if (!e.shiftKey) S.canvasSel.clear();
-      dragState = { type: 'pan', sx: e.clientX, sy: e.clientY, cx: S.canvasCam.x, cy: S.canvasCam.y };
-      requestCanvasDraw();
-      return;
-    }
-    if (hit.type === 'tab') {
-      dragState = { type: 'groupTab', g: hit.g, sx: e.clientX, sy: e.clientY, moved: false, origItems: hit.g.items.map(it => ({ nodeId: it.node.id, x: it.x, y: it.y })) };
-      return;
-    }
-    const it = hit.it;
-    if (e.shiftKey) {
-      if (S.canvasSel.has(it.node.id)) S.canvasSel.delete(it.node.id); else S.canvasSel.add(it.node.id);
-    } else if (!S.canvasSel.has(it.node.id)) {
-      S.canvasSel = new Set([it.node.id]);
-    }
-    if (it.kind === 'audio_ref') { playCanvasAudio(it.node.ref_id || it.node.body); }
-    if (it.kind === 'shot_card') {
-      S.inspectorOpen = true;
-      S.inspTab = 'direction';
-      renderInspector();
-    }
-    requestCanvasDraw();
-    dragState = { type: 'move', sx: e.clientX, sy: e.clientY, origs: [{ node: it.node, x: it.x, y: it.y, item: it }], extra: Array.from(S.canvasSel).map(id => renderItems.find(r => r.node.id === id)).filter(r => r.node.id !== it.node.id).map(r => ({ node: r.node, x: r.x, y: r.y, item: r })), moved: false };
-  });
-
-  cvs.addEventListener('mousemove', (e) => {
-    if (dragState) return;
-    const w = screenToWorld(e.clientX, e.clientY);
-    const hit = hitTest(w.x, w.y);
-    const nid = hit && hit.type === 'card' ? hit.it.node.id : null;
-    if (nid !== hoverNodeId) { hoverNodeId = nid; cvs.style.cursor = hit ? 'pointer' : 'default'; requestCanvasDraw(); }
-  });
-
-  cvs.addEventListener('dblclick', (e) => {
-    const w = screenToWorld(e.clientX, e.clientY);
-    const hit = hitTest(w.x, w.y);
-    if (!hit || hit.type !== 'card') return;
-    const it = hit.it;
-    if (it.kind === 'shot_card' && it.node.ref_id) { openTakesModal(it.node.ref_id); return; }
-    if (it.kind === 'character_card' && it.node.ref_id) { openCharacterDetailModal(it.node.ref_id); return; }
-    if (it.kind === 'text_note') {
-      openModal('Edit text note', `<input class="inp" id="nt-title" value="${esc(it.node.title)}" style="width:100%;margin-bottom:8px"><textarea class="txt" id="nt-body" style="width:100%;min-height:140px">${esc(it.node.body)}</textarea>`, `<button class="btn primary" id="nt-save">Save note</button>`);
-      document.getElementById('nt-save').onclick = async () => {
-        const t = document.getElementById('nt-title').value, b = document.getElementById('nt-body').value;
-        closeModal(); await canvasBatchFor(it.canvasId, [{ op: 'update', id: it.node.id, title: t, body: b }]);
-      };
-    }
-  });
-
-  cvs.addEventListener('contextmenu', (e) => {
-    e.preventDefault();
-    const w = screenToWorld(e.clientX, e.clientY);
-    const hit = hitTest(w.x, w.y);
-    if (!hit) return;
-    if (hit.type === 'tab') {
-      showCtxMenu(e.clientX, e.clientY, [{ label: hit.g.collapsed ? 'Expand group' : 'Collapse group', action: () => { toggleGroupCollapse(hit.g); } }]);
-      return;
-    }
-    const it = hit.it;
-    if (!S.canvasSel.has(it.node.id)) S.canvasSel = new Set([it.node.id]);
-    requestCanvasDraw();
-    const items = [];
-    if (it.kind === 'shot_card') {
-      items.push({ label: 'Open takes & alternatives', action: () => openTakesModal(it.node.ref_id) });
-      items.push({ label: 'Open shot details', action: () => openShotDetailsModal(it.node.ref_id) });
-      items.push({ label: 'Generate frame', action: () => stageItemsModal([{ kind: 'frame', shot_id: it.node.ref_id, scene_id: it.scene.id }], 'Generate frame') });
-      items.push({ label: 'Generate motion clip', action: () => stageItemsModal([{ kind: 'video', shot_id: it.node.ref_id, scene_id: it.scene.id }], 'Generate motion clip') });
-      items.push({ divider: true });
-    }
-    items.push({ label: 'Open on its own Scene Canvas', action: () => { filters().sceneMode = 'active'; openSceneFromCanvas(it.scene.id); } });
-    if (it.kind === 'audio_ref') items.push({ label: 'Play audio', action: () => playCanvasAudio(it.node.ref_id || it.node.body) });
-    if (S.canvasSel.size >= 2) {
-      items.push({ label: 'Wire as identity reference', action: async () => { const s = Array.from(S.canvasSel); await canvasBatchFor(it.canvasId, [{ op: 'edge_add', src_id: s[0], dst_id: s[1], role: 'identity' }]); S.linesMode = 'selected'; toast('Identity wire added'); } });
-    }
-    items.push({ label: 'Remove from canvas', danger: true, action: async () => {
-      if (!confirm('Remove selected card(s) from this canvas?')) return;
-      await canvasBatchFor(it.canvasId, Array.from(S.canvasSel).map(id => ({ op: 'delete', id })));
-      S.canvasSel.clear();
-    } });
-    showCtxMenu(e.clientX, e.clientY, items);
-  });
-
-  window.addEventListener('mousemove', onFlickWinMove);
-  window.addEventListener('mouseup', onFlickWinUp);
-  window.addEventListener('resize', requestCanvasDraw);
-}
-
-function onFlickWinMove(e) {
-  if (!dragState || S.tab !== 'canvas') return;
-  if (dragState.type === 'pan') {
-    S.canvasCam.x = dragState.cx - (e.clientX - dragState.sx) / S.canvasCam.zoom;
-    S.canvasCam.y = dragState.cy - (e.clientY - dragState.sy) / S.canvasCam.zoom;
-    requestCanvasDraw();
-  } else if (dragState.type === 'move') {
-    const dx = (e.clientX - dragState.sx) / S.canvasCam.zoom, dy = (e.clientY - dragState.sy) / S.canvasCam.zoom;
-    if (Math.abs(dx) + Math.abs(dy) > 3) dragState.moved = true;
-    dragState.allOrigs || (dragState.allOrigs = dragState.origs.concat(dragState.extra || []));
-    dragState.allOrigs.forEach(o => {
-      o.item.x = o.x + dx; o.item.y = o.y + dy;
-      o.curX = o.x + dx; o.curY = o.y + dy;
-    });
-    // Draw immediate without full rebuild overriding positions: temporarily write to customPos
-    dragState.allOrigs.forEach(o => { customPosMap()[o.node.id] = { x: o.curX, y: o.curY }; });
-    saveCustomPosMap();
-    requestCanvasDraw();
-  } else if (dragState.type === 'groupTab') {
-    const dx = (e.clientX - dragState.sx) / S.canvasCam.zoom, dy = (e.clientY - dragState.sy) / S.canvasCam.zoom;
-    if (Math.abs(dx) + Math.abs(dy) > 4) dragState.moved = true;
-    if (dragState.moved) {
-      const cw = customPosMap();
-      dragState.origItems.forEach(o => { cw[o.nodeId] = { x: o.x + dx, y: o.y + dy }; });
-      saveCustomPosMap(); requestCanvasDraw();
-    }
-  }
-}
-
-async function onFlickWinUp(e) {
-  if (!dragState) return;
-  const st = dragState;
-  dragState = null;
-  if (st.type === 'groupTab') {
-    if (st.moved) {
-      // Persist group item positions to DB per canvas
-      const byCv = {};
-      st.origItems.forEach(o => {
-        const pos = customPosMap()[o.nodeId];
-        if (!pos) return;
-        const it = renderItems.find(r => r.node.id === o.nodeId);
-        if (!it) return;
-        (byCv[it.canvasId] = byCv[it.canvasId] || []).push({ op: 'update', id: o.nodeId, x: Math.round(pos.x), y: Math.round(pos.y) });
-      });
-      for (const cid of Object.keys(byCv)) await api(`/api/v1/canvases/${cid}/batch`, 'POST', { base_rev: -1, ops: byCv[cid] });
-    } else {
-      toggleGroupCollapse(st.g);
-    }
-  } else if (st.type === 'move' && st.moved) {
-    const all = st.allOrigs || st.origs;
-    const byCv = {};
-    all.forEach(o => {
-      const pos = customPosMap()[o.node.id];
-      if (!pos) return;
-      (byCv[o.item.canvasId] = byCv[o.item.canvasId] || []).push({ op: 'update', id: o.node.id, x: Math.round(pos.x), y: Math.round(pos.y) });
-    });
-    try {
-      for (const cid of Object.keys(byCv)) await api(`/api/v1/canvases/${cid}/batch`, 'POST', { base_rev: -1, ops: byCv[cid] });
-      await loadMultiSceneBundles(visibleSceneRows());
-    } catch (err) { toast(err.message, true); }
-    requestCanvasDraw();
-  }
-}
-
-function toggleGroupCollapse(g) {
-  const key = g.key;
-  if (collapsedGroups.has(key)) collapsedGroups.delete(key); else collapsedGroups.add(key);
-  requestCanvasDraw();
-}
-
-function openSceneFromCanvas(sid) {
-  S.activeSceneId = sid;
-  if (window.__appActions) window.__appActions.openScene(sid);
-}
-
-function zoomToFactor(zTarget) {
-  const cvs = document.getElementById('scene-canvas-el');
-  const r = cvs.getBoundingClientRect();
-  zoomAtPoint(r.left + cvs.clientWidth / 2, r.top + cvs.clientHeight / 2, zTarget / S.canvasCam.zoom);
-}
-
-function zoomAtPoint(clientX, clientY, f) {
-  const cvs = document.getElementById('scene-canvas-el');
-  if (!cvs) return;
-  const rect = cvs.getBoundingClientRect();
-  const px = clientX - rect.left, py = clientY - rect.top;
+  if (!shell) return null;
+  const r = shell.getBoundingClientRect();
   const cam = S.canvasCam;
-  const wx = px / cam.zoom + cam.x, wy = py / cam.zoom + cam.y;
-  cam.zoom = Math.max(0.08, Math.min(2.5, cam.zoom * f));
-  cam.x = wx - px / cam.zoom;
-  cam.y = wy - py / cam.zoom;
-  updateZoomLabels();
-  requestCanvasDraw();
-}
-
-function playCanvasAudio(url) {
-  if (!url) return;
-  if (canvasAudio) { canvasAudio.pause(); canvasAudio = null; }
-  canvasAudio = new Audio(mediaUrl(url));
-  canvasAudio.play().catch(e => toast('Audio play failed: ' + e.message, true));
-  toast('Playing audio — click card again or another card to switch');
-}
-
-async function runStagedItem(rp) {
-  try {
-    let g = (S.gens || []).find(x => x.take_id === rp.node.ref_id || (x.node_id === rp.node.id && x.status === 'staged'));
-    if (!g) {
-      const gens = await api(`/api/v1/projects/${S.projectId}/generations`);
-      g = gens.find(x => x.take_id === rp.node.ref_id || (x.node_id === rp.node.id && x.status === 'staged'));
-    }
-    if (!g) { toast('No staged job found', true); return; }
-    await api(`/api/v1/generations/${g.id}/run`, 'POST');
-    toast('Generation started');
-    if (window.__appActions) window.__appActions.triggerPoll();
-    requestCanvasDraw();
-  } catch (e) { toast(e.message, true, 5000); }
-}
-
-async function reloadForFilters(keepCam) {
-  const rows = visibleSceneRows();
-  if (rows.length && !rows.some(s => s.id === S.activeSceneId)) S.activeSceneId = rows[0].id;
-  await loadMultiSceneBundles(rows);
-  if (!keepCam) fitInitialCamera(); else requestCanvasDraw();
-}
-
-function openScenePickerModal() {
-  const f = filters();
-  const chosen = new Set(f.customSceneIds.length ? f.customSceneIds : allSceneRows().map(s => s.id));
-  const acts = S.bundle.acts || [];
-  const html = acts.map(a => {
-    const list = allSceneRows().filter(s => s.act_id === a.row.id);
-    if (!list.length) return '';
-    return `<div style="margin-bottom:12px"><div style="font-size:11px;color:var(--gold);font-weight:700;margin-bottom:6px">${esc(a.row.title)}</div>
-      ${list.map(sc => `<label style="display:flex;gap:8px;align-items:center;padding:5px 6px;font-size:12px;color:var(--text-0);cursor:pointer"><input type="checkbox" class="sp-chk" value="${esc(sc.id)}" ${chosen.has(sc.id) ? 'checked' : ''}> <span>Sc ${sc.scene_num} — ${esc(sc.heading)}</span></label>`).join('')}</div>`;
-  }).join('');
-  openModal('Select scenes to show on canvas', `
-    <div style="display:flex;gap:8px;margin-bottom:10px"><button class="btn sm" id="sp-all">Select all</button><button class="btn sm ghost" id="sp-none">Clear</button><span class="muted" style="font-size:11.5px;margin-left:auto">${allSceneRows().length} total scenes</span></div>
-    <div style="max-height:52vh;overflow-y:auto">${html}</div>
-  `, `<button class="btn ghost" id="sp-cancel">Cancel</button><button class="btn primary" id="sp-apply">Show selected on canvas</button>`, 'wide');
-  document.getElementById('sp-all').onclick = () => document.querySelectorAll('.sp-chk').forEach(c => { c.checked = true; });
-  document.getElementById('sp-none').onclick = () => document.querySelectorAll('.sp-chk').forEach(c => { c.checked = false; });
-  document.getElementById('sp-cancel').onclick = () => { const el = document.getElementById('cv-f-scenes'); if (el) el.value = f.sceneMode; closeModal(); };
-  document.getElementById('sp-apply').onclick = async () => {
-    f.customSceneIds = Array.from(document.querySelectorAll('.sp-chk:checked')).map(c => c.value);
-    f.sceneMode = 'custom';
-    closeModal();
-    if (!f.customSceneIds.length) { toast('Pick at least one scene', true); return; }
-    renderSceneCanvasView();
-  };
-}
-
-function openShotPickerModal() {
-  const f = filters();
-  const allShots = (S.multiCanvasBundles || []).flatMap(b => (b.data.shots || []).map(sv => ({ sv, scene: b.scene })));
-  const chosen = new Set(f.customShotIds);
-  openModal('Select shots to show on canvas', `
-    <div style="display:flex;gap:8px;margin-bottom:10px">
-      <input class="inp" id="shp-q" placeholder="Filter by # or text…" style="flex:1">
-      <button class="btn sm" id="shp-all">Select shown</button><button class="btn sm ghost" id="shp-none">Clear</button>
-    </div>
-    <div id="shp-list" style="max-height:50vh;overflow-y:auto"></div>
-  `, `<button class="btn ghost" id="shp-cancel">Cancel</button><button class="btn primary" id="shp-apply">Apply shot filter</button>`, 'wide');
-  const drawList = () => {
-    const q = (document.getElementById('shp-q').value || '').toLowerCase();
-    const rows = allShots.filter(({ sv }) => `${sv.row.shot_number} ${sv.row.description} ${sv.row.dialogue}`.toLowerCase().includes(q));
-    document.getElementById('shp-list').innerHTML = rows.map(({ sv, scene }) => `<label style="display:flex;gap:9px;align-items:center;padding:6px;border-bottom:1px solid var(--line);font-size:12px;cursor:pointer">
-      <input type="checkbox" class="shp-chk" value="${esc(sv.row.id)}" ${chosen.has(sv.row.id) ? 'checked' : ''}>
-      ${sv.frame_asset ? `<img src="${esc(mediaUrl(sv.frame_asset))}" style="width:74px;height:32px;object-fit:cover;border-radius:4px">` : ''}
-      <span style="color:var(--gold);font-family:var(--font-mono)">S#${sv.row.shot_number}</span>
-      <span style="color:var(--text-0);flex:1">${esc(sv.row.description.slice(0, 80))}</span>
-      <span class="muted" style="font-size:10px">${esc(scene.heading.slice(0, 24))}</span>
-    </label>`).join('');
-    document.querySelectorAll('#shp-list .shp-chk').forEach(c => { c.onchange = () => { if (c.checked) chosen.add(c.value); else chosen.delete(c.value); }; });
-  };
-  drawList();
-  document.getElementById('shp-q').oninput = drawList;
-  document.getElementById('shp-all').onclick = () => { document.querySelectorAll('#shp-list .shp-chk').forEach(c => { c.checked = true; chosen.add(c.value); }); };
-  document.getElementById('shp-none').onclick = () => { document.querySelectorAll('.shp-chk').forEach(c => { c.checked = false; }); chosen.clear(); };
-  document.getElementById('shp-cancel').onclick = () => { const el = document.getElementById('cv-f-shots'); if (el) el.value = f.shotMode === 'status' ? ('status_' + f.shotStatus) : f.shotMode; closeModal(); };
-  document.getElementById('shp-apply').onclick = () => {
-    f.customShotIds = Array.from(chosen); f.shotMode = 'custom';
-    closeModal();
-    renderSceneCanvasView();
-    toast(`Showing ${f.customShotIds.length} selected shots`);
-  };
-}
-
-function handleCreateMenu(kind) {
-  const primarySceneId = S.activeSceneId || (visibleSceneRows()[0] || {}).id;
-  if (kind === 'upload') { document.getElementById('cv-asset-file').click(); return; }
-  if (kind === 'note') {
-    openModal('New Text Note', `<input class="inp" id="cn-title" placeholder="Note title" value="Director Note" style="width:100%;margin-bottom:8px"><textarea class="txt" id="cn-body" style="width:100%;min-height:110px" placeholder="Scene note, beat, blocking instruction…"></textarea>`, `<button class="btn primary" id="cn-ok">Place note</button>`);
-    document.getElementById('cn-ok').onclick = async () => {
-      const t = document.getElementById('cn-title').value || 'Note', b = document.getElementById('cn-body').value;
-      closeModal();
-      await addNodeToActiveCanvas({ op: 'add', kind: 'text_note', title: t, body: b, w: 150, h: 200 });
-      toast('Text note placed on canvas');
-    };
-    return;
-  }
-  if (kind === 'image') {
-    openModal('Generate Image on Canvas', `
-      <label class="field-label">Image prompt / idea</label>
-      <textarea class="txt" id="gi-prompt" style="width:100%;min-height:80px" placeholder="Wide establishing frame of the harbor in rain at blue hour…"></textarea>
-      <label class="field-label">Attach to shot (optional — pick a shot to update its frames, or leave standalone)</label>
-      <select class="sel" id="gi-shot" style="width:100%"><option value="">Standalone canvas image</option>${(S.multiCanvasBundles || []).flatMap(b => (b.data.shots || []).map(sv => `<option value="${esc(sv.row.id)}" data-sid="${esc(b.scene.id)}">S#${sv.row.shot_number} — ${esc(sv.row.description.slice(0, 45))}</option>`)).join('')}</select>
-    `, `<button class="btn ghost" id="gi-cancel">Cancel</button><button class="btn primary" id="gi-go">Generate</button>`);
-    document.getElementById('gi-cancel').onclick = closeModal;
-    document.getElementById('gi-go').onclick = async () => {
-      const prompt = document.getElementById('gi-prompt').value.trim() || 'Cinematic concept frame';
-      const shotSel = document.getElementById('gi-shot');
-      const shotId = shotSel.value;
-      const sceneId = shotId ? (shotSel.options[shotSel.selectedIndex].dataset.sid || primarySceneId) : primarySceneId;
-      closeModal();
-      await stageItemsModal([{ kind: 'frame', shot_id: shotId, scene_id: sceneId, prompt, place_node: true }], 'Generate Image');
-      setTimeout(() => loadMultiSceneBundles(visibleSceneRows()).then(requestCanvasDraw), 2500);
-    };
-    return;
-  }
-  if (kind === 'video') {
-    const shots = (S.multiCanvasBundles || []).flatMap(b => (b.data.shots || []).map(sv => ({ sv, sceneId: b.scene.id })));
-    if (!shots.length) { toast('Plan shots first so video has a shot to animate', true); return; }
-    const defaultShot = shots.find(s => s.sv.row.id === (renderItems.find(r => S.canvasSel.has(r.node.id) && r.kind === 'shot_card') || {}).sv?.row?.id) || shots[0];
-    openModal('Generate Video on Canvas', `
-      <label class="field-label">Source shot (uses selected frame as start)</label>
-      <select class="sel" id="gv-shot" style="width:100%">${shots.map(s => `<option value="${esc(s.sv.row.id)}" data-sid="${esc(s.sceneId)}" ${s.sv.row.id === defaultShot.sv.row.id ? 'selected' : ''}>S#${s.sv.row.shot_number} — ${esc(s.sv.row.description.slice(0, 48))}</option>`).join('')}</select>
-      <label class="field-label">Motion / camera direction</label>
-      <textarea class="txt" id="gv-motion" style="width:100%;min-height:70px" placeholder="Slow push in, rain drifting through lamplight, subtle eye movement…"></textarea>
-    `, `<button class="btn ghost" id="gv-cancel">Cancel</button><button class="btn primary" id="gv-go">Generate video</button>`);
-    document.getElementById('gv-cancel').onclick = closeModal;
-    document.getElementById('gv-go').onclick = async () => {
-      const sel = document.getElementById('gv-shot');
-      const motion = document.getElementById('gv-motion').value;
-      closeModal();
-      await stageItemsModal([{ kind: 'video', shot_id: sel.value, scene_id: sel.options[sel.selectedIndex].dataset.sid, prompt: motion, motion_prompt: motion, place_node: true }], 'Generate Video');
-    };
-    return;
-  }
-  if (kind === 'music') {
-    openModal('Generate Music / Ambience Cue', `
-      <label class="field-label">Mood & texture</label>
-      <input class="inp" id="gm-mood" value="dark tense ambient drone" style="width:100%" placeholder="warm golden hour pad, calm dream drone, tense low pulse…">
-      <div class="muted" style="font-size:11px;margin-top:6px">Synthesizes a real harmonic pad / ambient bed locally via ffmpeg and places a playable Audio card on this scene's canvas.</div>
-      <label class="field-label">Duration (seconds, 4–30)</label>
-      <input type="number" class="inp" id="gm-dur" value="10" min="4" max="30" style="width:100px">
-    `, `<button class="btn ghost" id="gm-cancel">Cancel</button><button class="btn primary" id="gm-go">Generate music cue</button>`);
-    document.getElementById('gm-cancel').onclick = closeModal;
-    document.getElementById('gm-go').onclick = async () => {
-      const mood = document.getElementById('gm-mood').value || 'ambient';
-      const dur = parseInt(document.getElementById('gm-dur').value || '10', 10);
-      closeModal();
-      try {
-        await api('/api/v1/canvas/music-cue', 'POST', { project_id: S.projectId, scene_id: primarySceneId, mood, duration_sec: dur });
-        toast('Music cue synthesized — playable card added to Audio & Music group');
-        await loadMultiSceneBundles(visibleSceneRows());
-        requestCanvasDraw();
-      } catch (e) { toast(e.message, true, 5000); }
-    };
-    return;
-  }
-  if (kind === 'emotion') {
-    const presets = [
-      { name: 'Intimate & Tender', kelvin: 2700, mood: 'soft warm low contrast wrap' },
-      { name: 'Dread & Isolation', kelvin: 6400, mood: 'hard directional noir deep shadow' },
-      { name: 'Tense Confrontation', kelvin: 2900, mood: 'high contrast chiaroscuro' },
-      { name: 'Golden Resolve', kelvin: 3600, mood: 'high-key luminous even' },
-      { name: 'Cold Detachment', kelvin: 7500, mood: 'low-key cool moonlight contrast' },
-    ];
-    const shots = (S.multiCanvasBundles || []).flatMap(b => (b.data.shots || []).map(sv => ({ sv, sceneId: b.scene.id })));
-    openModal('Generate Emotion / Performance Lighting Pass', `
-      <label class="field-label">Emotional tone for scene shots</label>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px">${presets.map((p, i) => `<button class="style-swatch-card emo-btn ${i === 2 ? 'active' : ''}" data-ei="${i}" style="padding:10px"><b style="font-size:12px">${p.name}</b><div class="muted" style="font-size:10.5px;margin-top:3px">${p.kelvin}K · ${p.mood}</div></button>`).join('')}</div>
-      <label class="field-label">Also render an emotional frame for shot (optional)</label>
-      <select class="sel" id="em-shot" style="width:100%"><option value="">Lighting pass only (no new render)</option>${shots.map(s => `<option value="${esc(s.sv.row.id)}" data-sid="${esc(s.sceneId)}">S#${s.sv.row.shot_number} — ${esc(s.sv.row.description.slice(0, 45))}</option>`).join('')}</select>
-    `, `<button class="btn ghost" id="em-cancel">Cancel</button><button class="btn primary" id="em-apply">Apply emotion pass</button>`);
-    let ei = 2;
-    document.querySelectorAll('.emo-btn').forEach(b => { b.onclick = () => { ei = parseInt(b.dataset.ei, 10); document.querySelectorAll('.emo-btn').forEach(x => x.classList.toggle('active', x === b)); }; });
-    document.getElementById('em-cancel').onclick = closeModal;
-    document.getElementById('em-apply').onclick = async () => {
-      const p = presets[ei];
-      const shotSel = document.getElementById('em-shot');
-      closeModal();
-      const sceneIds = visibleSceneRows().map(s => s.id);
-      for (const b of (S.multiCanvasBundles || [])) {
-        if (!sceneIds.includes(b.scene.id)) continue;
-        for (const sv of (b.data.shots || [])) {
-          await api(`/api/v1/shots/${sv.row.id}`, 'PATCH', { kelvin: p.kelvin, light_mood: p.mood, mood: p.name.toLowerCase() });
-        }
-      }
-      toast(`Emotion pass "${p.name}" applied`);
-      if (shotSel.value) {
-        await stageItemsModal([{ kind: 'frame', shot_id: shotSel.value, scene_id: shotSel.options[shotSel.selectedIndex].dataset.sid, prompt: `${p.name} emotion close-up, ${p.mood}, ${p.kelvin}K` }], 'Render emotion frame');
-      }
-      S.sbLoadedOnce = false;
-    };
-  }
-}
-
-function openVoiceSubmenu(x, y) {
-  closeAddMenu();
-  showCtxMenu(x, y, [
-    { label: 'Record voice take in Audio Studio', action: () => openAudioStudioModalForScene() },
-    { label: 'Generate scratch voices for scene', action: async () => {
-      try {
-        const r = await api('/api/v1/audio/scratch-voices', 'POST', { project_id: S.projectId, scene_id: S.activeSceneId });
-        toast(`Generated ${r.n || ''} scratch voice takes`);
-      } catch (e) { toast(e.message, true); }
-    } },
-    { label: 'Upload voice / audio file to canvas', action: () => document.getElementById('cv-asset-file').click() },
-  ]);
-}
-
-async function openAudioStudioModalForScene() {
-  if (window.__appActions && window.__appActions.openAudioStudio) window.__appActions.openAudioStudio('');
-}
-
-// ---------- Inspector (opens on shot selection, docked left of right chat) ----------
-
-function selShotId() {
-  for (const it of renderItems) {
-    if (it.kind === 'shot_card' && S.canvasSel.has(it.node.id)) return it.node.ref_id;
-  }
-  const b = (S.multiCanvasBundles || [])[0];
-  return b && b.data.shots && b.data.shots[0] ? b.data.shots[0].row.id : '';
-}
-
-function currentSv() {
-  const sid = selShotId();
-  for (const b of (S.multiCanvasBundles || [])) {
-    const sv = (b.data.shots || []).find(s => s.row.id === sid);
-    if (sv) return sv;
+  const wx = cam.x + (clientX - r.left) / cam.zoom;
+  const wy = cam.y + (clientY - r.top) / cam.zoom;
+  const vis = visibleNodesForRender();
+  for (let i = vis.length - 1; i >= 0; i--) {
+    const n = vis[i];
+    if (opts.excludeId && n.id === opts.excludeId) continue;
+    if (opts.skipSection && n.kind === 'section') continue;
+    if (opts.skipLocked && isGeomLocked(n)) continue;
+    const h = n.kind === 'section' && isSectionCollapsed(n.id) ? 48 : n.h;
+    if (wx >= n.x && wx <= n.x + n.w && wy >= n.y && wy <= n.y + h) return n;
   }
   return null;
 }
 
-function renderInspector() {
-  const slot = document.getElementById('inspector-slot');
-  if (!slot) return;
-  document.body.classList.toggle('insp-open', !!(S.tab === 'canvas' && S.inspectorOpen));
-  if (!S.inspectorOpen) {
-    slot.innerHTML = `<button class="btn sm flick-insp-pill" id="insp-open-btn" title="Open shot inspector">${icon('panel', 13)} Inspector</button>`;
-    document.getElementById('insp-open-btn').onclick = () => { S.inspectorOpen = true; renderInspector(); requestCanvasDraw(); };
+function hitWireAt(clientX, clientY) {
+  const shell = document.getElementById('canvas-shell');
+  if (!shell || !CV._wireHits) return null;
+  const r = shell.getBoundingClientRect();
+  const x = clientX - r.left, y = clientY - r.top;
+  let best = null, bestD = 8;
+  for (const wh of CV._wireHits) {
+    for (let i = 0; i < wh.pts.length - 1; i++) {
+      const p1 = wh.pts[i], p2 = wh.pts[i + 1];
+      const dx = p2.x - p1.x, dy = p2.y - p1.y;
+      const len2 = dx * dx + dy * dy || 1;
+      let t = ((x - p1.x) * dx + (y - p1.y) * dy) / len2;
+      t = Math.max(0, Math.min(1, t));
+      const d = Math.hypot(x - (p1.x + t * dx), y - (p1.y + t * dy));
+      if (d < bestD) { bestD = d; best = wh.id; }
+    }
+  }
+  return best;
+}
+
+// ---------------- Core node mutations ----------------
+
+function focusTextareaForNode(id) {
+  requestAnimationFrame(() => {
+    const el = CV.domNodes.get(id);
+    if (!el) return;
+    const ta = el.querySelector('.cv-note-ta, .cv-label-ta');
+    if (ta) {
+      ta.focus({ preventScroll: true });
+      try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
+    }
+  });
+}
+
+async function createNodeOfKind(kind, worldPos, opts = {}) {
+  const canvasId = opts.canvasId || defaultCanvasId();
+  if (!canvasId) { toast('No scene canvas available in current view — switch to Current scene first', true); return null; }
+  flushAllNoteSaves();
+  const id = opts.id || nodeUid('n');
+  let w = opts.w, h = opts.h;
+  if (kind === 'section') { w = w || 640; h = h || 420; }
+  else if (kind === 'text_label') { w = w || 280; h = h || 64; }
+  else { w = w || 300; h = h || 210; }
+  const x = worldPos ? worldPos.x - (opts.center === false ? 0 : w / 2) : viewportCenterWorld().x - w / 2;
+  const y = worldPos ? worldPos.y - (opts.center === false ? 0 : h / 2) : viewportCenterWorld().y - h / 2;
+  let parentId = opts.parentId !== undefined ? opts.parentId : '';
+  if (!parentId && kind !== 'section') {
+    const sec = findSectionAtPoint(x + w / 2, y + h / 2);
+    if (sec) parentId = sec.id;
+  }
+  const body = opts.body !== undefined ? opts.body : (kind === 'text_label' ? 'Text' : '');
+  const op = {
+    op: 'add', id, kind, title: opts.title || '', body,
+    x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h), parent_id: parentId,
+  };
+  if (opts.refId !== undefined) op.ref_id = opts.refId;
+  if (opts.color) op.color = opts.color;
+  else if (kind === 'section') op.color = PRESET_COLORS[Math.floor(Math.random() * PRESET_COLORS.length)];
+  const res = await runBatch(canvasId, [op]).catch(e => { toast(e.message || 'Could not create node', true); return null; });
+  if (!res) return null;
+  S.canvasSel = new Set([id]);
+  syncNodesDom();
+  applyCamera({ noSave: true });
+  CV.hooks.loadCanvasData && CV.hooks.loadCanvasData({ quiet: true }).then(() => { syncNodesDom(); requestCanvasDraw(); }).catch(() => {});
+  if (opts.edit !== false) {
+    if (kind === 'section') {
+      requestAnimationFrame(() => {
+        const el = CV.domNodes.get(id);
+        const ti = el && el.querySelector('[data-sec-title]');
+        if (ti) { ti.focus({ preventScroll: true }); ti.select(); }
+      });
+    } else if (kind === 'text_note' || kind === 'text_label') focusTextareaForNode(id);
+  }
+  return id;
+}
+
+function deleteNodes(idsOpt, includeSectionContents = false) {
+  const ids = (idsOpt || Array.from(S.canvasSel)).filter(id => CV.nodes.has(id));
+  if (!ids.length) {
+    if (CV.selectedEdgeId) {
+      const e = CV.edgeMap.get(CV.selectedEdgeId);
+      if (e) {
+        runBatchAndSync(e.canvas_id, [{ op: 'edge_del', id: e.id }], { silentSkip: true }).then(() => {
+          CV.selectedEdgeId = ''; syncAll();
+        });
+        toast('Wire removed');
+      }
+    }
     return;
   }
-  const sv = currentSv();
-  const tabs = [['direction', 'Direction'], ['lighting', 'Lighting'], ['takes', 'Takes'], ['continuity', 'Continuity']];
-  slot.innerHTML = `
-    <div class="inspector flick-insp">
-      <div class="insp-head">
-        <div style="min-width:0">
-          <div class="insp-title">${sv ? `Shot #${sv.row.shot_number}` : 'Scene Inspector'}</div>
-          <div class="insp-sub">${esc(sv ? labelFrom(SIZE_OPTS, sv.row.size) + ' · ' + sv.row.status : 'Select a shot card on canvas')}</div>
-        </div>
-        <button class="btn ghost sm" id="insp-close-btn">✕</button>
-      </div>
-      <div class="insp-tabs">${tabs.map(([k, l]) => `<button class="insp-tab ${S.inspTab === k ? 'active' : ''}" data-it="${k}">${l}</button>`).join('')}</div>
-      <div class="insp-body" id="insp-body"></div>
-    </div>`;
-  document.getElementById('insp-close-btn').onclick = () => { S.inspectorOpen = false; renderInspector(); requestCanvasDraw(); };
-  slot.querySelectorAll('[data-it]').forEach(b => { b.onclick = () => { S.inspTab = b.dataset.it; renderInspector(); }; });
-  const body = document.getElementById('insp-body');
-  if (!sv) { body.innerHTML = `<div class="muted">Click any shot card on the canvas to inspect and direct it.</div>`; return; }
-  const r = sv.row;
-  if (S.inspTab === 'lighting') { renderLightingTab(body, sv); return; }
-  if (S.inspTab === 'takes') { renderTakesTab(body, sv); return; }
-  if (S.inspTab === 'continuity') { renderContinuityTab(body, r); return; }
+  flushAllNoteSaves();
+  const opsByCanvas = {};
+  const pushOp = (cid, op) => { if (!opsByCanvas[cid]) opsByCanvas[cid] = []; opsByCanvas[cid].push(op); };
+  const nonSecIds = [];
+  const secIds = [];
+  let lockedSkippedCount = 0;
 
-  body.innerHTML = `
-    ${jumpSelectHtml()}
-    <div style="display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap"><span class="badge teal">${esc(r.purpose)}</span><span class="badge gold">${r.focal_mm}mm</span><span class="badge">${r.duration_ms}ms</span></div>
-    <label class="field-label"><span>Shot description</span></label>
-    <textarea class="txt" id="id-desc" style="width:100%">${esc(r.description)}</textarea>
-    <label class="field-label"><span>Action</span></label>
-    <textarea class="txt" id="id-action" style="width:100%;min-height:48px">${esc(r.action)}</textarea>
-    <label class="field-label"><span>Shot size</span></label>
-    <div class="preset-chips">${SIZE_OPTS.map(o => `<button class="preset-chip ${r.size === o[0] ? 'active' : ''}" data-sz="${o[0]}">${o[1]}</button>`).join('')}</div>
-    <label class="field-label"><span>Angle</span></label>
-    <div class="preset-chips">${ANGLE_OPTS.map(o => `<button class="preset-chip ${r.angle === o[0] ? 'active' : ''}" data-ang="${o[0]}">${o[1]}</button>`).join('')}</div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
-      <div><label class="field-label">Lens mm</label><input type="number" class="inp" id="id-focal" value="${r.focal_mm}" style="width:100%"></div>
-      <div><label class="field-label">Duration (s)</label><input type="number" step="0.1" class="inp" id="id-dur" value="${(r.duration_ms / 1000).toFixed(1)}" style="width:100%"></div>
-      <div><label class="field-label">Move</label><select class="sel" id="id-move" style="width:100%">${MOVE_OPTS.map(o => `<option value="${o[0]}" ${r.move_kind === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
-      <div><label class="field-label">Status</label>${statusSelectHtml(r.status, 'id="id-status" style="width:100%"')}</div>
-    </div>
-    <label class="field-label"><span>Dialogue</span></label>
-    <textarea class="txt" id="id-dlg" style="width:100%;min-height:44px">${esc(r.dialogue)}</textarea>
-    <label class="field-label"><span>Compiled prompt</span></label>
-    <div class="prompt-box" style="font-size:10.5px;max-height:120px;overflow-y:auto">${esc(r.prompt_override || sv.prompt_preview)}</div>
-    <div style="display:flex;gap:6px;margin-top:12px;flex-wrap:wrap">
-      <button class="btn primary sm" id="id-gen-frame">Render frame</button>
-      <button class="btn sm" id="id-gen-video">Animate</button>
-      <button class="btn ghost sm" id="id-save">Save</button>
-    </div>`;
-  bindJump(body);
-  body.querySelectorAll('[data-sz]').forEach(b => b.onclick = () => patchShot(r.id, 'size', b.dataset.sz).then(() => renderInspector()));
-  body.querySelectorAll('[data-ang]').forEach(b => b.onclick = () => patchShot(r.id, 'angle', b.dataset.ang).then(() => renderInspector()));
-  document.getElementById('id-status').onchange = e => patchShot(r.id, 'status', e.target.value);
-  document.getElementById('id-move').onchange = e => patchShot(r.id, 'move_kind', e.target.value);
-  document.getElementById('id-focal').onchange = e => patchShot(r.id, 'focal_mm', parseInt(e.target.value || '35', 10));
-  document.getElementById('id-dur').onchange = e => patchShot(r.id, 'duration_ms', Math.max(500, Math.round(parseFloat(e.target.value || '4') * 1000)));
-  document.getElementById('id-save').onclick = async () => {
-    try {
-      await api(`/api/v1/shots/${r.id}`, 'PATCH', { description: document.getElementById('id-desc').value, action: document.getElementById('id-action').value, dialogue: document.getElementById('id-dlg').value });
-      toast('Shot saved'); await refreshBundlesQuiet(); S.sbLoadedOnce = false;
-    } catch (e) { toast(e.message, true); }
-  };
-  document.getElementById('id-gen-frame').onclick = () => stageItemsModal([{ kind: 'frame', shot_id: r.id, scene_id: r.scene_id }], 'Generate frame');
-  document.getElementById('id-gen-video').onclick = () => stageItemsModal([{ kind: 'video', shot_id: r.id, scene_id: r.scene_id }], 'Generate motion clip');
-}
-
-function jumpSelectHtml() {
-  const opts = [];
-  (S.multiCanvasBundles || []).forEach(b => (b.data.shots || []).forEach(sv => opts.push(`<option value="${esc(sv.row.id)}" ${sv.row.id === selShotId() ? 'selected' : ''}>S#${sv.row.shot_number} · ${esc(sv.row.description.slice(0, 34))}</option>`)));
-  return `<select class="sel" id="insp-jump" style="width:100%;margin-bottom:10px;font-size:11px">${opts.join('')}</select>`;
-}
-function bindJump(body) {
-  const j = body.querySelector('#insp-jump');
-  if (j) j.onchange = () => {
-    S.canvasSel.clear();
-    const it = renderItems.find(x => x.kind === 'shot_card' && x.node.ref_id === j.value);
-    if (it) { S.canvasSel = new Set([it.node.id]); centerOn(it.x, it.y); }
-    renderInspector(); requestCanvasDraw();
-  };
-}
-
-async function patchShot(shotId, field, val) {
-  try {
-    await api(`/api/v1/shots/${shotId}`, 'PATCH', { [field]: val });
-    S.sbLoadedOnce = false;
-    await refreshBundlesQuiet();
-    requestCanvasDraw();
-  } catch (e) { toast(e.message, true); }
-}
-
-async function refreshBundlesQuiet() {
-  S.multiCanvasBundles = await Promise.all(visibleSceneRows().map(fetchSceneCanvasBundle));
-  if (S.multiCanvasBundles.length) S.canvasData = S.multiCanvasBundles[0].data;
-}
-
-function centerOn(wx, wy) {
-  const cvs = document.getElementById('scene-canvas-el');
-  if (!cvs) return;
-  S.canvasCam.x = wx - cvs.clientWidth / 2 / S.canvasCam.zoom;
-  S.canvasCam.y = wy - cvs.clientHeight / 2 / S.canvasCam.zoom;
-}
-
-function renderLightingTab(body, sv) {
-  const r = sv.row;
-  body.innerHTML = `
-    ${jumpSelectHtml()}
-    <label class="field-label"><span>Color temperature</span><b class="mono" id="lt-k">${r.kelvin}K</b></label>
-    <input type="range" class="kelvin-track" id="lt-slider" min="1800" max="10000" step="100" value="${r.kelvin}">
-    <label class="field-label"><span>Key direction</span></label>
-    <div class="light-grid" style="grid-template-columns:repeat(4,1fr)">
-      ${['camera left 10 o clock', 'camera left 45 degrees', 'camera right 45 degrees', 'back light rim', 'overhead top light', 'front soft', 'low angle underlight', 'practical side lamp'].map((d, i) => `<button class="light-dir-btn ${r.key_dir === d ? 'active' : ''}" data-kd="${d}">${['10h', 'L45', 'R45', 'Rim', 'Top', 'Front', 'Up', 'Pract'][i]}</button>`).join('')}
-    </div>
-    <label class="field-label"><span>Mood / contrast</span></label>
-    <select class="sel" id="lt-mood" style="width:100%">
-      ${['low-key deep shadow contrast', 'high contrast chiaroscuro', 'soft low contrast wrap', 'high-key luminous even', 'hard directional noir'].map(m => `<option value="${m}" ${r.light_mood === m ? 'selected' : ''}>${m}</option>`).join('')}
-    </select>
-    <div style="display:flex;gap:6px;margin-top:14px"><button class="btn sm primary" id="lt-apply-shot">Apply to shot</button><button class="btn sm" id="lt-apply-scene">Apply to scene</button></div>`;
-  bindJump(body);
-  let kdir = r.key_dir;
-  const sl = document.getElementById('lt-slider');
-  sl.oninput = () => document.getElementById('lt-k').textContent = sl.value + 'K';
-  body.querySelectorAll('[data-kd]').forEach(b => b.onclick = () => { kdir = b.dataset.kd; body.querySelectorAll('[data-kd]').forEach(x => x.classList.toggle('active', x === b)); });
-  document.getElementById('lt-apply-shot').onclick = async () => {
-    await api(`/api/v1/shots/${r.id}`, 'PATCH', { kelvin: parseInt(sl.value, 10), key_dir: kdir, light_mood: document.getElementById('lt-mood').value });
-    toast('Lighting saved to shot'); S.sbLoadedOnce = false;
-  };
-  document.getElementById('lt-apply-scene').onclick = async () => {
-    for (const sv2 of (currentSvData()?.shots || [])) await api(`/api/v1/shots/${sv2.row.id}`, 'PATCH', { kelvin: parseInt(sl.value, 10), key_dir: kdir, light_mood: document.getElementById('lt-mood').value });
-    toast('Lighting applied to all shots in scene'); S.sbLoadedOnce = false;
-  };
-}
-function currentSvData() {
-  const r = currentSv(); if (!r) return null;
-  return (S.multiCanvasBundles || []).find(b => b.scene.id === r.scene_id)?.data || null;
-}
-
-function renderTakesTab(body, sv) {
-  const r = sv.row;
-  const b = (S.multiCanvasBundles || []).find(x => x.scene.id === r.scene_id);
-  const takes = ((b && b.data.takes) || []).filter(t => t.shot_id === r.id);
-  body.innerHTML = `
-    ${jumpSelectHtml()}
-    <div class="muted" style="font-size:11px;margin-bottom:10px">${takes.length} take(s) · ${takes.filter(t => t.status === 'succeeded').length} ready</div>
-    <div class="takes-grid">${takes.map(t => `<div class="take-card ${(r.frame_take_id === t.id || r.video_take_id === t.id) ? 'in-use' : ''}">
-      ${t.thumb_path ? `<img src="${esc(mediaUrl(t.thumb_path))}" style="cursor:pointer" data-tv="${esc(mediaUrl(t.asset_path))}" data-k="${t.kind}">` : `<div style="aspect-ratio:2.39/1;background:var(--bg-3);display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--gold)">${esc(t.status)}</div>`}
-      <div class="take-card-foot">${t.status === 'succeeded' ? `<button class="btn ghost sm" data-tu="${esc(t.id)}" data-tkind="${t.kind}" style="font-size:10px;color:var(--teal)">Use</button>` : `<span class="badge gold">${esc(t.status)}</span>`}<span class="mono" style="font-size:9px">${esc(t.kind)}</span></div>
-    </div>`).join('')}</div>
-    <div id="insp-tk-pv" style="margin-top:10px"></div>
-    <div style="display:flex;gap:6px;margin-top:12px"><button class="btn primary sm" id="it-add-f">+ Frame</button><button class="btn sm" id="it-add-v">+ Video</button></div>`;
-  bindJump(body);
-  document.getElementById('it-add-f').onclick = () => stageItemsModal([{ kind: 'frame', shot_id: r.id, scene_id: r.scene_id }], 'New frame');
-  document.getElementById('it-add-v').onclick = () => stageItemsModal([{ kind: 'video', shot_id: r.id, scene_id: r.scene_id }], 'New video');
-  body.querySelectorAll('[data-tu]').forEach(btn => btn.onclick = async () => {
-    const kind = btn.dataset.tkind === 'video' ? 'video' : btn.dataset.tkind === 'sketch' ? 'sketch' : 'frame';
-    await api(`/api/v1/shots/${r.id}/select-take`, 'POST', { kind, take_id: btn.dataset.tu });
-    toast('Take placed in cut'); await refreshBundlesQuiet(); renderInspector(); requestCanvasDraw();
-  });
-  body.querySelectorAll('[data-tv]').forEach(im => im.onclick = () => {
-    document.getElementById('insp-tk-pv').innerHTML = im.dataset.k === 'video' || im.dataset.tv.endsWith('.mp4') ? `<video src="${esc(im.dataset.tv)}" controls autoplay loop style="width:100%;border-radius:8px"></video>` : `<img src="${esc(im.dataset.tv)}" style="width:100%;border-radius:8px">`;
-  });
-}
-
-function renderContinuityTab(body, r) {
-  body.innerHTML = `
-    ${jumpSelectHtml()}
-    <div class="muted" style="font-size:11.5px;line-height:1.5">Scene continuity notes apply across all shots of this scene.</div>
-    <label class="field-label"><span>Continuity note</span></label>
-    <textarea class="txt" id="ct-note" style="width:100%;min-height:120px" placeholder="Watch stopped at midnight; Ada's satchel on counter; rain outside windows…">${esc(r.scene_id && sceneDetail && sceneDetail.scene && sceneDetail.scene.id === r.scene_id ? sceneDetail.scene.cont_note || '' : '')}</textarea>
-    <button class="btn primary sm" style="margin-top:10px" id="ct-save">Save note</button>
-    <button class="btn ghost sm" style="margin-top:10px" id="ct-rep">Full continuity report</button>`;
-  bindJump(body);
-  document.getElementById('ct-save').onclick = async () => { await api(`/api/v1/scenes/${r.scene_id}`, 'PATCH', { cont_note: document.getElementById('ct-note').value }); toast('Continuity note saved'); };
-  document.getElementById('ct-rep').onclick = () => window.__appActions.openContinuityModal();
-}
-
-export async function updateCanvasFromServer() {
-  if (S.tab !== 'canvas') return;
-  try {
-    await refreshBundlesQuiet();
-    drawBoard();
-    const insp = document.querySelector('.inspector');
-    const typingInInsp = insp && insp.contains(document.activeElement) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-    if (!typingInInsp && S.inspectorOpen) {
-      // Only re-render takes/lighting counts gently, avoid overwriting direction textarea edits
-      if (S.inspTab === 'takes') renderInspector();
+  for (const id of ids) {
+    const n = CV.nodes.get(id);
+    if (n.kind === 'section') {
+      if (includeSectionContents) {
+        const desc = Array.from(descendantIds(id));
+        // Unlock section so its frame deletes; backend skips still-locked children which we reparent to root after
+        pushOp(n.canvas_id, { op: 'update', id, locked: 0 });
+        pushOp(n.canvas_id, { op: 'delete', id, node_ids: [id, ...desc] });
+        pushOp(n.canvas_id, { op: 'reparent', id, node_ids: [id, ...desc], parent_id: '' });
+        // Above reparent on surviving non-deleted ids: backend skips missing deleted ids automatically
+      } else {
+        const directKids = [];
+        for (const ch of CV.nodes.values()) if (ch.parent_id === id) directKids.push(ch.id);
+        pushOp(n.canvas_id, { op: 'update', id, locked: 0 });
+        if (directKids.length) pushOp(n.canvas_id, { op: 'reparent', id: directKids[0], node_ids: directKids, parent_id: '' });
+        pushOp(n.canvas_id, { op: 'delete', id, node_ids: [id] });
+      }
+      secIds.push(id);
+    } else {
+      if (isGeomLocked(n) || n.locked) { lockedSkippedCount++; continue; }
+      nonSecIds.push(n);
     }
+  }
+
+  // Group non-section deletes per canvas into single op (node_ids)
+  const byC = {};
+  for (const n of nonSecIds) { if (!byC[n.canvas_id]) byC[n.canvas_id] = []; byC[n.canvas_id].push(n.id); }
+  for (const [cid, idList] of Object.entries(byC)) {
+    // Filter out nodes in locked sections? Backend skips them anyway and reports skipped count — keep unlocked ones to avoid noise
+    pushOp(cid, { op: 'delete', id: idList[0] || '', node_ids: idList });
+  }
+
+  if (!nonSecIds.length && !secIds.length) {
+    syncAll();
+    if (lockedSkippedCount) toast(`${lockedSkippedCount} node(s) are locked or inside a locked section — unlock to delete`, true);
+    return;
+  }
+  for (const id of ids) S.canvasSel.delete(id);
+  syncAll();
+  runBatchesByCanvas(opsByCanvas, { silentSkip: true }).then(() => {
+    const delCount = nonSecIds.length + secIds.length;
+    if (delCount > 0) toastWithUndo(lockedSkippedCount ? `Deleted ${delCount} item(s) · ${lockedSkippedCount} locked kept` : `Deleted ${delCount} item(s)`);
+  });
+}
+
+function deleteSectionFrame(secId, withContents) {
+  deleteNodes([secId], !!withContents);
+}
+
+function duplicateNodes(idsOpt) {
+  const baseIds = (idsOpt || Array.from(S.canvasSel)).filter(id => CV.nodes.has(id));
+  if (!baseIds.length) return;
+  flushAllNoteSaves();
+  // Expand with descendants of selected sections so nested structure duplicates cleanly
+  const allIds = new Set(baseIds);
+  for (const id of baseIds) {
+    for (const did of descendantIds(id)) allIds.add(did);
+  }
+  const idMap = new Map();
+  for (const id of allIds) idMap.set(id, nodeUid('n'));
+  const opsByCanvas = {};
+  const pushOp = (cid, op) => { if (!opsByCanvas[cid]) opsByCanvas[cid] = []; opsByCanvas[cid].push(op); };
+
+  for (const oldId of allIds) {
+    const n = CV.nodes.get(oldId);
+    if (!n) continue;
+    const newParent = n.parent_id && idMap.has(n.parent_id) ? idMap.get(n.parent_id) : (n.parent_id || '');
+    const op = {
+      op: 'add', id: idMap.get(oldId), kind: n.kind, ref_id: n.ref_id,
+      title: n.title || '', body: n.body || '',
+      parent_id: newParent, x: Math.round(n.x + 36), y: Math.round(n.y + 36),
+      w: Math.round(n.w), h: Math.round(n.h),
+    };
+    const col = nodeColor(n.id);
+    if (col) op.color = col;
+    pushOp(n.canvas_id, op);
+  }
+  // Clone internal wires among duplicated nodes on the same canvas
+  for (const e of CV.edges) {
+    if (idMap.has(e.src_id) && idMap.has(e.dst_id)) {
+      const a = CV.nodes.get(e.src_id), b = CV.nodes.get(e.dst_id);
+      if (a && b && a.canvas_id === b.canvas_id) {
+        pushOp(a.canvas_id, { op: 'edge_add', id: nodeUid('e'), src_id: idMap.get(e.src_id), dst_id: idMap.get(e.dst_id), role: e.role, label: e.label || '' });
+      }
+    }
+  }
+  const newSel = baseIds.map(id => idMap.get(id)).filter(Boolean);
+  runBatchesByCanvas(opsByCanvas, { silentSkip: true }).then(async () => {
+    await loadCanvasData({ quiet: true }).catch(() => {});
+    S.canvasSel = new Set(newSel);
+    syncAll();
+    toast(`Duplicated ${newSel.length} item(s)`);
+  });
+}
+
+function applyColorToNodes(nodes, hex) {
+  const opsByCanvas = {};
+  for (const n of nodes) {
+    if (!opsByCanvas[n.canvas_id]) opsByCanvas[n.canvas_id] = [];
+    opsByCanvas[n.canvas_id].push({ op: 'update', id: n.id, color: hex });
+  }
+  runBatchesByCanvas(opsByCanvas, { silentSkip: true });
+}
+
+function setLockForNodes(nodes, lockedVal) {
+  const opsByCanvas = {};
+  for (const n of nodes) {
+    if (!opsByCanvas[n.canvas_id]) opsByCanvas[n.canvas_id] = [];
+    opsByCanvas[n.canvas_id].push({ op: n.kind === 'section' ? 'section_props' : 'update', id: n.id, locked: lockedVal });
+  }
+  runBatchesByCanvas(opsByCanvas, { silentSkip: true });
+}
+
+function groupSelectionIntoSection() {
+  const selIds = Array.from(S.canvasSel).filter(id => CV.nodes.has(id));
+  if (!selIds.length) { toast('Select nodes first'); return; }
+  // Group per canvas_id so nodes stay on their own scene canvas
+  const byCanvas = new Map();
+  for (const id of selIds) {
+    const n = CV.nodes.get(id);
+    // Skip a section if it is already inside a selected section
+    byCanvas.set(n.canvas_id, [...(byCanvas.get(n.canvas_id) || []), n]);
+  }
+  const opsByCanvas = {};
+  const newSecIds = [];
+  for (const [cid, list] of byCanvas) {
+    // Compute bbox over selected nodes (include direct children not already covered)
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of list) {
+      if (n.x < minX) minX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.x + n.w > maxX) maxX = n.x + n.w;
+      if (n.y + n.h > maxY) maxY = n.y + n.h;
+    }
+    const bx = Math.round(minX - 44), by = Math.round(minY - 72);
+    const bw = Math.round(maxX - minX + 88), bh = Math.round(maxY - minY + 116);
+    const secId = nodeUid('sec');
+    newSecIds.push(secId);
+    const title = autoSectionTitle(list);
+    const ops = [
+      { op: 'add', id: secId, kind: 'section', title, body: '', x: bx, y: by, w: bw, h: bh, color: '#f4d7bf', parent_id: '' },
+    ];
+    for (const n of list) ops.push({ op: 'reparent', id: n.id, node_ids: [n.id], parent_id: secId });
+    opsByCanvas[cid] = ops;
+  }
+  runBatchesByCanvas(opsByCanvas, { silentSkip: true }).then(async () => {
+    await loadCanvasData({ quiet: true }).catch(() => {});
+    S.canvasSel = new Set(newSecIds);
+    syncAll();
+    toast('Grouped selection into section');
+  });
+}
+
+function autoSectionTitle(list) {
+  const kinds = new Set(list.map(n => n.kind));
+  if (kinds.size === 1) {
+    const k = list[0].kind;
+    if (k === 'text_note') return 'Notes';
+    if (k === 'image_ref') return 'Reference Images';
+    if (k === 'shot_card') return 'Shots';
+    if (k === 'gen_frame' || k === 'gen_image') return 'Generated Images';
+    if (k === 'gen_video' || k === 'video_ref') return 'Videos';
+    if (k === 'character_card') return 'Characters';
+    if (k === 'location_card') return 'Locations';
+  }
+  return 'Section';
+}
+
+async function runTidy(mode, nodeIds, opts = {}) {
+  const m = mode || getPrefs().tidyMode || 'grid';
+  setPref('tidyMode', m);
+  const cids = new Set(CV.bundles.map(b => b.canvas && b.canvas.id).filter(Boolean));
+  if (!cids.size) return;
+  let okCount = 0;
+  for (const cid of cids) {
+    try {
+      await api(`/api/v1/canvases/${encodeURIComponent(cid)}/tidy`, 'POST', { mode: m, node_ids: nodeIds || [] });
+      okCount++;
+    } catch (e) { toast(e.message || 'Tidy failed', true, 4200); }
+  }
+  await loadCanvasData({ quiet: true }).catch(() => {});
+  syncAll();
+  if (opts.fit !== false) {
+    const sel = (nodeIds && nodeIds.length) ? (nodeIds || []).map(id => CV.nodes.get(id)).filter(Boolean) : visibleNodesForRender();
+    fitNodes(sel);
+  }
+  if (okCount) toast(nodeIds && nodeIds.length ? `Tidied ${nodeIds.length} selected node(s)` : 'Tidied canvas layout');
+}
+
+function undoLocal() { undoCanvasLocal(); }
+
+// ---------------- Upload & placement ----------------
+
+async function refreshAssetsListOnly() {
+  try {
+    const r = await api(`/api/v1/assets?project_id=${encodeURIComponent(S.projectId)}`);
+    reindexAssets((r && r.items) || [], (r && r.folders) || []);
+    CV.lastAssetsFetch = Date.now();
   } catch {}
 }
 
-function open2DPlanModal() {
-  openModal('2D Top-Down Blocking & Lighting Plan', `
-    <div class="muted" style="font-size:12px;margin-bottom:10px">Top-down schematic of cameras, subject marks, 180° axis and key/fill lighting.</div>
-    <canvas id="plan2d-cv" width="1100" height="560" style="width:100%;border-radius:10px;border:1px solid var(--line-strong);background:#0d1119"></canvas>
-  `, `<button class="btn ghost" id="p2d-close">Close</button><button class="btn primary" id="p2d-dl">Download PNG</button>`, 'wide');
-  const cv = document.getElementById('plan2d-cv');
-  const ctx = cv.getContext('2d');
-  ctx.fillStyle = '#0d1119'; ctx.fillRect(0, 0, 1100, 560);
-  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
-  for (let x = 0; x < 1100; x += 25) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 560); ctx.stroke(); }
-  for (let y = 0; y < 560; y += 25) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(1100, y); ctx.stroke(); }
-  ctx.strokeStyle = 'rgba(92,196,182,0.55)'; ctx.lineWidth = 3; ctx.strokeRect(120, 90, 860, 360);
-  ctx.fillStyle = '#5cc4b6'; ctx.font = '600 14px sans-serif'; ctx.fillText('STAGE FLOOR — NORTH WALL', 132, 112);
-  ctx.setLineDash([10, 8]); ctx.strokeStyle = '#e8ab4b'; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.moveTo(180, 280); ctx.lineTo(920, 280); ctx.stroke(); ctx.setLineDash([]);
-  ctx.fillStyle = '#e8ab4b'; ctx.fillText('180° ACTION AXIS', 180, 270);
-  (S.bundle.characters || []).slice(0, 5).forEach((c, i) => {
-    const cx = 410 + i * 80, cy = 255;
-    ctx.beginPath(); ctx.arc(cx, cy, 20, 0, Math.PI * 2); ctx.fillStyle = c.color_hex || '#a38cf7'; ctx.fill();
-    ctx.fillStyle = '#fff'; ctx.font = '700 13px sans-serif'; ctx.fillText(String.fromCharCode(65 + i), cx - 5, cy + 5);
-    ctx.fillStyle = '#e8e5dc'; ctx.font = '12px sans-serif'; ctx.fillText(c.name, cx - 32, cy - 30);
-  });
-  const shots = (S.multiCanvasBundles || []).flatMap(b => b.data.shots || []);
-  shots.slice(0, 8).forEach((sv, i) => {
-    const cx = 230 + i * 92, cy = 345 + (i % 2) * 32;
-    ctx.beginPath(); ctx.moveTo(cx, cy - 12); ctx.lineTo(cx - 13, cy + 12); ctx.lineTo(cx + 13, cy + 12); ctx.closePath(); ctx.fillStyle = '#e2b35e'; ctx.fill();
-    ctx.fillStyle = '#f5dfaf'; ctx.font = '11px monospace'; ctx.fillText(`S#${sv.row.shot_number}`, cx - 12, cy + 28);
-  });
-  document.getElementById('p2d-close').onclick = closeModal;
-  document.getElementById('p2d-dl').onclick = () => { const a = document.createElement('a'); a.href = cv.toDataURL('image/png'); a.download = 'blocking_plan.png'; a.click(); };
+function showUploadStatus(text) {
+  const el = document.getElementById('cv-upload-status');
+  if (!el) return;
+  if (!text) { el.style.display = 'none'; return; }
+  el.style.display = 'flex';
+  el.textContent = text;
 }
 
-window.__cvModel = () => ({
-  items: renderItems.map(it => ({ kind: it.kind, id: it.node.id, ref_id: it.node.ref_id, title: it.node.title, x: it.x, y: it.y, w: it.w, h: it.h, takeStatus: it.take ? it.take.status : '' })),
-  groups: renderGroups.filter(g => !g.suppressed).map(g => ({ key: g.key, title: g.title, outer: !!g.outer, collapsed: g.collapsed, x: g.x, y: g.y, w: g.w, h: g.h, sceneId: g.sceneId })),
-  cam: { ...S.canvasCam },
-  runPills: runPills.map(r => ({ x: r.x, y: r.y, w: r.w, h: r.h, nodeId: r.node.id })),
-});
+async function handleFilesUpload(fileList, worldPoint, opts = {}) {
+  const files = Array.from(fileList || []).filter(f => f && f.size >= 0);
+  if (!files.length) return;
+  flushAllNoteSaves();
+  const canvasId = opts.canvasId || defaultCanvasId();
+  if (!canvasId) { toast('Open a scene canvas before uploading', true); return; }
+  // Move to single-scene canvas so batch calls target right canvas
+  const b = CV.bundles.find(x => x.canvas && x.canvas.id === canvasId);
+  const placed = [];
+  const errs = [];
+  showUploadStatus(`Uploading 0 of ${files.length}…`);
+
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    showUploadStatus(`Uploading ${i + 1} of ${files.length}: ${f.name}`);
+    try {
+      const b64 = await readFileAsB64(f);
+      const mime = f.type || '';
+      const kind = mime.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(f.name) ? 'video'
+        : mime.startsWith('audio/') || /\.(wav|mp3|m4a|ogg|aac|flac)$/i.test(f.name) ? 'audio' : 'image';
+      const asset = await api('/api/v1/assets/upload', 'POST', {
+        project_id: S.projectId, filename: f.name, data_b64: b64, kind, folder_id: '',
+      });
+      const col = i % 3, row = Math.floor(i / 3);
+      const startX = (worldPoint ? worldPoint.x : viewportCenterWorld().x) - 170;
+      const startY = (worldPoint ? worldPoint.y : viewportCenterWorld().y) - 110;
+      const px = startX + col * 400, py = startY + row * 340;
+      const node = await api('/api/v1/assets/place-on-canvas', 'POST', {
+        canvas_id: canvasId, asset_id: asset.id, x: Math.round(px), y: Math.round(py), title: f.name,
+      });
+      placed.push({ node, asset });
+    } catch (e) {
+      errs.push(`${f.name}: ${e.message || 'upload failed'}`);
+    }
+  }
+  showUploadStatus(null);
+  if (errs.length) toast(errs[0], true, 5200);
+  if (!placed.length) return;
+
+  await refreshAssetsListOnly();
+
+  // Compute proper aspect-fit card heights and section wrap in ONE batch per canvas
+  const nw = placed[0].node.canvas_id || canvasId;
+  const ops = [];
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  placed.forEach(({ node, asset }) => {
+    const live = CV.nodes.get(node.id) || node;
+    let w = live.w || 360, h = live.h || 260;
+    if (asset.kind === 'audio') { w = 380; h = 150; }
+    else {
+      const aw = asset.width || 16, ah = asset.height || 9;
+      const mediaH = Math.max(120, Math.min(440, Math.round(w * (ah / aw))));
+      w = 360; h = mediaH + 96;
+    }
+    if (live.x < minX) minX = live.x;
+    if (live.y < minY) minY = live.y;
+    if (live.x + w > maxX) maxX = live.x + w;
+    if (live.y + h > maxY) maxY = live.y + h;
+    ops.push({ op: 'update', id: live.id, w, h, x: live.x, y: live.y });
+  });
+
+  const newIds = placed.map(p => p.node.id);
+  if (placed.length >= 2) {
+    const secId = nodeUid('sec');
+    const allImages = placed.every(p => p.asset.kind === 'image');
+    const secTitle = allImages ? 'Reference Images' : 'Uploaded Media';
+    ops.push({ op: 'add', id: secId, kind: 'section', title: secTitle, x: Math.round(minX - 40), y: Math.round(minY - 68), w: Math.round(maxX - minX + 80), h: Math.round(maxY - minY + 108), color: '#f4d7bf' });
+    for (const id of newIds) ops.push({ op: 'reparent', id, node_ids: [id], parent_id: secId });
+    S.canvasSel = new Set([secId]);
+  } else {
+    S.canvasSel = new Set(newIds);
+  }
+
+  await runBatch(nw, ops).catch(e => toast(e.message, true));
+  await loadCanvasData({ quiet: true }).catch(() => {});
+  if (opts.afterAsset && placed.length) {
+    const anchor = CV.nodes.get(opts.afterAsset);
+    let dstNode = anchor;
+    if (anchor && anchor.kind === 'text_note') {
+      const pe = CV.edges.find(ed => ed.src_id === anchor.id && ed.role === 'prompt');
+      dstNode = pe ? CV.nodes.get(pe.dst_id) : null;
+    }
+    const firstNodeId = (CV.nodes.get(placed[0].node.id) || placed[0].node).id;
+    if (dstNode && dstNode.canvas_id === canvasId) {
+      await api(`/api/v1/canvases/${encodeURIComponent(canvasId)}/edges`, 'POST', { src_id: firstNodeId, dst_id: dstNode.id, role: 'identity' }).catch(() => {});
+      await loadCanvasData({ quiet: true }).catch(() => {});
+    }
+  }
+  syncAll();
+  toast(`Placed ${placed.length} item(s) on canvas`);
+}
+
+function triggerUploadPicker(opts = {}) {
+  const inp = document.getElementById('cv-file-input');
+  if (!inp) return;
+  CV._uploadPickerOpts = opts;
+  inp.click();
+}
+
+// ---------------- Node & selection actions for shell delegation ----------------
+
+function startInlineRename(n, btnEl) {
+  const tb = btnEl && btnEl.closest('.cv-topbar-node');
+  if (!tb) { toast(n.title || nodeDisplayTitle(n)); return; }
+  const titleBtn = tb.querySelector('.cv-tb-title-btn');
+  if (!titleBtn || tb.querySelector('.cv-rename-input')) return;
+  const inp = document.createElement('input');
+  inp.type = 'text';
+  inp.className = 'cv-rename-input';
+  inp.dataset.nodeTitleInp = n.id;
+  inp.value = n.title || nodeDisplayTitle(n);
+  titleBtn.replaceWith(inp);
+  inp.focus({ preventScroll: true });
+  inp.select();
+  inp.addEventListener('blur', () => {
+    // Re-render card header back to label after commit
+    setTimeout(() => { const el = CV.domNodes.get(n.id); if (el) { el.dataset.sig = ''; syncNodesDom(); } }, 80);
+  }, { once: true });
+}
+
+function findTextNoteSelection() {
+  for (const id of S.canvasSel) {
+    const n = CV.nodes.get(id);
+    if (n && n.kind === 'text_note' && n.id !== CV._menuSrcNodeId) return n;
+  }
+  return null;
+}
+
+async function deletePromptEdgeById(eid) {
+  if (!eid) return;
+  const ed = CV.edgeMap.get(eid);
+  if (ed) await runBatchAndSync(ed.canvas_id, [{ op: 'edge_del', id: eid }], { silentSkip: true });
+  else {
+    try { await api(`/api/v1/canvas-edges/${encodeURIComponent(eid)}`, 'DELETE'); } catch (e) { toast(e.message, true); }
+  }
+  CV.selectedEdgeId = '';
+  syncAll();
+}
+
+function animateMenuForNode(n, x, y) {
+  const t = takeForNode(n);
+  const sourceTakeId = (t && t.id) || '';
+  const shotId = (t && t.shot_id) || (n.kind === 'shot_card' ? n.ref_id : '') || '';
+  const doStage = async (modelId, provider) => {
+    const mi = modelInfo(modelId);
+    if (mi && !mi.available) { toast(`${mi.label} is unavailable — configure key in Settings`, true); return; }
+    const prompt = nodePrompt(n) || 'Cinematic motion, gentle camera movement';
+    const item = {
+      kind: 'video', scene_id: n.scene_id || S.activeSceneId || '', shot_id: shotId,
+      prompt, motion_prompt: prompt, model: modelId, provider,
+      place_node: true, source_take_id: sourceTakeId, source_node_id: n.id, seed: -1,
+    };
+    await stageItems([item]);
+  };
+  const wanOk = modelAvailableFor('wan22-i2v');
+  const localOk = modelAvailableFor('studio_animatic');
+  showExtMenu(x, y, [
+    { label: 'Animate (Local Motion Clip — Free)', icon: 'video', subtitle: 'Offline MP4 on this machine · $0', disabled: !localOk, action: () => doStage('studio_animatic', 'local') },
+    { label: 'Animate (Wan 2.2 I2V — RunPod)', icon: 'spark', subtitle: wanOk ? 'Cloud image-to-video render' : 'Key / endpoint not configured', disabled: !wanOk, action: () => doStage('wan22-i2v', 'runpod') },
+    { label: 'Pick another video model…', icon: 'panel', action: () => openStagePromptModal('video', n) },
+  ]);
+}
+
+function modelAvailableFor(id) {
+  const m = modelInfo(id);
+  return m ? !!m.available : false;
+}
+
+function extractMenuItems(n) {
+  const runEx = async (pos) => {
+    closeExtMenus();
+    await extractFrameFromNode(n, pos);
+  };
+  const threeBtnRow = `<div class="cv-extract-row">
+    <span class="cv-extract-lbl">${icon('image', 14)} <span>Extract Frame</span></span>
+    <div class="cv-extract-btns">
+      <button type="button" class="cv-ex-btn" data-ex-pos="first" title="Extract first frame">${svgIconRaw('<path d="M6 5v14M19 6l-7 6 7 6"/>', 14)}</button>
+      <button type="button" class="cv-ex-btn" data-ex-pos="at" title="Extract frame at current playhead">${svgIconRaw('<path d="M12 4v12M7 11l5 5 5-5M5 20h14"/>', 14)}</button>
+      <button type="button" class="cv-ex-btn" data-ex-pos="last" title="Extract last frame">${svgIconRaw('<path d="M18 5v14M5 6l7 6-7 6"/>', 14)}</button>
+    </div>
+  </div>`;
+  const items = [
+    {
+      rowHtml: threeBtnRow,
+      bind: (el) => {
+        el.querySelectorAll('[data-ex-pos]').forEach(b => {
+          b.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); runEx(b.dataset.exPos); });
+        });
+      },
+    },
+    { label: 'First frame', icon: 'film', hint: '|←', action: () => runEx('first') },
+    { label: 'Frame at current playhead', icon: 'frame', hint: '↓', action: () => runEx('at') },
+    { label: 'Last frame', icon: 'film', hint: '→|', action: () => runEx('last') },
+  ];
+  return items;
+}
+
+function wireRefFromMenuOrPick(n, ev) {
+  // Arm click-to-target wiring from this node (also supports drag from its right port)
+  CV.pickRef = { dir: 'out', srcId: n.id, role: null };
+  CV.wireDraft = { srcId: n.id, x: n.x + n.w, y: n.y + n.h / 2 };
+  CV.wireSticky = true;
+  syncPickBanner();
+  requestCanvasDraw();
+  toast('Click a target card to wire, or press Esc to cancel');
+}
+
+async function handleNodeAction(act, n, btnEl, ev) {
+  if (n.kind !== 'section' || act.startsWith('sec-')) {
+    // continue for non-section actions and section-* on section
+  }
+  if (!n) return;
+  switch (act) {
+    case 'del': deleteNodes([n.id]); break;
+    case 'dup': duplicateNodes(n && S.canvasSel.has(n.id) && S.canvasSel.size > 1 ? undefined : [n.id]); break;
+    case 'download': downloadNodeAsset(n); break;
+    case 'fullscreen': openNodeFullscreen(n); break;
+    case 'rename': startInlineRename(n, btnEl); break;
+    case 'copy-prompt': copyText(nodePrompt(n), 'Prompt copied'); break;
+    case 'toggle-prompt':
+      if (CV.expandedPrompts.has(n.id)) CV.expandedPrompts.delete(n.id); else CV.expandedPrompts.add(n.id);
+      syncNodesDom();
+      syncMediaPositions();
+      requestCanvasDraw();
+      break;
+    case 'run-gen': {
+      const gid = btnEl.dataset.gid || (genForNode(n) && genForNode(n).id) || '';
+      if (gid) await runGenById(gid);
+      else await retryNodeGen(n);
+      break;
+    }
+    case 'cancel-gen': {
+      const gid = btnEl.dataset.gid;
+      if (!gid) break;
+      try {
+        await api(`/api/v1/generations/${encodeURIComponent(gid)}/cancel`, 'POST');
+        toast('Generation cancelled');
+        await loadCanvasData({ quiet: true });
+        syncAll();
+      } catch (e) { toast(e.message || 'Cancel failed', true); }
+      break;
+    }
+    case 'retry': await retryNodeGen(n); break;
+    case 'animate': {
+      const r = btnEl.getBoundingClientRect();
+      animateMenuForNode(n, r.left, r.bottom + 4);
+      break;
+    }
+    case 'wire-ref': wireRefFromMenuOrPick(n, ev); break;
+    case 'extract-menu': {
+      const r = btnEl.getBoundingClientRect();
+      showExtMenu(r.left, r.bottom + 4, extractMenuItems(n));
+      break;
+    }
+    case 'aud-toggle': toggleAudioNode(n.id); break;
+    case 'note-color':
+    case 'sec-color': {
+      const r = (btnEl || CV.domNodes.get(n.id) || { getBoundingClientRect: () => ({ left: 100, top: 100, right: 180, bottom: 140, width: 80, height: 40 }) }).getBoundingClientRect();
+      const cur = nodeColor(n.id) || (n.kind === 'text_note' ? '#f4d7bf' : '#f4d7bf');
+      openColorRowAt({ left: r.left, top: r.bottom, width: r.width, height: 20 }, cur, hex => {
+        runBatchAndSync(n.canvas_id, [{ op: n.kind === 'section' ? 'section_props' : 'update', id: n.id, color: hex }], { silentSkip: true });
+      });
+      break;
+    }
+    case 'link-note': {
+      // Offer instant link to staged/visible generation nodes on the same canvas, or click-pick
+      const sameCv = Array.from(CV.nodes.values()).filter(x =>
+        x.id !== n.id && x.canvas_id === n.canvas_id && (x.kind === 'gen_frame' || x.kind === 'gen_video' || x.kind === 'gen_image'));
+      const items = [];
+      const linkedIds = new Set(CV.edges.filter(e => e.src_id === n.id && e.role === 'prompt').map(e => e.dst_id));
+      if (sameCv.length) {
+        items.push({ label: 'Link prompt wire to generation…', disabled: true });
+        for (const t of sameCv.slice(0, 14)) {
+          items.push({
+            label: nodeDisplayTitle(t).slice(0, 36),
+            subtitle: `${t.kind.replace('_', ' ')}${linkedIds.has(t.id) ? ' · linked' : ''}`,
+            icon: 'link',
+            action: async () => {
+              try {
+                await api(`/api/v1/canvases/${encodeURIComponent(n.canvas_id)}/edges`, 'POST', { src_id: n.id, dst_id: t.id, role: 'prompt', label: '' });
+                toast('Prompt wire connected — note edits now sync');
+                await loadCanvasData({ quiet: true });
+                syncAll();
+                openGenPanelFor(n.id, t.kind === 'gen_video' ? 'video' : 'frame');
+              } catch (err) { toast(err.message || 'Could not connect wire', true, 4200); }
+            },
+          });
+        }
+        items.push({ divider: true });
+      }
+      items.push({ label: 'Click target node on canvas…', icon: 'compass', action: () => { CV.pickRef = { dir: 'out', srcId: n.id, role: 'prompt' }; syncPickBanner(); } });
+      const r = (btnEl || CV.domNodes.get(n.id)).getBoundingClientRect();
+      showExtMenu(r.right + 4, r.bottom - 80, items);
+      break;
+    }
+    case 'open-gen-panel':
+      openGenPanelFor(n.id, 'frame');
+      break;
+    case 'gen-img':
+      openGenPanelFor(n.id, 'frame');
+      break;
+    case 'gen-vid':
+      openGenPanelFor(n.id, 'video');
+      break;
+    case 'edit-merge':
+      openEditMergeModal(n);
+      break;
+    case 'disconnect-prompt':
+      await deletePromptEdgeById(btnEl.dataset.eid);
+      break;
+    case 'sec-collapse':
+      await runBatchAndSync(n.canvas_id, [{ op: 'section_props', id: n.id, collapsed: isSectionCollapsed(n.id) ? 0 : 1 }], { silentSkip: true });
+      break;
+    case 'sec-lock':
+      await runBatchAndSync(n.canvas_id, [{ op: 'section_props', id: n.id, locked: n.locked ? 0 : 1 }], { silentSkip: true });
+      break;
+    case 'sec-del':
+      deleteSectionFrame(n.id, false);
+      break;
+    default:
+      break;
+  }
+}
+
+// ---------------- Context menus ----------------
+
+function colorSubmenuItems(nodes) {
+  const first = nodes[0];
+  const curCol = first ? nodeColor(first.id) : '';
+  const swatches = `<div class="cv-quick-swatches">${PRESET_COLORS.map(c => `<button type="button" class="cv-qs-dot" data-qcol="${c}" style="background:${c}" title="${c}"></button>`).join('')}</div>`;
+  return [
+    {
+      rowHtml: swatches,
+      bind: (el) => {
+        el.querySelectorAll('[data-qcol]').forEach(b => {
+          b.addEventListener('click', e => {
+            e.preventDefault(); e.stopPropagation();
+            closeExtMenus();
+            applyColorToNodes(nodes, b.dataset.qcol);
+          });
+        });
+      },
+    },
+    {
+      label: 'Custom color…', icon: 'sun', action: () => {
+        const anchorN = nodes[0];
+        const el = anchorN && CV.domNodes.get(anchorN.id);
+        const r = el ? el.getBoundingClientRect() : { left: 200, top: 200, width: 80, height: 40 };
+        openColorRowAt({ left: r.left, top: r.bottom, width: r.width, height: 20 }, curCol || '#f4d7bf', hex => applyColorToNodes(nodes, hex));
+      },
+    },
+  ];
+}
+
+async function wireNoteToExistingPrompt(noteNode, refNode) {
+  // Wire refNode -> note's linked generation as identity reference (if linked), else append prompt mention
+  const pe = CV.edges.find(e => e.src_id === noteNode.id && e.role === 'prompt');
+  if (pe) {
+    const target = CV.nodes.get(pe.dst_id);
+    if (target && target.canvas_id === refNode.canvas_id) {
+      try {
+        await api(`/api/v1/canvases/${encodeURIComponent(refNode.canvas_id)}/edges`, 'POST', { src_id: refNode.id, dst_id: target.id, role: 'identity', label: '' });
+        toast('Reference wired into linked generation');
+        await loadCanvasData({ quiet: true }); syncAll();
+        return;
+      } catch (e) {
+        // Fall through to appending prompt text
+      }
+    }
+  }
+  const refText = nodePrompt(refNode) || nodeDisplayTitle(refNode);
+  const addition = `[Ref: ${nodeDisplayTitle(refNode).slice(0, 32)}] ${refText}`.slice(0, 300);
+  const newBody = (noteNode.body ? noteNode.body.trimEnd() + '\n' : '') + addition;
+  await runBatchAndSync(noteNode.canvas_id, [{ op: 'update', id: noteNode.id, body: newBody }], { silentSkip: true });
+  toast(`Added reference to note prompt`);
+}
+
+function openNodeContextMenu(x, y, n) {
+  const selNodes = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).filter(Boolean);
+  const targets = selNodes.length > 1 && selNodes.some(s => s.id === n.id) ? selNodes : [n];
+  CV._menuSrcNodeId = n.id;
+  const items = [];
+  const t = takeForNode(n), g = genForNode(n);
+  const isVid = n.kind === 'gen_video' || n.kind === 'video_ref';
+
+  items.push({
+    label: 'Center on canvas', icon: 'compass', action: () => focusNodeById(n.id, true),
+  });
+  if (n.scene_id && (cvFilters().sceneMode !== 'active' || n.scene_id !== S.activeSceneId)) {
+    items.push({
+      label: 'Open on its Scene Canvas', icon: 'canvas', subtitle: 'Switch to this node\'s scene',
+      action: async () => {
+        const f = cvFilters();
+        f.sceneMode = 'active'; f.query = '';
+        S.activeSceneId = n.scene_id;
+        await loadCanvasData({ quiet: true });
+        const fresh = CV.nodes.get(n.id) || n;
+        focusNodeById(fresh.id, true);
+        syncAll();
+      },
+    });
+  }
+  items.push({
+    label: 'Locate generation', icon: 'search', subtitle: 'Highlight on canvas',
+    action: () => {
+      window.dispatchEvent(new CustomEvent('flick:locate-node', { detail: { nodeId: n.id, sceneId: n.scene_id, canvasId: n.canvas_id } }));
+    },
+  });
+
+  const promptTxt = nodePrompt(n);
+  if (promptTxt || n.kind === 'text_note') {
+    items.push({ label: 'Copy prompt', icon: 'type', action: () => copyText(promptTxt || n.body, 'Prompt copied') });
+  }
+  if (takeForNode(n) || n.kind === 'image_ref') {
+    items.push({ label: 'Copy image', icon: 'image', action: () => copyImageToClipboard(resolveImgForCopy(n)) });
+  }
+  if (n.kind !== 'text_note' && n.kind !== 'text_label' && n.kind !== 'section') {
+    items.push({ label: 'Download', icon: 'download', action: () => downloadNodeAsset(n) });
+  }
+  items.push({ divider: true });
+
+  if (n.kind === 'shot_card') {
+    items.push({ label: 'Open Takes', icon: 'film', action: () => openTakesModal(n.ref_id) });
+    items.push({ label: 'Open Shot Details', icon: 'story', action: () => openShotDetailsModal(n.ref_id) });
+    items.push({ label: 'Plan scene shots', icon: 'layers', action: () => openPlanModal(n.scene_id) });
+    items.push({ label: 'Stage frame generation', icon: 'spark', action: () => stageItemsModal([{ kind: 'frame', shot_id: n.ref_id, scene_id: n.scene_id }]) });
+    items.push({ label: 'Stage motion clip', icon: 'video', action: () => stageItemsModal([{ kind: 'video', shot_id: n.ref_id, scene_id: n.scene_id }]) });
+    items.push({ divider: true });
+  }
+
+  if (isVid) {
+    items.push({ label: 'Regenerate / Re-run', icon: 'undo', action: () => retryNodeGen(n) });
+    items.push({
+      label: 'Image', icon: 'image', children: extractMenuItems(n),
+    });
+    items.push({
+      label: 'Video', icon: 'video', children: [
+        { label: 'Animate (Local Motion Clip — Free)', icon: 'video', action: () => stageAnimateVariant(n, 'studio_animatic', 'local') },
+        { label: 'Animate (Wan 2.2 I2V — RunPod)', icon: 'spark', disabled: !modelAvailableFor('wan22-i2v'), action: () => stageAnimateVariant(n, 'wan22-i2v', 'runpod') },
+        { label: 'Extract first frame', icon: 'film', action: () => extractFrameFromNode(n, 'first') },
+        { label: 'Extract frame at playhead', icon: 'frame', action: () => extractFrameFromNode(n, 'at') },
+        { label: 'Extract last frame', icon: 'film', action: () => extractFrameFromNode(n, 'last') },
+      ],
+    });
+    items.push({ divider: true });
+  } else if (n.kind === 'gen_frame' || n.kind === 'gen_image' || n.kind === 'image_ref') {
+    items.push({ label: 'Regenerate / Re-run', icon: 'undo', action: () => retryNodeGen(n) });
+    items.push({
+      label: 'Image', icon: 'image', children: [
+        { label: 'Generate video from this frame', icon: 'video', subtitle: 'Local Motion Clip — Free', action: () => stageAnimateVariant(n, 'studio_animatic', 'local') },
+        { label: 'Animate (Wan 2.2 I2V — RunPod)', icon: 'spark', disabled: !modelAvailableFor('wan22-i2v'), action: () => stageAnimateVariant(n, 'wan22-i2v', 'runpod') },
+        { label: 'Wire as start_frame reference', icon: 'link', action: () => armWireWithRole(n.id, 'start_frame') },
+        { label: 'Wire as identity reference', icon: 'link', action: () => armWireWithRole(n.id, 'identity') },
+      ],
+    });
+  }
+
+  if (n.kind === 'text_note') {
+    items.push({ label: 'Generate Image', icon: 'image', action: () => openGenPanelFor(n.id, 'frame') });
+    items.push({ label: 'Edit & Merge', icon: 'layers', action: () => openEditMergeModal(n) });
+    items.push({ label: 'Generate Video', icon: 'video', action: () => openGenPanelFor(n.id, 'video') });
+    items.push({ label: 'Link to existing generation…', icon: 'link', action: () => handleNodeAction('link-note', n, CV.domNodes.get(n.id)) });
+    items.push({
+      label: 'Download .txt', icon: 'download', action: () => {
+        import('./ui_ext.js').then(m => m.downloadTextFile(`${(n.title || 'note').replace(/\s+/g, '_')}.txt`, n.body || ''));
+      },
+    });
+  }
+
+  // Add to prompt of a selected note
+  const otherNote = (() => {
+    for (const id of S.canvasSel) {
+      const sn = CV.nodes.get(id);
+      if (sn && sn.kind === 'text_note' && sn.id !== n.id) return sn;
+    }
+    return null;
+  })();
+  if (otherNote && n.kind !== 'text_note' && n.kind !== 'section') {
+    items.push({ label: 'Add to prompt of selected note', icon: 'plus', subtitle: nodeDisplayTitle(otherNote).slice(0, 30), action: () => wireNoteToExistingPrompt(otherNote, n) });
+  }
+  if (n.kind !== 'section') {
+    const secChoices = Array.from(CV.nodes.values()).filter(s => s.kind === 'section' && s.canvas_id === n.canvas_id && s.id !== n.parent_id && !s.locked);
+    const secKids = [
+      ...secChoices.map(s => ({ label: s.title || 'Section', icon: 'layers', action: () => runBatchAndSync(n.canvas_id, [{ op: 'reparent', id: n.id, node_ids: [n.id], parent_id: s.id }], { silentSkip: true }).then(() => toast(`Moved into "${s.title || 'Section'}"`)) })),
+      ...(n.parent_id ? [{ label: 'Remove from section (move to root)', icon: 'x', action: () => runBatchAndSync(n.canvas_id, [{ op: 'reparent', id: n.id, node_ids: [n.id], parent_id: '' }], { silentSkip: true }) }] : []),
+    ];
+    if (secKids.length) items.push({ label: 'Add to section', icon: 'layers', children: secKids });
+  }
+
+  // Add to folder for reference assets (backed by asset folders API)
+  const assetRow = (function () {
+    if (CV.assetsById.has(n.ref_id)) return CV.assetsById.get(n.ref_id);
+    for (const a of CV.assets) if (a.asset_path && (a.asset_path === n.ref_id || a.asset_path === n.body)) return a;
+    return null;
+  })();
+  if (assetRow) {
+    const folderKids = [
+      ...CV.folders.map(fd => ({
+        label: fd.name, icon: 'folder', action: async () => {
+          try { await api(`/api/v1/assets/${encodeURIComponent(assetRow.id)}`, 'PATCH', { folder_id: fd.id }); toast(`Moved asset to folder "${fd.name}"`); } catch (e) { toast(e.message, true); }
+        },
+      })),
+      { label: 'New folder…', icon: 'plus', action: () => promptNewAssetFolder(assetRow) },
+      { label: 'Ungrouped (no folder)', icon: 'x', action: async () => {
+        try { await api(`/api/v1/assets/${encodeURIComponent(assetRow.id)}`, 'PATCH', { folder_id: '' }); toast('Removed from folder'); } catch (e) { toast(e.message, true); }
+      } },
+    ];
+    items.push({ label: 'Add to folder', icon: 'folder', children: folderKids });
+  }
+
+  if (n.kind === 'character_card') {
+    items.push({ label: 'Open character details', icon: 'users', action: () => openCharacterDetailModal(n.ref_id) });
+  } else if (n.kind === 'location_card' || n.kind === 'prop_card') {
+    items.push({ label: n.kind === 'location_card' ? 'Open location in World & Cast' : 'Open prop in World & Cast', icon: 'users', action: () => openEntityForNode(n) });
+  }
+
+  if (n.kind === 'section') {
+    items.push({ label: 'Rename section', icon: 'edit', action: () => {
+      const el = CV.domNodes.get(n.id);
+      const ti = el && el.querySelector('[data-sec-title]');
+      if (ti) { ti.focus({ preventScroll: true }); ti.select(); }
+    } });
+    items.push({ label: isSectionCollapsed(n.id) ? 'Expand section' : 'Collapse section', icon: 'chevD', action: () => runBatchAndSync(n.canvas_id, [{ op: 'section_props', id: n.id, collapsed: isSectionCollapsed(n.id) ? 0 : 1 }], { silentSkip: true }) });
+    items.push({ label: 'Select contents', icon: 'layers', action: () => {
+      const s = new Set([n.id]);
+      for (const ch of CV.nodes.values()) if (ch.parent_id === n.id) s.add(ch.id);
+      S.canvasSel = s; syncAll();
+    } });
+    items.push({ label: 'Add nested section', icon: 'layers', action: async () => {
+      await createNodeOfKind('section', { x: n.x + 80, y: n.y + 90 }, { parentId: n.id, w: 420, h: 280, center: false });
+    } });
+  }
+
+  items.push({ label: 'Color', icon: 'sun', children: colorSubmenuItems(targets) });
+  items.push({
+    label: n.locked ? 'Unlock' : 'Lock', icon: n.locked ? 'unlock' : 'lock', action: () => {
+      const newL = targets.every(tn => tn.locked) ? 0 : 1;
+      setLockForNodes(targets, newL);
+    },
+  });
+  items.push({ label: 'Duplicate', icon: 'plus', hint: 'Ctrl+D', action: () => duplicateNodes(targets.map(tn => tn.id)) });
+  items.push({ divider: true });
+
+  if (n.kind === 'section') {
+    items.push({ label: 'Delete section only (keep nodes)', icon: 'layers', danger: true, action: () => deleteSectionFrame(n.id, false) });
+    items.push({ label: 'Delete section and contents', icon: 'x', danger: true, action: () => deleteSectionFrame(n.id, true) });
+  } else {
+    items.push({ label: 'Remove from canvas', icon: 'x', danger: true, hint: 'Del', action: () => deleteNodes(idsOfTargets(targets)) });
+  }
+
+  showExtMenu(x, y, items);
+}
+
+function idsOfTargets(arr) { return arr.map(x => x.id); }
+
+function resolveImgForCopy(n) {
+  const t = takeForNode(n);
+  const raw = (t && (t.thumb_path || t.asset_path)) || n.ref_id || n.body;
+  return mediaUrl(raw || '');
+}
+
+async function stageAnimateVariant(n, modelId, provider) {
+  if (!modelAvailableFor(modelId)) { toast('Selected video model is unavailable — check Settings', true); return; }
+  const t = takeForNode(n);
+  const prompt = nodePrompt(n) || 'Smooth cinematic motion';
+  await stageItems([{
+    kind: 'video', scene_id: n.scene_id || S.activeSceneId || '', shot_id: (t && t.shot_id) || '',
+    prompt, motion_prompt: prompt, model: modelId, provider, place_node: true,
+    source_take_id: t ? t.id : '', source_node_id: n.id, seed: -1,
+  }]);
+}
+
+function promptNewAssetFolder(assetRow) {
+  openModal('New folder', `<label class="field-label">Folder name</label><input class="inp" id="cv-folder-name" placeholder="Character looks" style="width:100%">`, `<button class="btn ghost" data-modal-close="1">Cancel</button><button class="btn primary" id="cv-folder-save">Create</button>`);
+  document.getElementById('cv-folder-save').onclick = async () => {
+    const nm = (document.getElementById('cv-folder-name').value || '').trim();
+    if (!nm) return;
+    try {
+      const fd = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/folders`, 'POST', { name: nm });
+      await api(`/api/v1/assets/${encodeURIComponent(assetRow.id)}`, 'PATCH', { folder_id: fd.id });
+      closeModal(); toast(`Moved to new folder "${nm}"`);
+      refreshAssetsListOnly();
+    } catch (e) { toast(e.message, true); }
+  };
+}
+
+function armWireWithRole(srcId, role) {
+  const n = CV.nodes.get(srcId);
+  if (!n) return;
+  CV.pickRef = { dir: 'out', srcId, role };
+  CV.wireDraft = { srcId, x: n.x + n.w, y: n.y + n.h / 2 };
+  CV.wireSticky = true;
+  syncPickBanner();
+  requestCanvasDraw();
+}
+
+function openWireContextMenu(x, y, edgeId) {
+  const e = CV.edgeMap.get(edgeId);
+  if (!e) return;
+  CV.selectedEdgeId = edgeId;
+  syncWirePill(); requestCanvasDraw();
+  const roleItems = VALID_ROLES.map(r => ({
+    label: ROLE_LABELS[r] || r, active: e.role === r,
+    action: () => runBatchAndSync(e.canvas_id, [{ op: 'edge_del', id: e.id }, { op: 'edge_add', src_id: e.src_id, dst_id: e.dst_id, role: r, label: e.label || '' }], { silentSkip: true }).then(() => { CV.selectedEdgeId = ''; syncAll(); }),
+  }));
+  showExtMenu(x, y, [
+    { label: `Wire: ${ROLE_LABELS[e.role] || e.role}`, disabled: true },
+    { label: 'Disconnect wire', icon: 'x', danger: true, action: () => deletePromptEdgeById(e.id) },
+    { label: 'Change role', icon: 'link', children: roleItems },
+  ]);
+}
+
+function openCanvasContextMenu(x, y, wpt) {
+  const items = [
+    { label: 'Text Note', icon: 'type', hint: 'T', action: () => createNodeOfKind('text_note', { x: wpt.x + 150, y: wpt.y + 105 }, { center: true }) },
+    { label: 'Text Label', icon: 'type', hint: 'Plain T', action: () => createNodeOfKind('text_label', wpt, { center: true }) },
+    { label: 'Section', icon: 'layers', hint: 'S', action: () => createNodeOfKind('section', wpt) },
+    { divider: true },
+    { label: 'Upload files…', icon: 'image', subtitle: 'Image, video or audio', action: () => triggerUploadPicker() },
+    { label: 'Generate Image', icon: 'spark', action: () => openGenerateModal('frame') },
+    { label: 'Generate Video', icon: 'video', action: () => openGenerateModal('video') },
+  ];
+  if (CV.clipboard && CV.clipboard.nodes.length) items.push({ label: 'Paste copied nodes', icon: 'plus', action: () => pasteClipboardNodes(wpt) });
+  items.push({ divider: true });
+  items.push({ label: 'Tidy layout', icon: 'grid', action: () => runTidy(getPrefs().tidyMode, [], { fit: true }) });
+  items.push({ label: 'Select all', icon: 'layers', action: selectAllVisible });
+  items.push({ label: 'Canvas settings', icon: 'settings', action: () => toggleSettingsPopover(true, document.getElementById('cv-gear-btn')) });
+  showExtMenu(x, y, items);
+}
+
+function openRolePickerMenu(clientX, clientY, src, dst) {
+  const roles = [];
+  const pushR = (r, sub) => { if (!roles.some(x => x.r === r)) roles.push({ r, sub }); };
+  if (src.kind === 'text_note') {
+    pushR('prompt', 'Sync note text to staged generation');
+    pushR('identity', 'Style / prompt reference');
+  } else if (src.kind === 'gen_video' || src.kind === 'video_ref') {
+    pushR('start_frame', 'Video from frame / reference');
+    pushR('identity', 'Reference');
+    pushR('motion_ref', 'Motion reference');
+    pushR('lineage', 'Lineage');
+  } else {
+    pushR('identity', 'Visual identity reference');
+    pushR('start_frame', 'Start frame input');
+    pushR('style', 'Style reference');
+    pushR('composition', 'Composition guide');
+    pushR('environment', 'Location / environment');
+    pushR('costume', 'Costume reference');
+    pushR('pose', 'Pose reference');
+    pushR('lighting', 'Lighting reference');
+    pushR('lineage', 'Source / lineage');
+  }
+  for (const r of VALID_ROLES) if (!roles.some(x => x.r === r)) pushR(r, '');
+
+  const items = roles.map(({ r, sub }) => ({
+    label: ROLE_LABELS[r] || r, subtitle: sub || (r === 'prompt' ? 'Cardinality 1 per target gen' : ''),
+    icon: r === 'prompt' ? 'type' : 'link',
+    action: () => createWireBetween(src, dst, r),
+  }));
+  showExtMenu(clientX, clientY, items);
+}
+
+async function createWireBetween(src, dst, role) {
+  if (!src || !dst) return;
+  if (src.id === dst.id) return;
+  if (src.canvas_id !== dst.canvas_id) {
+    toast('Wires connect nodes on the same scene canvas — switch to Current scene to wire cross-scene cards', true, 4600);
+    return;
+  }
+  try {
+    await api(`/api/v1/canvases/${encodeURIComponent(src.canvas_id)}/edges`, 'POST', { src_id: src.id, dst_id: dst.id, role, label: '' });
+    toast(`Connected: ${ROLE_LABELS[role] || role}`);
+    await loadCanvasData({ quiet: true });
+    syncAll();
+  } catch (e) {
+    toast(e.message || 'Wire rejected (duplicate, cycle, or cardinality)', true, 4600);
+  }
+}
+
+// ---------------- Modals (fullscreen viewer, Edit & Merge, Generate prompt, Custom scenes) ----------------
+
+function openNodeFullscreen(n) {
+  const srcImg = resolveImageSrc(n) || (takeForNode(n) && takeForNode(n).asset_path ? mediaUrl(takeForNode(n).asset_path) : '');
+  const vSrc = resolveVideoSrc(n);
+  const isVid = n.kind === 'gen_video' || n.kind === 'video_ref';
+  const prompt = nodePrompt(n);
+  openModal(nodeDisplayTitle(n), `
+    <div class="cv-full-wrap">
+      <div class="cv-full-stage">
+        ${isVid && vSrc ? `<video src="${esc(vSrc)}" controls autoplay loop playsinline style="max-width:100%;max-height:64vh;border-radius:8px"></video>` : srcImg ? `<img src="${esc(srcImg)}" style="max-width:100%;max-height:64vh;border-radius:8px;display:block" alt="" />` : `<div class="muted" style="padding:60px">No media rendered yet</div>`}
+      </div>
+      ${prompt ? `<div class="cv-prompt-box cv-light-pbox" style="margin-top:12px">${esc(prompt)}</div>` : ''}
+      ${(isVid && vSrc) ? `<div class="muted" style="font-size:11px;margin-top:8px">Tip: close this viewer and use Image › Extract Frame on the canvas video node to extract at its playhead.</div>` : ''}
+    </div>`,
+    `<button class="btn ghost" id="cv-fs-show">Show on canvas</button><button class="btn" id="cv-fs-dl">Download</button><button class="btn primary" data-modal-close="1">Close</button>`, 'wide');
+  document.getElementById('cv-fs-show').onclick = () => { closeModal(); focusNodeById(n.id, true); };
+  document.getElementById('cv-fs-dl').onclick = () => downloadNodeAsset(n);
+}
+
+function openEditMergeModal(noteNode) {
+  // Gather reference image nodes: wired non-prompt incoming edges to note, or selected image cards, or cards nearby
+  const wired = CV.edges.filter(e => e.src_id === noteNode.id).map(e => CV.nodes.get(e.dst_id)).filter(x => x && (x.kind === 'image_ref' || x.kind === 'gen_frame'));
+  const wiredSrc = CV.edges.filter(e => e.dst_id === noteNode.id).map(e => CV.nodes.get(e.src_id)).filter(x => x && (x.kind === 'image_ref' || x.kind === 'gen_frame'));
+  const selImgs = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).filter(x => x && x.id !== noteNode.id && (x.kind === 'image_ref' || x.kind === 'gen_frame'));
+  let refs = [...new Set([...wired, ...wiredSrc, ...selImgs])];
+  const allImgCandidates = Array.from(CV.nodes.values()).filter(x => x.canvas_id === noteNode.canvas_id && (x.kind === 'image_ref' || x.kind === 'gen_frame') && x.id !== noteNode.id);
+  if (!refs.length) refs = allImgCandidates.slice(0, 3);
+  const refPrompts = refs.map(r => nodePrompt(r)).filter(Boolean).join(' ');
+
+  openModal('Edit & Merge — combine reference prompts', `
+    <div class="muted" style="font-size:12px;margin-bottom:10px">Stages a new image generation from this note's prompt plus your reference cards, and places it beside the note with reference wires.</div>
+    <label class="field-label">Prompt (merged from note + references)</label>
+    <textarea class="txt" id="cv-em-prompt" style="width:100%;min-height:120px">${esc((noteNode.body || '') + (refPrompts && noteNode.body && !noteNode.body.includes(refPrompts.slice(0, 20)) ? `\n\nReference details: ${refPrompts}` : ''))}</textarea>
+    <label class="field-label" style="margin-top:12px">Reference cards to wire (${refs.length})</label>
+    <div class="cv-em-refs">
+      ${allImgCandidates.slice(0, 40).map(r => {
+        const on = refs.some(x => x.id === r.id);
+        return `<label class="cv-em-ref-item"><input type="checkbox" data-em-ref="${esc(r.id)}" ${on ? 'checked' : ''}> <span>${esc(nodeDisplayTitle(r).slice(0, 32))}</span></label>`;
+      }).join('') || '<div class="muted" style="font-size:12px">No image cards on this canvas yet — prompt-only image will be staged.</div>'}
+    </div>
+    <label class="field-label" style="margin-top:10px">Model</label>
+    <select class="sel" id="cv-em-model" style="width:100%">${modelOptionsHtml('frame', pickModel('frame').model)}</select>`,
+    `<button class="btn ghost" data-modal-close="1">Cancel</button><button class="btn primary" id="cv-em-run">Stage merged image</button>`, 'wide');
+
+  document.getElementById('cv-em-run').onclick = async () => {
+    const prompt = document.getElementById('cv-em-prompt').value.trim();
+    if (!prompt) { toast('Write a prompt', true); return; }
+    const pm = pickModel('frame', document.getElementById('cv-em-model').value);
+    const checkedRefs = Array.from(document.querySelectorAll('[data-em-ref]')).filter(c => c.checked).map(c => c.dataset.emRef);
+    try {
+      const res = await api('/api/v1/generations/stage', 'POST', {
+        project_id: S.projectId, chat_id: '',
+        items: [{
+          kind: 'frame', scene_id: noteNode.scene_id || S.activeSceneId || '', shot_id: '',
+          prompt, model: pm.model, provider: pm.provider, place_node: true,
+          source_node_id: noteNode.id, seed: -1,
+        }],
+      });
+      if (res.node_ids && res.node_ids.length && checkedRefs.length) {
+        const dst = res.node_ids[0];
+        const ops = checkedRefs.map(cid => ({ op: 'edge_add', src_id: cid, dst_id: dst, role: 'identity' }));
+        await runBatch(noteNode.canvas_id, ops).catch(() => {});
+      }
+      closeModal();
+      handleStageResult(res);
+      setTimeout(() => loadCanvasData({ quiet: true }).then(() => syncAll()), 500);
+    } catch (e) { toast(e.message || 'Stage failed', true, 4800); }
+  };
+}
+
+function openStagePromptModal(kind, sourceNode) {
+  openModal(kind === 'video' ? 'Generate Video' : 'Generate Image', `
+    <label class="field-label">Prompt</label>
+    <textarea class="txt" id="cv-gen-prompt" style="width:100%;min-height:110px" placeholder="Describe shot, subject, lighting…">${esc(sourceNode ? (nodePrompt(sourceNode) || '') : '')}</textarea>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px">
+      <div><label class="field-label">Model</label><select class="sel" id="cv-gen-model" style="width:100%">${modelOptionsHtml(kind, pickModel(kind, sourceNode && takeForNode(sourceNode) ? takeForNode(sourceNode).model : '').model)}</select></div>
+      <div><label class="field-label">Aspect ratio</label><select class="sel" id="cv-gen-ratio" style="width:100%">${ASPECT_LIST.map(r => `<option value="${r}" ${getPrefsRatioInit() === r ? 'selected' : ''}>${r}</option>`).join('')}</select></div>
+    </div>`,
+    `<button class="btn ghost" data-modal-close="1">Cancel</button><button class="btn primary" id="cv-gen-go">Generate on canvas</button>`);
+  document.getElementById('cv-gen-go').onclick = async () => {
+    const prompt = document.getElementById('cv-gen-prompt').value.trim();
+    if (!prompt) { toast('Write a prompt first', true); return; }
+    const mSel = document.getElementById('cv-gen-model');
+    const chosen = pickModel(kind, mSel.value);
+    const mi = modelInfo(chosen.model);
+    if (mi && !mi.available) { toast('Model unavailable — pick a model with key configured', true); return; }
+    const ratio = document.getElementById('cv-gen-ratio').value;
+    const dims = ASPECT_DIMS[ratio] || [1280, 720];
+    closeModal();
+    const t = sourceNode ? takeForNode(sourceNode) : null;
+    const isNote = sourceNode && sourceNode.kind === 'text_note';
+    if (isNote) {
+      try {
+        const res = await api('/api/v1/text-nodes/generate', 'POST', {
+          text_node_id: sourceNode.id, canvas_id: sourceNode.canvas_id, kind,
+          model: chosen.model, provider: chosen.provider, aspect_ratio: ratio,
+          width: dims[0], height: dims[1], prompt,
+        });
+        await handleStageResult(res);
+      } catch (e) { toast(e.message, true, 4800); }
+      return;
+    }
+    const item = {
+      kind, scene_id: (sourceNode && sourceNode.scene_id) || S.activeSceneId || '', shot_id: sourceNode && sourceNode.kind === 'shot_card' ? sourceNode.ref_id : '',
+      prompt, motion_prompt: kind === 'video' ? prompt : '', model: chosen.model, provider: chosen.provider,
+      place_node: true, source_node_id: sourceNode ? sourceNode.id : '', source_take_id: t ? t.id : '',
+      width: dims[0], height: dims[1], seed: -1,
+    };
+    await stageItems([item]);
+  };
+}
+
+function getPrefsRatioInit() {
+  try { const r = localStorage.getItem('cvRatio'); if (ASPECT_DIMS[r]) return r; } catch {}
+  return '16:9';
+}
+
+function openGenerateModal(kind = 'frame') {
+  const selNote = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).find(n => n && n.kind === 'text_note');
+  openStagePromptModal(kind, selNote || null);
+}
+
+function openCustomScenesModal() {
+  const f = cvFilters();
+  const pre = (f.customSceneIds && f.customSceneIds.length) ? f.customSceneIds : (S.activeSceneId ? [S.activeSceneId] : []);
+  const scenes = allSceneRows();
+  openModal('Pick scenes to show on canvas', `
+    <div style="margin-bottom:10px;display:flex;gap:8px;align-items:center">
+      <input class="inp" id="cv-cs-search" placeholder="Filter scenes…" style="flex:1">
+      <button class="btn sm" id="cv-cs-all">Select all</button>
+      <button class="btn sm" id="cv-cs-none">None</button>
+    </div>
+    <div id="cv-cs-list" style="max-height:52vh;overflow:auto;display:flex;flex-direction:column;gap:4px">
+      ${scenes.map(s => `<label class="cv-cs-row" data-hay="${esc((s.heading || '').toLowerCase())}" style="display:flex;align-items:center;gap:10px;padding:7px 8px;border-radius:6px;border:1px solid var(--line)">
+        <input type="checkbox" data-cs-id="${esc(s.id)}" ${pre.includes(s.id) ? 'checked' : ''}>
+        <span style="font-weight:600">Sc ${esc(s.scene_num)}</span><span style="flex:1">${esc(s.heading || 'Scene')}</span>
+      </label>`).join('')}
+    </div>`,
+    `<button class="btn ghost" data-modal-close="1">Cancel</button><button class="btn primary" id="cv-cs-apply">Show selected scenes</button>`, 'wide');
+  document.getElementById('cv-cs-search').addEventListener('input', e => {
+    const q = e.target.value.toLowerCase();
+    document.querySelectorAll('#cv-cs-list .cv-cs-row').forEach(r => { r.style.display = !q || r.dataset.hay.includes(q) ? 'flex' : 'none'; });
+  });
+  document.getElementById('cv-cs-all').onclick = () => document.querySelectorAll('[data-cs-id]').forEach(c => { if (c.closest('.cv-cs-row').style.display !== 'none') c.checked = true; });
+  document.getElementById('cv-cs-none').onclick = () => document.querySelectorAll('[data-cs-id]').forEach(c => { c.checked = false; });
+  document.getElementById('cv-cs-apply').onclick = async () => {
+    const ids = Array.from(document.querySelectorAll('[data-cs-id]')).filter(c => c.checked).map(c => c.dataset.csId);
+    if (!ids.length) { toast('Pick at least one scene', true); return; }
+    f.customSceneIds = ids;
+    f.sceneMode = 'custom';
+    closeModal();
+    S.activeSceneId = ids.includes(S.activeSceneId) ? S.activeSceneId : ids[0];
+    await loadCanvasData({ quiet: true });
+    refreshFilterBarOnly();
+    fitNodes(visibleNodesForRender());
+    syncAll();
+  };
+}
+
+// ---------------- Shell event delegation ----------------
+
+function nodeFromEvent(e) {
+  const el = e.target && e.target.closest ? e.target.closest('.cv-node') : null;
+  return el ? (CV.nodes.get(el.dataset.nid) || null) : null;
+}
+
+function setTool(tool) {
+  S.canvasTool = tool === 'hand' ? 'hand' : 'select';
+  document.querySelectorAll('[data-tool]').forEach(b => b.classList.toggle('active', b.dataset.tool === S.canvasTool));
+  const cvs = document.getElementById('scene-canvas-el');
+  if (cvs) cvs.style.cursor = S.canvasTool === 'hand' ? 'grab' : 'default';
+}
+
+function selectAllVisible() {
+  const vis = visibleNodesForRender();
+  S.canvasSel = new Set(vis.map(n => n.id));
+  syncAll();
+}
+
+function openLinesMenu(x, y) {
+  const cur = S.linesMode || 'all';
+  showExtMenu(x, y, [
+    { label: 'All lines', subtitle: 'Show all reference & prompt wires', icon: 'link', active: cur === 'all', right: cur === 'all' ? '✓' : '', action: () => { S.linesMode = 'all'; syncWiresLabel(); requestCanvasDraw(); } },
+    { label: 'Selected only', subtitle: 'Only wires touching selected nodes', icon: 'link', active: cur === 'selected', right: cur === 'selected' ? '✓' : '', action: () => { S.linesMode = 'selected'; syncWiresLabel(); requestCanvasDraw(); } },
+    { label: 'Off (hide wires)', icon: 'x', active: cur === 'none', right: cur === 'none' ? '✓' : '', action: () => { S.linesMode = 'none'; syncWiresLabel(); requestCanvasDraw(); } },
+  ]);
+}
+
+function openPlusMenu(btn) {
+  const r = btn.getBoundingClientRect();
+  showExtMenu(r.right + 8, r.bottom - 8, [
+    { label: 'Upload', icon: UPLOAD_IC, subtitle: 'Image/video/audio · ≤45 MB/file recommended', action: () => triggerUploadPicker({ fromPlus: true }) },
+    { divider: true },
+    { label: 'Text Note', icon: 'type', hint: 'T', action: () => createNodeOfKind('text_note', viewportCenterWorld()) },
+    { label: 'Text Label', icon: 'type', hint: 'T plain', action: () => createNodeOfKind('text_label', viewportCenterWorld()) },
+    { label: 'Generate Image', icon: 'image', hint: 'I', action: () => openGenerateModal('frame') },
+    { label: 'Generate Video', icon: 'video', action: () => openGenerateModal('video') },
+    { label: 'Section', icon: SVG_SECTION, hint: 'S', action: () => createNodeOfKind('section', viewportCenterWorld()) },
+    { divider: true },
+    { label: 'Assets', icon: 'folder', action: () => { const b = document.getElementById('cv-assets-btn'); if (b) b.click(); } },
+    { label: 'Tidy layout', icon: 'grid', action: () => runTidy(getPrefs().tidyMode, [], { fit: true }) },
+    { label: 'Canvas settings', icon: 'settings', action: () => toggleSettingsPopover(true, document.getElementById('cv-gear-btn')) },
+  ]);
+}
+
+function openZoomMenu(btn) {
+  const r = btn.getBoundingClientRect();
+  const setZ = z => {
+    const shell = document.getElementById('canvas-shell');
+    if (!shell) return;
+    const cx = S.canvasCam.x + (shell.clientWidth / 2) / S.canvasCam.zoom;
+    const cy = S.canvasCam.y + (shell.clientHeight / 2) / S.canvasCam.zoom;
+    S.canvasCam.zoom = z;
+    centerOnWorld(cx, cy);
+  };
+  showExtMenu(r.right + 8, r.top - 40, [
+    { label: 'Fit all nodes', icon: 'compass', hint: '0', action: () => fitNodes() },
+    { label: 'Fit selection', icon: 'frame', action: () => { const s = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).filter(Boolean); fitNodes(s.length ? s : null); } },
+    { divider: true },
+    ...([25, 50, 75, 100, 200].map(p => ({ label: `${p}%`, active: Math.abs(S.canvasCam.zoom * 100 - p) < 3, action: () => setZ(p / 100) }))),
+  ]);
+}
+
+function bindFilterBarEvents(shell) {
+  shell.addEventListener('change', async e => {
+    const t = e.target;
+    if (!t || !t.id) return;
+    const f = cvFilters();
+    if (t.id === 'cv-f-act') {
+      f.actId = t.value;
+      await loadCanvasData({ quiet: true });
+      fitNodes(visibleNodesForRender());
+      syncAll();
+    } else if (t.id === 'cv-f-mode') {
+      if (t.value === 'custom') {
+        openCustomScenesModal();
+        renderFilterModeSelectOnly();
+      } else {
+        f.sceneMode = t.value;
+        await loadCanvasData({ quiet: true });
+        fitNodes(visibleNodesForRender());
+        refreshFilterBarOnly();
+        syncAll();
+      }
+    } else if (t.id === 'cv-f-status') {
+      f.shotStatus = t.value;
+      syncAll();
+    } else if (t.id === 'cv-f-size') {
+      f.sizeFilter = t.value;
+      syncAll();
+    }
+  });
+  let qTimer = null;
+  shell.addEventListener('input', e => {
+    if (e.target && e.target.id === 'cv-f-query') {
+      const v = e.target.value;
+      clearTimeout(qTimer);
+      qTimer = setTimeout(() => {
+        cvFilters().query = v;
+        syncNodesDom();
+        updateTopBarMeta();
+        requestCanvasDraw();
+      }, 120);
+    }
+  });
+}
+
+function renderFilterModeSelectOnly() {
+  const sel = document.getElementById('cv-f-mode');
+  if (sel) sel.value = cvFilters().sceneMode || 'active';
+}
+
+function refreshFilterBarOnly() {
+  const bar = document.getElementById('cv-filter-bar');
+  if (!bar || bar.contains(document.activeElement)) return;
+  bar.outerHTML = filterBarHtml();
+}
+
+function bindShellEvents(shell) {
+  bindFilterBarEvents(shell);
+
+  // Rail mousedown should not bubble to ui_ext document mousedown that closes menus
+  shell.addEventListener('mousedown', e => {
+    if (e.target.closest('.cv-flick-rail')) e.stopPropagation();
+  });
+
+  shell.addEventListener('pointerdown', onShellPointerDown);
+
+  shell.addEventListener('click', async e => {
+    const target = e.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest('#cv-assets-btn')) return; // assets_drawer.js owns this button via delegated listener
+
+    const presetDot = target.closest('[data-note-color]');
+    if (presetDot) {
+      const n = nodeFromEvent(e);
+      if (n) runBatchAndSync(n.canvas_id, [{ op: 'update', id: n.id, color: presetDot.dataset.noteColor }], { silentSkip: true });
+      return;
+    }
+
+    const selBtn = target.closest('[data-sel-act]');
+    if (selBtn) {
+      const act = selBtn.dataset.selAct;
+      const ids = Array.from(S.canvasSel).filter(id => CV.nodes.has(id));
+      const nodes = ids.map(id => CV.nodes.get(id));
+      if (act === 'group') groupSelectionIntoSection();
+      else if (act === 'tidy') {
+        const r = selBtn.getBoundingClientRect();
+        showExtMenu(r.left, r.bottom + 6, [
+          { label: 'Grid', icon: 'grid', action: () => runTidy('grid', ids, { fit: true }) },
+          { label: 'Group by setup', icon: 'layers', action: () => runTidy('group_by_setup', ids, { fit: true }) },
+          { label: 'Group by beat', icon: 'film', action: () => runTidy('group_by_beat', ids, { fit: true }) },
+        ]);
+      } else if (act === 'color') {
+        const r = selBtn.getBoundingClientRect();
+        openColorRowAt({ left: r.left, top: r.bottom, width: r.width, height: 20 }, '#f4d7bf', hex => applyColorToNodes(nodes, hex));
+      } else if (act === 'lock') {
+        const allLocked = nodes.length && nodes.every(n => n.locked);
+        setLockForNodes(nodes, allLocked ? 0 : 1);
+        toast(allLocked ? 'Unlocked selection' : 'Locked selection');
+      } else if (act === 'dup') duplicateNodes();
+      else if (act === 'download') {
+        nodes.filter(n => n.kind !== 'section' && n.kind !== 'text_note').slice(0, 12).forEach((n, i) => setTimeout(() => downloadNodeAsset(n), i * 260));
+      } else if (act === 'del') deleteNodes();
+      else if (act === 'clear') { S.canvasSel.clear(); syncAll(); }
+      return;
+    }
+
+    const wb = target.closest('[data-wire-act]');
+    if (wb) {
+      const act = wb.dataset.wireAct;
+      if (act === 'close') { CV.selectedEdgeId = ''; syncWirePill(); requestCanvasDraw(); }
+      else if (act === 'del') {
+        const e = CV.selectedEdgeId ? CV.edgeMap.get(CV.selectedEdgeId) : null;
+        CV.selectedEdgeId = '';
+        if (e) { await runBatchAndSync(e.canvas_id, [{ op: 'edge_del', id: e.id }], { silentSkip: true }); toast('Wire disconnected'); }
+        syncAll();
+      }
+      return;
+    }
+
+    if (target.closest('[data-pick-cancel]')) {
+      cancelPickMode();
+      return;
+    }
+
+    if (target.id === 'cv-mm-hide' || target.closest('#cv-mm-hide')) {
+      setPref('minimap', false);
+      drawMinimap();
+      return;
+    }
+    if (target.id === 'cv-mm-show' || target.closest('#cv-mm-show')) {
+      setPref('minimap', true);
+      drawMinimap();
+      return;
+    }
+
+    // Rail tools
+    const toolBtn = target.closest('[data-tool]');
+    if (toolBtn) { setTool(toolBtn.dataset.tool); return; }
+    const railActBtn = target.closest('[data-rail-act]');
+    if (railActBtn) {
+      const ra = railActBtn.dataset.railAct;
+      if (ra === 'add-note') createNodeOfKind('text_note', viewportCenterWorld());
+      else if (ra === 'add-section') createNodeOfKind('section', viewportCenterWorld());
+      else if (ra === 'add-label') createNodeOfKind('text_label', viewportCenterWorld());
+      else if (ra === 'wires-menu') {
+        const r = railActBtn.getBoundingClientRect();
+        openLinesMenu(r.right + 6, r.top - 30);
+      }
+      return;
+    }
+    if (target.closest('#cv-plus-btn')) {
+      if (document.querySelector('.exm-pop')) closeExtMenus();
+      else openPlusMenu(document.getElementById('cv-plus-btn'));
+      return;
+    }
+    const zoomB = target.closest('[data-zoom]');
+    if (zoomB) { zoomStep(zoomB.dataset.zoom === 'in' ? 1.2 : 1 / 1.2); return; }
+    if (target.closest('#cv-zoom-pct')) { openZoomMenu(document.getElementById('cv-zoom-pct')); return; }
+
+    if (target.closest('#cv-rail-insp') || target.closest('#cv-insp-toggle')) { toggleInspector(); return; }
+    if (target.closest('#cv-rail-settings-btn') || target.closest('#cv-gear-btn')) {
+      toggleSettingsPopover(null, target.closest('button'));
+      return;
+    }
+    if (target.closest('#cv-fit-btn')) {
+      const s = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).filter(Boolean);
+      fitNodes(s.length ? s : null);
+      return;
+    }
+    if (target.closest('#cv-local-undo')) { undoLocal(); return; }
+    if (target.closest('#cv-focus-btn')) { document.body.classList.toggle('focus-mode'); return; }
+    if (target.closest('#cv-wires-btn')) {
+      S.linesMode = S.linesMode === 'none' ? 'all' : 'none';
+      syncWiresLabel(); requestCanvasDraw();
+      return;
+    }
+    if (target.closest('#cv-wires-menu-btn')) {
+      const r = document.getElementById('cv-wires-menu-btn').getBoundingClientRect();
+      openLinesMenu(r.left, r.bottom + 6);
+      return;
+    }
+    if (target.closest('#cv-tidy-btn')) { runTidy(getPrefs().tidyMode, [], { fit: true }); return; }
+    if (target.closest('#cv-tidy-menu-btn')) {
+      const r = document.getElementById('cv-tidy-menu-btn').getBoundingClientRect();
+      const cur = getPrefs().tidyMode;
+      showExtMenu(r.left, r.bottom + 6, [
+        { label: 'Grid', icon: 'grid', active: cur === 'grid', action: () => runTidy('grid', [], { fit: true }) },
+        { label: 'Group by setup', icon: 'layers', active: cur === 'group_by_setup', action: () => runTidy('group_by_setup', [], { fit: true }) },
+        { label: 'Group by beat', icon: 'film', active: cur === 'group_by_beat', action: () => runTidy('group_by_beat', [], { fit: true }) },
+      ]);
+      return;
+    }
+    if (target.closest('#cv-custom-scenes-btn')) { openCustomScenesModal(); return; }
+
+    const fileInp = document.getElementById('cv-file-input');
+    // file input change handled below via change listener on shell
+
+    const actEl = target.closest('[data-act]');
+    if (actEl) {
+      const n = nodeFromEvent(e);
+      if (n) {
+        e.stopPropagation();
+        await handleNodeAction(actEl.dataset.act, n, actEl, e);
+        return;
+      }
+    }
+  });
+
+  shell.addEventListener('change', e => {
+    const t = e.target;
+    if (t && t.id === 'cv-file-input') {
+      const files = t.files;
+      if (files && files.length) {
+        const opts = CV._uploadPickerOpts || {};
+        handleFilesUpload(files, viewportCenterWorld(), opts);
+      }
+      t.value = '';
+      CV._uploadPickerOpts = null;
+    }
+  });
+
+  shell.addEventListener('dblclick', e => {
+    const t = e.target;
+    if (!(t instanceof Element)) return;
+    if (t.closest('button, input, select, textarea, [data-stop-drag], .cv-flick-rail, .cv-filter-bar, #cv-inspector')) return;
+    const n = nodeFromEvent(e);
+    if (n) {
+      if (n.kind === 'shot_card') { openTakesModal(n.ref_id); return; }
+      if (n.kind === 'character_card') { openCharacterDetailModal(n.ref_id); return; }
+      if (n.kind === 'text_note' || n.kind === 'text_label') { focusTextareaForNode(n.id); return; }
+      if (n.kind === 'section') {
+        const el = CV.domNodes.get(n.id);
+        const ti = el && el.querySelector('[data-sec-title]');
+        if (ti) { ti.focus({ preventScroll: true }); ti.select(); }
+        return;
+      }
+      openNodeFullscreen(n);
+    } else if (t.id === 'scene-canvas-el' || t.id === 'canvas-shell') {
+      const wpt = screenToWorld(e.clientX, e.clientY);
+      createNodeOfKind('text_note', wpt, { center: true });
+    }
+  });
+
+  shell.addEventListener('contextmenu', e => {
+    if (CV.suppressCtxUntil && Date.now() < CV.suppressCtxUntil) { e.preventDefault(); return; }
+    const t = e.target;
+    if (!(t instanceof Element)) return;
+    if (t.closest('.cv-flick-rail, .cv-filter-bar, #cv-inspector, #cv-genpanel, #cv-settings-pop, .minimap')) return;
+    e.preventDefault();
+    const n = nodeFromEvent(e);
+    if (n) {
+      if (!S.canvasSel.has(n.id)) S.canvasSel = new Set([n.id]);
+      syncNodesDom(); requestCanvasDraw();
+      openNodeContextMenu(e.clientX, e.clientY, n);
+      return;
+    }
+    const wid = hitWireAt(e.clientX, e.clientY);
+    if (wid) { openWireContextMenu(e.clientX, e.clientY, wid); return; }
+    const wpt = screenToWorld(e.clientX, e.clientY);
+    openCanvasContextMenu(e.clientX, e.clientY, wpt);
+  });
+
+  shell.addEventListener('wheel', e => {
+    const t = e.target;
+    if (!(t instanceof Element)) return;
+    if (t.closest('#cv-inspector, #cv-settings-pop')) return;
+    if (t.closest('#cv-genpanel') && !(e.ctrlKey || e.metaKey)) return;
+    if (t.closest('.exm-pop')) return;
+    e.preventDefault();
+    const r = shell.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    const prefs = getPrefs();
+    if (e.ctrlKey || e.metaKey || prefs.scrollZoom) {
+      const unit = e.deltaMode === 1 ? 0.045 : 0.0022;
+      let factor = Math.exp(-e.deltaY * unit);
+      factor = Math.max(0.5, Math.min(2, factor));
+      zoomAtScreen(mx, my, factor);
+    } else {
+      let dx = e.deltaX, dy = e.deltaY;
+      if (e.deltaMode === 1) { dx *= 24; dy *= 24; }
+      if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+      S.canvasCam.x += dx / S.canvasCam.zoom;
+      S.canvasCam.y += dy / S.canvasCam.zoom;
+      applyCamera();
+    }
+  }, { passive: false });
+
+  // Trackpad / mouse hover on canvas wires
+  shell.addEventListener('pointermove', e => {
+    if (CV.drag) return;
+    if (e.target && e.target.id === 'scene-canvas-el') {
+      const wid = hitWireAt(e.clientX, e.clientY);
+      if (wid !== (CV.hoverWireId || null)) {
+        CV.hoverWireId = wid || '';
+        e.target.style.cursor = wid ? 'pointer' : '';
+        requestCanvasDraw();
+      }
+    } else if (CV.hoverWireId) {
+      CV.hoverWireId = '';
+      requestCanvasDraw();
+    }
+  });
+
+  // OS file drag & drop
+  shell.addEventListener('dragenter', e => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    CV.dragDepth = (CV.dragDepth || 0) + 1;
+    const ov = document.getElementById('cv-drop-overlay');
+    if (ov) ov.style.display = 'flex';
+  });
+  shell.addEventListener('dragover', e => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  shell.addEventListener('dragleave', e => {
+    CV.dragDepth = Math.max(0, (CV.dragDepth || 1) - 1);
+    if (!CV.dragDepth || e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth - 1 || e.clientY >= window.innerHeight - 1) {
+      CV.dragDepth = 0;
+      const ov = document.getElementById('cv-drop-overlay');
+      if (ov) ov.style.display = 'none';
+    }
+  });
+  shell.addEventListener('drop', e => {
+    if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+    e.preventDefault();
+    CV.dragDepth = 0;
+    const ov = document.getElementById('cv-drop-overlay');
+    if (ov) ov.style.display = 'none';
+    const wpt = screenToWorld(e.clientX, e.clientY);
+    handleFilesUpload(e.dataTransfer.files, wpt);
+  });
+}
+
+function onShellPointerDown(e) {
+  if (!(e.target instanceof Element)) return;
+  if (e.target.closest('.cv-assets-btn') || e.target.closest('#cv-assets-btn')) return;
+
+  // Minimap click/drag to pan camera
+  if (e.target.id === 'cv-minimap-canvas') {
+    if (!getPrefs().minimap) return;
+    e.preventDefault(); e.stopPropagation();
+    drawMinimap();
+    const cvs = e.target;
+    const r = cvs.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    const m = mmRectCache;
+    if (!m) return;
+    const wx = (mx - m.ox) / m.s, wy = (my - m.oy) / m.s;
+    const shell = document.getElementById('canvas-shell');
+    const viewW = shell.clientWidth / S.canvasCam.zoom, viewH = shell.clientHeight / S.canvasCam.zoom;
+    const inRect = wx >= S.canvasCam.x && wx <= S.canvasCam.x + viewW && wy >= S.canvasCam.y && wy <= S.canvasCam.y + viewH;
+    const offX = inRect ? (wx - S.canvasCam.x) : viewW / 2;
+    const offY = inRect ? (wy - S.canvasCam.y) : viewH / 2;
+    CV.drag = { type: 'minimap', offX, offY, mx, my };
+    onGlobalPointerMove(e);
+    return;
+  }
+
+  // Resize handles
+  const rhEl = e.target.closest('[data-rh]');
+  if (rhEl && e.button === 0) {
+    const n = CV.nodes.get(rhEl.dataset.rhNode);
+    if (!n) return;
+    if (n.kind === 'section' ? n.locked : isGeomLocked(n)) return;
+    e.preventDefault(); e.stopPropagation();
+    CV.drag = { type: 'resize', id: n.id, handle: rhEl.dataset.rh, sx: e.clientX, sy: e.clientY, ox: n.x, oy: n.y, ow: n.w, oh: n.h, moved: false };
+    return;
+  }
+
+  // Wire port-out drag
+  const po = e.target.closest('[data-port-out]');
+  if (po && e.button === 0) {
+    const id = po.dataset.portOut;
+    const n = CV.nodes.get(id);
+    if (!n) return;
+    e.preventDefault(); e.stopPropagation();
+    const wpt = screenToWorld(e.clientX, e.clientY);
+    CV.wireDraft = { srcId: n.id, x: wpt.x, y: wpt.y };
+    CV.wireSticky = false;
+    CV.drag = { type: 'wire', srcId: n.id, sx: e.clientX, sy: e.clientY, startWpt: wpt, moved: false };
+    return;
+  }
+
+  // Interactive UI guards (buttons, inputs, floating panels, rail, inspector)
+  if (e.target.closest('button, input, select, textarea, a, label, [contenteditable="true"], [data-stop-drag], .cv-flick-rail, .cv-filter-bar, #cv-inspector, #cv-genpanel, #cv-sel-toolbar, #cv-wire-pill, #cv-pick-banner, #cv-settings-pop, .minimap, .cv-mm-show')) return;
+
+  // Pan via middle mouse, right drag, Space, or Hand tool
+  if (e.button === 1 || e.button === 2 || CV.spaceDown || window.__spaceDown || S.canvasTool === 'hand') {
+    if (CV.pickRef) { /* keep pick mode armed while panning */ }
+    CV.drag = { type: 'pan', sx: e.clientX, sy: e.clientY, cx: S.canvasCam.x, cy: S.canvasCam.y, right: e.button === 2, moved: false };
+    if (e.button !== 2) e.preventDefault();
+    return;
+  }
+
+  if (e.button !== 0) return;
+
+  // Pick-reference / wire pick click
+  if (CV.pickRef) {
+    const pn = nodeFromEvent(e) || nodeAtPoint(e.clientX, e.clientY, { skipSection: true });
+    if (pn) { e.preventDefault(); handlePickTarget(pn, e); return; }
+  }
+
+  if (CV.wireSticky && CV.wireDraft) {
+    const wn = nodeFromEvent(e) || nodeAtPoint(e.clientX, e.clientY, { skipSection: true });
+    if (wn && wn.id !== CV.wireDraft.srcId) { handlePickTarget(wn, e); return; }
+    CV.wireSticky = false; CV.wireDraft = null; syncPickBanner(); requestCanvasDraw();
+  }
+
+  const n = nodeFromEvent(e);
+  if (n) {
+    CV.selectedEdgeId = '';
+    if (e.metaKey || e.ctrlKey) {
+      const s = new Set(S.canvasSel);
+      if (s.has(n.id)) s.delete(n.id); else s.add(n.id);
+      S.canvasSel = s;
+    } else if (e.shiftKey) {
+      const s = new Set(S.canvasSel); s.add(n.id); S.canvasSel = s;
+    } else if (!S.canvasSel.has(n.id)) {
+      S.canvasSel = new Set([n.id]);
+    }
+    syncNodesDom();
+    syncSelectionToolbar();
+    syncWirePill();
+    renderInspector({ force: false });
+    requestCanvasDraw();
+
+    const canStart = n.kind === 'section' || !isGeomLocked(n);
+    if (!canStart) return;
+    const moveIds = computeMovableMoveSet(S.canvasSel);
+    const origs = {};
+    for (const id of moveIds) {
+      const mn = CV.nodes.get(id);
+      if (mn) origs[id] = { x: mn.x, y: mn.y, w: mn.w, h: mn.h, parent_id: mn.parent_id || '', locked: mn.locked };
+    }
+    CV.drag = { type: 'move', sx: e.clientX, sy: e.clientY, origs, ids: moveIds, moved: false, primaryId: n.id, prevSel: new Set(S.canvasSel) };
+  } else {
+    const wpt = screenToWorld(e.clientX, e.clientY);
+    CV.selectedEdgeId = '';
+    CV.drag = { type: 'marquee', sx: e.clientX, sy: e.clientY, wx0: wpt.x, wy0: wpt.y, x1: wpt.x, y1: wpt.y, moved: false, additive: e.shiftKey || e.metaKey || e.ctrlKey, initialSel: new Set(S.canvasSel) };
+    if (!e.shiftKey && !e.metaKey && !e.ctrlKey) {
+      S.canvasSel.clear();
+      updateSelectionClassesFast();
+      syncHandles(); syncSelectionToolbar(); renderInspector({ force: false });
+    }
+    syncWirePill();
+    requestCanvasDraw();
+  }
+}
+
+// ---------------- Global pointer handlers (bound once) ----------------
+
+function onGlobalPointerMove(e) {
+  // Sticky rubber-band wire follow cursor when no pointer drag active
+  if (!CV.drag) {
+    if (CV.wireSticky && CV.wireDraft) {
+      const wpt = screenToWorld(e.clientX, e.clientY);
+      CV.wireDraft.x = wpt.x; CV.wireDraft.y = wpt.y;
+      const hn = nodeAtPoint(e.clientX, e.clientY, { skipSection: true });
+      CV.wireHoverId = hn ? hn.id : '';
+      requestCanvasDraw();
+    }
+    return;
+  }
+  const d = CV.drag;
+  if (S.tab !== 'canvas') { CV.drag = null; return; }
+  const cam = S.canvasCam;
+
+  if (d.type === 'pan') {
+    if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) > 4) d.moved = true;
+    cam.x = d.cx - (e.clientX - d.sx) / cam.zoom;
+    cam.y = d.cy - (e.clientY - d.sy) / cam.zoom;
+    applyCamera();
+    const shell = document.getElementById('canvas-shell');
+    if (shell) shell.style.cursor = 'grabbing';
+    return;
+  }
+
+  if (d.type === 'marquee') {
+    const wpt = screenToWorld(e.clientX, e.clientY);
+    if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) > 3) d.moved = true;
+    if (!d.moved) return;
+    d.x1 = wpt.x; d.y1 = wpt.y;
+    CV.marquee = { x0: d.wx0, y0: d.wy0, x1: d.x1, y1: d.y1 };
+    const hits = computeMarqueeHits(d.wx0, d.wy0, d.x1, d.y1);
+    const next = d.additive ? new Set([...d.initialSel, ...hits]) : hits;
+    S.canvasSel = next;
+    updateSelectionClassesFast();
+    syncHandles();
+    syncSelectionToolbar();
+    requestCanvasDraw();
+    return;
+  }
+
+  if (d.type === 'move') {
+    const dx = (e.clientX - d.sx) / cam.zoom, dy = (e.clientY - d.sy) / cam.zoom;
+    if (Math.hypot((e.clientX - d.sx), (e.clientY - d.sy)) > 4) d.moved = true;
+    if (!d.moved) return;
+    for (const id of d.ids) {
+      const n = CV.nodes.get(id), o = d.origs[id];
+      if (!n || !o) continue;
+      n.x = o.x + dx; n.y = o.y + dy;
+      const el = CV.domNodes.get(id);
+      if (el) { el.style.left = `${n.x}px`; el.style.top = `${n.y}px`; }
+    }
+    const p = CV.nodes.get(d.primaryId);
+    if (p) {
+      const exclude = new Set([p.id, ...descendantIds(p.id)]);
+      const sec = findSectionAtPoint(p.x + p.w / 2, p.y + p.h / 2, exclude, true);
+      d.hoverSecId = sec && sec.id !== p.parent_id ? sec.id : '';
+    }
+    syncMediaPositions();
+    syncHandles();
+    syncSelectionToolbar();
+    requestCanvasDraw();
+    return;
+  }
+
+  if (d.type === 'resize') {
+    const n = CV.nodes.get(d.id);
+    if (!n) return;
+    const dx = (e.clientX - d.sx) / cam.zoom, dy = (e.clientY - d.sy) / cam.zoom;
+    if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) > 3) d.moved = true;
+    const minW = n.kind === 'section' ? 220 : n.kind === 'text_label' ? 80 : 200;
+    const minH = n.kind === 'section' ? 140 : n.kind === 'text_label' ? 36 : n.kind === 'audio_ref' ? 120 : 150;
+    let nx = d.ox, ny = d.oy, nw = d.ow, nh = d.oh;
+    const h = d.handle;
+    if (h.includes('e')) nw = Math.max(minW, d.ow + dx);
+    if (h.includes('s')) nh = Math.max(minH, d.oh + dy);
+    if (h.includes('w')) { nw = Math.max(minW, d.ow - dx); nx = d.ox + (d.ow - nw); }
+    if (h.includes('n')) { nh = Math.max(minH, d.oh - dy); ny = d.oy + (d.oh - nh); }
+    n.x = nx; n.y = ny; n.w = nw; n.h = nh;
+    const el = CV.domNodes.get(d.id);
+    if (el) {
+      el.style.left = `${nx}px`; el.style.top = `${ny}px`;
+      el.style.width = `${nw}px`; el.style.height = `${nh}px`;
+    }
+    syncMediaPositions();
+    syncHandles();
+    requestCanvasDraw();
+    return;
+  }
+
+  if (d.type === 'wire') {
+    const wpt = screenToWorld(e.clientX, e.clientY);
+    if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) > 5) d.moved = true;
+    if (CV.wireDraft) { CV.wireDraft.x = wpt.x; CV.wireDraft.y = wpt.y; }
+    const t = nodeAtPoint(e.clientX, e.clientY, { skipSection: true, excludeId: d.srcId });
+    CV.wireHoverId = t ? t.id : '';
+    requestCanvasDraw();
+    return;
+  }
+
+  if (d.type === 'minimap') {
+    const cvs = document.getElementById('cv-minimap-canvas');
+    if (!cvs || !mmRectCache) return;
+    const r = cvs.getBoundingClientRect();
+    const mx = e.clientX - r.left, my = e.clientY - r.top;
+    const wx = (mx - mmRectCache.ox) / mmRectCache.s, wy = (my - mmRectCache.oy) / mmRectCache.s;
+    cam.x = wx - d.offX;
+    cam.y = wy - d.offY;
+    applyCamera();
+  }
+}
+
+function onGlobalPointerUp(e) {
+  const d = CV.drag;
+  if (!d) return;
+  CV.drag = null;
+  const shell = document.getElementById('canvas-shell');
+  if (shell) shell.style.cursor = '';
+
+  if (d.type === 'pan') {
+    applyCamera();
+    if (d.right && d.moved) CV.suppressCtxUntil = Date.now() + 260;
+    return;
+  }
+
+  if (d.type === 'marquee') {
+    if (d.moved) {
+      const hits = computeMarqueeHits(d.wx0, d.wy0, d.x1, d.y1);
+      S.canvasSel = d.additive ? new Set([...d.initialSel, ...hits]) : hits;
+    } else if (e && !d.additive) {
+      const wid = hitWireAt(e.clientX, e.clientY);
+      if (wid && !nodeAtPoint(e.clientX, e.clientY, {})) {
+        CV.selectedEdgeId = wid;
+        S.canvasSel.clear();
+        CV.marquee = null;
+        syncAll();
+        return;
+      }
+    }
+    CV.marquee = null;
+    syncAll();
+    return;
+  }
+
+  if (d.type === 'move') {
+    if (!d.moved) {
+      if (e && !e.shiftKey && !e.ctrlKey && !e.metaKey && S.canvasSel.size > 1 && S.canvasSel.has(d.primaryId)) {
+        S.canvasSel = new Set([d.primaryId]);
+      }
+      syncAll();
+      return;
+    }
+    flushAllNoteSaves();
+    const opsByCanvas = {};
+    const pushOp = (cid, op) => { if (!opsByCanvas[cid]) opsByCanvas[cid] = []; opsByCanvas[cid].push(op); };
+    const movedSectionIds = new Set(d.ids.filter(id => (CV.nodes.get(id) || {}).kind === 'section'));
+
+    const lockedSecsMoved = new Set();
+    for (const id of d.ids) {
+      const n = CV.nodes.get(id);
+      if (n && n.kind === 'section' && n.locked) {
+        lockedSecsMoved.add(n.id);
+        pushOp(n.canvas_id, { op: 'update', id: n.id, locked: 0 });
+      }
+    }
+    for (const id of d.ids) {
+      const n = CV.nodes.get(id), o = d.origs[id];
+      if (!n || !o) continue;
+      pushOp(n.canvas_id, { op: 'update', id: n.id, x: Math.round(n.x), y: Math.round(n.y) });
+    }
+
+    // Spatial section membership on drop (unlocked target sections only)
+    for (const id of d.ids) {
+      const n = CV.nodes.get(id), o = d.origs[id];
+      if (!n || !o || n.kind === 'section') continue;
+      // Keep children inside a section that moved together with them
+      if (n.parent_id && movedSectionIds.has(n.parent_id) && d.ids.includes(n.parent_id)) continue;
+      const excl = new Set([n.id, ...descendantIds(n.id)]);
+      for (const msid of movedSectionIds) excl.add(msid);
+      const sec = findSectionAtPoint(n.x + n.w / 2, n.y + n.h / 2, excl, true);
+      const targetPid = sec ? sec.id : '';
+      if (targetPid !== (o.parent_id || '')) {
+        n.parent_id = targetPid;
+        pushOp(n.canvas_id, { op: 'reparent', id: n.id, node_ids: [n.id], parent_id: targetPid });
+      }
+    }
+
+    for (const secId of lockedSecsMoved) {
+      const sn = CV.nodes.get(secId);
+      if (sn) pushOp(sn.canvas_id, { op: 'update', id: secId, locked: 1 });
+    }
+    runBatchesByCanvas(opsByCanvas).then(() => { syncAll(); });
+    return;
+  }
+
+  if (d.type === 'resize') {
+    const n = CV.nodes.get(d.id);
+    if (n && d.moved) {
+      runBatchAndSync(n.canvas_id, [{ op: 'update', id: n.id, x: Math.round(n.x), y: Math.round(n.y), w: Math.round(n.w), h: Math.round(n.h) }], { silentSkip: true });
+    } else {
+      syncAll();
+    }
+    return;
+  }
+
+  if (d.type === 'wire') {
+    CV.wireDraft = null;
+    CV.wireHoverId = '';
+    requestCanvasDraw();
+    if (!d.moved) {
+      // Simple click on port: arm sticky click-to-target wire
+      const src = CV.nodes.get(d.srcId);
+      if (src) {
+        CV.wireDraft = { srcId: src.id, x: src.x + src.w, y: src.y + src.h / 2 };
+        CV.wireSticky = true;
+        CV.pickRef = { dir: 'out', srcId: src.id, role: null };
+        syncPickBanner();
+        requestCanvasDraw();
+      }
+      return;
+    }
+    const target = nodeAtPoint(e.clientX, e.clientY, { skipSection: true, excludeId: d.srcId });
+    const src = CV.nodes.get(d.srcId);
+    if (target && src) openRolePickerMenu(e.clientX, e.clientY, src, target);
+    else if (src && src.kind === 'text_note' && !target) {
+      // Dropped note wire on empty canvas: offer quick linked generation creation
+      const emptyOffer = [{
+        label: '+ Create linked Image from note',
+        icon: 'spark', subtitle: 'Uses note prompt & default image model',
+        action: async () => {
+          if (!(src.body || '').trim()) { toast('Write a prompt in the note first', true); return; }
+          const pm = pickModel('frame');
+          try {
+            const res = await api('/api/v1/text-nodes/generate', 'POST', {
+              text_node_id: src.id, canvas_id: src.canvas_id, kind: 'frame', model: pm.model, provider: pm.provider, aspect_ratio: getPrefsRatioInit(),
+            });
+            await handleStageResult(res);
+          } catch (err) { toast(err.message || 'Generate failed', true); }
+        },
+      }];
+      showExtMenu(e.clientX, e.clientY, emptyOffer);
+    }
+  }
+}
+
+// ---------------- Pick reference mode ----------------
+
+function cancelPickMode() {
+  CV.pickRef = null;
+  CV.wireDraft = null;
+  CV.wireSticky = false;
+  CV.wireHoverId = '';
+  syncPickBanner();
+  if (S.inspectorOpen) renderInspector({ force: false });
+  syncNodesDom();
+  requestCanvasDraw();
+}
+
+async function handlePickTarget(targetNode, ev) {
+  const pr = CV.pickRef;
+  if (!pr || !targetNode) return;
+  if (pr.dir === 'in') {
+    if (pr.notesOnly && targetNode.kind !== 'text_note') { toast('Pick a text note for prompt sync', true); return; }
+    const dst = CV.nodes.get(pr.targetId);
+    const role = pr.role || 'identity';
+    CV.pickRef = null; CV.wireDraft = null; CV.wireSticky = false;
+    syncPickBanner();
+    if (!dst) return;
+    await createWireBetween(targetNode, dst, role);
+    if (S.inspectorOpen) renderInspector({ force: true });
+  } else {
+    const src = CV.nodes.get(pr.srcId);
+    const role = pr.role || null;
+    CV.pickRef = null; CV.wireDraft = null; CV.wireSticky = false;
+    syncPickBanner();
+    if (!src) return;
+    if (role) await createWireBetween(src, targetNode, role);
+    else openRolePickerMenu(ev ? ev.clientX : 200, ev ? ev.clientY : 200, src, targetNode);
+  }
+}
+
+// ---------------- Keyboard, paste, locate, custom events ----------------
+
+function isTypingTarget(t) {
+  if (!t || !t.tagName) return false;
+  const tag = t.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!t.isContentEditable || !!(t.closest && t.closest('.exm-pop'));
+}
+
+function onGlobalKeyDown(e) {
+  if (S.tab !== 'canvas') return;
+  const shell = document.getElementById('canvas-shell');
+  if (!shell) return;
+  if (document.querySelector('.modal-backdrop')) return;
+
+  if (e.code === 'Space' && !isTypingTarget(e.target)) {
+    CV.spaceDown = true;
+    e.preventDefault();
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (CV.drag) {
+      // Cancel active move/resize visually by reloading from server
+      const d = CV.drag;
+      CV.drag = null; CV.marquee = null;
+      loadCanvasData({ quiet: true }).then(() => { syncAll(); });
+    }
+    return;
+  }
+
+  const inInput = isTypingTarget(e.target) || isInputFocused();
+  const mod = e.ctrlKey || e.metaKey;
+
+  if (mod) {
+    if (e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === 'z' || k === 'k' || k === 's') return; // app.js handles Ctrl+Z and Ctrl+K
+    if (inInput) return;
+    if (k === 'd') { e.preventDefault(); duplicateNodes(); }
+    else if (k === 'a') { e.preventDefault(); selectAllVisible(); }
+    else if (k === 'c') {
+      if (S.canvasSel.size) { e.preventDefault(); copySelectionToClipboard(); }
+    } else if (k === '0') { e.preventDefault(); setZoom100Center(); }
+    else if (k === '1') { e.preventDefault(); fitNodes(); }
+    return;
+  }
+
+  if (inInput || e.altKey) return;
+
+  const k = e.key;
+  const lk = k.toLowerCase();
+
+  if (lk === 'v') { setTool('select'); }
+  else if (lk === 'h') { setTool('hand'); }
+  else if (lk === 'n' || lk === 't') { e.preventDefault(); createNodeOfKind('text_note', viewportCenterWorld()); }
+  else if (lk === 's') { e.preventDefault(); createNodeOfKind('section', viewportCenterWorld()); }
+  else if (lk === 'i' || lk === 'g') { e.preventDefault(); openGenerateModal('frame'); }
+  else if (k === 'Delete' || k === 'Backspace') { e.preventDefault(); deleteNodes(); }
+  else if (k === 'Enter') { runSelectedStaged(); }
+  else if (k === '+' || k === '=') { e.preventDefault(); zoomStep(1.2); }
+  else if (k === '-' || k === '_') { e.preventDefault(); zoomStep(1 / 1.2); }
+  else if (k === '0') { e.preventDefault(); fitNodes(); }
+  else if (lk === 'f') {
+    e.preventDefault();
+    if (e.shiftKey) document.body.classList.toggle('focus-mode');
+    else {
+      const s = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).filter(Boolean);
+      fitNodes(s.length ? s : null);
+    }
+  } else if (lk === 'l' && e.shiftKey) {
+    createNodeOfKind('text_label', viewportCenterWorld());
+  }
+}
+
+function setZoom100Center() {
+  const shell = document.getElementById('canvas-shell');
+  if (!shell) return;
+  const cam = S.canvasCam;
+  const wx = cam.x + (shell.clientWidth / 2) / cam.zoom;
+  const wy = cam.y + (shell.clientHeight / 2) / cam.zoom;
+  cam.zoom = 1;
+  centerOnWorld(wx, wy);
+}
+
+function onGlobalKeyUp(e) {
+  if (e.code === 'Space') {
+    CV.spaceDown = false;
+    const shell = document.getElementById('canvas-shell');
+    if (shell) shell.style.cursor = '';
+  }
+}
+
+async function runSelectedStaged() {
+  const ids = Array.from(S.canvasSel);
+  const gids = [];
+  for (const id of ids) {
+    const n = CV.nodes.get(id);
+    if (!n) continue;
+    const g = genForNode(n);
+    if (g && g.status === 'staged' && !gids.includes(g.id)) gids.push(g.id);
+  }
+  if (!gids.length) return;
+  for (const gid of gids) await runGenById(gid);
+}
+
+function copySelectionToClipboard() {
+  const ids = new Set(S.canvasSel);
+  for (const id of Array.from(ids)) {
+    const n = CV.nodes.get(id);
+    if (n && n.kind === 'section') for (const d of descendantIds(id)) ids.add(d);
+  }
+  const nodes = Array.from(ids).map(id => CV.nodes.get(id)).filter(Boolean).map(n => ({ ...n, _color: nodeColor(n.id) }));
+  const idSet = new Set(nodes.map(n => n.id));
+  const edges = CV.edges.filter(e => idSet.has(e.src_id) && idSet.has(e.dst_id)).map(e => ({ ...e }));
+  CV.clipboard = { nodes, edges };
+  toast(`Copied ${nodes.length} item(s) — Ctrl+V to paste`);
+}
+
+function pasteClipboardNodes(dropWorld) {
+  const cb = CV.clipboard;
+  if (!cb || !cb.nodes.length) return;
+  const idMap = new Map();
+  for (const n of cb.nodes) idMap.set(n.id, nodeUid('n'));
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const n of cb.nodes) {
+    if (n.x < minX) minX = n.x;
+    if (n.y < minY) minY = n.y;
+    if (n.x + n.w > maxX) maxX = n.x + n.w;
+    if (n.y + n.h > maxY) maxY = n.y + n.h;
+  }
+  const targetCid = defaultCanvasId();
+  let anchorX = minX, anchorY = minY;
+  if (dropWorld) { anchorX = dropWorld.x - (maxX - minX) / 2; anchorY = dropWorld.y - (maxY - minY) / 2; }
+  else {
+    const vc = viewportCenterWorld();
+    anchorX = vc.x - (maxX - minX) / 2; anchorY = vc.y - (maxY - minY) / 2;
+  }
+  const opsByCanvas = {};
+  const pushOp = (cid, op) => { if (!opsByCanvas[cid]) opsByCanvas[cid] = []; opsByCanvas[cid].push(op); };
+  for (const n of cb.nodes) {
+    const newParent = n.parent_id && idMap.has(n.parent_id) ? idMap.get(n.parent_id) : '';
+    const op = {
+      op: 'add', id: idMap.get(n.id), kind: n.kind, ref_id: n.ref_id || '',
+      title: n.title || '', body: n.body || '', parent_id: newParent,
+      x: Math.round(anchorX + (n.x - minX)), y: Math.round(anchorY + (n.y - minY)),
+      w: n.w, h: n.h,
+    };
+    if (n._color) op.color = n._color;
+    pushOp(n.canvas_id || targetCid, op);
+  }
+  for (const e of cb.edges) {
+    if (idMap.has(e.src_id) && idMap.has(e.dst_id)) {
+      pushOp(targetCid, { op: 'edge_add', id: nodeUid('e'), src_id: idMap.get(e.src_id), dst_id: idMap.get(e.dst_id), role: e.role, label: e.label || '' });
+    }
+  }
+  const newIds = cb.nodes.map(n => idMap.get(n.id));
+  runBatchesByCanvas(opsByCanvas).then(async () => {
+    await loadCanvasData({ quiet: true }).catch(() => {});
+    S.canvasSel = new Set(newIds);
+    syncAll();
+    toast(`Pasted ${newIds.length} item(s)`);
+  });
+}
+
+function onGlobalPaste(e) {
+  if (S.tab !== 'canvas') return;
+  if (isInputFocused() || document.querySelector('.modal-backdrop')) return;
+  const shell = document.getElementById('canvas-shell');
+  if (!shell) return;
+  const cd = e.clipboardData;
+  if (cd && cd.files && cd.files.length) {
+    e.preventDefault();
+    handleFilesUpload(cd.files, viewportCenterWorld());
+    return;
+  }
+  if (cd && cd.items) {
+    const files = [];
+    for (const it of cd.items) {
+      if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); }
+    }
+    if (files.length) {
+      e.preventDefault();
+      handleFilesUpload(files, viewportCenterWorld());
+      return;
+    }
+  }
+  if (CV.clipboard && CV.clipboard.nodes.length) {
+    e.preventDefault();
+    pasteClipboardNodes(viewportCenterWorld());
+  }
+}
+
+async function handleLocateNodeEvent(e) {
+  const d = (e && e.detail) || {};
+  let nodeId = d.nodeId || '';
+  if (!nodeId && d.nodeIds && d.nodeIds.length) nodeId = d.nodeIds[0];
+  if (!nodeId) return;
+
+  if (S.tab !== 'canvas') {
+    if (window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('canvas');
+    else return;
+  }
+  await renderSceneCanvasView();
+
+  let n = CV.nodes.get(nodeId);
+  if (!n || !visibleNodesForRender().some(v => v.id === nodeId)) {
+    const found = await findSceneForNode(nodeId, d.sceneId, d.canvasId);
+    if (!found) { toast('Node not found on project canvases', true); return; }
+    if (found.realNodeId) nodeId = found.realNodeId;
+    const f = cvFilters();
+    f.sceneMode = 'active';
+    f.query = '';
+    S.activeSceneId = found.sceneId;
+    n = found.payload.nodes.find(x => x.id === nodeId) || n;
+    await loadCanvasData({ quiet: true });
+    await renderSceneCanvasView();
+  }
+  const targetId = CV.nodes.has(nodeId) ? nodeId : (n && n.id);
+  if (!targetId) return;
+  focusNodeById(targetId, true);
+  if (d.openInspector !== false) toggleInspector(true);
+  setTimeout(() => { if (CV.hooks.draw) CV.hooks.draw(); }, 50);
+}
+
+async function findSceneForNode(nodeId, hintSceneId, hintCanvasId) {
+  // Try hinted scene/canvas first
+  if (hintSceneId) {
+    const p = await api(`/api/v1/canvases/by-scene/${encodeURIComponent(hintSceneId)}`).catch(() => null);
+    if (p && (p.nodes || []).some(n => n.id === nodeId)) return { sceneId: hintSceneId, payload: p };
+    if (p && (p.nodes || []).some(n => n.ref_id === nodeId)) {
+      const real = p.nodes.find(n => n.ref_id === nodeId).id;
+      nodeId = real;
+      return { sceneId: hintSceneId, payload: p, realNodeId: real };
+    }
+  }
+  if (hintCanvasId) {
+    const p = await api(`/api/v1/canvases/${encodeURIComponent(hintCanvasId)}`).catch(() => null);
+    if (p && (p.nodes || []).some(n => n.id === nodeId)) {
+      return { sceneId: (p.canvas && p.canvas.scene_id) || hintSceneId, payload: p };
+    }
+  }
+  const scenes = allSceneRows();
+  for (let i = 0; i < scenes.length; i += 10) {
+    const chunk = scenes.slice(i, i + 10);
+    const res = await Promise.all(chunk.map(s => api(`/api/v1/canvases/by-scene/${encodeURIComponent(s.id)}`).then(p => ({ s, p })).catch(() => null)));
+    for (const r of res) {
+      if (r && r.p && (r.p.nodes || []).some(n => n.id === nodeId)) return { sceneId: r.s.id, payload: r.p };
+    }
+  }
+  return null;
+}
+
+function openEntityForNode(n) {
+  if (!n) return;
+  if (n.kind === 'character_card') { openCharacterDetailModal(n.ref_id); return; }
+  if (n.kind === 'location_card') {
+    S.bibleTab = 'locations'; S.bibleLocId = n.ref_id;
+    if (window.__appActions && window.__appActions.switchTab) window.__appActions.switchTab('bibles');
+    return;
+  }
+  if (n.kind === 'prop_card') {
+    S.bibleTab = 'props';
+    if (window.__appActions && window.__appActions.switchTab) window.__appActions.switchTab('bibles');
+  }
+}
+
+async function focusNodeIdByIdWithScene(nodeId) {
+  if (CV.nodes.has(nodeId)) { focusNodeById(nodeId, true); return; }
+  await handleLocateNodeEvent({ detail: { nodeId } });
+}
+
+// ---------------- Global once-only listeners & registration ----------------
+
+function bindGlobalListenersOnce() {
+  // Also install CV hooks & actions on every render so they always point at live functions
+  CV.hooks.loadCanvasData = loadCanvasData;
+  CV.hooks.syncAll = syncAll;
+  CV.hooks.rebuildIndex = rebuildIndex;
+  CV.hooks.draw = requestCanvasDraw;
+  CV.hooks.applyCamera = applyCamera;
+  CV.hooks.syncGenPanel = syncGenPanel;
+  CV.hooks.drawMinimap = () => drawMinimap();
+  CV.hooks.syncMinimapVisibility = () => drawMinimap();
+  CV.hooks.onNoteTyped = () => { if (CV.genPanel.open) syncGenPanel(); };
+  CV.hooks.syncInspector = () => renderInspector({ force: false });
+
+  CV.actions = {
+    createNoteAtCenter: () => createNodeOfKind('text_note', viewportCenterWorld()),
+    selectAll: selectAllVisible,
+    openGenPanelForNote: (id, kind) => openGenPanelFor(id, kind || 'frame'),
+    focusNodeId: id => focusNodeIdByIdWithScene(id),
+    duplicateSelected: ids => duplicateNodes(ids),
+    deleteNodes: ids => deleteNodes(ids),
+    openEntity: n => openEntityForNode(n),
+    armWireFrom: id => wireRefFromMenuOrPick(CV.nodes.get(id), null),
+    uploadFilesFlow: (opts) => triggerUploadPicker(opts || {}),
+    applyTheme: applyTheme,
+    syncWiresLabel: syncWiresLabel,
+  };
+
+  window.__cvModel = () => ({
+    items: visibleNodesForRender().map(n => ({
+      kind: n.kind, id: n.id, ref_id: n.ref_id, title: n.title,
+      x: n.x, y: n.y, w: n.w, h: n.h, canvas_id: n.canvas_id, parent_id: n.parent_id,
+      takeStatus: (takeForNode(n) || {}).status || '',
+    })),
+    groups: Array.from(CV.nodes.values()).filter(n => n.kind === 'section').map(n => ({
+      id: n.id, title: n.title, x: n.x, y: n.y, w: n.w, h: n.h, locked: n.locked, collapsed: isSectionCollapsed(n.id), sceneId: n.scene_id,
+    })),
+    cam: { ...S.canvasCam },
+    sel: Array.from(S.canvasSel),
+  });
+
+  if (globalListenersBound || window.__cvListenersBound) return;
+  globalListenersBound = true;
+  window.__cvListenersBound = true;
+
+  window.addEventListener('pointermove', onGlobalPointerMove);
+  window.addEventListener('pointerup', onGlobalPointerUp);
+  window.addEventListener('pointercancel', onGlobalPointerUp);
+  window.addEventListener('keydown', onGlobalKeyDown);
+  window.addEventListener('keyup', onGlobalKeyUp);
+  window.addEventListener('blur', () => { CV.spaceDown = false; });
+  window.addEventListener('paste', onGlobalPaste);
+
+  window.addEventListener('flick:locate-node', e => { handleLocateNodeEvent(e).catch(err => console.warn(err)); });
+  window.addEventListener('flick:refresh-canvas', async () => {
+    if (S.tab !== 'canvas' || !document.getElementById('canvas-shell')) return;
+    await loadCanvasData({ quiet: true }).catch(() => {});
+    syncAll();
+  });
+  window.addEventListener('flick-canvas-redraw', () => {
+    if (S.tab !== 'canvas') return;
+    if (!document.getElementById('canvas-shell')) return;
+    syncNodesDom();
+    syncSelectionToolbar();
+    syncWirePill();
+    requestCanvasDraw();
+  });
+  window.addEventListener('flick:escape', () => {
+    if (S.tab !== 'canvas') return;
+    const hadUi = !!(CV.pickRef || CV.selectedEdgeId || CV.settingsOpen || CV.genPanel.open || CV.wireDraft || CV.marquee);
+    CV.pickRef = null; CV.wireDraft = null; CV.wireSticky = false; CV.wireHoverId = '';
+    CV.selectedEdgeId = ''; CV.marquee = null; CV.drag = null;
+    if (CV.settingsOpen) toggleSettingsPopover(false);
+    CV.genPanel.open = false;
+    syncGenPanel();
+    syncPickBanner();
+    syncWirePill();
+    if (hadUi) { syncNodesDom(); renderInspector({ force: false }); }
+    requestCanvasDraw();
+  });
+
+  document.addEventListener('mousedown', e => {
+    if (!CV.settingsOpen) return;
+    if (!(e.target instanceof Element)) return;
+    if (e.target.closest('#cv-settings-pop') || e.target.closest('#cv-gear-btn') || e.target.closest('#cv-rail-settings-btn')) return;
+    toggleSettingsPopover(false);
+  });
+}
+
+// Ensure hooks are installed even before first render (e.g. early custom events)
+bindGlobalListenersOnce();

@@ -190,7 +190,7 @@ pub fn plan_scene_shots(input: PlanSceneInput) -> Vec<PlannedShot> {
         let texture = speaker_texture(input, speaker)
 
         if is_insert_turn && u_ti % 2 == 1 {
-            let prop_subject = if contains_any(line_text, ["watch"]) { "the brass pocket watch" } else if contains_any(line_text, ["letter", "envelope", "ticket"]) { "the paper slip in gloved fingers" } else { "the story-turning prop" }
+            let prop_subject = if contains_any(line_text, ["watch"]) { "the pocket watch in hand" } else if contains_any(line_text, ["letter", "envelope", "ticket"]) { "the paper slip in hand" } else if contains_any(line_text, ["photo", "photograph"]) { "the photograph in hand" } else if contains_any(line_text, ["key"]) { "the key held up" } else if contains_any(line_text, ["ring"]) { "the ring on the finger" } else if contains_any(line_text, ["knife", "gun"]) { "the weapon drawn in hand" } else if contains_any(line_text, ["glass"]) { "the drinking glass on the table" } else { "${label_q} hands holding the prop" }
             out.push(make_planned(
                 "Insert detail: ${prop_subject} revealed in close framing while ${label_q} speaks.",
                 "insert", "insert", "high", 100, "static", "slow", 3500,
@@ -234,5 +234,7 @@ priv fn speaker_texture(input: PlanSceneInput, speaker: str) -> str {
     let idx = speaker_index(input.characters, speaker)
     if idx < 0 { return "distinctive silhouette" }
     let c = input.characters[idx.to_u64()]
-    if c.costume.is_empty() { c.canonical_block.clone() } else { c.costume.clone() }
+    if c.canonical_block.is_empty() { return c.costume.clone() }
+    if c.costume.is_empty() || c.costume == c.canonical_block { return c.canonical_block.clone() }
+    "${c.canonical_block}, ${c.costume}".clone()
 }

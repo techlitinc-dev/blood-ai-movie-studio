@@ -39,7 +39,7 @@ pub fn step_script_kind(kind: str, forward: bool) -> str {
 
 pub fn is_scene_heading_text(text: str) -> bool {
     let u = up(text.trim())
-    u.starts_with("INT.") || u.starts_with("EXT.") || u.starts_with("INT ") || u.starts_with("EXT ") || u.starts_with("INT./EXT.") || u.starts_with("I/E")
+    u.starts_with("INT.") || u.starts_with("EXT.") || u.starts_with("INT ") || u.starts_with("EXT ") || u.starts_with("INT./EXT.") || u.starts_with("EST.") || u.starts_with("I/E")
 }
 
 pub fn looks_like_act_text(text: str) -> bool {
@@ -92,6 +92,32 @@ pub fn parse_fountain(src: str) -> Vec<FountainLine> {
         let t = cleaned[i].clone()
         if t.is_empty() {
             prev_kind = "blank"
+            i += 1
+            continue
+        }
+        if t == "===" || t.starts_with("===") && t.trim().replace("=", "").trim().is_empty() {
+            prev_kind = "blank"
+            i += 1
+            continue
+        }
+        if t.starts_with("[[") && t.ends_with("]]") && t.len() >= 4 {
+            let inner = t[2..t.len() - 2].trim().clone()
+            out.push(FountainLine { kind: "note", speaker: "", text: inner })
+            prev_kind = "action"
+            i += 1
+            continue
+        }
+        if t.starts_with("!") && t.len() > 1 {
+            let rest = t[1..].trim().clone()
+            out.push(FountainLine { kind: "action", speaker: "", text: rest })
+            prev_kind = "action"
+            i += 1
+            continue
+        }
+        if t.starts_with(".") && !t.starts_with("..") && t.len() > 1 {
+            let rest = t[1..].trim().clone()
+            out.push(FountainLine { kind: "scene", speaker: "", text: rest })
+            prev_kind = "scene"
             i += 1
             continue
         }

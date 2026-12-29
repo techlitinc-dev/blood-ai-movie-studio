@@ -1,0 +1,214 @@
+namespace server
+
+fn mp_new() -> Map<str, str> {
+    Map.new<str, str>()
+}
+
+fn mp_get(m: Map<str, str>, k: str, fallback: str) -> str {
+    let v = m.lookup(k)
+    match v {
+        .Some(s) => s.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+pub fn duplicate_project_deep(pid: str) -> ProjectRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let orig = get_project(pid)?
+    let new_pid = new_id("prj")
+    let new_name = "${orig.name} (Copy)"
+    let act_map = mp_new()
+    let sc_map = mp_new()
+    let ch_map = mp_new()
+    let cos_map = mp_new()
+    let loc_map = mp_new()
+    let pr_map = mp_new()
+    let sh_map = mp_new()
+    let tk_map = mp_new()
+    let cv_map = mp_new()
+    let nd_map = mp_new()
+    let doc_map = mp_new()
+
+    let acts = list_acts(pid)?
+    let scenes = list_all_scenes(pid)?
+    let chars = list_characters(pid)?
+    let locs = list_locations(pid)?
+    let props = list_props(pid)?
+    for a in acts { act_map.insert(a.id.clone(), new_id("act")) }
+    for s in scenes { sc_map.insert(s.id.clone(), new_id("sc")) }
+    for c in chars { ch_map.insert(c.id.clone(), new_id("ch")) }
+    for l in locs { loc_map.insert(l.id.clone(), new_id("loc")) }
+    for p in props { pr_map.insert(p.id.clone(), new_id("pr")) }
+
+    let qs: Vec<sql.Query> = Vec.new()
+    let new_active_act = mp_get(act_map, orig.active_act_id, orig.active_act_id)
+    let new_active_sc = mp_get(sc_map, orig.active_scene_id, orig.active_scene_id)
+    qs.push(sql"INSERT INTO projects(id, name, logline, genre, aspect_ratio, fps, style_name, style_prompt, style_negative, lens_kit, world_summary, palette, memory_text, approval_mode, daily_cap_cents, spent_cents, active_act_id, active_scene_id, provider, image_model, video_model, rev, created_ns) VALUES(${new_pid}, ${new_name}, ${orig.logline}, ${orig.genre}, ${orig.aspect_ratio}, ${orig.fps}, ${orig.style_name}, ${orig.style_prompt}, ${orig.style_negative}, ${orig.lens_kit}, ${orig.world_summary}, ${orig.palette}, ${orig.memory_text}, ${orig.approval_mode}, ${orig.daily_cap_cents}, 0, ${new_active_act}, ${new_active_sc}, ${orig.provider}, ${orig.image_model}, ${orig.video_model}, 1, ${orig.created_ns})")
+
+    for a in acts {
+        let id0 = mp_get(act_map, a.id, "")
+        qs.push(sql"INSERT INTO acts(id, project_id, ord, title, logline, mood, target_minutes, rev) VALUES(${id0}, ${new_pid}, ${a.ord}, ${a.title}, ${a.logline}, ${a.mood}, ${a.target_minutes}, 1)")
+    }
+    for sc in scenes {
+        let id0 = mp_get(sc_map, sc.id, "")
+        let a0 = mp_get(act_map, sc.act_id, "")
+        let l0 = mp_get(loc_map, sc.location_id, "")
+        qs.push(sql"INSERT INTO scenes(id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev) VALUES(${id0}, ${new_pid}, ${a0}, ${sc.ord}, ${sc.scene_num}, ${sc.heading}, ${sc.int_ext}, ${sc.location_name}, ${l0}, ${sc.time_of_day}, ${sc.weather}, ${sc.synopsis}, ${sc.mood}, ${sc.status}, ${sc.cont_note}, 1)")
+    }
+
+    let all_lines = q_all<ScriptLineRow>(sql"SELECT id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev FROM script_lines WHERE project_id = ${pid} ORDER BY line_ord ASC")?
+    let line_map = mp_new()
+    for l in all_lines {
+        let nlid = new_id("ln")
+        line_map.insert(l.id.clone(), nlid.clone())
+        let scid0 = mp_get(sc_map, l.scene_id, "")
+        let acid0 = mp_get(act_map, l.act_id, "")
+        qs.push(sql"INSERT INTO script_lines(id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev) VALUES(${nlid}, ${new_pid}, ${scid0}, ${acid0}, ${l.line_ord}, ${l.scene_line_ord}, ${l.kind}, ${l.speaker}, ${l.text}, ${l.delivery}, ${l.audio_path}, ${l.audio_duration_ms}, 1)")
+    }
+
+    let old_canvases = q_all<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE project_id = ${pid}")?
+    for cv in old_canvases {
+        let ncv = new_id("cv")
+        cv_map.insert(cv.id.clone(), ncv.clone())
+        let nsc = mp_get(sc_map, cv.scene_id, "")
+        qs.push(sql"INSERT INTO canvases(id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom) VALUES(${ncv}, ${nsc}, ${new_pid}, 1, ${cv.cam_x}, ${cv.cam_y}, ${cv.cam_zoom})")
+    }
+
+    for c in chars {
+        let cid0 = mp_get(ch_map, c.id, "")
+        qs.push(sql"INSERT INTO characters(id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev) VALUES(${cid0}, ${new_pid}, ${c.name}, ${c.role_tier}, ${c.age}, ${c.color_hex}, ${c.appearance}, ${c.canonical_block}, ${c.personality}, ${c.voice_name}, ${c.sheet_path}, ${c.face_path}, ${c.lora_note}, 1)")
+        let costumes = list_costumes(c.id)?
+        for cs in costumes {
+            let ncos = new_id("cos")
+            cos_map.insert(cs.id.clone(), ncos.clone())
+            qs.push(sql"INSERT INTO costumes(id, character_id, name, prompt, sheet_path, rev) VALUES(${ncos}, ${cid0}, ${cs.name}, ${cs.prompt}, ${cs.sheet_path}, 1)")
+        }
+    }
+    for a in acts {
+        let a0 = mp_get(act_map, a.id, "")
+        let wr = q_all<WardrobeRow>(sql"SELECT act_id, character_id, costume_id FROM wardrobe WHERE act_id = ${a.id}")?
+        for w in wr {
+            let wc = mp_get(act_map, w.act_id, a0)
+            let wch = mp_get(ch_map, w.character_id, "")
+            let wcos = mp_get(cos_map, w.costume_id, w.costume_id)
+            qs.push(sql"INSERT INTO wardrobe(act_id, character_id, costume_id) VALUES(${wc}, ${wch}, ${wcos})")
+        }
+    }
+
+    for l in locs {
+        let lid0 = mp_get(loc_map, l.id, "")
+        qs.push(sql"INSERT INTO locations(id, project_id, name, kind, canonical_block, palette, rev) VALUES(${lid0}, ${new_pid}, ${l.name}, ${l.kind}, ${l.canonical_block}, ${l.palette}, 1)")
+        let plates = q_all<PlateRow>(sql"SELECT id, location_id, angle_code, azimuth, time_of_day, asset_path, label FROM location_plates WHERE location_id = ${l.id}")?
+        for pl in plates {
+            let nplid = new_id("pl")
+            qs.push(sql"INSERT INTO location_plates(id, location_id, angle_code, azimuth, time_of_day, asset_path, label) VALUES(${nplid}, ${lid0}, ${pl.angle_code}, ${pl.azimuth}, ${pl.time_of_day}, ${pl.asset_path}, ${pl.label})")
+        }
+    }
+    for p in props {
+        let pid0 = mp_get(pr_map, p.id, "")
+        qs.push(sql"INSERT INTO props(id, project_id, name, description, asset_path) VALUES(${pid0}, ${new_pid}, ${p.name}, ${p.description}, ${p.asset_path})")
+    }
+    let styles = list_styles(pid)?
+    for st in styles {
+        let nsid = new_id("st")
+        qs.push(sql"INSERT INTO styles(id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns) VALUES(${nsid}, ${new_pid}, ${st.name}, ${st.category}, ${st.prompt}, ${st.negative_prompt}, ${st.ref_path}, 1, ${st.created_ns})")
+    }
+
+    let old_shots = list_project_shots(pid)?
+    for s in old_shots { sh_map.insert(s.id.clone(), new_id("sh")) }
+    let old_takes = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE project_id = ${pid}")?
+    for t in old_takes { tk_map.insert(t.id.clone(), new_id("tk")) }
+    for t in old_takes {
+        let ntk = mp_get(tk_map, t.id, "")
+        let shid = map_sh_id_shot(t.shot_id, sh_map)
+        qs.push(build_take_copy_q(t, ntk, new_pid.clone(), shid))
+        qs.push(sql"INSERT INTO take_extras(take_id, width, height, references_json, is_draft, script_line_id) SELECT ${ntk}, width, height, references_json, is_draft, script_line_id FROM take_extras WHERE take_id = ${t.id}")
+    }
+
+    for s in old_shots {
+        let nsid = mp_get(sh_map, s.id, "")
+        let a0 = mp_get(act_map, s.act_id, "")
+        let sc0 = mp_get(sc_map, s.scene_id, "")
+        let ftk = map_sh_id_shot(s.frame_take_id, tk_map)
+        let vtk = map_sh_id_shot(s.video_take_id, tk_map)
+        let sktk = map_sh_id_shot(s.sketch_take_id, tk_map)
+        qs.push(sql"INSERT INTO shots(id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev) VALUES(${nsid}, ${new_pid}, ${a0}, ${sc0}, ${s.film_ord}, ${s.shot_number}, ${s.description}, ${s.purpose}, ${s.status}, ${s.size}, ${s.angle}, ${s.focal_mm}, ${s.aperture_tenths}, ${s.move_kind}, ${s.move_speed}, ${s.duration_ms}, ${s.key_dir}, ${s.kelvin}, ${s.light_mood}, ${s.light_quality}, ${s.composition}, ${s.mood}, ${s.dialogue}, ${s.line_ids_json}, ${s.sound}, ${s.prompt_override}, ${ftk}, ${vtk}, ${sktk}, ${s.lock_sketch}, ${s.lock_frame}, ${s.lock_video}, ${s.subject}, ${s.action}, ${s.axis_side}, 1)")
+    }
+    run_queries_tx(qs)?
+    // Second pass for nodes, edges, blocks and script docs so shot_id map is populated before takes that reference shots are needed.
+    let qs2: Vec<sql.Query> = Vec.new()
+    let old_nodes: Vec<NodeRow> = Vec.new()
+    for cv0 in old_canvases { for n0 in list_canvas_nodes(cv0.id)? { old_nodes.push(n0.clone()) } }
+    for n in old_nodes { nd_map.insert(n.id.clone(), new_id("nd")) }
+    for n in old_nodes {
+        let nnid = mp_get(nd_map, n.id, "")
+        let ncv = mp_get(cv_map, n.canvas_id, "")
+        let nsc = mp_get(sc_map, n.scene_id, "")
+        let npid = mp_get(nd_map, n.parent_id, "")
+        let nref = map_node_ref(n.kind.clone(), n.ref_id.clone(), sh_map, tk_map, ch_map, loc_map, pr_map)
+        qs2.push(sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES(${nnid}, ${ncv}, ${nsc}, ${n.kind}, ${nref}, ${npid}, ${n.x}, ${n.y}, ${n.w}, ${n.h}, ${n.locked}, ${n.title}, ${n.body}, 1)")
+    }
+    for cv in old_canvases {
+        let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE canvas_id = ${cv.id}")?
+        for e in edges {
+            let neid = new_id("ed")
+            let ncv = mp_get(cv_map, e.canvas_id, "")
+            let es = mp_get(nd_map, e.src_id, "")
+            let ed = mp_get(nd_map, e.dst_id, "")
+            qs2.push(sql"INSERT INTO canvas_edges(id, canvas_id, src_id, dst_id, role, label) VALUES(${neid}, ${ncv}, ${es}, ${ed}, ${e.role}, ${e.label})")
+        }
+    }
+    let blocks = q_all<StoryBlockRow>(sql"SELECT id, project_id, ord, kind, text, level, table_json, rev, created_ns FROM story_blocks WHERE project_id = ${pid} ORDER BY ord ASC")?
+    for b in blocks {
+        let nbid = new_id("sb")
+        qs2.push(sql"INSERT INTO story_blocks(id, project_id, ord, kind, text, level, table_json, rev, created_ns) VALUES(${nbid}, ${new_pid}, ${b.ord}, ${b.kind}, ${b.text}, ${b.level}, ${b.table_json}, 1, ${b.created_ns})")
+    }
+    let docs = q_all<ScriptDocRow>(sql"SELECT id, project_id, title, ord, rev, created_ns FROM script_docs WHERE project_id = ${pid}")?
+    for d in docs {
+        let ndid = new_id("sd")
+        doc_map.insert(d.id.clone(), ndid.clone())
+        qs2.push(sql"INSERT INTO script_docs(id, project_id, title, ord, rev, created_ns) VALUES(${ndid}, ${new_pid}, ${d.title}, ${d.ord}, 1, ${d.created_ns})")
+    }
+    let proj_line_ids: Vec<str> = Vec.new()
+    for l in all_lines { proj_line_ids.push(l.id.clone()) }
+    let all_ld = q_all<LineDocRow>(sql"SELECT line_id, doc_id FROM script_line_docs")?
+    let ldocs: Vec<LineDocRow> = Vec.new()
+    for ld0 in all_ld { if proj_line_ids.contains(ld0.line_id.clone()) { ldocs.push(ld0.clone()) } }
+    for ld in ldocs {
+        let nl = mp_get(line_map, ld.line_id, "")
+        let nd = mp_get(doc_map, ld.doc_id, "")
+        if !nl.is_empty() && !nd.is_empty() {
+            qs2.push(sql"INSERT OR REPLACE INTO script_line_docs(line_id, doc_id) VALUES(${nl}, ${nd})")
+        }
+    }
+    let proj_shot_ids: Vec<str> = Vec.new()
+    for sh in old_shots { proj_shot_ids.push(sh.id.clone()) }
+    let all_sc = q_all<ShotCastRow>(sql"SELECT shot_id, character_id FROM shot_cast")?
+    let sc_links: Vec<ShotCastRow> = Vec.new()
+    for sc0 in all_sc { if proj_shot_ids.contains(sc0.shot_id.clone()) { sc_links.push(sc0.clone()) } }
+    for sc in sc_links {
+        let s1 = mp_get(sh_map, sc.shot_id, "")
+        let c1 = mp_get(ch_map, sc.character_id, "")
+        qs2.push(sql"INSERT OR IGNORE INTO shot_cast(shot_id, character_id) VALUES(${s1}, ${c1})")
+    }
+    run_queries_tx(qs2)?
+    get_project(new_pid)?
+}
+
+fn map_sh_id_shot(old_shot_id: str, sh_map: Map<str, str>) -> str {
+    if old_shot_id.is_empty() { return "" }
+    mp_get(sh_map, old_shot_id, "")
+}
+
+
+fn map_node_ref(kind: str, ref_id: str, sh_map: Map<str, str>, tk_map: Map<str, str>, ch_map: Map<str, str>, loc_map: Map<str, str>, pr_map: Map<str, str>) -> str {
+    if kind == "shot_card" { return map_sh_id_shot(ref_id, sh_map) }
+    if kind == "gen_frame" || kind == "gen_video" || kind == "gen_image" { return map_sh_id_shot(ref_id, tk_map) }
+    if kind == "character_card" { return map_sh_id_shot(ref_id, ch_map) }
+    if kind == "location_card" { return map_sh_id_shot(ref_id, loc_map) }
+    if kind == "prop_card" { return map_sh_id_shot(ref_id, pr_map) }
+    ref_id.clone()
+}
+
+fn build_take_copy_q(t: TakeRow, ntk: str, new_pid: str, shid: str) -> sql.Query {
+    sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${ntk}, ${new_pid}, ${shid}, ${t.kind}, ${t.status}, ${t.label}, ${t.asset_path}, ${t.thumb_path}, ${t.prompt}, ${t.negative_prompt}, ${t.seed}, ${t.model}, ${t.provider}, ${t.cost_cents}, ${t.duration_ms}, ${t.in_use}, ${t.error}, ${t.created_ns})"
+}

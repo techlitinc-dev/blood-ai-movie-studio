@@ -1,0 +1,388 @@
+namespace server
+
+@derive(std.Json)
+pub struct CreateBlockBody {
+    pub kind: str,
+    pub text: str = "",
+    pub level: i64 = 0,
+    pub table_json: str = "",
+    pub after_block_id: str = "",
+}
+
+@derive(std.Json)
+pub struct PatchBlockBody {
+    pub text: Option<str> = .None,
+    pub kind: Option<str> = .None,
+    pub level: Option<i64> = .None,
+    pub table_json: Option<str> = .None,
+    pub base_rev: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct MoveBlockBody {
+    pub project_id: str = "",
+    pub block_id: str = "",
+    pub after_block_id: str = "",
+    pub ordered_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct BlocksBatchBody {
+    pub project_id: str,
+    pub after_block_id: str = "",
+    pub blocks: Vec<BlockInput> = [],
+}
+
+@derive(std.Json)
+pub struct BlocksBatchOut {
+    pub blocks: Vec<StoryBlockRow>,
+    pub op_group_id: str = "",
+}
+
+@derive(std.Json)
+pub struct ScriptDocBody {
+    pub title: str = "Script",
+}
+
+@derive(std.Json)
+pub struct ScriptDocPatchBody {
+    pub title: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct StoryDocOut {
+    pub blocks: Vec<StoryBlockRow>,
+    pub script_docs: Vec<ScriptDocRow>,
+    pub line_docs: Vec<LineDocRow>,
+}
+
+@derive(std.Json)
+pub struct ImportScriptBody {
+    pub text: str = "",
+    pub filename: str = "",
+    pub format: str = "auto",
+    pub file_b64: str = "",
+    pub target_act_id: str = "",
+}
+
+@derive(std.Json)
+pub struct ImportPreviewOut {
+    pub format: str,
+    pub scene_count: i64 = 0,
+    pub line_count: i64 = 0,
+    pub block_count: i64 = 0,
+    pub blocks: Vec<BlockInput> = [],
+    pub scenes: Vec<PreviewScene> = [],
+    pub warnings: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct ImportScriptOut {
+    pub scenes_created: i64 = 0,
+    pub lines_created: i64 = 0,
+    pub blocks_created: i64 = 0,
+    pub acts_created: i64 = 0,
+    pub op_group_id: str = "",
+}
+
+@derive(std.Json)
+pub struct MemoryGlobalBody {
+    pub text: str = "",
+}
+
+@derive(std.Json)
+pub struct MemoryGlobalOut {
+    pub text: str = "",
+}
+
+@derive(std.Json)
+pub struct RenameCharBody {
+    pub new_name: str,
+}
+
+@derive(std.Json)
+pub struct MergeCharBody {
+    pub target_character_id: str,
+}
+
+@derive(std.Json)
+pub struct RenameCharOut {
+    pub ok: bool = true,
+    pub renamed_to: str = "",
+    pub lines_updated: i64 = 0,
+    pub op_group_id: str = "",
+}
+
+fn valid_block_kind(k: str) -> bool {
+    ",heading1,heading2,heading3,paragraph,bullet,numbered,quote,divider,table,script,project_memory,note,".contains(",${k},")
+}
+
+fn default_table_json() -> str {
+    let r1 = encode_row_json(["Column 1", "Column 2"])
+    let r2 = encode_row_json(["", ""])
+    table_json_string(true, [r1, r2])
+}
+
+fn block_sel() -> str {
+    "id, project_id, ord, kind, text, level, table_json, rev, created_ns"
+}
+
+pub fn get_story_block_row(id: str) -> StoryBlockRow needs { sql.Db } fails { ApiError } {
+    q_one<StoryBlockRow>(sql"SELECT id, project_id, ord, kind, text, level, table_json, rev, created_ns FROM story_blocks WHERE id = ${id}")?
+}
+
+pub fn list_story_blocks(project_id: str) -> Vec<StoryBlockRow> needs { sql.Db } fails { ApiError } {
+    q_all<StoryBlockRow>(sql"SELECT id, project_id, ord, kind, text, level, table_json, rev, created_ns FROM story_blocks WHERE project_id = ${project_id} ORDER BY ord ASC, id ASC")?
+}
+
+fn list_script_docs_rows(project_id: str) -> Vec<ScriptDocRow> needs { sql.Db } fails { ApiError } {
+    q_all<ScriptDocRow>(sql"SELECT id, project_id, title, ord, rev, created_ns FROM script_docs WHERE project_id = ${project_id} ORDER BY ord ASC, id ASC")?
+}
+
+fn normalize_block_ords_qs(blocks: [StoryBlockRow]) -> Vec<sql.Query> {
+    let qs: Vec<sql.Query> = Vec.new()
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        let target_ord = (i.to_i64() + 1) * 1000
+        if b.ord != target_ord {
+            qs.push(sql"UPDATE story_blocks SET ord = ${target_ord} WHERE id = ${b.id}")
+        }
+    }
+    qs
+}
+
+fn place_id_after_or_end(current_ids: [str], new_id: str, after_id: str, empty_after_is_start: bool) -> Vec<str> {
+    let without_new: Vec<str> = Vec.new()
+    for id in current_ids { if id != new_id { without_new.push(id.clone()) } }
+    let out: Vec<str> = Vec.new()
+    if after_id.is_empty() {
+        if empty_after_is_start {
+            out.push(new_id.clone())
+            for id in without_new { out.push(id.clone()) }
+            return out
+        }
+        for id in without_new { out.push(id.clone()) }
+        out.push(new_id.clone())
+        return out
+    }
+    let placed = false
+    for id in without_new {
+        out.push(id.clone())
+        if id == after_id {
+            out.push(new_id.clone())
+            placed = true
+        }
+    }
+    if !placed { out.push(new_id.clone()) }
+    out
+}
+
+pub fn ensure_starter_blocks_and_doc(project_id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let docs = list_script_docs_rows(project_id)?
+    if docs.len() == 0 {
+        let did = new_id("sd")
+        let now0 = now_ns()
+        let _ = q_exec(sql"INSERT INTO script_docs(id, project_id, title, ord, rev, created_ns) VALUES(${did}, ${project_id}, 'Script', 1000, 1, ${now0})")?
+    }
+    let existing = list_story_blocks(project_id)?
+    if existing.len() > 0 { return }
+    let p = get_project(project_id)?
+    let starters: Vec<BlockInput> = Vec.new()
+    starters.push(BlockInput { kind: "paragraph", text: p.logline.clone() })
+    starters.push(BlockInput { kind: "heading2", text: "Brief" })
+    starters.push(BlockInput { kind: "paragraph", text: "" })
+    starters.push(BlockInput { kind: "heading2", text: "Narrative" })
+    starters.push(BlockInput { kind: "paragraph", text: "" })
+    starters.push(BlockInput { kind: "heading2", text: "Creative direction" })
+    starters.push(BlockInput { kind: "paragraph", text: "" })
+    starters.push(BlockInput { kind: "script", text: "Script" })
+    let qs: Vec<sql.Query> = Vec.new()
+    for i in 0..starters.len() {
+        let s = starters[i]
+        let bid = new_id("sb")
+        let ord = (i.to_i64() + 1) * 1000
+        let now = now_ns() + i.to_i64()
+        let lvl: i64 = if s.kind == "heading2" { 2 } else { 0 }
+        qs.push(sql"INSERT INTO story_blocks(id, project_id, ord, kind, text, level, table_json, rev, created_ns) VALUES(${bid}, ${project_id}, ${ord}, ${s.kind}, ${s.text}, ${lvl}, '{}', 1, ${now})")
+    }
+    run_queries_tx(qs)?
+}
+
+pub fn story_doc_bundle_full(project_id: str) -> StoryDocOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    ensure_starter_blocks_and_doc(project_id)?
+    let blocks = list_story_blocks(project_id)?
+    let script_docs = list_script_docs_rows(project_id)?
+    let line_docs = q_all<LineDocRow>(sql"SELECT line_id, doc_id FROM script_line_docs WHERE line_id IN (SELECT id FROM script_lines WHERE project_id = ${project_id})")?
+    StoryDocOut { blocks, script_docs, line_docs }
+}
+
+pub fn create_story_block_row(project_id: str, b: CreateBlockBody) -> StoryBlockRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if !valid_block_kind(b.kind) { fail api_err(422, "bad_block_kind", "Unknown story block kind: ${b.kind}") }
+    let cur = list_story_blocks(project_id)?
+    let ids: Vec<str> = Vec.new()
+    for c in cur { ids.push(c.id.clone()) }
+    let bid = new_id("sb")
+    let ord_ids = place_id_after_or_end(ids.view_of(), bid, b.after_block_id, false)
+    let tj = if b.kind == "table" && b.table_json.is_empty() { default_table_json() } else if b.kind == "table" { b.table_json.clone() } else if b.table_json.is_empty() { "{}" } else { b.table_json.clone() }
+    let lvl: i64 = if b.level > 0 { b.level } else if b.kind == "heading1" { 1 } else if b.kind == "heading2" { 2 } else if b.kind == "heading3" { 3 } else { 0 }
+    let now = now_ns()
+    let qs: Vec<sql.Query> = Vec.new()
+    qs.push(sql"INSERT INTO story_blocks(id, project_id, ord, kind, text, level, table_json, rev, created_ns) VALUES(${bid}, ${project_id}, 0, ${b.kind}, ${b.text}, ${lvl}, ${tj}, 1, ${now})")
+    for i in 0..ord_ids.len() {
+        let oid = ord_ids[i].clone()
+        let o = (i.to_i64() + 1) * 1000
+        qs.push(sql"UPDATE story_blocks SET ord = ${o} WHERE id = ${oid}")
+    }
+    run_queries_tx(qs)?
+    let steps: Vec<UndoStep> = Vec.new()
+    steps.push(UndoStep { kind: "delete_row", table: "story_blocks", id: bid.clone(), data_json: "{}", target_rev: 1 })
+    let _ = save_undo_group(project_id, "Insert story block", steps)?
+    get_story_block_row(bid)?
+}
+
+pub fn patch_story_block_row(id: str, b: PatchBlockBody) -> StoryBlockRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_story_block_row(id)?
+    if b.base_rev.is_some() && (b.base_rev ?? 0) != cur.rev { fail api_err(409, "rev_conflict", "Story block was edited by someone else") }
+    let kind = (b.kind ?? cur.kind).clone()
+    if !valid_block_kind(kind) { fail api_err(422, "bad_block_kind", "Unknown story block kind: ${kind}") }
+    let txt = (b.text ?? cur.text).clone()
+    let lvl = b.level ?? cur.level
+    let tj: str = if b.table_json.is_some() { (b.table_json ?? cur.table_json).clone() } else if kind == "table" && (cur.table_json.is_empty() || cur.table_json == "{}") { default_table_json() } else { cur.table_json.clone() }
+    let _ = q_exec(sql"UPDATE story_blocks SET kind = ${kind}, text = ${txt}, level = ${lvl}, table_json = ${tj}, rev = rev + 1 WHERE id = ${id}")?
+    let steps: Vec<UndoStep> = Vec.new()
+    steps.push(UndoStep { kind: "restore", table: "story_blocks", id: cur.id.clone(), data_json: jenc(cur), target_rev: cur.rev + 1 })
+    let _ = save_undo_group(cur.project_id, "Edit story block", steps)?
+    get_story_block_row(id)?
+}
+
+pub fn delete_story_block_row(id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_story_block_row(id)?
+    let _ = q_exec(sql"DELETE FROM story_blocks WHERE id = ${id}")?
+    let steps: Vec<UndoStep> = Vec.new()
+    steps.push(UndoStep { kind: "reinsert_row", table: "story_blocks", id: cur.id.clone(), data_json: jenc(cur), target_rev: 0 })
+    let _ = save_undo_group(cur.project_id, "Delete story block", steps)?
+}
+
+pub fn move_story_block_rows(project_id: str, b: MoveBlockBody) -> Vec<StoryBlockRow> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = list_story_blocks(project_id)?
+    let ids: Vec<str> = Vec.new()
+    for c in cur { ids.push(c.id.clone()) }
+    let new_order: Vec<str> = Vec.new()
+    if b.ordered_ids.len() > 0 {
+        for id in b.ordered_ids { if ids.contains(id.clone()) { new_order.push(id.clone()) } }
+        for id in ids { if !new_order.contains(id.clone()) { new_order.push(id.clone()) } }
+    } else if !b.block_id.is_empty() {
+        new_order = place_id_after_or_end(ids.view_of(), b.block_id, b.after_block_id, b.after_block_id.is_empty())
+    }
+    let pos_new: Map<str, i64> = Map.new<str, i64>()
+    for i in 0..new_order.len() { pos_new.insert(new_order[i].clone(), (i.to_i64() + 1) * 1000) }
+    let qs: Vec<sql.Query> = Vec.new()
+    let steps: Vec<UndoStep> = Vec.new()
+    for c in cur {
+        let target_ord = pos_new.lookup(c.id.clone()) ?? c.ord
+        if target_ord != c.ord {
+            qs.push(sql"UPDATE story_blocks SET ord = ${target_ord}, rev = rev + 1 WHERE id = ${c.id}")
+            steps.push(UndoStep { kind: "restore", table: "story_blocks", id: c.id.clone(), data_json: jenc(c), target_rev: c.rev + 1 })
+        }
+    }
+    if qs.len() > 0 {
+        run_queries_tx(qs)?
+        let _ = save_undo_group(project_id, "Move story block", steps)?
+    }
+    list_story_blocks(project_id)?
+}
+
+pub fn insert_blocks_batch_inner(project_id: str, after_block_id: str, items: [BlockInput]) -> (Vec<StoryBlockRow>, str) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let out_rows: Vec<StoryBlockRow> = Vec.new()
+    if items.len() == 0 { return (out_rows, "") }
+    let cur = list_story_blocks(project_id)?
+    let cur_ids: Vec<str> = Vec.new()
+    for c in cur { cur_ids.push(c.id.clone()) }
+    let new_ids: Vec<str> = Vec.new()
+    let all_new_in_order: Vec<str> = Vec.new()
+    for inp in items {
+        let bid = new_id("sb")
+        new_ids.push(bid.clone())
+        all_new_in_order.push(bid.clone())
+    }
+    // Position all new blocks as a group after after_block_id (append at end when empty)
+    let mut_ordered: Vec<str> = Vec.new()
+    if after_block_id.is_empty() {
+        for id in cur_ids { mut_ordered.push(id.clone()) }
+        for id in all_new_in_order { mut_ordered.push(id.clone()) }
+    } else {
+        let placed = false
+        for id in cur_ids {
+            mut_ordered.push(id.clone())
+            if id == after_block_id {
+                for nid in all_new_in_order { mut_ordered.push(nid.clone()) }
+                placed = true
+            }
+        }
+        if !placed {
+            for id in all_new_in_order { mut_ordered.push(id.clone()) }
+        }
+    }
+    let qs: Vec<sql.Query> = Vec.new()
+    let now = now_ns()
+    for k in 0..items.len() {
+        let inp = items[k]
+        if !valid_block_kind(inp.kind) { fail api_err(422, "bad_block_kind", "Unknown story block kind: ${inp.kind}") }
+        let bid = new_ids[k].clone()
+        let tj = if inp.kind == "table" && inp.table_json.is_empty() { default_table_json() } else if !inp.table_json.is_empty() { inp.table_json.clone() } else { "{}" }
+        let lvl: i64 = if inp.level > 0 { inp.level } else if inp.kind == "heading1" { 1 } else if inp.kind == "heading2" { 2 } else if inp.kind == "heading3" { 3 } else { 0 }
+        qs.push(sql"INSERT INTO story_blocks(id, project_id, ord, kind, text, level, table_json, rev, created_ns) VALUES(${bid}, ${project_id}, 0, ${inp.kind}, ${inp.text}, ${lvl}, ${tj}, 1, ${now})")
+    }
+    for i in 0..mut_ordered.len() {
+        let oid = mut_ordered[i].clone()
+        let o = (i.to_i64() + 1) * 1000
+        qs.push(sql"UPDATE story_blocks SET ord = ${o} WHERE id = ${oid}")
+    }
+    run_queries_tx(qs)?
+    let steps: Vec<UndoStep> = Vec.new()
+    for bid in new_ids { steps.push(UndoStep { kind: "delete_row", table: "story_blocks", id: bid.clone(), data_json: "{}", target_rev: 1 }) }
+    let gid = save_undo_group(project_id, "Insert story blocks", steps)?
+    let final_blocks = list_story_blocks(project_id)?
+    for b in final_blocks {
+        if new_ids.contains(b.id.clone()) { out_rows.push(b.clone()) }
+    }
+    (out_rows, gid)
+}
+
+pub fn create_script_doc_row(project_id: str, title: str) -> ScriptDocRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    let existing = list_script_docs_rows(project_id)?
+    let id = new_id("sd")
+    let ord = (existing.len().to_i64() + 1) * 1000
+    let now = now_ns()
+    let t = if title.trim().is_empty() { "Script ${existing.len() + 1}".clone() } else { title.trim() }
+    let _ = q_exec(sql"INSERT INTO script_docs(id, project_id, title, ord, rev, created_ns) VALUES(${id}, ${project_id}, ${t}, ${ord}, 1, ${now})")?
+    q_one<ScriptDocRow>(sql"SELECT id, project_id, title, ord, rev, created_ns FROM script_docs WHERE id = ${id}")?
+}
+
+pub fn patch_script_doc_row(id: str, title: str) -> ScriptDocRow needs { sql.Db } fails { ApiError } {
+    let _ = q_one<ScriptDocRow>(sql"SELECT id, project_id, title, ord, rev, created_ns FROM script_docs WHERE id = ${id}")?
+    let t = if title.trim().is_empty() { "Script" } else { title.trim() }
+    let _ = q_exec(sql"UPDATE script_docs SET title = ${t}, rev = rev + 1 WHERE id = ${id}")?
+    q_one<ScriptDocRow>(sql"SELECT id, project_id, title, ord, rev, created_ns FROM script_docs WHERE id = ${id}")?
+}
+
+pub fn delete_script_doc_row(id: str) -> () needs { sql.Db } fails { ApiError } {
+    let doc = q_one<ScriptDocRow>(sql"SELECT id, project_id, title, ord, rev, created_ns FROM script_docs WHERE id = ${id}")?
+    let docs = list_script_docs_rows(doc.project_id)?
+    if docs.len() <= 1 { fail api_err(422, "last_script_box", "A story must keep at least one script box") }
+    let qs: Vec<sql.Query> = Vec.new()
+    qs.push(sql"DELETE FROM script_line_docs WHERE doc_id = ${id}")
+    qs.push(sql"DELETE FROM script_docs WHERE id = ${id}")
+    run_queries_tx(qs)?
+}
+
+pub fn get_global_agent_memory() -> str needs { sql.Db } fails { ApiError } {
+    get_kv("global_agent_memory")?
+}
+
+pub fn set_global_agent_memory(t: str) -> str needs { sql.Db } fails { ApiError } {
+    let capped: str = if t.len() > 8000 { t[0..t.floor_char_boundary(8000)].clone() } else { t.clone() }
+    put_kv("global_agent_memory", capped)?
+    capped
+}

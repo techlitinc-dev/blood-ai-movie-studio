@@ -1,0 +1,227 @@
+namespace server
+
+@derive(std.Json)
+pub struct RefInputItem {
+    pub path: str,
+    pub role: str = "reference",
+}
+
+fn is_disk_image_file(p: str) -> bool needs { std.sys.Fs } {
+    if p.ends_with(".mp4") || p.ends_with(".mov") || p.ends_with(".wav") || p.ends_with(".mp3") || p.ends_with(".webm") || p.ends_with(".ogg") { return false }
+    (std.sys.Fs.exists(p) ?? false)
+}
+
+fn media_ref_to_disk(ref_or_path: str) -> str {
+    if ref_or_path.is_empty() { return "" }
+    local_path_from_url(ref_or_path)
+}
+
+fn node_image_ref_for_gen(node: NodeRow, scene_tod: str) -> str needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    if node.kind == "character_card" {
+        let c_opt = q_opt<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE id = ${node.ref_id}")?
+        match c_opt {
+            .Some(c) => {
+                let p = if !c.face_path.is_empty() { local_path_from_url(c.face_path) } else { local_path_from_url(c.sheet_path) }
+                return if is_disk_image_file(p) { p } else { "" }
+            },
+            .None => return "",
+        }
+    }
+    if node.kind == "location_card" {
+        let plates = q_all<PlateRow>(sql"SELECT id, location_id, angle_code, azimuth, time_of_day, asset_path, label FROM location_plates WHERE location_id = ${node.ref_id} ORDER BY azimuth ASC")?
+        if plates.len() > 0 {
+            let cands: Vec<core.PlateCandidate> = Vec.new()
+            for pl in plates {
+                let tm = scene_tod.is_empty() || pl.time_of_day == scene_tod || pl.angle_code == "master_clean"
+                cands.push(core.PlateCandidate { azimuth_deg: pl.azimuth, time_match: tm, elevation_match: true, weather_match: true, is_active: true })
+            }
+            let bi = core.best_plate_index(cands.view_of(), 0)
+            if bi >= 0 && bi < plates.len().to_i64() {
+                let p = local_path_from_url(plates[bi.to_u64()].asset_path)
+                if is_disk_image_file(p) { return p }
+            }
+        }
+        return ""
+    }
+    if node.kind == "shot_card" {
+        let s_opt = q_opt<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${node.ref_id}")?
+        match s_opt {
+            .Some(s) => {
+                let t_opt = q_opt<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE id = ${s.frame_take_id}")?
+                match t_opt {
+                    .Some(t) => {
+                        let p = local_path_from_url(t.asset_path)
+                        return if is_disk_image_file(p) { p } else { "" }
+                    },
+                    .None => return "",
+                }
+            },
+            .None => return "",
+        }
+    }
+    if node.kind == "gen_frame" || node.kind == "sketch" || node.kind == "image_ref" {
+        let raw_ref = if node.ref_id.starts_with("/media/") { node.ref_id.clone() } else if node.ref_id.starts_with("data/media/") { node.ref_id.clone() } else { node.body.clone() }
+        let p = media_ref_to_disk(raw_ref)
+        if is_disk_image_file(p) { return p }
+        if !node.ref_id.is_empty() && !node.ref_id.starts_with("/media/") {
+            let t_opt = q_opt<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE id = ${node.ref_id}")?
+            match t_opt {
+                .Some(t) => {
+                    let p2 = local_path_from_url(t.asset_path)
+                    if is_disk_image_file(p2) { return p2 }
+                },
+                .None => (),
+            }
+        }
+    }
+    if node.kind == "prop_card" {
+        let pr_opt = q_opt<PropRow>(sql"SELECT id, project_id, name, description, asset_path FROM props WHERE id = ${node.ref_id}")?
+        match pr_opt {
+            .Some(pr) => {
+                let p3 = local_path_from_url(pr.asset_path)
+                if is_disk_image_file(p3) { return p3 }
+            },
+            .None => (),
+        }
+    }
+    ""
+
+}
+
+pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let out: Vec<RefInputItem> = Vec.new()
+    let seen_paths: Vec<str> = Vec.new()
+    let src_ids: Vec<str> = Vec.new()
+    let scene_tod = if g.scene_id.is_empty() { "" } else { get_scene(g.scene_id)?.time_of_day }
+
+    if !g.node_id.is_empty() {
+        let edges1 = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id}")?
+        for e in edges1 { if !src_ids.contains(e.src_id.clone()) { src_ids.push(e.src_id.clone()) } }
+    }
+    if !g.shot_id.is_empty() {
+        let shot_nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE kind = 'shot_card' AND ref_id = ${g.shot_id}")?
+        for sn in shot_nodes {
+            let edges2 = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${sn.id}")?
+            for e2 in edges2 { if !src_ids.contains(e2.src_id.clone()) { src_ids.push(e2.src_id.clone()) } }
+        }
+    }
+
+    for sid in src_ids {
+        let n_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${sid}")?
+        match n_opt {
+            .Some(n) => {
+                let p = node_image_ref_for_gen(n, scene_tod)?
+                if !p.is_empty() && !seen_paths.contains(p.clone()) {
+                    seen_paths.push(p.clone())
+                    out.push(RefInputItem { path: p, role: n.kind.clone() })
+                }
+            },
+            .None => (),
+        }
+    }
+    let saved_paths = jdec<Vec<str>>(g.ref_paths_json) catch { _ => Vec.new() }
+    for rp in saved_paths {
+        let p2 = media_ref_to_disk(rp)
+        if !p2.is_empty() && is_disk_image_file(p2) && !seen_paths.contains(p2.clone()) {
+            seen_paths.push(p2.clone())
+            out.push(RefInputItem { path: p2, role: "canon_ref" })
+        }
+    }
+    out
+}
+
+fn local_ref_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn prepare_ref_jpeg_bytes(src_path: str, tag: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media/tmp")?
+    let clean_tag = safe_filename(tag)
+    let out_disk = "data/media/tmp/ref_${clean_tag}.jpg"
+    let args: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", src_path.clone(), "-frames:v", "1", "-vf", "scale='min(1024,iw)':-2", "-q:v", "3", out_disk.clone()] { args.push(a.clone()) }
+    run_cmd_args(args)?
+    let bytes = std.sys.Fs.read(out_disk) ?? Vec.new()
+    let _ = remove_quiet(out_disk)
+    if bytes.len() == 0 { fail api_err(400, "ref_encode_failed", "Could not prepare reference image for upload") }
+    bytes
+}
+
+fn json_inner_str(s: str) -> str {
+    let enc = std.json.encode(s)
+    if enc.len() >= 2 { return enc[1..enc.len() - 1].clone() }
+    ""
+}
+
+pub fn patch_custom_template_safe(tpl: str, prompt: str, negative: str, seed: i64, w: i64, h: i64, ref_image_names: [str]) -> str fails { ApiError } {
+    let p1 = if ref_image_names.len() > 0 { ref_image_names[0].clone() } else { "" }
+    let out_s = tpl.replace("__PROMPT__", json_inner_str(prompt)).replace("__NEG__", json_inner_str(negative)).replace("__SEED__", "${seed}").replace("__WIDTH__", "${w}").replace("__W__", "${w}").replace("__HEIGHT__", "${h}").replace("__H__", "${h}")
+    out_s = out_s.replace("__PROMPT_JSON__", std.json.encode(prompt)).replace("__NEG_JSON__", std.json.encode(negative))
+    out_s = out_s.replace("__REF_IMAGE__", json_inner_str(p1))
+    for i in 0..ref_image_names.len() {
+        let nm = ref_image_names[i]
+        out_s = out_s.replace("__REF_IMAGE_${i + 1}__", json_inner_str(nm))
+    }
+    let check = try { std.json.format_pretty(out_s)? } catch { _ => fail api_err(400, "template_json", "Custom RunPod workflow template produced invalid JSON — check placeholders and syntax") }
+    let _ = check
+    out_s
+}
+
+fn find_from_b(s: str, sub: str, start: u64) -> u64 {
+    if start >= s.len() { return std.u64.MAX }
+    let rem = s[start..].clone()
+    let r = rem.find(sub) ?? std.u64.MAX
+    if r == std.u64.MAX { std.u64.MAX } else { start + r }
+}
+
+pub fn extract_workflow_image_names(wf: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let key = "\"image\""
+    let pos: u64 = 0
+    while pos < wf.len() {
+        let k = find_from_b(wf, key, pos)
+        if k == std.u64.MAX { break }
+        let after = wf[k + key.len()..].clone()
+        let t = after.trim_start()
+        if t.is_empty() || !t.starts_with(":") { pos = k + key.len(); continue }
+        let rest = t[1..].trim_start()
+        if rest.is_empty() || !rest.starts_with("\"") { pos = k + key.len(); continue }
+        let q1 = rest[1..].clone()
+        let end_q = q1.find("\"") ?? std.u64.MAX
+        if end_q != std.u64.MAX {
+            let nm = q1[0..end_q].clone()
+            if !nm.is_empty() && !out.contains(nm.clone()) { out.push(nm) }
+            pos = k + key.len() + end_q + 5
+        } else { pos = k + key.len() }
+    }
+    out
+}
+
+pub fn build_flux_ref_workflow(prompt: str, negative: str, seed: i64, w: i64, h: i64, steps: i64, ckpt: str, image_name: str) -> str {
+    let pq = std.json.encode(prompt)
+    let nq = std.json.encode(negative)
+    let ck = std.json.encode(ckpt)
+    let im = std.json.encode(image_name)
+    let tpl = r#"{"3":{"class_type":"KSampler","inputs":{"seed":__SEED__,"steps":__STEPS__,"cfg":1.0,"sampler_name":"euler","scheduler":"simple","denoise":0.65,"model":["4",0],"positive":["6",0],"negative":["7",0],"latent_image":["21",0]}},"4":{"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":__CKPT__}},"6":{"class_type":"CLIPTextEncode","inputs":{"text":__PROMPT__,"clip":["4",1]}},"7":{"class_type":"CLIPTextEncode","inputs":{"text":__NEG__,"clip":["4",1]}},"8":{"class_type":"VAEDecode","inputs":{"samples":["3",0],"vae":["4",2]}},"9":{"class_type":"SaveImage","inputs":{"filename_prefix":"flicklong","images":["8",0]}},"20":{"class_type":"LoadImage","inputs":{"image":__IMG__}},"21":{"class_type":"VAEEncode","inputs":{"pixels":["20",0],"vae":["4",2]}}}"#
+    tpl.replace("__SEED__", "${seed}").replace("__STEPS__", "${steps}").replace("__CKPT__", ck).replace("__PROMPT__", pq).replace("__NEG__", nq).replace("__IMG__", im)
+}
+
+pub fn wan_frames_for_duration(dur_ms: i64) -> i64 {
+    let d = if dur_ms < 1000 { 3000 } else { dur_ms }
+    let raw = d * 16 / 1000
+    let snapped = (raw / 4) * 4 + 1
+    if snapped < 17 { 17 } else if snapped > 81 { 81 } else { snapped }
+}
+
+pub fn local_motion_vf_for_move(move_kind: str, fcount: i64) -> str {
+    let fstr = "${fcount}"
+    let dur_s = (fcount * 1000 / 24)
+    let dsec = ms_to_secs_str(dur_s)
+    if move_kind == "push_in" { return "scale=2560:1072,zoompan=z='min(zoom+0.0009,1.15)':d=${fstr}:s=1280x536:fps=24,format=yuv420p" }
+    if move_kind == "pull_out" { return "scale=2560:1072,zoompan=z='if(lte(on,0),1.18,max(1.001,zoom-0.0012))':d=${fstr}:s=1280x536:fps=24,format=yuv420p" }
+    if move_kind == "pan_left" || move_kind == "truck_left" { return "scale=1536:644,crop=1280:536:x='(iw-ow)*(1-t/${dsec})':y='(ih-oh)/2',format=yuv420p" }
+    if move_kind == "pan_right" || move_kind == "truck_right" { return "scale=1536:644,crop=1280:536:x='(iw-ow)*t/${dsec}':y='(ih-oh)/2',format=yuv420p" }
+    if move_kind == "tilt_up" { return "scale=1536:644,crop=1280:536:x='(iw-ow)/2':y='(ih-oh)*(1-t/${dsec})',format=yuv420p" }
+    if move_kind == "tilt_down" { return "scale=1536:644,crop=1280:536:x='(iw-ow)/2':y='(ih-oh)*t/${dsec}',format=yuv420p" }
+    "scale=1280:536:force_original_aspect_ratio=increase,crop=1280:536,format=yuv420p"
+}

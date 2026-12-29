@@ -56,6 +56,25 @@ CREATE INDEX gens_take_idx ON generations(take_id);"
     out.push(sql.Migration { version: 2, name: "flicklong_indexes", up: v2 })
     out.push(sql.Migration { version: 3, name: "style_presets_table", up: "CREATE TABLE styles(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL, prompt TEXT NOT NULL, negative_prompt TEXT NOT NULL, ref_path TEXT NOT NULL, preset_version INTEGER NOT NULL DEFAULT 1, created_ns INTEGER NOT NULL)" })
     out.push(sql.Migration { version: 4, name: "take_meta_json", up: "ALTER TABLE takes ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'" })
+    let v5 = "CREATE TABLE node_extras(node_id TEXT PRIMARY KEY, color TEXT NOT NULL DEFAULT '', collapsed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE project_extras(project_id TEXT PRIMARY KEY, is_shared INTEGER NOT NULL DEFAULT 0, link_access TEXT NOT NULL DEFAULT 'none', share_token TEXT NOT NULL DEFAULT '');
+CREATE TABLE take_extras(take_id TEXT PRIMARY KEY, width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, references_json TEXT NOT NULL DEFAULT '[]', is_draft INTEGER NOT NULL DEFAULT 0, script_line_id TEXT NOT NULL DEFAULT '');
+CREATE TABLE shot_cast(shot_id TEXT NOT NULL, character_id TEXT NOT NULL, PRIMARY KEY(shot_id, character_id));
+CREATE TABLE shot_lines(shot_id TEXT NOT NULL, line_id TEXT NOT NULL, PRIMARY KEY(shot_id, line_id));"
+    out.push(sql.Migration { version: 5, name: "canvas_project_take_extras_and_links", up: v5 })
+    let v6 = "CREATE TABLE reference_assets(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, asset_path TEXT NOT NULL, thumb_path TEXT NOT NULL, mime TEXT NOT NULL, width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, size_bytes INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', folder_id TEXT NOT NULL DEFAULT '', favorite INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, saved INTEGER NOT NULL DEFAULT 0, peaks_json TEXT NOT NULL DEFAULT '[]', created_ns INTEGER NOT NULL);
+CREATE INDEX ref_assets_proj_idx ON reference_assets(project_id, created_ns);
+CREATE INDEX ref_assets_folder_idx ON reference_assets(folder_id);
+CREATE TABLE asset_folders(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL, created_ns INTEGER NOT NULL);
+CREATE INDEX asset_folders_proj_idx ON asset_folders(project_id, name);"
+    out.push(sql.Migration { version: 6, name: "reference_assets_and_folders", up: v6 })
+    let v7 = "CREATE TABLE story_blocks(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, ord INTEGER NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 0, table_json TEXT NOT NULL DEFAULT '{}', rev INTEGER NOT NULL DEFAULT 1, created_ns INTEGER NOT NULL);
+CREATE INDEX story_blocks_proj_idx ON story_blocks(project_id, ord);
+CREATE TABLE script_docs(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL, ord INTEGER NOT NULL, rev INTEGER NOT NULL DEFAULT 1, created_ns INTEGER NOT NULL);
+CREATE INDEX script_docs_proj_idx ON script_docs(project_id, ord);
+CREATE TABLE script_line_docs(line_id TEXT PRIMARY KEY, doc_id TEXT NOT NULL);
+CREATE INDEX script_line_docs_doc_idx ON script_line_docs(doc_id);"
+    out.push(sql.Migration { version: 7, name: "story_blocks_and_script_docs", up: v7 })
     out
 }
 

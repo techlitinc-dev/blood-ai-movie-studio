@@ -1,0 +1,761 @@
+namespace server
+
+@derive(std.Json)
+pub struct BlockInput {
+    pub kind: str,
+    pub text: str = "",
+    pub level: i64 = 0,
+    pub table_json: str = "",
+}
+
+@derive(std.Json)
+pub struct PreviewLine {
+    pub kind: str,
+    pub text: str,
+    pub speaker: str = "",
+}
+
+@derive(std.Json)
+pub struct PreviewScene {
+    pub heading: str,
+    pub act_title: str = "",
+    pub line_count: i64 = 0,
+    pub sample: Vec<PreviewLine> = [],
+}
+
+fn find_from_str(s: str, sub: str, start: u64) -> u64 {
+    if start >= s.len() { return std.u64.MAX }
+    let rem = s[start..].clone()
+    let r = rem.find(sub) ?? std.u64.MAX
+    if r == std.u64.MAX { std.u64.MAX } else { start + r }
+}
+
+fn attr_value(tag: str, name: str) -> str {
+    let needle = "${name}=\""
+    let i = tag.find(needle) ?? std.u64.MAX
+    if i != std.u64.MAX {
+        let rest = tag[i + needle.len()..].clone()
+        let j = rest.find("\"") ?? std.u64.MAX
+        if j != std.u64.MAX { return rest[0..j].clone() }
+    }
+    let needle2 = "${name}='"
+    let i2 = tag.find(needle2) ?? std.u64.MAX
+    if i2 != std.u64.MAX {
+        let rest2 = tag[i2 + needle2.len()..].clone()
+        let j2 = rest2.find("'") ?? std.u64.MAX
+        if j2 != std.u64.MAX { return rest2[0..j2].clone() }
+    }
+    ""
+}
+
+pub fn xml_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn xml_unescape(s: str) -> str {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+pub fn strip_xml_tags(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let in_tag = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 60u8 { in_tag = true }
+        else if b == 62u8 { in_tag = false }
+        else if !in_tag { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn xml_unescape_stripped(s: str) -> str {
+    xml_unescape(strip_xml_tags(s)).trim()
+}
+
+fn map_fdx_type(typ: str, text: str) -> str {
+    let t = core.low(typ)
+    if t == "scene heading" || t == "scene_heading" { return "scene" }
+    if t == "character" { return "character" }
+    if t == "dialogue" { return "dialogue" }
+    if t == "parenthetical" { return "parenthetical" }
+    if t == "transition" { return "transition" }
+    if t == "shot" { return "shot" }
+    if t == "act" || core.looks_like_act_text(text) { return "act" }
+    if t == "title" || t == "author" || t == "credit" || t == "source" || t == "cast list" || t == "summary" || t == "notes" { return "" }
+    "action"
+}
+
+pub fn parse_fdx_lines(xml_text: str) -> Vec<core.FountainLine> {
+    let out: Vec<core.FountainLine> = Vec.new()
+    let pos: u64 = 0
+    while pos < xml_text.len() {
+        let p = find_from_str(xml_text, "<Paragraph", pos)
+        if p == std.u64.MAX { break }
+        if p + 10 >= xml_text.len() { break }
+        let next_b = xml_text.byte(p + 10)
+        if next_b != 62u8 && next_b != 32u8 {
+            pos = p + 10
+            continue
+        }
+        let open_end = find_from_str(xml_text, ">", p)
+        let close_start = find_from_str(xml_text, "</Paragraph>", p)
+        if open_end == std.u64.MAX || close_start == std.u64.MAX || close_start <= open_end { break }
+        let tag_str = xml_text[p..open_end].clone()
+        let typ = attr_value(tag_str, "Type")
+        let inner = xml_unescape_stripped(xml_text[open_end + 1..close_start].clone())
+        let kind = map_fdx_type(typ, inner)
+        if !inner.is_empty() && !kind.is_empty() {
+            let spk = if kind == "character" { core.up(inner) } else { "" }
+            out.push(core.FountainLine { kind: kind.clone(), speaker: spk, text: inner })
+        }
+        pos = close_start + 12
+    }
+    out
+}
+
+pub fn collect_project_screenplay_lines(project_id: str) -> Vec<core.FountainLine> needs { sql.Db } fails { ApiError } {
+    let out: Vec<core.FountainLine> = Vec.new()
+    let acts = list_acts(project_id)?
+    for a in acts {
+        let title = clean_act_title(a.title)
+        if !title.is_empty() {
+            out.push(core.FountainLine { kind: "act", speaker: "", text: title })
+        }
+        let scenes = q_all<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE act_id = ${a.id} ORDER BY ord ASC, id ASC")?
+        for sc in scenes {
+            out.push(core.FountainLine { kind: "scene", speaker: "", text: sc.heading.clone() })
+            let lines = list_scene_lines(sc.id)?
+            for l in lines {
+                if l.kind == "scene" { continue }
+                let spk = if l.kind == "character" { core.up(if l.text.is_empty() { l.speaker } else { l.text }) } else { l.speaker.clone() }
+                let txt = if l.kind == "parenthetical" && !l.text.starts_with("(") { "(${l.text})".clone() } else { l.text.clone() }
+                out.push(core.FountainLine { kind: l.kind.clone(), speaker: spk, text: txt })
+            }
+        }
+    }
+    out
+}
+
+pub fn clean_act_title(t: str) -> str {
+    let tr = t.trim()
+    let u = core.up(tr)
+    if u.starts_with("ACT ") {
+        let rest = tr[4..].trim()
+        return "ACT ${rest}".clone()
+    }
+    if u.starts_with("ACT") && u.len() > 4 && u.byte(4) == 32u8 { return tr.clone() }
+    tr.clone()
+}
+
+pub fn fountain_text_from_lines(lines: [core.FountainLine]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let cur_k = l.kind.clone()
+        if i > 0 {
+            let prev_k = lines[i - 1].kind
+            let tight = (prev_k == "character" && (cur_k == "dialogue" || cur_k == "parenthetical")) || (prev_k == "parenthetical" && cur_k == "dialogue") || (prev_k == "dialogue" && cur_k == "dialogue")
+            out.push_str(if tight { "\n" } else { "\n\n" })
+        }
+        if l.kind == "act" {
+            out.push_str(clean_act_title(l.text))
+        } else if l.kind == "character" {
+            out.push_str(core.up(l.text))
+        } else if l.kind == "parenthetical" {
+            if l.text.starts_with("(") { out.push_str(l.text) } else { out.push_str("(${l.text})") }
+        } else if l.kind == "transition" {
+            out.push_str(core.up(l.text))
+        } else if l.kind == "note" {
+            out.push_str("[[${l.text}]]")
+        } else {
+            out.push_str(l.text)
+        }
+    }
+    out.push_str("\n")
+    out.to_str() ?? ""
+}
+
+pub fn fdx_from_lines(lines: [core.FountainLine]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<FinalDraft DocumentType=\"Script\" Template=\"No\" Version=\"5\"><Content>\n")
+    for l in lines {
+        let typ = if l.kind == "scene" { "Scene Heading" } else if l.kind == "character" { "Character" } else if l.kind == "dialogue" { "Dialogue" } else if l.kind == "parenthetical" { "Parenthetical" } else if l.kind == "transition" { "Transition" } else if l.kind == "shot" { "Shot" } else if l.kind == "act" { "General" } else { "Action" }
+        let txt = if l.kind == "character" { core.up(l.text) } else if l.kind == "act" { clean_act_title(l.text) } else { l.text.clone() }
+        if l.kind == "act" {
+            out.push_str("<Paragraph Type=\"${typ}\" Alignment=\"Left\" SpaceBefore=\"12pt\"><Text Bold=\"Yes\">${xml_escape(txt)}</Text></Paragraph>\n")
+        } else {
+            out.push_str("<Paragraph Type=\"${typ}\"><Text>${xml_escape(txt)}</Text></Paragraph>\n")
+        }
+    }
+    out.push_str("</Content></FinalDraft>\n")
+    out.to_str() ?? ""
+}
+
+pub fn encode_row_json(cells: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let first = true
+    for c in cells {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str(std.json.encode(c))
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? "[]"
+}
+
+pub fn table_json_string(header: bool, row_jsons: [str]) -> str {
+    let hp = if header { "true" } else { "false" }
+    let rows_join = std.text.join(row_jsons.to_vec(), ", ")
+    "{\"header\":${hp},\"rows\":[${rows_join}]}"
+}
+
+pub fn clean_md_inline(s: str) -> str {
+    s.replace("**", "").replace("__", "").replace("`", "").trim()
+}
+
+
+fn looks_like_md_table_sep(line: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with("|") { return false }
+    let parts = t.split("|")
+    for p in parts {
+        let c = p.trim()
+        if c.is_empty() { continue }
+        let clean_c = c.replace("-", "").replace(":", "").trim()
+        if !clean_c.is_empty() { return false }
+    }
+    true
+}
+
+fn md_row_cells(line: str) -> Vec<str> {
+    let t = line.trim()
+    let body = if t.starts_with("|") { t[1..].clone() } else { t.clone() }
+    let body2 = if body.ends_with("|") { body[0..body.len() - 1].clone() } else { body.clone() }
+    let parts = body2.split("|")
+    let out: Vec<str> = Vec.new()
+    for p in parts { out.push(clean_md_inline(p.trim())) }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+fn parse_md_table_rows(lines: [str], start_idx: u64) -> (u64, str) {
+    let row_jsons: Vec<str> = Vec.new()
+    let i: u64 = start_idx
+    let header = start_idx + 1 < lines.len() && looks_like_md_table_sep(lines[start_idx + 1].trim())
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if !t.starts_with("|") { break }
+        if i == start_idx + 1 && looks_like_md_table_sep(t) {
+            i += 1
+            continue
+        }
+        let cells = md_row_cells(t)
+        row_jsons.push(encode_row_json(cells.view_of()))
+        i += 1
+    }
+    (i, table_json_string(header, row_jsons.view_of()))
+}
+
+pub fn parse_markdown_to_blocks(md: str) -> Vec<BlockInput> {
+    let out: Vec<BlockInput> = Vec.new()
+    let lines = md.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if t.is_empty() {
+            i += 1
+            continue
+        }
+        if t.starts_with("|") && t.split("|").len() >= 3 {
+            let nxt = parse_md_table_rows(lines.view_of(), i)
+            out.push(BlockInput { kind: "table", text: "", level: 0, table_json: nxt.1 })
+            i = nxt.0
+            continue
+        }
+        if t.starts_with("### ") {
+            out.push(BlockInput { kind: "heading3", text: clean_md_inline(t[4..].trim()), level: 3 })
+        } else if t.starts_with("## ") {
+            out.push(BlockInput { kind: "heading2", text: clean_md_inline(t[3..].trim()), level: 2 })
+        } else if t.starts_with("# ") {
+            out.push(BlockInput { kind: "heading1", text: clean_md_inline(t[2..].trim()), level: 1 })
+        } else if t.starts_with("- ") || t.starts_with("* ") {
+            out.push(BlockInput { kind: "bullet", text: clean_md_inline(t[2..].trim()) })
+        } else if t.starts_with("---") && t.len() <= 6 {
+            out.push(BlockInput { kind: "divider", text: "" })
+        } else {
+            let parts = t.split(". ")
+            if parts.len() >= 2 && parts[0].len() >= 1 && parts[0].len() <= 3 && is_ascii_digits(parts[0]) {
+                out.push(BlockInput { kind: "numbered", text: clean_md_inline(t[parts[0].len() + 2..].trim()) })
+            } else {
+                out.push(BlockInput { kind: "paragraph", text: clean_md_inline(t) })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct TableDataLite {
+    pub header: bool = false,
+    pub rows: Vec<Vec<str>> = [],
+}
+
+fn make_dash_row(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        if i > 0 { out.push_str(" | ") }
+        out.push_str("---")
+        i += 1
+    }
+    out.to_str() ?? "---"
+}
+
+pub fn blocks_table_rows_to_md(table_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let t = std.json.decode<TableDataLite>(table_json) ?? TableDataLite {}
+    let wrote_header = false
+    for r in t.rows {
+        let cells = std.text.join(r.clone(), " | ")
+        out.push_str("| ${cells} |\n")
+        if !wrote_header {
+            wrote_header = true
+            out.push_str("| ${make_dash_row(r.len())} |\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn markdown_from_project(project_id: str) -> str needs { sql.Db } fails { ApiError } {
+    let blocks = q_all<StoryBlockRow>(sql"SELECT id, project_id, ord, kind, text, level, table_json, rev, created_ns FROM story_blocks WHERE project_id = ${project_id} ORDER BY ord ASC")?
+    let script_lines = collect_project_screenplay_lines(project_id)?
+    let script_md = fountain_text_from_lines(script_lines)
+    let out = std.bytes.Bytes.new()
+    let placed_script = false
+    for b in blocks {
+        if b.kind == "script" {
+            out.push_str("## Script\n\n${script_md}\n")
+            placed_script = true
+        } else if b.kind == "heading1" || b.kind == "heading2" || b.kind == "heading3" {
+            let hashes = if b.kind == "heading1" { "# " } else if b.kind == "heading2" { "## " } else { "### " }
+            out.push_str("${hashes}${b.text}\n\n")
+        } else if b.kind == "bullet" {
+            out.push_str("- ${b.text}\n")
+        } else if b.kind == "numbered" {
+            out.push_str("1. ${b.text}\n")
+        } else if b.kind == "divider" {
+            out.push_str("\n---\n\n")
+        } else if b.kind == "table" {
+            out.push_str("${blocks_table_rows_to_md(b.table_json)}\n")
+        } else if b.kind == "project_memory" {
+            let p = get_project(project_id)?
+            out.push_str("## Project memory\n\n${p.memory_text}\n\n")
+        } else if b.kind == "quote" {
+            out.push_str("> ${b.text}\n\n")
+        } else {
+            if !b.text.is_empty() { out.push_str("${b.text}\n\n") }
+        }
+    }
+    if !placed_script {
+        out.push_str("\n## Script\n\n${script_md}\n")
+    }
+    out.to_str() ?? ""
+}
+
+fn strip_control_chars_keep_spaces(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32u8 || b == 9u8 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+fn leading_space_count(s: str) -> i64 {
+    let c: i64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 32u8 { c += 1 } else { break }
+    }
+    c
+}
+
+fn looks_like_page_number(t: str) -> bool {
+    let n = t.len()
+    if n == 0 || n > 5 { return false }
+    let s = if t.ends_with(".") { t[0..n - 1].clone() } else { t.clone() }
+    is_ascii_digits(s)
+}
+
+@derive(std.Json)
+pub struct LayoutState {
+    pub in_dialogue: bool = false,
+    pub last_speaker: str = "",
+    pub prev_kind: str = "blank",
+}
+
+fn map_docx_style(sty: str) -> str {
+    let s = core.low(sty.replace(" ", "").replace("_", ""))
+    if s.contains("character") { return "character" }
+    if s.contains("dialogue") { return "dialogue" }
+    if s.contains("parenthetical") || s.contains("paren") { return "parenthetical" }
+    if s.contains("scene") { return "scene" }
+    if s.contains("transition") { return "transition" }
+    if s.contains("action") { return "action" }
+    ""
+}
+
+pub fn classify_layout_line(st: LayoutState, raw_line: str, style_hint: str, indent_override: i64) -> (LayoutState, Option<core.FountainLine>) {
+    let clean = strip_control_chars_keep_spaces(raw_line)
+    let t = clean.trim()
+    let ns = st.clone()
+    if t.is_empty() {
+        ns.in_dialogue = false
+        ns.prev_kind = "blank"
+        return (ns, .None)
+    }
+    if looks_like_page_number(t) {
+        return (ns, .None)
+    }
+    let kind_hint = map_docx_style(style_hint)
+    let ind = if indent_override >= 0 { indent_override } else { leading_space_count(clean) }
+    let is_cue_text = core.is_upper_cue(t)
+
+    let out_kind: str = if core.looks_like_act_text(t) { "act" }
+    else if core.is_scene_heading_text(t) { "scene" }
+    else if kind_hint == "scene" { "scene" }
+    else if core.is_transition_text(t) || (ind >= 42 && is_cue_text && t.ends_with(":")) { "transition" }
+    else if kind_hint == "transition" { "transition" }
+    else if kind_hint == "action" { "action" }
+    else if t.starts_with("(") && t.ends_with(")") { "parenthetical" }
+    else if kind_hint == "parenthetical" { "parenthetical" }
+    else if kind_hint == "character" { "character" }
+    else if kind_hint == "dialogue" { "dialogue" }
+    else if is_cue_text && (ind >= 10 || !st.in_dialogue) { "character" }
+    else if st.in_dialogue { "dialogue" }
+    else if ind >= 18 && st.prev_kind != "blank" { "dialogue" }
+    else { "action" }
+
+    ns.prev_kind = out_kind.clone()
+    if out_kind == "character" {
+        ns.in_dialogue = true
+        ns.last_speaker = core.up(t)
+        return (ns, .Some(core.FountainLine { kind: out_kind, speaker: core.up(t), text: core.up(t) }))
+    }
+    if out_kind == "dialogue" {
+        ns.in_dialogue = true
+        return (ns, .Some(core.FountainLine { kind: out_kind, speaker: ns.last_speaker.clone(), text: t }))
+    }
+    if out_kind == "parenthetical" {
+        ns.in_dialogue = true
+        return (ns, .Some(core.FountainLine { kind: out_kind, speaker: "", text: t }))
+    }
+    ns.in_dialogue = false
+    (ns, .Some(core.FountainLine { kind: out_kind, speaker: "", text: t }))
+}
+
+pub fn parse_layout_screenplay_text(raw: str) -> Vec<core.FountainLine> {
+    let out: Vec<core.FountainLine> = Vec.new()
+    let st = LayoutState {}
+    let lines = raw.split("\n")
+    for raw_line in lines {
+        let nxt = classify_layout_line(st, raw_line, "", -1)
+        st = nxt.0
+        match nxt.1 {
+            .Some(ln) => out.push(ln.clone()),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn extract_w_attr(tag: str, attr: str) -> str {
+    let full = "w:${attr}=\""
+    let i = tag.find(full) ?? std.u64.MAX
+    if i == std.u64.MAX { return "" }
+    let rest = tag[i + full.len()..].clone()
+    let j = rest.find("\"") ?? std.u64.MAX
+    if j == std.u64.MAX { return "" }
+    rest[0..j].clone()
+}
+
+pub fn parse_docx_document_xml(xml: str) -> Vec<core.FountainLine> {
+    let out: Vec<core.FountainLine> = Vec.new()
+    let st = LayoutState {}
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let p = find_from_str(xml, "<w:p", pos)
+        if p == std.u64.MAX { break }
+        if p + 5 >= xml.len() { break }
+        let nb = xml.byte(p + 4)
+        if nb != 62u8 && nb != 32u8 {
+            pos = p + 4
+            continue
+        }
+        let open_end = find_from_str(xml, ">", p)
+        let close_start = find_from_str(xml, "</w:p>", p)
+        if open_end == std.u64.MAX || close_start == std.u64.MAX || close_start <= open_end { break }
+        let p_xml = xml[p..close_start].clone()
+        pos = close_start + 6
+
+        let ppr_end = find_from_str(p_xml, "</w:pPr>", 0)
+        let ppr = if ppr_end != std.u64.MAX && ppr_end < 3000 { p_xml[0..ppr_end].clone() } else { "" }
+        let style_tag_pos = find_from_str(ppr, "w:pStyle", 0)
+        let style_name = ""
+        if style_tag_pos != std.u64.MAX {
+            let te_f = find_from_str(ppr, "/>", style_tag_pos)
+            let te = if te_f == std.u64.MAX { style_tag_pos + 120 } else { te_f }
+            let lim = if te > ppr.len() { ppr.len() } else { te }
+            style_name = extract_w_attr(ppr[style_tag_pos..lim].clone(), "val")
+        }
+        let ind_tag_pos = find_from_str(ppr, "w:ind", 0)
+        let ind_twips: i64 = if ind_tag_pos != std.u64.MAX {
+            let te2_f = find_from_str(ppr, ">", ind_tag_pos)
+            let te2 = if te2_f == std.u64.MAX { ind_tag_pos + 200 } else { te2_f }
+            let lim2 = if te2 > ppr.len() { ppr.len() } else { te2 }
+            let left_s = extract_w_attr(ppr[ind_tag_pos..lim2].clone(), "left")
+            if left_s.is_empty() { -1 } else { std.num.parse_i64(left_s) ?? -1 }
+        } else { -1 }
+
+        let txt = std.bytes.Bytes.new()
+        let tp: u64 = 0
+        while tp < p_xml.len() {
+            let wt = find_from_str(p_xml, "<w:t", tp)
+            if wt == std.u64.MAX { break }
+            let wt_after = wt + 4
+            if wt_after >= p_xml.len() { break }
+            let wb = p_xml.byte(wt_after)
+            if wb != 62u8 && wb != 32u8 {
+                tp = wt + 4
+                continue
+            }
+            let we_open = find_from_str(p_xml, ">", wt)
+            let we_close = find_from_str(p_xml, "</w:t>", wt)
+            if we_open == std.u64.MAX || we_close == std.u64.MAX || we_close <= we_open { break }
+            txt.push_str(xml_unescape(p_xml[we_open + 1..we_close].clone()))
+            tp = we_close + 6
+        }
+        let line_txt = txt.to_str() ?? ""
+        let ind_spaces: i64 = if ind_twips > 0 { (ind_twips / 144) } else { -1 }
+        let nxt = classify_layout_line(st, line_txt, style_name, ind_spaces)
+        st = nxt.0
+        match nxt.1 {
+            .Some(ln) => out.push(ln.clone()),
+            .None => (),
+        }
+    }
+    out
+}
+
+
+fn pdf_safe_str(s: str) -> str {
+    let clean = s.replace("‘", "'").replace("’", "'").replace("“", "\"").replace("”", "\"").replace("—", "-").replace("–", "-").replace("…", "...")
+    let out = std.bytes.Bytes.new()
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == 40u8 || b == 41u8 { out.push_byte(92u8); out.push_byte(b) }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b >= 32u8 && b <= 126u8 { out.push_byte(b) }
+        else if b >= 128u8 { out.push_byte(32u8) }
+    }
+    out.to_str() ?? ""
+}
+
+fn wrap_pdf_text(text: str, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let safe = pdf_safe_str(text)
+    let words = safe.split(" ")
+    let cur = std.bytes.Bytes.new()
+    let cur_len: u64 = 0
+    for w in words {
+        let wt = w.trim()
+        if wt.is_empty() { continue }
+        if wt.len() > max_chars {
+            if cur_len > 0 { out.push(cur.to_str() ?? ""); cur.clear(); cur_len = 0 }
+            let wl = wt.len()
+            let i: u64 = 0
+            while i < wl {
+                let end = if i + max_chars < wl { i + max_chars } else { wl }
+                let chunk = wt[i..end].clone()
+                out.push(chunk)
+                i = end
+            }
+        } else if cur_len == 0 {
+            cur.push_str(wt)
+            cur_len = wt.len()
+        } else if cur_len + 1 + wt.len() <= max_chars {
+            cur.push_str(" ")
+            cur.push_str(wt)
+            cur_len = cur_len + 1 + wt.len()
+        } else {
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+            cur.push_str(wt)
+            cur_len = wt.len()
+        }
+    }
+    if cur_len > 0 { out.push(cur.to_str() ?? "") }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+fn pad10(n: u64) -> str {
+    let raw = "${n}"
+    let out = std.bytes.Bytes.new()
+    let target: u64 = 10
+    if raw.len() < target {
+        let pad = target - raw.len()
+        for i in 0..pad { out.push_byte(48u8) }
+    }
+    out.push_str(raw)
+    out.to_str() ?? raw
+}
+
+fn pdf_cmd_line(font: str, x_pt: i64, y_pt: i64, txt: str) -> str {
+    let safe = pdf_safe_str(txt)
+    "/${font} 12 Tf 1 0 0 1 ${x_pt} ${y_pt} Tm (${safe}) Tj"
+}
+
+@derive(std.Json)
+pub struct PdfRowItem {
+    pub text: str,
+    pub x: i64,
+    pub width_chars: i64,
+    pub font: str = "F1",
+    pub align_right: bool = false,
+}
+
+pub fn build_screenplay_pdf(project_id: str) -> Vec<u8> needs { sql.Db } fails { ApiError } {
+    let p = get_project(project_id)?
+    let items: Vec<PdfRowItem> = Vec.new()
+    let blocks = q_all<StoryBlockRow>(sql"SELECT id, project_id, ord, kind, text, level, table_json, rev, created_ns FROM story_blocks WHERE project_id = ${project_id} ORDER BY ord ASC")?
+    let script_lines = collect_project_screenplay_lines(project_id)?
+    let placed_script = false
+
+    items.push(PdfRowItem { text: p.name, x: 108, width_chars: 56, font: "F2", align_right: false })
+    items.push(PdfRowItem { text: "", x: 108, width_chars: 56, font: "F1", align_right: false })
+    for b in blocks {
+        if b.kind == "script" {
+            items.push(PdfRowItem { text: "Script", x: 108, width_chars: 56, font: "F2", align_right: false })
+            for fl in script_lines { items = push_screenplay_item(fl, move items) }
+            placed_script = true
+        } else if b.kind == "heading1" || b.kind == "heading2" || b.kind == "heading3" || b.kind == "project_memory" {
+            if !b.text.is_empty() {
+                items.push(PdfRowItem { text: b.text.clone(), x: 108, width_chars: 58, font: "F2", align_right: false })
+            }
+        } else if b.kind == "divider" {
+            items.push(PdfRowItem { text: "----------------------------------------", x: 108, width_chars: 62, font: "F1", align_right: false })
+        } else if b.kind == "bullet" || b.kind == "numbered" {
+            items.push(PdfRowItem { text: "• ${b.text}".clone(), x: 120, width_chars: 60, font: "F1", align_right: false })
+        } else if !b.text.is_empty() {
+            items.push(PdfRowItem { text: b.text.clone(), x: 108, width_chars: 62, font: "F1", align_right: false })
+        }
+    }
+    if !placed_script {
+        items.push(PdfRowItem { text: "Script", x: 108, width_chars: 56, font: "F2", align_right: false })
+        for fl in script_lines { items = push_screenplay_item(fl, move items) }
+    }
+
+    // Paginate into Letter pages (612 x 792 pt), leading 14 pt, top y 720, bottom margin 68.
+    let page_cmds: Vec<str> = Vec.new()
+    let cur_cmds: Vec<str> = Vec.new()
+    let y: i64 = 720
+    for it in items {
+        let wrapped = wrap_pdf_text(it.text.clone(), it.width_chars.to_u64())
+        for wl in wrapped {
+            if y < 68 && cur_cmds.len() > 0 {
+                page_cmds.push(std.text.join(cur_cmds.clone(), "\n"))
+                cur_cmds.clear()
+                y = 720
+            }
+            let x = if it.align_right { 504 - ((wl.len().to_f64() * 7.2).to_i64()) } else { it.x }
+            cur_cmds.push(pdf_cmd_line(it.font.clone(), x, y, wl))
+            y -= 14
+        }
+    }
+    if cur_cmds.len() > 0 || page_cmds.len() == 0 {
+        page_cmds.push(std.text.join(cur_cmds.clone(), "\n"))
+    }
+    let num_pages: u64 = page_cmds.len()
+    let total_objs: u64 = 4 + num_pages * 2
+
+    let kids = std.bytes.Bytes.new()
+    for i in 0..num_pages {
+        if i > 0 { kids.push_str(" ") }
+        let pnum = 5 + i * 2
+        kids.push_str("${pnum} 0 R")
+    }
+
+    let objs: Vec<str> = Vec.new()
+    objs.push("<< /Type /Catalog /Pages 2 0 R >>")
+    objs.push("<< /Type /Pages /Kids [${kids.to_str() ?? ""}] /Count ${num_pages} >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>")
+    objs.push("<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >>")
+    for i in 0..num_pages {
+        let pg_obj = 5 + i * 2
+        let ct_obj = pg_obj + 1
+        let body_str = page_cmds[i].clone()
+        let stream_full = "BT\n${body_str}\nET\n"
+        let stream_bytes_len = stream_full.len()
+        objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${ct_obj} 0 R >>")
+        objs.push("<< /Length ${stream_bytes_len} >>\nstream\n${stream_full}endstream")
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = Vec.new()
+    offsets.push(0u64)
+    for i in 0..objs.len() {
+        offsets.push(buf.len())
+        buf.push_str("${i + 1} 0 obj\n")
+        buf.push_str(objs[i].clone())
+        buf.push_str("\nendobj\n")
+    }
+    let xref_pos = buf.len()
+    buf.push_str("xref\n0 ${total_objs + 1}\n")
+    buf.push_str("0000000000 65535 f \n")
+    for i in 0..total_objs {
+        let off = offsets[i + 1]
+        buf.push_str("${pad10(off)} 00000 n \n")
+    }
+    buf.push_str("trailer\n<< /Size ${total_objs + 1} /Root 1 0 R >>\nstartxref\n${xref_pos}\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn push_screenplay_item(fl: core.FountainLine, move items: Vec<PdfRowItem>) -> Vec<PdfRowItem> {
+    if fl.kind == "act" {
+        items.push(PdfRowItem { text: "", x: 108, width_chars: 56, font: "F1" })
+        items.push(PdfRowItem { text: clean_act_title(fl.text), x: 108, width_chars: 56, font: "F2" })
+        items.push(PdfRowItem { text: "", x: 108, width_chars: 56, font: "F1" })
+    } else if fl.kind == "scene" {
+        items.push(PdfRowItem { text: core.up(fl.text), x: 108, width_chars: 56, font: "F2" })
+        items.push(PdfRowItem { text: "", x: 108, width_chars: 56, font: "F1" })
+    } else if fl.kind == "character" {
+        items.push(PdfRowItem { text: core.up(fl.text), x: 252, width_chars: 34, font: "F2" })
+    } else if fl.kind == "dialogue" {
+        items.push(PdfRowItem { text: fl.text.clone(), x: 180, width_chars: 40, font: "F1" })
+    } else if fl.kind == "parenthetical" {
+        let t = if fl.text.starts_with("(") { fl.text.clone() } else { "(${fl.text})".clone() }
+        items.push(PdfRowItem { text: t, x: 216, width_chars: 36, font: "F1" })
+    } else if fl.kind == "transition" {
+        items.push(PdfRowItem { text: core.up(fl.text), x: 360, width_chars: 24, font: "F1", align_right: true })
+        items.push(PdfRowItem { text: "", x: 108, width_chars: 56, font: "F1" })
+    } else {
+        items.push(PdfRowItem { text: fl.text.clone(), x: 108, width_chars: 62, font: "F1" })
+        items.push(PdfRowItem { text: "", x: 108, width_chars: 56, font: "F1" })
+    }
+
+    items
+}

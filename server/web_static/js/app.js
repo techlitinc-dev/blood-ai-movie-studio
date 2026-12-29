@@ -8,6 +8,8 @@ import { renderAudioView, openAudioStudio } from './views_audio.js';
 import { renderEditorView, openExportModal, autoEditTimeline } from './views_editor.js';
 import { initChatsForProject, renderChatDock, pollChatMessages } from './views_chat.js';
 import { renderStudioHome, renderActBoard, openCreateProjectModal, openAddSceneModal } from './views_acts.js';
+import './ui_ext.js';
+import './share_shell.js';
 
 window.__appCtxMenu = showCtxMenu;
 
@@ -32,10 +34,20 @@ export async function loadBundleAndScenes() {
   const pid = S.projectId;
   const [bundle, sp] = await Promise.all([
     api(`/api/v1/projects/${pid}`),
-    api(`/api/v1/projects/${pid}/scenes?limit=1000`),
+    api(`/api/v1/projects/${pid}/scenes?limit=500`),
   ]);
   S.bundle = bundle;
-  S.sceneTiles = sp.items || [];
+  const tiles = (sp.items || []).slice();
+  let guard = 0;
+  while (sp && sp.has_more && sp.next_cursor !== null && sp.next_cursor !== undefined && guard < 40) {
+    guard += 1;
+    const nextSp = await api(`/api/v1/projects/${pid}/scenes?limit=500&after_ord=${encodeURIComponent(sp.next_cursor)}`).catch(() => null);
+    if (!nextSp || !nextSp.items || !nextSp.items.length) break;
+    tiles.push(...nextSp.items);
+    sp.has_more = nextSp.has_more;
+    sp.next_cursor = nextSp.next_cursor;
+  }
+  S.sceneTiles = tiles;
   if (!S.activeSceneId || !S.sceneTiles.some(t => t.row.id === S.activeSceneId)) {
     const projActive = bundle.project && bundle.project.active_scene_id;
     S.activeSceneId = (projActive && S.sceneTiles.some(t => t.row.id === projActive)) ? projActive : (S.sceneTiles[0] ? S.sceneTiles[0].row.id : '');
@@ -137,6 +149,7 @@ function renderTopbar() {
     </nav>
     <div class="topbar-spacer"></div>
     <button class="chip gold" id="style-chip" style="max-width:145px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="Visual Style Bible">${icon('sun', 12)} <span>${esc(p.style_name || 'Style')}</span></button>
+    <button class="btn ghost sm" id="tb-share" title="Share project & links" style="margin-left:6px">Share</button>
     <button class="btn ghost sm nav-badge" id="tb-continuity" title="Continuity & 180° Axis report" style="margin-left:6px">${icon('compass', 14)}<span class="notif-badge" id="tb-cont-badge" style="display:none">!</span></button>
     <button class="btn ghost sm nav-badge" id="tb-approvals" title="Pending generation approvals" style="margin-left:4px">${icon('bell', 14)}<span class="notif-badge" id="tb-appr-badge" style="display:none">0</span></button>
     <button class="btn ghost sm" id="tb-undo" title="Undo last change (Ctrl+Z)" style="margin-left:4px">${icon('undo', 14)}</button>
@@ -152,6 +165,10 @@ function renderTopbar() {
   };
   tb.querySelectorAll('[data-tab]').forEach(b => { b.onclick = () => switchTab(b.dataset.tab); });
   document.getElementById('style-chip').onclick = () => { S.bibleTab = 'styles'; switchTab('bibles'); };
+  document.getElementById('tb-share').onclick = () => {
+    if (window.__openShareModal) window.__openShareModal();
+    else window.dispatchEvent(new CustomEvent('flick:open-share'));
+  };
   document.getElementById('tb-continuity').onclick = openContinuityModal;
   document.getElementById('tb-approvals').onclick = async () => {
     if ((S.approvals || []).length) { const m = await import('./views_chat.js'); m.openApprovalsModal(); }
@@ -279,24 +296,33 @@ async function openContinuityModal() {
       <span class="chip ${rep.open_count ? 'gold' : 'green'}">${rep.open_count} open findings</span>
       <span class="chip">${rep.high_count} high severity</span>
       <div style="flex:1"></div>
-      <button class="btn primary sm" id="cont-fix-all">Apply all safe fixes</button>
+      ${findings.some(f => f.fix_kind) ? '<button class="btn primary sm" id="cont-fix-all">Apply all safe fixes</button>' : ''}
     </div>
     <div style="max-height:55vh;overflow-y:auto">
-      ${findings.map((f, i) => `<div style="border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin-bottom:8px;background:var(--bg-2);display:flex;align-items:flex-start;gap:10px">
-        <span class="badge ${f.severity === 'high' ? 'red' : 'gold'}" style="margin-top:2px">${esc(f.rule_kind)}</span>
+      ${findings.map((f, i) => {
+        const sevCls = f.severity === 'high' ? 'red' : (f.severity === 'medium' || f.severity === 'warn' ? 'gold' : 'teal');
+        return `<div style="border:1px solid var(--line);border-radius:9px;padding:10px 12px;margin-bottom:8px;background:var(--bg-2);display:flex;align-items:flex-start;gap:10px">
+        <span class="badge ${sevCls}" style="margin-top:2px">${esc(f.rule_kind)}</span>
         <div style="flex:1;font-size:12.5px;line-height:1.45">${esc(f.message)}</div>
-        <button class="btn sm" data-cfix="${i}">Apply fix</button>
-      </div>`).join('') || '<div class="muted" style="padding:20px;text-align:center">✓ No continuity issues found in this scope.</div>'}
+        ${f.fix_kind ? `<button class="btn sm" data-cfix="${i}">Apply fix</button>` : '<span class="muted" style="font-size:11px;margin-top:4px">Manual review</span>'}
+      </div>`;
+      }).join('') || '<div class="muted" style="padding:20px;text-align:center">✓ No continuity issues found in this scope.</div>'}
     </div>
   `, `<button class="btn ghost" id="cont-close">Close</button>`, 'wide');
   document.getElementById('cont-close').onclick = closeModal;
   const fixOne = async (f) => api('/api/v1/continuity/fix', 'POST', { rule_kind: f.rule_kind, fix_kind: f.fix_kind, scene_id: f.scene_id, shot_id: f.shot_id });
   document.querySelectorAll('[data-cfix]').forEach(b => {
-    b.onclick = async () => { await fixOne(findings[parseInt(b.dataset.cfix, 10)]); toast('Fix applied'); closeModal(); openContinuityModal(); };
+    b.onclick = async () => {
+      try { await fixOne(findings[parseInt(b.dataset.cfix, 10)]); toast('Fix applied'); closeModal(); openContinuityModal(); }
+      catch (e) { toast(e.message || 'Fix failed', true); }
+    };
   });
-  document.getElementById('cont-fix-all').onclick = async () => {
-    for (const f of findings) await fixOne(f).catch(() => {});
-    toast('Applied continuity fixes');
+  const fixAllBtn = document.getElementById('cont-fix-all');
+  if (fixAllBtn) fixAllBtn.onclick = async () => {
+    const fixable = findings.filter(f => f.fix_kind);
+    let okN = 0;
+    for (const f of fixable) { try { await fixOne(f); okN += 1; } catch {} }
+    toast(`Applied ${okN} of ${fixable.length} continuity fixes`, okN < fixable.length);
     closeModal(); openContinuityModal();
   };
 }
@@ -322,6 +348,7 @@ function openSettingsModal() {
         <label class="field-label">OpenAI image model</label><input class="inp" id="set-oa-model" value="${esc(st.openai_model || 'gpt-image-1')}" style="width:100%">
         <label class="field-label">Gemini API key ${st.has_gemini ? '(' + esc(st.gemini_mask) + ')' : ''}</label><input type="password" class="inp" id="set-gm-key" placeholder="AIza…" style="width:100%">
         <label class="field-label">Gemini image model</label><input class="inp" id="set-gm-model" value="${esc(st.gemini_model || 'gemini-2.5-flash-image')}" style="width:100%">
+        <label class="field-label">Black Forest Labs (BFL) Flux Pro API key ${st.has_bfl ? '(' + esc(st.bfl_mask || 'saved') + ')' : ''}</label><input type="password" class="inp" id="set-bfl-key" placeholder="bfl-…" style="width:100%">
       </div>
       <div style="border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg-1)">
         <div><b style="color:var(--violet)">LLM Director Brain</b> <span class="muted" style="font-size:11px">(OpenAI-compatible)</span></div>
@@ -334,7 +361,7 @@ function openSettingsModal() {
         <div><b>Default Generation Provider</b></div>
         <label class="field-label">Route new generations to</label>
         <select class="sel" id="set-def-prov" style="width:100%">
-          ${[['local', 'Studio Local (offline, $0)'], ['runpod', 'RunPod ComfyUI Serverless'], ['openai', 'OpenAI Image API'], ['gemini', 'Gemini Image API']].map(([v, l]) => `<option value="${v}" ${st.default_provider === v ? 'selected' : ''}>${l}</option>`).join('')}
+          ${[['local', 'Studio Local (offline, $0)'], ['runpod', 'RunPod ComfyUI Serverless'], ['openai', 'OpenAI Image API'], ['gemini', 'Gemini Image API'], ['bfl', 'Black Forest Labs · Flux Pro']].map(([v, l]) => `<option value="${v}" ${st.default_provider === v ? 'selected' : ''}>${l}</option>`).join('')}
         </select>
         <div class="muted" style="font-size:11px;margin-top:10px">Keys are stored locally in the studio database and only sent to the provider you choose.</div>
         <button class="btn sm danger" id="set-clear-keys" style="margin-top:14px">Clear saved API keys</button>
@@ -353,6 +380,7 @@ function openSettingsModal() {
         openai_model: document.getElementById('set-oa-model').value,
         gemini_key: document.getElementById('set-gm-key').value,
         gemini_model: document.getElementById('set-gm-model').value,
+        bfl_key: document.getElementById('set-bfl-key').value,
         llm_key: document.getElementById('set-llm-key').value,
         llm_base: document.getElementById('set-llm-base').value,
         llm_model: document.getElementById('set-llm-model').value,
@@ -369,8 +397,15 @@ function openSettingsModal() {
     try {
       await api('/api/v1/settings', 'POST', { runpod_key: document.getElementById('set-rp-key').value, runpod_img_ep: ep, runpod_vid_ep: document.getElementById('set-rp-vid').value });
       const r = await api(`/api/v1/runpod/test?endpoint_id=${encodeURIComponent(ep)}`, 'POST', {});
-      out.textContent = r.ok ? `Connected (queue ${r.queue || ''})` : `Error: ${r.detail || r.error || JSON.stringify(r).slice(0, 80)}`;
-      out.style.color = r.ok ? 'var(--green)' : 'var(--amber)';
+      const isOk = !!(r && (r.ok || r.jobs || r.workers));
+      if (isOk) {
+        const q = (r.jobs && (r.jobs.inQueue ?? r.jobs.inProgress)) ?? r.queue ?? 0;
+        const w = (r.workers && (r.workers.ready ?? r.workers.idle)) ?? 0;
+        out.textContent = `Connected · in queue ${q} · ready/idle workers ${w}`;
+      } else {
+        out.textContent = `Error: ${(r && (r.detail || r.error)) || JSON.stringify(r).slice(0, 80)}`;
+      }
+      out.style.color = isOk ? 'var(--green)' : 'var(--amber)';
     } catch (e) { out.textContent = e.message; out.style.color = 'var(--red)'; }
   };
   document.getElementById('set-clear-keys').onclick = async () => {
@@ -487,11 +522,14 @@ document.addEventListener('keydown', (e) => {
     hideCtxMenu();
     const fst = document.getElementById('floating-story');
     if (fst && !fst.classList.contains('hidden')) { toggleFloatingStory(false); return; }
+    document.body.classList.remove('focus-mode');
     document.getElementById('story-layout')?.classList.remove('focus-mode');
     document.body.classList.remove('story-focus');
-    if (S.canvasSel.size) { S.canvasSel.clear(); }
+    window.dispatchEvent(new CustomEvent('flick:escape'));
+    if (S.canvasSel.size) { S.canvasSel.clear(); if (S.tab === 'canvas') window.dispatchEvent(new CustomEvent('flick-canvas-redraw')); }
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !isInputFocused() && !document.querySelector('.modal-backdrop')) {
+    if (e.shiftKey) return;
     e.preventDefault(); undoProject();
   }
   if (e.altKey && e.key === 'ArrowRight' && !isInputFocused()) { e.preventDefault(); stepScene(1); }
@@ -539,9 +577,23 @@ async function boot() {
       const p = await api('/api/v1/projects', 'POST', { name: 'My First Feature', logline: '', genre: 'Cinematic drama' });
       S.projects = [{ row: p }];
     }
-    const saved = localStorage.getItem('flickPid');
-    const chosen = S.projects.find(sp => (sp.row || sp).id === saved) || S.projects[0];
-    await switchProject(chosen.row ? chosen.row.id : chosen.id);
+    const shareToken = new URLSearchParams(location.search).get('share');
+    if (shareToken) {
+      try {
+        const shared = await api(`/api/v1/shared/${encodeURIComponent(shareToken)}`);
+        const spid = (shared.project && shared.project.id) || shared.id;
+        if (spid) {
+          await switchProject(spid);
+          if (shared.link_access === 'view') { document.body.classList.add('link-readonly-view'); toast('Opened via shared link (view access)'); }
+          else toast('Opened via shared link (edit access)');
+        }
+      } catch (e) { toast('Share link: ' + e.message, true, 5000); }
+    }
+    if (!S.projectId) {
+      const saved = localStorage.getItem('flickPid');
+      const chosen = S.projects.find(sp => (sp.row || sp).id === saved) || S.projects[0];
+      await switchProject(chosen.row ? chosen.row.id : chosen.id);
+    }
     S.tab = 'canvas';
     S.chatCollapsed = false;
     renderChrome();

@@ -15,7 +15,9 @@ pub fn apply_undo_group(group_id: str) -> UndoResult needs { sql.Db } fails { Ap
     }
     let steps = jdec<Vec<UndoStep>>(g.steps_json)?
     let totals = apply_steps_undo(steps)
-    let _ = q_exec(sql"UPDATE op_groups SET undone = 1 WHERE id = ${group_id}")?
+    if totals.0 > 0 || totals.1 == 0 {
+        let _ = q_exec(sql"UPDATE op_groups SET undone = 1 WHERE id = ${group_id}")?
+    }
     UndoResult { group_id: g.id, label: g.label, reverted: totals.0, skipped: totals.1 }
 }
 
@@ -37,6 +39,22 @@ priv fn apply_one_undo_wrapper(s: UndoStep) -> bool needs { sql.Db } {
     apply_one_undo_inner(s) catch { _ => false }
 }
 
+priv fn insert_take_full_q(t: TakeRow) -> sql.Query {
+    sql"INSERT OR REPLACE INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${t.id}, ${t.project_id}, ${t.shot_id}, ${t.kind}, ${t.status}, ${t.label}, ${t.asset_path}, ${t.thumb_path}, ${t.prompt}, ${t.negative_prompt}, ${t.seed}, ${t.model}, ${t.provider}, ${t.cost_cents}, ${t.duration_ms}, ${t.in_use}, ${t.error}, ${t.created_ns})"
+}
+
+priv fn shot_restore_q(row: ShotRow, target_rev: i64) -> sql.Query {
+    sql"UPDATE shots SET description = ${row.description}, purpose = ${row.purpose}, status = ${row.status}, size = ${row.size}, angle = ${row.angle}, focal_mm = ${row.focal_mm}, aperture_tenths = ${row.aperture_tenths}, move_kind = ${row.move_kind}, move_speed = ${row.move_speed}, duration_ms = ${row.duration_ms}, key_dir = ${row.key_dir}, kelvin = ${row.kelvin}, light_mood = ${row.light_mood}, light_quality = ${row.light_quality}, composition = ${row.composition}, mood = ${row.mood}, dialogue = ${row.dialogue}, line_ids_json = ${row.line_ids_json}, sound = ${row.sound}, prompt_override = ${row.prompt_override}, frame_take_id = ${row.frame_take_id}, video_take_id = ${row.video_take_id}, sketch_take_id = ${row.sketch_take_id}, lock_sketch = ${row.lock_sketch}, lock_frame = ${row.lock_frame}, lock_video = ${row.lock_video}, subject = ${row.subject}, action = ${row.action}, axis_side = ${row.axis_side}, scene_id = ${row.scene_id}, act_id = ${row.act_id}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${target_rev}"
+}
+
+priv fn shot_insert_full_q(row: ShotRow) -> sql.Query {
+    sql"INSERT OR REPLACE INTO shots(id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev) VALUES(${row.id}, ${row.project_id}, ${row.act_id}, ${row.scene_id}, ${row.film_ord}, ${row.shot_number}, ${row.description}, ${row.purpose}, ${row.status}, ${row.size}, ${row.angle}, ${row.focal_mm}, ${row.aperture_tenths}, ${row.move_kind}, ${row.move_speed}, ${row.duration_ms}, ${row.key_dir}, ${row.kelvin}, ${row.light_mood}, ${row.light_quality}, ${row.composition}, ${row.mood}, ${row.dialogue}, ${row.line_ids_json}, ${row.sound}, ${row.prompt_override}, ${row.frame_take_id}, ${row.video_take_id}, ${row.sketch_take_id}, ${row.lock_sketch}, ${row.lock_frame}, ${row.lock_video}, ${row.subject}, ${row.action}, ${row.axis_side}, ${row.rev})"
+}
+
+priv fn block_insert_full_q(b: StoryBlockRow) -> sql.Query {
+    sql"INSERT OR REPLACE INTO story_blocks(id, project_id, ord, kind, text, level, table_json, rev, created_ns) VALUES(${b.id}, ${b.project_id}, ${b.ord}, ${b.kind}, ${b.text}, ${b.level}, ${b.table_json}, ${b.rev}, ${b.created_ns})"
+}
+
 priv fn apply_one_undo_inner(s: UndoStep) -> bool needs { sql.Db } fails { ApiError } {
     if s.table == "script_lines" {
         if s.kind == "reinsert_row" {
@@ -49,13 +67,13 @@ priv fn apply_one_undo_inner(s: UndoStep) -> bool needs { sql.Db } fails { ApiEr
             return n > 0
         }
         let row = jdec<ScriptLineRow>(s.data_json)?
-        let n = q_exec(sql"UPDATE script_lines SET kind = ${row.kind}, text = ${row.text}, speaker = ${row.speaker}, delivery = ${row.delivery}, scene_id = ${row.scene_id}, act_id = ${row.act_id}, scene_line_ord = ${row.scene_line_ord}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${s.target_rev}")?
+        let n = q_exec(sql"UPDATE script_lines SET kind = ${row.kind}, text = ${row.text}, speaker = ${row.speaker}, delivery = ${row.delivery}, scene_id = ${row.scene_id}, act_id = ${row.act_id}, scene_line_ord = ${row.scene_line_ord}, audio_path = ${row.audio_path}, audio_duration_ms = ${row.audio_duration_ms}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${s.target_rev}")?
         return n > 0
     }
     if s.table == "shots" {
         if s.kind == "reinsert_row" {
             let row = jdec<ShotRow>(s.data_json)?
-            let n = q_exec(insert_shot_row_q(row))?
+            let n = q_exec(shot_insert_full_q(row))?
             return n > 0
         }
         if s.kind == "delete_row" {
@@ -63,25 +81,57 @@ priv fn apply_one_undo_inner(s: UndoStep) -> bool needs { sql.Db } fails { ApiEr
             return n > 0
         }
         let row = jdec<ShotRow>(s.data_json)?
-        let n = q_exec(sql"UPDATE shots SET description = ${row.description}, status = ${row.status}, size = ${row.size}, angle = ${row.angle}, focal_mm = ${row.focal_mm}, move_kind = ${row.move_kind}, duration_ms = ${row.duration_ms}, prompt_override = ${row.prompt_override}, key_dir = ${row.key_dir}, kelvin = ${row.kelvin}, light_mood = ${row.light_mood}, light_quality = ${row.light_quality}, purpose = ${row.purpose}, subject = ${row.subject}, action = ${row.action}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${s.target_rev}")?
+        let n = q_exec(shot_restore_q(row, s.target_rev))?
         return n > 0
     }
     if s.table == "canvas_edges" {
+        if s.kind == "delete_row" {
+            let n = q_exec(sql"DELETE FROM canvas_edges WHERE id = ${s.id}")?
+            return n > 0
+        }
         let row = jdec<EdgeRow>(s.data_json)?
         let n = q_exec(edge_insert_q(row))?
         return n > 0
     }
     if s.table == "canvas_nodes" {
-        let row = jdec<NodeRow>(s.data_json)?
         if s.kind == "delete_row" {
             let n = q_exec(sql"DELETE FROM canvas_nodes WHERE id = ${s.id} AND rev = ${s.target_rev}")?
+            let _ = q_exec(sql"DELETE FROM canvas_edges WHERE src_id = ${s.id} OR dst_id = ${s.id}")?
+            let _ = q_exec(sql"DELETE FROM node_extras WHERE node_id = ${s.id}")?
             return n > 0
         }
+        let row = jdec<NodeRow>(s.data_json)?
         if s.kind == "reinsert_row" {
             let n = q_exec(node_insert_q(row))?
             return n > 0
         }
-        let n = q_exec(sql"UPDATE canvas_nodes SET x = ${row.x}, y = ${row.y}, w = ${row.w}, h = ${row.h}, locked = ${row.locked}, title = ${row.title}, body = ${row.body}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${s.target_rev}")?
+        let n = q_exec(sql"UPDATE canvas_nodes SET x = ${row.x}, y = ${row.y}, w = ${row.w}, h = ${row.h}, locked = ${row.locked}, title = ${row.title}, body = ${row.body}, ref_id = ${row.ref_id}, parent_id = ${row.parent_id}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${s.target_rev}")?
+        return n > 0
+    }
+    if s.table == "takes" {
+        if s.kind == "delete_row" {
+            let n = q_exec(sql"DELETE FROM takes WHERE id = ${s.id}")?
+            return n > 0
+        }
+        let row = jdec<TakeRow>(s.data_json)?
+        if s.kind == "reinsert_row" {
+            let n = q_exec(insert_take_full_q(row))?
+            return n > 0
+        }
+        let n = q_exec(sql"UPDATE takes SET shot_id = ${row.shot_id}, label = ${row.label}, status = ${row.status}, asset_path = ${row.asset_path}, thumb_path = ${row.thumb_path}, in_use = ${row.in_use} WHERE id = ${row.id}")?
+        return n > 0
+    }
+    if s.table == "story_blocks" {
+        if s.kind == "delete_row" {
+            let n = q_exec(sql"DELETE FROM story_blocks WHERE id = ${s.id}")?
+            return n > 0
+        }
+        let row = jdec<StoryBlockRow>(s.data_json)?
+        if s.kind == "reinsert_row" {
+            let n = q_exec(block_insert_full_q(row))?
+            return n > 0
+        }
+        let n = q_exec(sql"UPDATE story_blocks SET ord = ${row.ord}, kind = ${row.kind}, text = ${row.text}, level = ${row.level}, table_json = ${row.table_json}, rev = rev + 1 WHERE id = ${row.id} AND rev = ${s.target_rev}")?
         return n > 0
     }
     false

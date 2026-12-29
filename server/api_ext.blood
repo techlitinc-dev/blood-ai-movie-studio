@@ -1,0 +1,18 @@
+namespace server
+
+pub fn route_ext(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } {
+    let rid = req.route_id().to_i64()
+    if rid < 330 {
+        return dispatch_canvas_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid < 370 {
+        return dispatch_assets_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid < 400 {
+        return dispatch_story_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid < 430 {
+        return dispatch_gen_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    return dispatch_proj_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+}

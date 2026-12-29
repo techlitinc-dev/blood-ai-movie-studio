@@ -1,0 +1,75 @@
+namespace server
+
+@derive(std.Json)
+pub struct SharingView {
+    pub is_shared: bool,
+    pub link_access: str,
+    pub share_token: str,
+    pub path: str,
+}
+
+@derive(std.Json)
+pub struct PatchSharingBody {
+    pub is_shared: Option<bool> = .None,
+    pub link_access: Option<str> = .None,
+    pub rotate_token: bool = false,
+}
+
+@derive(std.Json)
+pub struct SharedProjectOut {
+    pub project: ProjectRow,
+    pub link_access: str,
+}
+
+fn sharing_view_for(pid: str) -> SharingView needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_project_extra(pid)?
+    let tok = if cur.share_token.is_empty() { new_id("sh") } else { cur.share_token.clone() }
+    if cur.share_token.is_empty() {
+        upsert_project_extra(pid, cur.is_shared, cur.link_access, tok)?
+    }
+    SharingView { is_shared: cur.is_shared != 0, link_access: cur.link_access.clone(), share_token: tok.clone(), path: "/?share=${tok}" }
+}
+
+pub fn dispatch_proj_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 430 {
+        delete_project_cascade_full(param_or(req, 0))?
+        return ok_json(BoolOk { ok: true })
+    }
+    if rid == 431 {
+        return created_json(duplicate_project_deep(param_or(req, 0))?)
+    }
+    if rid == 432 {
+        let pid = param_or(req, 0)
+        let _ = get_project(pid)?
+        return ok_json(sharing_view_for(pid)?)
+    }
+    if rid == 433 {
+        let pid = param_or(req, 0)
+        let _ = get_project(pid)?
+        let b = req_json<PatchSharingBody>(req)?
+        let cur = get_project_extra(pid)?
+        let is_sh = match b.is_shared {
+            .Some(v) => if v { 1 } else { 0 },
+            .None => cur.is_shared,
+        }
+        let la: str = (b.link_access ?? cur.link_access).clone()
+        if la != "none" && la != "view" && la != "edit" { fail api_err(400, "bad_link_access", "link_access must be none, view, or edit") }
+        let tok = if cur.share_token.is_empty() || b.rotate_token { new_id("sh") } else { cur.share_token.clone() }
+        upsert_project_extra(pid, is_sh, la, tok)?
+        let pe = get_project_extra(pid)?
+        return ok_json(SharingView { is_shared: pe.is_shared != 0, link_access: pe.link_access.clone(), share_token: pe.share_token.clone(), path: "/?share=${pe.share_token}" })
+    }
+    if rid == 434 {
+        let token = param_or(req, 0)
+        let row = q_opt<ProjectExtraRow>(sql"SELECT project_id, is_shared, link_access, share_token FROM project_extras WHERE share_token = ${token} AND share_token != ''")?
+        match row {
+            .None => fail api_err(404, "share_not_found", "This share link does not exist or link sharing is off"),
+            .Some(pe) => {
+                if pe.link_access == "none" { fail api_err(404, "share_not_found", "This share link has no access") }
+                let p = get_project(pe.project_id)?
+                return ok_json(SharedProjectOut { project: p, link_access: pe.link_access.clone() })
+            },
+        }
+    }
+    http.Response.text(404, "unknown project ext route")
+}

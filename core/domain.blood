@@ -42,6 +42,10 @@ pub struct ShotPromptInput {
     pub world: str,
     pub cam: CameraSpec,
     pub light: LightingSpec,
+    pub composition: str = "",
+    pub mood: str = "",
+    pub palette: str = "",
+    pub lens_kit: str = "",
 }
 
 pub fn format_aperture(tenths: u64) -> str {
@@ -253,20 +257,20 @@ pub fn angle_words(angle: CameraAngle) -> str {
 pub fn move_words(m: CameraMove) -> str {
     match m {
         .Static => "locked-off static tripod camera",
-        .PushIn => "slow dolly push in toward subject",
-        .PullOut => "slow dolly pull back revealing space",
-        .PanLeft => "smooth pan left",
-        .PanRight => "smooth pan right",
-        .TiltUp => "tilt up",
-        .TiltDown => "tilt down",
+        .PushIn => "dolly push in toward subject",
+        .PullOut => "dolly pull back revealing space",
+        .PanLeft => "pan left across frame",
+        .PanRight => "pan right across frame",
+        .TiltUp => "tilt up toward subject",
+        .TiltDown => "tilt down from subject",
         .TruckLeft => "lateral truck left tracking",
         .TruckRight => "lateral truck right tracking",
-        .Orbit => "smooth arc orbit around subject",
+        .Orbit => "arc orbit around subject",
         .Crane => "crane boom rising",
-        .Handheld => "subtle handheld documentary float",
+        .Handheld => "handheld documentary float",
         .Follow => "tracking shot following subject from behind",
         .ZoomIn => "optical zoom in with camera position fixed",
-        .ArcCross => "smooth arc crossing the axis around subject",
+        .ArcCross => "arc crossing the axis around subject",
     }
 }
 
@@ -279,12 +283,18 @@ pub fn compile_image_prompt(input: ShotPromptInput) -> str {
     let cam = input.cam
     let light = input.light
     let framing = "${size_words(cam.size)}, ${angle_words(cam.angle)}"
-    "${framing}: ${input.subject} ${input.action}. Setting: ${input.world}. Lighting: ${light.quality} key light from ${light.key_direction}, ${light.color_temp_k}K, ${light.contrast} contrast, ${light.practicals}. Camera/lens: ${lens_words(cam)}. Visual style: ${input.style}."
+    let comp_seg = if input.composition.trim().is_empty() { "" } else { " Composition: ${input.composition}.".clone() }
+    let mood_seg = if input.mood.trim().is_empty() { "" } else { ", ${input.mood} mood".clone() }
+    let lens_seg = if input.lens_kit.trim().is_empty() { "" } else { ", ${input.lens_kit} lens kit".clone() }
+    let pal_seg = if input.palette.trim().is_empty() || input.palette.trim() == "{}" { "" } else { ", color palette ${input.palette}".clone() }
+    "${framing}: ${input.subject} ${input.action}.${comp_seg} Setting: ${input.world}. Lighting: ${light.quality} key light from ${light.key_direction}, ${light.color_temp_k}K, ${light.contrast} contrast, ${light.practicals}${mood_seg}. Camera/lens: ${lens_words(cam)}${lens_seg}. Visual style: ${input.style}${pal_seg}."
 }
 
 pub fn compile_motion_prompt(action: str, cam: CameraSpec, duration_ms: u64) -> str {
     let secs = duration_ms / 1000
-    "${move_words(cam.move_kind)} (${cam.camera_speed}), ${secs}s continuous shot. Action: ${action}. One camera move only; keep subject identity and lighting direction unchanged."
+    let spd = cam.camera_speed.trim()
+    let move_part = if cam.move_kind == .Static || spd.is_empty() { move_words(cam.move_kind) } else { "${spd} ${move_words(cam.move_kind)}".clone() }
+    "${move_part}, ${secs}s continuous shot. Action: ${action}. One camera move only; keep subject identity and lighting direction unchanged."
 }
 
 pub fn default_lighting_for_time(tod: str, mood: str) -> LightingSpec {

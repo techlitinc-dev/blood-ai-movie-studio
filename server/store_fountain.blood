@@ -9,91 +9,82 @@ pub struct ImportScriptResult {
 
 pub fn import_fountain_full(project_id: str, text: str, target_act_id: str) -> ImportScriptResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let parsed = core.parse_fountain(text)
+    import_fountain_lines_full(project_id, parsed, target_act_id)?
+}
+
+pub fn import_fountain_lines_full(project_id: str, parsed: [core.FountainLine], target_act_id: str) -> ImportScriptResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let cur_act = target_act_id.clone()
     if cur_act.is_empty() {
-        let acts = list_acts(project_id)?
-        if acts.len() > 0 { cur_act = acts[0].id.clone() } else { fail api_err(400, "no_act", "Project has no acts") }
+        let acts0 = list_acts(project_id)?
+        if acts0.len() > 0 { cur_act = acts0[0].id.clone() } else { fail api_err(400, "no_act", "Project has no acts") }
     }
     let cur_scene = ""
     let scenes_created: i64 = 0
     let lines_created: i64 = 0
     let acts_created: i64 = 0
-
+    let chunk: Vec<LineInput> = Vec.new()
 
     for ln in parsed {
         if ln.kind == "act" {
+            if cur_scene != "" && chunk.len() > 0 {
+                let _ = append_lines_to_scene_pub(cur_scene, chunk.view_of(), "")?
+                lines_created += chunk.len().to_i64()
+                chunk.clear()
+            }
+            let clean_title = clean_act_title(ln.text)
             let existing = list_acts(project_id)?
-            let matched = find_act_by_title(existing, ln.text.clone())
+            let matched = find_act_by_title(existing, clean_title)
             if matched.is_empty() {
-                let na = create_act_record(project_id, ln.text, "", "")?
+                let raw_title = ln.text.trim().replace("#", "").trim()
+                let na = create_act_record(project_id, if clean_title.is_empty() { raw_title.clone() } else { clean_title.clone() }, "", cur_act.clone())?
                 cur_act = na.id.clone()
                 acts_created += 1
             } else {
                 cur_act = matched
             }
+            cur_scene = ""
         } else if ln.kind == "scene" {
+            if cur_scene != "" && chunk.len() > 0 {
+                let _ = append_lines_to_scene_pub(cur_scene, chunk.view_of(), "")?
+                lines_created += chunk.len().to_i64()
+                chunk.clear()
+            }
             let cb = CreateSceneBody { act_id: cur_act.clone(), heading: ln.text.clone(), synopsis: "" }
             let sc = create_scene_full(project_id, cb, Vec.new())?
             cur_scene = sc.id.clone()
             scenes_created += 1
         } else {
-            if cur_scene.is_empty() {
-                let cb = CreateSceneBody { act_id: cur_act.clone(), heading: "INT. IMPORTED SCENE - DAY" }
-                let sc = create_scene_full(project_id, cb, Vec.new())?
-                cur_scene = sc.id.clone()
-                scenes_created += 1
-            }
-            let li = LineInput { kind: ln.kind.clone(), text: ln.text.clone(), speaker: ln.speaker.clone(), delivery: "" }
-            let body = AppendLinesBody { scene_id: cur_scene.clone(), lines: [li] }
-            let _ = append_script_lines_full(project_id, body)?
-            lines_created += 1
+            chunk.push(LineInput { kind: ln.kind.clone(), text: ln.text.clone(), speaker: ln.speaker.clone(), delivery: "" })
         }
     }
+    if chunk.len() > 0 {
+        let target_sc = cur_scene.clone()
+        if target_sc.is_empty() {
+            let cb2 = CreateSceneBody { act_id: cur_act.clone(), heading: "INT. IMPORTED SCENE - DAY" }
+            let sc2 = create_scene_full(project_id, cb2, Vec.new())?
+            let _ = append_lines_to_scene_pub(sc2.id.clone(), chunk.view_of(), "")?
+            scenes_created += 1
+        } else {
+            let _ = append_lines_to_scene_pub(target_sc, chunk.view_of(), "")?
+        }
+        lines_created += chunk.len().to_i64()
+    }
+    run_queries_tx(normalize_story_queries(project_id)?)?
     ImportScriptResult { scenes_created, lines_created, acts_created }
 }
 
 fn find_act_by_title(acts: [ActRow], title: str) -> str needs { sql.Db } {
-    let t = core.low(title)
+    let t = core.low(title.trim())
+    let t2 = core.low(clean_act_title(title))
     for a in acts {
-        if core.low(a.title) == t { return a.id.clone() }
+        let al = core.low(a.title)
+        let ac = core.low(clean_act_title(a.title))
+        if al == t || al == t2 || ac == t || ac == t2 { return a.id.clone() }
     }
     ""
 }
 
 pub fn export_fountain_full(project_id: str) -> str needs { sql.Db } fails { ApiError } {
-    let acts = list_acts(project_id)?
-    let out = std.bytes.Bytes.new()
-    for a in acts {
-        out.push_str("ACT ${a.title.replace("Act ", "")}\n\n")
-        let scenes = q_all<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE act_id = ${a.id} ORDER BY ord ASC")?
-        for sc in scenes {
-            let sid = sc.id.clone()
-            out.push_str(sc.heading)
-            out.push_str("\n\n")
-            let lines = list_scene_lines(sid)?
-            for ln in lines {
-                if ln.kind == "scene" { continue }
-                if ln.kind == "character" {
-                    out.push_str("\n")
-                    out.push_str(core.up(ln.text))
-                    out.push_str("\n")
-                } else if ln.kind == "dialogue" {
-                    out.push_str(ln.text)
-                    out.push_str("\n")
-                } else if ln.kind == "parenthetical" {
-                    let t = if ln.text.starts_with("(") { ln.text.clone() } else { "(${ln.text})" }
-                    out.push_str(t)
-                    out.push_str("\n")
-                } else if ln.kind == "transition" {
-                    out.push_str("\n")
-                    out.push_str(core.up(ln.text))
-                    out.push_str("\n\n")
-                } else {
-                    out.push_str(ln.text)
-                    out.push_str("\n\n")
-                }
-            }
-        }
-    }
-    out.to_str() ?? ""
+    let lines = collect_project_screenplay_lines(project_id)?
+    fountain_text_from_lines(lines.view_of())
 }

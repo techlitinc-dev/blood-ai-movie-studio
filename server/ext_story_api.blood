@@ -1,0 +1,72 @@
+namespace server
+
+pub fn dispatch_story_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 370 {
+        return ok_json(story_doc_bundle_full(param_or(req, 0))?)
+    }
+    if rid == 371 {
+        return ok_json(create_story_block_row(param_or(req, 0), req_json<CreateBlockBody>(req)?)?)
+    }
+    if rid == 372 { return ok_json(patch_story_block_row(param_or(req, 0), req_json<PatchBlockBody>(req)?)?) }
+    if rid == 373 {
+        delete_story_block_row(param_or(req, 0))?
+        return ok_json(BoolOk { ok: true })
+    }
+    if rid == 374 {
+        let b = req_json<MoveBlockBody>(req)?
+        let pid_q = query_param(req, "project_id")
+        let pid = if !pid_q.is_empty() { pid_q } else if !b.project_id.is_empty() { b.project_id.clone() } else if !b.block_id.is_empty() { get_story_block_row(b.block_id)?.project_id } else { fail api_err(400, "project_required", "project_id required for move") }
+        return ok_json(move_story_block_rows(pid, b)?)
+    }
+    if rid == 375 { return ok_json(preview_import_script(param_or(req, 0), req_json<ImportScriptBody>(req)?)?) }
+    if rid == 376 { return ok_json(commit_import_script(param_or(req, 0), req_json<ImportScriptBody>(req)?)?) }
+    if rid == 377 {
+        let pid = param_or(req, 0)
+        let _ = get_project(pid)?
+        let fmt = core.low(query_param(req, "format"))
+        if fmt == "fdx" {
+            let fdx = fdx_from_lines(collect_project_screenplay_lines(pid)?)
+            return http.Response.text(200, fdx).with_content_type("application/xml; charset=utf-8").with_header("Content-Disposition", "attachment; filename=screenplay.fdx")
+        }
+        if fmt == "md" {
+            let md = markdown_from_project(pid)?
+            return http.Response.text(200, md).with_content_type("text/markdown; charset=utf-8").with_header("Content-Disposition", "attachment; filename=story.md")
+        }
+        let ftxt = export_fountain_full(pid)?
+        let is_fountain = fmt != "txt"
+        let ext = if is_fountain { "fountain" } else { "txt" }
+        return http.Response.text(200, ftxt).with_content_type("text/plain; charset=utf-8").with_header("Content-Disposition", "attachment; filename=screenplay.${ext}")
+    }
+    if rid == 378 {
+        let bytes = build_screenplay_pdf(param_or(req, 0))?
+        return http.Response.bytes(200u16, bytes).with_content_type("application/pdf").with_header("Content-Disposition", "attachment; filename=screenplay.pdf")
+    }
+    if rid == 379 {
+        return ok_json(MemoryGlobalOut { text: get_global_agent_memory()? })
+    }
+    if rid == 380 {
+        let b = req_json<MemoryGlobalBody>(req)?
+        return ok_json(MemoryGlobalOut { text: set_global_agent_memory(b.text)? })
+    }
+    if rid == 381 { return ok_json(rename_character_everywhere_full(param_or(req, 0), req_json<RenameCharBody>(req)?.new_name)?) }
+    if rid == 382 {
+        merge_character_into_full(param_or(req, 0), req_json<MergeCharBody>(req)?.target_character_id)?
+        return ok_json(BoolOk { ok: true })
+    }
+    if rid == 383 { return created_json(create_script_doc_row(param_or(req, 0), req_json<ScriptDocBody>(req)?.title)?) }
+    if rid == 384 {
+        let t_opt = req_json<ScriptDocPatchBody>(req)?.title
+        return ok_json(patch_script_doc_row(param_or(req, 0), t_opt ?? "")?)
+    }
+    if rid == 385 {
+        delete_script_doc_row(param_or(req, 0))?
+        return ok_json(BoolOk { ok: true })
+    }
+    if rid == 386 {
+        let b = req_json<BlocksBatchBody>(req)?
+        let pid = b.project_id.clone()
+        let (rows, gid) = insert_blocks_batch_inner(pid, b.after_block_id, b.blocks.view_of())?
+        return ok_json(BlocksBatchOut { blocks: rows, op_group_id: gid })
+    }
+    http.Response.text(404, "unknown story ext route")
+}

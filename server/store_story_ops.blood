@@ -67,6 +67,7 @@ pub struct AppendLinesBody {
     pub scene_id: str = "",
     pub after_line_id: str = "",
     pub lines: Vec<LineInput> = [],
+    pub doc_id: str = "",
 }
 
 @derive(std.Json)

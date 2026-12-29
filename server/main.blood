@@ -22,9 +22,10 @@ priv fn run_studio_server() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Pro
         std.sys.Stdio.eprintln("FLICKLONG studio listening on http://127.0.0.1:${server_port()}")
         provide { StudioApp.Root } {
             http.serve_with(server_port(), http.ServeOptions {
-                config: http.Config { max_body: 64 * 1024 * 1024 },
+                config: http.Config { max_body: 256 * 1024 * 1024 },
+                tick_ms: .Some(1500),
                 drain_ms: 2000,
-            }, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+            }, |_ms: u64| -> http.TickAction { worker_tick_step(db_path); http.TickAction.Continue })?
         }
     }
     0u8

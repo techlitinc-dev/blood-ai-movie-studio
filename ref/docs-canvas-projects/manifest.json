@@ -1,0 +1,190 @@
+{
+  "script-view-basics": [
+    {
+      "file": "ref/docs-canvas-projects/script-view-basics-01.png",
+      "source_url": "https://flick.art/docs/assets/1035bd8eadd94da9.png",
+      "alt": "The Story page: a one-line premise above a Script box, whose name sits above a thin rule down its left edge.",
+      "width": 2000,
+      "height": 720
+    },
+    {
+      "file": "ref/docs-canvas-projects/script-view-basics-02.png",
+      "source_url": "https://flick.art/docs/assets/5ca188edbf0746b7.png",
+      "alt": "Hovering the outline strip slides out the list of headings and scenes, here one scene, New Scene.",
+      "width": 700,
+      "height": 170
+    },
+    {
+      "file": "ref/docs-canvas-projects/script-view-basics-03.png",
+      "source_url": "https://flick.art/docs/assets/dc2b42fa44a54151.png",
+      "alt": "The document menu: three font choices, then Import Markdown, Download as PDF, Download as Markdown, and Focus mode.",
+      "width": 520,
+      "height": 440
+    },
+    {
+      "file": "ref/docs-canvas-projects/script-view-basics-04.png",
+      "source_url": "https://flick.art/docs/assets/8931e0bc5f67405c.png",
+      "alt": "The Story panel open over the canvas, showing the same document as the Story tab.",
+      "width": 1240,
+      "height": 1180
+    }
+  ],
+  "collaborationandshare": [
+    {
+      "file": "ref/docs-canvas-projects/collaborationandshare-01.png",
+      "source_url": "https://flick.art/docs/assets/af725816856f4a2d.png",
+      "alt": "The Share dialog with an Email address field, a can edit dropdown, an Invite button, and Anyone with the link set to has no access beside a Copy link button.",
+      "width": 1055,
+      "height": 517
+    },
+    {
+      "file": "ref/docs-canvas-projects/collaborationandshare-02.png",
+      "source_url": "https://flick.art/docs/assets/d38c6353d2284712.png",
+      "alt": "The Share dialog's link access dropdown open with has no access (Link sharing is off), can view (Read and comment) and can edit (Full editing access).",
+      "width": 1055,
+      "height": 830
+    }
+  ],
+  "storyboard": [
+    {
+      "file": "ref/docs-canvas-projects/storyboard-01.png",
+      "source_url": "https://flick.art/docs/assets/41cf458484bc8142.png",
+      "alt": "The Script and Storyboard switch at the top left of Story.",
+      "width": 2160,
+      "height": 800
+    },
+    {
+      "file": "ref/docs-canvas-projects/storyboard-02.png",
+      "source_url": "https://flick.art/docs/assets/41cf458484bc8114.png",
+      "alt": "An empty Storyboard: the script has 1 scene, with Plan my shots and add shots by hand.",
+      "width": 680,
+      "height": 290
+    },
+    {
+      "file": "ref/docs-canvas-projects/storyboard-03.png",
+      "source_url": "https://flick.art/docs/assets/41cf458484bc81a3.png",
+      "alt": "Storyboard in Table view: two scenes, each shot with its picture and description, Make storyboard on each scene, and Characters, Locations and Props above.",
+      "width": 2080,
+      "height": 1260
+    },
+    {
+      "file": "ref/docs-canvas-projects/storyboard-04.png",
+      "source_url": "https://flick.art/docs/assets/41cf458484bc813a.png",
+      "alt": "A shot opened large: its description and Takes on the right, the take marked In use, and every shot of the film along the bottom.",
+      "width": 2712,
+      "height": 1660
+    }
+  ],
+  "upload-and-import": [
+    {
+      "file": "ref/docs-canvas-projects/upload-and-import-01.png",
+      "source_url": "https://flick.art/docs/assets/441f458484bc81aa.png",
+      "alt": "The + menu on the canvas. Upload is the first item.",
+      "width": 560,
+      "height": 640
+    }
+  ],
+  "workspaces": [
+    {
+      "file": "ref/docs-canvas-projects/workspaces-01.png",
+      "source_url": "https://flick.art/docs/assets/41af458484bc807e.png",
+      "alt": "",
+      "width": 1959,
+      "height": 987
+    },
+    {
+      "file": "ref/docs-canvas-projects/workspaces-02.png",
+      "source_url": "https://flick.art/docs/assets/41cf458484bc81be.png",
+      "alt": "A project card's menu with Move to team open, listing your other teams.",
+      "width": 844,
+      "height": 810
+    }
+  ],
+  "sections-and-folders": [
+    {
+      "file": "ref/docs-canvas-projects/sections-and-folders-01.png",
+      "source_url": "https://flick.art/docs/assets/3daf458484bc8040.png",
+      "alt": "The canvas zoomed out with sections Story Setting, Character Design, Character Control &amp; Dialogue, Flick With Blender and Basic Scene Generation holding nodes.",
+      "width": 2000,
+      "height": 925
+    },
+    {
+      "file": "ref/docs-canvas-projects/sections-and-folders-02.png",
+      "source_url": "https://flick.art/docs/assets/bf2be76e3b8d48be.png",
+      "alt": "Four Japanese audio waveform nodes grouped inside a pink section frame, selected with corner handles, with a 60% zoom indicator at left.",
+      "width": 2950,
+      "height": 625
+    }
+  ],
+  "find-your-generations": [
+    {
+      "file": "ref/docs-canvas-projects/find-your-generations-01.png",
+      "source_url": "https://flick.art/docs/assets/3daf458484bc8058.png",
+      "alt": "A video node titled Man with Orange showing a man holding an orange, its menu open with Regenerate, Image, Audio, Video, Add to folder and Add to Timeline.",
+      "width": 2838,
+      "height": 1236
+    },
+    {
+      "file": "ref/docs-canvas-projects/find-your-generations-02.png",
+      "source_url": "https://flick.art/docs/assets/41cf458484bc81b6.png",
+      "alt": "Pointing at a generated video shows the model, size and length under it, with the node's menu beside it.",
+      "width": 1170,
+      "height": 712
+    }
+  ],
+  "text-nodes": [
+    {
+      "file": "ref/docs-canvas-projects/text-nodes-01.png",
+      "source_url": "https://flick.art/docs/assets/41df458484bc8155.png",
+      "alt": "A Text Note holding a shot prompt, with its menu: Generate Image, Edit &amp;amp; Merge and Generate Video.",
+      "width": 670,
+      "height": 504
+    },
+    {
+      "file": "ref/docs-canvas-projects/text-nodes-02.png",
+      "source_url": "https://flick.art/docs/assets/41df458484bc816f.png",
+      "alt": "The Generate Image panel for a node made from a Text Note: the prompt comes From connected text node, with Disconnect at the right.",
+      "width": 1364,
+      "height": 912
+    }
+  ],
+  "colors": [
+    {
+      "file": "ref/docs-canvas-projects/colors-01.png",
+      "source_url": "https://flick.art/docs/assets/4695347d5ef14c99.png",
+      "alt": "A peach text node reading Shot 1, Wide. Morning light across the cage, with a color row of five presets, a divider, three recent colors and a plus button.",
+      "width": 753,
+      "height": 918
+    },
+    {
+      "file": "ref/docs-canvas-projects/colors-02.png",
+      "source_url": "https://flick.art/docs/assets/9ea78015f0864964.png",
+      "alt": "A blue Scene 1: The wheel section with a hamster wheel photo and Shot 1 and Shot 2 notes, above the custom color picker with a hue slider and hex value #9ec9d4.",
+      "width": 1708,
+      "height": 1290
+    },
+    {
+      "file": "ref/docs-canvas-projects/colors-03.png",
+      "source_url": "https://flick.art/docs/assets/14661f28285849e6.png",
+      "alt": "The color picker row with five preset swatches and Recent colors; the pink recent swatch is hovered and shows a small \u00d7 in its corner, beside a dashed + button.",
+      "width": 727,
+      "height": 152
+    },
+    {
+      "file": "ref/docs-canvas-projects/colors-04.png",
+      "source_url": "https://flick.art/docs/assets/ea370687216a4e0b.png",
+      "alt": "Two square text notes side by side: a peach note reading 'Shot 1, Wide. Morning light across the cage.' and a navy note titled 'Night scene' with light text.",
+      "width": 1708,
+      "height": 865
+    }
+  ],
+  "extractframe": [
+    {
+      "file": "ref/docs-canvas-projects/extractframe-01.png",
+      "source_url": "https://flick.art/docs/assets/efef65b47bf54819.png",
+      "alt": "A video node's Image menu open beside an Extract Frame row with First frame, This frame and Last frame buttons, above an anime woman smiling in a clip.",
+      "width": 1300,
+      "height": 475
+    }
+  ]
+}

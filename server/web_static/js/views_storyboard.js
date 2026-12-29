@@ -1,677 +1,1715 @@
-import { api, esc, icon, toast, openModal, closeModal, mediaUrl, SIZE_OPTS, ANGLE_OPTS, MOVE_OPTS, labelFrom, statusPill, statusSelectHtml, fmtDur, fmtTimecode, showCtxMenu } from './api.js';
+import {
+  api, esc, icon, toast, openModal, closeModal, mediaUrl,
+  SIZE_OPTS, ANGLE_OPTS, MOVE_OPTS, STATUS_META, labelFrom, fmtDur,
+} from './api.js';
 import { S } from './state.js';
+import { showExtMenu, showAnchoredMenu, closeExtMenus, downloadTextFile } from './ui_ext.js';
+import {
+  stageItemsModal, renderApprovalDecisionUI, setSbStageRefresh,
+  loadAllGensCache,
+} from './sb_stage.js';
+import { renderEntityBarsHtml, bindEntityBars, sceneIdForRefs } from './sb_entities.js';
+import { openLargeShot, closeLargeShot, configureLargeShot, isLargeShotOpen } from './sb_large_shot.js';
 
+export { stageItemsModal, renderApprovalDecisionUI };
+
+let activeSbRoot = null;
+let standaloneMode = true;
 let sbSearch = '';
 let sbActFilter = '';
+let sbEntityFilter = null; // {type:'char'|'loc'|'prop', key, id, name}
+const collapsedScenes = new Set();
+const collapsedEntBars = new Set();
+let sbCamClipboard = [];
+let sbTimer = null;
+let sbLastLoadAt = 0;
+let sbMetaPid = null;
+let sbMetaPromise = null;
+let scriptLineCount = 0;
+let projectCastNames = new Set();
+let lastChkIdx = -1;
+let dragShotId = null;
+let viewObserver = null;
+let sbBoundRoot = null;
+let sbDeferredRedraw = false;
+let sbLastFocusShotId = null;
+let lastDragEndAt = 0;
+const textPatchMap = new Map();
+const lastSentText = new Map();
+
+configureLargeShot({
+  onClose: () => {
+    if (activeSbRoot && activeSbRoot.isConnected && (activeSbRoot === document.getElementById('view') || standaloneMode)) {
+      if (S.tab === 'storyboard' || !standaloneMode) renderTableArea({ force: true });
+    }
+  },
+  getOrderedShots: () => allShotsOrdered(),
+  getScenes: () => orderedScenes(),
+});
+
+setSbStageRefresh(async () => {
+  if (!S.projectId) return;
+  await loadStoryboardData().catch(() => {});
+  safeBackgroundTableRender();
+});
+
+if (typeof window !== 'undefined' && !window.__sbExtBound) {
+  window.__sbExtBound = true;
+  window.addEventListener('flick:open-takes', (e) => {
+    const sid = e.detail && e.detail.shotId;
+    if (sid) openTakesModal(sid);
+  });
+}
 
 export function mediaThumbForShot(sv, mode) {
-  const m = mode || S.picMode;
-  if (m === 'video') return mediaUrl(sv.video_asset || sv.frame_asset);
-  if (m === 'sketch') return mediaUrl(sv.sketch_asset || sv.frame_asset);
-  return mediaUrl(sv.frame_asset || sv.sketch_asset);
+  const m = mode || S.picMode || 'frame';
+  if (!sv) return '';
+  if (m === 'video') return mediaUrl(sv.video_asset || sv.frame_asset || sv.sketch_asset || '');
+  if (m === 'sketch') return mediaUrl(sv.sketch_asset || sv.frame_asset || '');
+  return mediaUrl(sv.frame_asset || sv.sketch_asset || '');
 }
 
-export async function stageItemsModal(items, title = 'Review staged generations') {
-  if (!items || !items.length) { toast('Nothing to stage'); return; }
-  try {
-    const res = await api('/api/v1/generations/stage', 'POST', { project_id: S.projectId, items, chat_id: S.activeChatId || '' });
-    if (res.approval_id) {
-      const av = await api(`/api/v1/approvals/${res.approval_id}`);
-      renderApprovalDecisionUI(av, title);
-    } else {
-      closeModal();
-      toast(`Enqueued ${res.enqueued || items.length} generation(s) — running locally now`);
-      if (window.__appActions) window.__appActions.triggerPoll();
-    }
-  } catch (e) { toast(e.message, true, 5000); }
+export async function openTakesModal(shotId, focusKind = '') {
+  if (!shotId) return;
+  if (!S.sbScenes || !S.sbScenes.length || !S.sbShots || !S.sbShots.length) {
+    await loadStoryboardData().catch(() => {});
+  }
+  return openLargeShot(shotId, 'takes', focusKind || '');
 }
 
-export function renderApprovalDecisionUI(av, title = 'Approve generations') {
-  const items = av.items || [];
-  const rows = items.map((it, i) => {
-    const frameModels = (S.models || []).filter(m => m.kind === 'frame' || it.kind === 'video' && m.kind === 'video');
-    const models = frameModels.length ? frameModels : (S.models || []);
-    const selOpts = models.map(m => `<option value="${esc(m.id)}" data-cost="${m.est_cost_cents}" ${m.id === it.model ? 'selected' : ''} ${!m.available && m.provider !== 'local' ? '' : ''}>${esc(m.label)}${m.available ? '' : ' (needs key)'} — $${(m.est_cost_cents / 100).toFixed(2)}</option>`).join('');
-    return `<div class="appr-item" data-idx="${i}" style="flex-wrap:wrap;align-items:flex-start">
-      <input type="checkbox" class="appr-chk" data-gid="${esc(it.gen_id)}" ${it.checked ? 'checked' : ''} style="margin-top:3px">
-      <div style="flex:1;min-width:180px">
-        <div style="font-weight:600;color:var(--text-0);font-size:12px">${esc(it.label || it.kind)}</div>
-        <textarea class="txt appr-prompt" data-gid="${esc(it.gen_id)}" style="width:100%;min-height:42px;font-size:11px;margin-top:4px">${esc(it.prompt || '')}</textarea>
-        <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
-          <select class="sel appr-model" data-gid="${esc(it.gen_id)}" data-kind="${esc(it.kind)}" style="flex:1;font-size:11px">${selOpts}</select>
-          <span class="mono appr-cost" style="font-size:11px;color:var(--teal);min-width:48px;text-align:right">$${(it.est_cost_cents / 100).toFixed(2)}</span>
-        </div>
-      </div>
-    </div>`;
-  }).join('');
-  openModal(title, `
-    <div class="muted" style="font-size:12px;margin-bottom:10px">${items.length} item(s) staged. Unchecked items stay staged on the canvas — approve only what you want to run. Local Studio models cost $0.</div>
-    <div style="max-height:54vh;overflow-y:auto;padding-right:4px">${rows}</div>
-  `, `
-    <span class="mono" id="appr-total" style="margin-right:auto;font-size:12px;color:var(--text-1)"></span>
-    <button class="btn ghost" id="appr-skip-all">Skip all</button>
-    <button class="btn primary" id="appr-run-sel">Run selected</button>
-  `, 'wide');
-
-  const recompute = () => {
-    let tot = 0, n = 0;
-    modalItemsState().forEach(it => { if (it.checked) { tot += it.cost; n++; } });
-    const t = document.getElementById('appr-total');
-    if (t) t.textContent = `${n} selected · est. total $${(tot / 100).toFixed(2)}`;
-  };
-  const modalItemsState = () => {
-    const out = [];
-    document.querySelectorAll('.appr-item').forEach(el => {
-      const chk = el.querySelector('.appr-chk');
-      const sel = el.querySelector('.appr-model');
-      const opt = sel.options[sel.selectedIndex];
-      const cost = opt ? parseInt(opt.dataset.cost || '0', 10) : 0;
-      out.push({ checked: chk.checked, model: sel.value, cost });
-    });
-    return out;
-  };
-  document.querySelectorAll('.appr-model').forEach(sel => {
-    sel.onchange = () => {
-      const cost = parseInt(sel.options[sel.selectedIndex].dataset.cost || '0', 10);
-      const itemEl = sel.closest('.appr-item');
-      itemEl.querySelector('.appr-cost').textContent = '$' + (cost / 100).toFixed(2);
-      recompute();
-    };
-  });
-  document.querySelectorAll('.appr-chk').forEach(c => { c.onchange = recompute; });
-  document.getElementById('appr-skip-all').onclick = async () => {
-    try {
-      await api(`/api/v1/approvals/${av.row.id}/decide`, 'POST', { skip_all: true });
-      toast('Approval skipped — items remain staged');
-      closeModal();
-      if (window.__appActions) window.__appActions.triggerPoll();
-    } catch (e) { toast(e.message, true); }
-  };
-  document.getElementById('appr-run-sel').onclick = async () => {
-    const decisions = [];
-    document.querySelectorAll('.appr-item').forEach(el => {
-      const chk = el.querySelector('.appr-chk');
-      const sel = el.querySelector('.appr-model');
-      const ta = el.querySelector('.appr-prompt');
-      decisions.push({ gen_id: chk.dataset.gid, checked: chk.checked, model: sel.value, prompt: ta.value });
-    });
-    try {
-      await api(`/api/v1/approvals/${av.row.id}/decide`, 'POST', { decisions, skip_all: false });
-      toast('Approved items started');
-      closeModal();
-      if (window.__appActions) window.__appActions.triggerPoll();
-    } catch (e) { toast(e.message, true, 5000); }
-  };
-  recompute();
+export async function openShotDetailsModal(shotId) {
+  if (!shotId) return;
+  if (!S.sbScenes || !S.sbScenes.length || !S.sbShots || !S.sbShots.length) {
+    await loadStoryboardData().catch(() => {});
+  }
+  return openLargeShot(shotId, 'details', '');
 }
 
-function sceneMap() {
-  const m = {};
-  (S.sbScenes || []).forEach(s => { m[s.id] = s; });
-  return m;
-}
-
-function actMap() {
-  const m = {};
-  ((S.bundle && S.bundle.acts) || []).forEach(a => { m[a.row.id] = a.row; });
-  return m;
-}
-
-function filteredShots() {
-  return (S.sbShots || []).filter(sv => {
-    const r = sv.row;
-    if (sbActFilter && r.act_id !== sbActFilter) return false;
-    if (S.activeActFilter && r.act_id !== S.activeActFilter) return false;
-    if (S.statusFilter && r.status !== S.statusFilter) return false;
-    if (sbSearch) {
-      const q = sbSearch.toLowerCase();
-      const txt = `${r.description} ${r.dialogue} ${r.sound} ${r.subject} ${r.action}`.toLowerCase();
-      if (!txt.includes(q)) return false;
-    }
-    if (S.charFilter) {
-      const ch = (S.bundle.characters || []).find(c => c.id === S.charFilter);
-      if (ch) {
-        const hay = `${r.description} ${r.dialogue} ${r.subject} ${r.action}`.toLowerCase();
-        if (!hay.includes(ch.name.toLowerCase().split(' ')[0])) return false;
+async function ensureSceneLinesMeta() {
+  const pid = S.projectId;
+  if (sbMetaPid === pid && scriptLineCount >= 0) return;
+  if (sbMetaPromise) return sbMetaPromise;
+  sbMetaPromise = (async () => {
+    const scenes = orderedScenes();
+    const cast = new Set();
+    let lineCnt = 0;
+    const cap = scenes.slice(0, 96);
+    for (let i = 0; i < cap.length; i += 16) {
+      if (S.projectId !== pid) return;
+      const batch = cap.slice(i, i + 16);
+      const bundles = await Promise.all(batch.map(sc => api(`/api/v1/scenes/${sc.id}`).catch(() => null)));
+      for (const b of bundles) {
+        if (!b) continue;
+        for (const l of b.lines || []) {
+          const txt = (l.text || '').trim();
+          if (l.kind !== 'scene' && txt) lineCnt++;
+          if (l.kind === 'character') {
+            const rawCue = (l.speaker || l.text || '').replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+            if (rawCue) cast.add(rawCue.toLowerCase());
+          } else if (l.kind === 'dialogue' && l.speaker) {
+            cast.add(l.speaker.trim().toLowerCase());
+          }
+        }
       }
     }
-    if (S.locFilter) {
-      const sc = sceneMap()[r.scene_id];
-      if (sc && sc.location_name !== S.locFilter) return false;
+    if (S.projectId === pid) {
+      scriptLineCount = lineCnt;
+      projectCastNames = cast;
+      sbMetaPid = pid;
     }
-    return true;
-  });
+  })().finally(() => { sbMetaPromise = null; });
+  return sbMetaPromise;
 }
 
 export async function loadStoryboardData() {
-  const q = new URLSearchParams({ limit: '2000' });
-  const page = await api(`/api/v1/projects/${S.projectId}/shots?${q}`);
-  S.sbShots = page.items || page || [];
-  const sp = await api(`/api/v1/projects/${S.projectId}/scenes?limit=1000`);
-  S.sbScenes = (sp.items || []).map(t => t.row);
-  S.sceneTiles = sp.items || S.sceneTiles;
-  return S.sbShots;
-}
-
-export async function renderStoryboardView() {
-  const host = document.getElementById('view');
-  if (!S.sbShots || !S.sbShots.length && !S.sbLoadedOnce) {
-    host.innerHTML = `<div class="empty-state"><span class="spinner"></span><div class="muted">Loading shot table…</div></div>`;
-    try { await loadStoryboardData(); S.sbLoadedOnce = true; } catch (e) { host.innerHTML = `<div class="empty-state">Failed: ${esc(e.message)}</div>`; return; }
-  } else if (!S.sbLoadedOnce) {
-    await loadStoryboardData(); S.sbLoadedOnce = true;
-  }
-  drawStoryboard();
-}
-
-function drawStoryboard() {
-  const host = document.getElementById('view');
-  const acts = actMap();
-  const scMap = sceneMap();
-  const chars = (S.bundle && S.bundle.characters) || [];
-  const filtered = filteredShots();
-  const groups = {};
-  filtered.forEach(sv => {
-    const sc = sv.row.scene_id;
-    (groups[sc] = groups[sc] || []).push(sv);
-  });
-  const scIds = Object.keys(groups).sort((a, b) => {
-    const sa = scMap[a] || { ord: 0 }, sb = scMap[b] || { ord: 0 };
-    return (sa.ord || 0) - (sb.ord || 0);
-  });
-
-  let bodyHtml = '';
-  scIds.forEach(scId => {
-    const sc = scMap[scId] || { heading: 'Scene', scene_num: 0 };
-    const a = acts[sc.act_id] || {};
-    const shots = groups[scId];
-    bodyHtml += `
-      <div class="sb-scene-group" data-scene="${esc(scId)}">
-        <div class="sb-scene-head">
-          <span class="sb-scene-num">${sc.scene_num || ''}</span>
-          <span class="muted" style="font-size:10.5px;text-transform:uppercase;letter-spacing:.08em">${esc(a.title || a.name || '')}</span>
-          <span class="sb-scene-heading">${esc(sc.heading || 'Scene')}</span>
-          <span class="muted mono" style="font-size:11px">${shots.length} shots</span>
-          <button class="btn ghost sm" data-sb-act="board" data-sid="${esc(scId)}">${icon('canvas', 12)} Open canvas</button>
-          <button class="btn ghost sm" data-sb-act="plan" data-sid="${esc(scId)}">${icon('spark', 12)} Plan shots</button>
-          <button class="btn ghost sm" data-sb-act="storyboard" data-sid="${esc(scId)}">${icon('image', 12)} Make storyboard</button>
-          <button class="btn ghost sm" data-sb-act="add-shot" data-sid="${esc(scId)}">${icon('plus', 12)} Add shot</button>
-          <button class="btn ghost sm" data-sb-act="auto-edit" data-sid="${esc(scId)}">${icon('film', 12)} Auto edit</button>
-        </div>
-        ${S.sbView === 'table' ? renderSceneTable(shots, sc) : renderSceneGallery(shots)}
-      </div>`;
-  });
-  if (!bodyHtml) bodyHtml = `<div class="empty-state"><div class="empty-title">No shots match the current filter</div><div class="muted">Open a scene and click Plan shots, or ask the Director to plan coverage.</div></div>`;
-
-  host.innerHTML = `
-    <div class="sb-wrap">
-      <div class="sb-toolbar">
-        <div class="seg-control">
-          <button class="seg-btn ${S.sbView === 'table' ? 'active' : ''}" id="sb-v-table">Table</button>
-          <button class="seg-btn ${S.sbView === 'gallery' ? 'active' : ''}" id="sb-v-gallery">Gallery</button>
-        </div>
-        <div class="seg-control" title="Picture column source">
-          ${['frame', 'sketch', 'video'].map(m => `<button class="seg-btn ${S.picMode === m ? 'active' : ''}" data-picmode="${m}">${m === 'frame' ? 'Frame' : m === 'sketch' ? 'Sketch' : 'Video'}</button>`).join('')}
-        </div>
-        <select class="scope-select" id="sb-act-sel">
-          <option value="">All acts</option>
-          ${((S.bundle && S.bundle.acts) || []).map(a => `<option value="${esc(a.row.id)}" ${sbActFilter === a.row.id ? 'selected' : ''}>${esc(a.row.title || a.row.name)}</option>`).join('')}
-        </select>
-        <input class="inp" id="sb-search" style="width:210px;padding:5px 10px" placeholder="Filter description, dialogue…" value="${esc(sbSearch)}">
-        <button class="btn ghost sm ${S.charFilter ? 'active' : ''}" id="sb-char-chip">${icon('users', 12)} ${S.charFilter ? esc(((chars.find(c => c.id === S.charFilter)) || {}).name || 'Character') : 'Character filter'}</button>
-        <div style="flex:1"></div>
-        <span class="muted mono" style="font-size:11px">${filtered.length} / ${(S.sbShots || []).length} shots</span>
-      </div>
-      ${S.sbSelected.size ? `
-        <div style="padding:8px 18px;background:var(--gold-soft);border-bottom:1px solid var(--gold-border);display:flex;align-items:center;gap:10px">
-          <span style="color:var(--gold);font-weight:600;font-size:12px">${S.sbSelected.size} shots selected</span>
-          <button class="btn sm primary" id="sb-bulk-board">Stage frames</button>
-          <button class="btn sm" id="sb-bulk-status">Set status</button>
-          <button class="btn sm ghost" id="sb-bulk-clear">Clear</button>
-        </div>` : ''}
-      <div class="sb-scroll" id="sb-scroll">${bodyHtml}</div>
-    </div>`;
-
-  document.getElementById('sb-v-table').onclick = () => { S.sbView = 'table'; drawStoryboard(); };
-  document.getElementById('sb-v-gallery').onclick = () => { S.sbView = 'gallery'; drawStoryboard(); };
-  document.querySelectorAll('[data-picmode]').forEach(b => { b.onclick = () => { S.picMode = b.dataset.picmode; drawStoryboard(); }; });
-  document.getElementById('sb-act-sel').onchange = e => { sbActFilter = e.target.value; drawStoryboard(); };
-  const si = document.getElementById('sb-search');
-  si.oninput = () => {
-    const pos = si.selectionStart;
-    sbSearch = si.value;
-    drawStoryboard();
-    const nsi = document.getElementById('sb-search');
-    nsi.focus(); nsi.setSelectionRange(pos, pos);
-  };
-  document.getElementById('sb-char-chip').onclick = (e) => {
-    const items = [{ label: 'Clear character filter', action: () => { S.charFilter = ''; drawStoryboard(); } }, { divider: true }];
-    chars.forEach(c => items.push({ label: c.name, action: () => { S.charFilter = c.id; drawStoryboard(); } }));
-    showCtxMenu(e.clientX, e.clientY, items);
-  };
-  if (S.sbSelected.size) {
-    document.getElementById('sb-bulk-clear').onclick = () => { S.sbSelected.clear(); drawStoryboard(); };
-    document.getElementById('sb-bulk-board').onclick = () => {
-      const items = [];
-      (S.sbShots || []).forEach(sv => { if (S.sbSelected.has(sv.row.id)) items.push({ kind: 'frame', shot_id: sv.row.id, scene_id: sv.row.scene_id }); });
-      S.sbSelected.clear();
-      stageItemsModal(items, 'Stage storyboard frames');
-    };
-    document.getElementById('sb-bulk-status').onclick = (e) => {
-      const ids = Array.from(S.sbSelected);
-      showCtxMenu(e.clientX, e.clientY, ['todo', 'in_progress', 'needs_review', 'done'].map(st => ({
-        label: labelFrom([['todo', 'To do'], ['in_progress', 'In progress'], ['needs_review', 'Needs review'], ['done', 'Done']], st),
-        action: async () => {
-          await api('/api/v1/shots/batch-status', 'POST', { shot_ids: ids, status: st });
-          S.sbSelected.clear(); await loadStoryboardData(); drawStoryboard(); toast('Status updated');
-        },
-      })));
-    };
+  const pid = S.projectId;
+  if (!pid) {
+    S.sbShots = [];
+    S.sbScenes = [];
+    return { shots: [], scenes: [] };
   }
 
-  host.querySelectorAll('[data-sb-act]').forEach(b => {
-    b.onclick = () => handleSceneSbAction(b.dataset.sbAct, b.dataset.sid);
-  });
-  host.querySelectorAll('.sb-chk').forEach(c => {
-    c.onchange = () => {
-      if (c.checked) S.sbSelected.add(c.dataset.sid); else S.sbSelected.delete(c.dataset.sid);
-      drawStoryboard();
-    };
-  });
-  host.querySelectorAll('.sb-inline-sel, .sb-inline-input').forEach(el => {
-    el.addEventListener('change', async () => {
-      const id = el.dataset.shot;
-      const field = el.dataset.field;
-      const val = el.type === 'number' ? parseInt(el.value || '0', 10) : el.value;
-      try {
-        const updated = await api(`/api/v1/shots/${id}`, 'PATCH', { [field]: val });
-        const found = S.sbShots.find(x => x.row.id === id);
-        if (found) found.row = updated.row || updated;
-        if (field === 'status' || field === 'size' || field === 'angle') drawStoryboard();
-      } catch (e) { toast(e.message, true); }
-    });
-  });
-  host.querySelectorAll('.sb-open-shot').forEach(el => {
-    el.addEventListener('click', (ev) => {
-      if (ev.target.closest('.sb-inline-sel,.sb-inline-input,input,button')) return;
-      openShotDetailsModal(el.dataset.shot);
-    });
-  });
-  host.querySelectorAll('.sb-thumb-click').forEach(el => {
-    el.onclick = (ev) => { ev.stopPropagation(); openTakesModal(el.dataset.shot); };
-  });
-  host.querySelectorAll('.shot-num-handle').forEach(el => {
-    el.onclick = (e) => {
-      e.stopPropagation();
-      openRowMenu(e.clientX, e.clientY, el.dataset.shot, el.dataset.sid);
-    };
-  });
-}
-
-function renderSceneTable(shots, sc) {
-  const rows = shots.map(sv => {
-    const r = sv.row;
-    const pic = mediaThumbForShot(sv);
-    return `<tr class="sb-row ${S.sbSelected.has(r.id) ? 'selected' : ''} sb-open-shot" data-shot="${esc(r.id)}" style="cursor:pointer">
-      <td class="sb-cell" style="text-align:center"><span class="shot-num-handle" data-shot="${esc(r.id)}" data-sid="${esc(sc.id)}" title="Shot actions">#${r.shot_number}</span></td>
-      <td class="sb-cell">
-        <div class="sb-thumb sb-thumb-click" data-shot="${esc(r.id)}" style="width:128px;height:54px">
-          ${pic ? `<img src="${esc(pic)}" style="width:100%;height:100%;object-fit:cover;border-radius:6px" loading="lazy">` : `<div class="sb-thumb-empty" style="width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:10px">${icon('plus', 13)} Stage frame</div>`}
-        </div>
-      </td>
-      <td class="sb-cell" style="width:31%">
-        <div style="color:var(--text-0);line-height:1.4">${esc(r.description || r.subject || 'Shot')}</div>
-        ${r.action ? `<div class="muted" style="font-size:11px;margin-top:3px">${esc(r.action)}</div>` : ''}
-        <div style="display:flex;gap:5px;margin-top:5px;flex-wrap:wrap">
-          ${r.focal_mm ? `<span class="badge">${r.focal_mm}mm</span>` : ''}
-          ${sv.takes_count ? `<span class="badge teal">${sv.takes_count} takes</span>` : ''}
-          ${r.video_asset ? `<span class="badge green">Motion</span>` : ''}
-        </div>
-      </td>
-      <td class="sb-cell"><select class="sb-inline-sel" data-shot="${esc(r.id)}" data-field="size">${SIZE_OPTS.map(o => `<option value="${o[0]}" ${r.size === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></td>
-      <td class="sb-cell">
-        <select class="sb-inline-sel" data-shot="${esc(r.id)}" data-field="angle" style="margin-bottom:3px">${ANGLE_OPTS.map(o => `<option value="${o[0]}" ${r.angle === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}</select>
-        <div style="font-size:11px;color:var(--text-2)">${esc(labelFrom(MOVE_OPTS, r.move_kind))}</div>
-      </td>
-      <td class="sb-cell" style="font-size:11px;color:var(--text-1)">${esc(r.key_dir || 'Key')}<div style="color:var(--amber);font-family:var(--font-mono);margin-top:3px">${r.kelvin}K</div></td>
-      <td class="sb-cell" style="font-size:11.5px;color:#d8d2c4">${r.dialogue ? `<span class="serif">“${esc(r.dialogue)}”</span>` : '<span class="muted">—</span>'}</td>
-      <td class="sb-cell muted" style="font-size:11px">${esc(r.sound || 'ambience')}</td>
-      <td class="sb-cell mono" style="font-size:11px">${fmtDur(r.duration_ms)}</td>
-      <td class="sb-cell">${statusSelectHtml(r.status, `class="sb-inline-sel" data-shot="${esc(r.id)}" data-field="status"`)}</td>
-    </tr>`;
-  }).join('');
-  return `<table class="sb-table">
-    <colgroup><col style="width:38px"><col style="width:146px"><col><col style="width:118px"><col style="width:112px"><col style="width:112px"><col style="width:15%"><col style="width:12%"><col style="width:62px"><col style="width:112px"></colgroup>
-    <thead><tr><th>#</th><th>Picture</th><th>Description</th><th>Shot size</th><th>Angle / Camera</th><th>Lighting</th><th>Dialogue</th><th>Sound</th><th>Length</th><th>Status</th></tr></thead>
-    <tbody>${rows}</tbody></table>`;
-}
-
-function renderSceneGallery(shots) {
-  return `<div class="sb-gallery">${shots.map(sv => {
-    const r = sv.row;
-    const pic = mediaThumbForShot(sv);
-    return `<div class="sb-gcard sb-open-shot" data-shot="${esc(r.id)}" style="cursor:pointer">
-      <div class="sb-thumb sb-thumb-click" data-shot="${esc(r.id)}" style="width:100%;aspect-ratio:2.39/1;border-radius:0">
-        ${pic ? `<img src="${esc(pic)}" style="width:100%;height:100%;object-fit:cover" loading="lazy">` : `<div class="sb-thumb-empty" style="height:100%;display:flex;align-items:center;justify-content:center">+ Stage frame</div>`}
-      </div>
-      <div class="sb-gcard-body">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-          <span class="mono" style="color:var(--gold);font-size:11px">#${r.shot_number} · ${labelFrom(SIZE_OPTS, r.size)}</span>
-          ${statusPill(r.status)}
-        </div>
-        <div style="font-size:12.5px;color:var(--text-0);line-height:1.4">${esc(r.description || 'Shot')}</div>
-        ${r.dialogue ? `<div class="serif muted" style="font-size:12px;margin-top:6px">“${esc(r.dialogue)}”</div>` : ''}
-      </div>
-    </div>`;
-  }).join('')}</div>`;
-}
-
-async function handleSceneSbAction(act, sid) {
-  try {
-    if (act === 'board') { window.__appActions.openScene(sid); return; }
-    if (act === 'add-shot') {
-      const r = await api(`/api/v1/scenes/${sid}/shots`, 'POST', { description: 'New directed shot' });
-      await loadStoryboardData(); drawStoryboard();
-      if (r && r.id) openShotDetailsModal(r.id);
-      return;
+  const shotMap = new Map();
+  let afterOrd = '';
+  for (let p = 0; p < 60; p++) {
+    const q = new URLSearchParams({ limit: '400' });
+    if (afterOrd !== '') q.set('after_ord', String(afterOrd));
+    const page = await api(`/api/v1/projects/${pid}/shots?${q.toString()}`);
+    const items = page && Array.isArray(page.items) ? page.items : (Array.isArray(page) ? page : []);
+    for (const sv of items) {
+      const row = sv && (sv.row || sv);
+      const id = row && row.id;
+      if (id && !shotMap.has(id)) shotMap.set(id, sv.row ? sv : Object.assign({ row: sv }, sv));
     }
-    if (act === 'plan') {
-      openPlanModal(sid);
-      return;
-    }
-    if (act === 'storyboard') {
-      const shots = await api(`/api/v1/scenes/${sid}/shots`);
-      const items = (shots || []).map(s => ({ kind: 'frame', shot_id: (s.row || s).id, scene_id: sid }));
-      await stageItemsModal(items, 'Make storyboard — scene frames');
-      return;
-    }
-    if (act === 'auto-edit') {
-      if (window.__appActions) window.__appActions.autoEditScene(sid);
-    }
-  } catch (e) { toast(e.message, true); }
-}
+    if (!page || !page.has_more || page.next_cursor === null || page.next_cursor === undefined || items.length === 0) break;
+    const nextC = String(page.next_cursor);
+    if (nextC === String(afterOrd)) break;
+    afterOrd = nextC;
+  }
 
-export function openPlanModal(sid, onDone) {
-  const scName = ((S.sbScenes || []).find(s => s.id === sid) || {}).heading || sid;
-  openModal('Plan shots with AI Director', `
-    <div class="muted" style="margin-bottom:12px;font-size:12.5px">${esc(scName)}</div>
-    <label class="field-label"><span>Coverage density</span></label>
-    <div class="preset-chips" id="plan-density">
-      <button class="preset-chip" data-d="lean">Lean (essential)</button>
-      <button class="preset-chip active" data-d="standard">Standard (film-literate)</button>
-      <button class="preset-chip" data-d="rich">Rich (full coverage)</button>
-    </div>
-    <label class="field-label" style="margin-top:14px"><span>Shot table update</span></label>
-    <select class="sel" id="plan-mode" style="width:100%"><option value="append">Add to existing shots</option><option value="replace">Replace planned shots</option></select>
-    <label style="display:flex;align-items:center;gap:8px;margin-top:16px;font-size:12.5px;color:var(--text-1)"><input type="checkbox" id="plan-make-frames"> Also stage storyboard frames for the new shots</label>
-    <div class="muted" style="font-size:11px;margin-top:8px">The planner reads script beats, dialogue and action, and stages master → coverage → insert shots with lens, angle, lighting and sound.</div>
-  `, `<button class="btn ghost" id="plan-cancel">Cancel</button><button class="btn primary" id="plan-go">Plan shots</button>`);
-  let density = 'standard';
-  document.querySelectorAll('#plan-density .preset-chip').forEach(b => {
-    b.onclick = () => { density = b.dataset.d; document.querySelectorAll('#plan-density .preset-chip').forEach(x => x.classList.toggle('active', x === b)); };
-  });
-  document.getElementById('plan-cancel').onclick = closeModal;
-  document.getElementById('plan-go').onclick = async () => {
-    try {
-      const res = await api(`/api/v1/scenes/${sid}/plan-shots`, 'POST', { density, mode: document.getElementById('plan-mode').value, make_frames: document.getElementById('plan-make-frames').checked });
-      closeModal();
-      toast(`Planned ${res.shots ? res.shots.length : ''} shots`);
-      await loadStoryboardData().catch(() => {});
-      if (onDone) onDone(res); else drawStoryboard();
-      if (res.approval_id) {
-        const av = await api(`/api/v1/approvals/${res.approval_id}`);
-        renderApprovalDecisionUI(av, 'Approve storyboard frames');
+  const scMap = new Map();
+  const tiles = [];
+  let scAfter = '';
+  for (let p = 0; p < 60; p++) {
+    const q = new URLSearchParams({ limit: '500' });
+    if (scAfter !== '') q.set('after_ord', String(scAfter));
+    const sp = await api(`/api/v1/projects/${pid}/scenes?${q.toString()}`).catch(() => null);
+    if (!sp) break;
+    const items = Array.isArray(sp.items) ? sp.items : (Array.isArray(sp) ? sp : []);
+    for (const t of items) {
+      const row = t && (t.row || t);
+      if (row && row.id && !scMap.has(row.id)) {
+        scMap.set(row.id, row);
+        tiles.push(t.row ? t : row);
       }
-      if (window.__appActions) window.__appActions.triggerPoll();
-    } catch (e) { toast(e.message, true, 5000); }
-  };
+    }
+    if (!sp.has_more || sp.next_cursor === null || sp.next_cursor === undefined || items.length === 0) break;
+    const nc = String(sp.next_cursor);
+    if (nc === String(scAfter)) break;
+    scAfter = nc;
+  }
+
+  const shots = Array.from(shotMap.values()).sort((a, b) => (Number(a.row.film_ord) || 0) - (Number(b.row.film_ord) || 0));
+  const scenes = Array.from(scMap.values()).sort((a, b) => {
+    const ao = Number(a.ord), bo = Number(b.ord);
+    if (!Number.isNaN(ao) && !Number.isNaN(bo) && ao !== bo) return ao - bo;
+    return (Number(a.scene_num) || 0) - (Number(b.scene_num) || 0);
+  });
+
+  S.sbShots = shots;
+  S.sbScenes = scenes;
+  if (tiles.length || !S.sceneTiles || !S.sceneTiles.length) S.sceneTiles = tiles;
+  S.sbLoadedOnce = true;
+  sbLastLoadAt = Date.now();
+  loadAllGensCache();
+  ensureSceneLinesMeta().then(() => {
+    if (!(S.sbShots || []).length && activeSbRoot && activeSbRoot.isConnected) renderTableArea();
+  }).catch(() => {});
+  return { shots: S.sbShots, scenes: S.sbScenes };
 }
 
-function openRowMenu(x, y, shotId, sceneId) {
-  const shotsInSc = (S.sbShots || []).filter(s => s.row.scene_id === sceneId).map(s => s.row);
-  showCtxMenu(x, y, [
-    { label: 'Open shot details', hint: 'inspector', action: () => openShotDetailsModal(shotId) },
-    { label: 'Takes & alternatives', hint: 'grid', action: () => openTakesModal(shotId) },
-    { divider: true },
-    { label: 'Insert shot above', action: async () => {
-      const idx = shotsInSc.findIndex(s => s.id === shotId);
-      const afterId = idx > 0 ? shotsInSc[idx - 1].id : '__start__';
-      const prevShot = idx > 0 ? shotsInSc[idx - 1] : null;
-      await insertShotNear(sceneId, afterId, prevShot, shotId);
-    } },
-    { label: 'Insert shot below', action: async () => { await insertShotNear(sceneId, shotId, shotsInSc.find(s => s.id === shotId), null); } },
-    { divider: true },
-    { label: 'Move to another scene…', action: () => openMoveShotModal(shotId) },
-    { label: 'Delete shot', danger: true, action: async () => {
-      if (!confirm('Delete this shot and unlink its takes?')) return;
-      await api('/api/v1/shots/delete', 'POST', { ids: [shotId] });
-      await loadStoryboardData(); drawStoryboard(); toast('Shot deleted');
+function orderedScenes() {
+  const src = (S.sbScenes && S.sbScenes.length ? S.sbScenes : (S.sceneTiles || []).map(t => t.row || t)) || [];
+  return src.map(t => t.row || t).filter(Boolean).sort((a, b) => {
+    const ao = Number(a.ord), bo = Number(b.ord);
+    if (!Number.isNaN(ao) && !Number.isNaN(bo) && ao !== bo) return ao - bo;
+    return (Number(a.scene_num) || 0) - (Number(b.scene_num) || 0);
+  });
+}
+
+function sceneMapById() {
+  const m = {};
+  orderedScenes().forEach(s => { m[s.id] = s; });
+  return m;
+}
+
+function actRows() {
+  return ((S.bundle && S.bundle.acts) || []).map(a => a.row || a);
+}
+
+function allShotsOrdered() {
+  const sOrd = {};
+  orderedScenes().forEach((s, i) => { sOrd[s.id] = i; });
+  const list = (S.sbShots || []).slice();
+  return list.sort((a, b) => {
+    const ao = sOrd[a.row.scene_id] !== undefined ? sOrd[a.row.scene_id] : 99999;
+    const bo = sOrd[b.row.scene_id] !== undefined ? sOrd[b.row.scene_id] : 99999;
+    if (ao !== bo) return ao - bo;
+    return (Number(a.row.film_ord) || 0) - (Number(b.row.film_ord) || 0);
+  });
+}
+
+function sceneNumOf(sc) {
+  if (!sc || !sc.id) return sc && sc.scene_num !== undefined && sc.scene_num !== null ? sc.scene_num : 1;
+  const list = orderedScenes();
+  const idx = list.findIndex(s => s.id === sc.id);
+  return idx >= 0 ? idx + 1 : (sc.scene_num || 1);
+}
+
+function shotNumLabel(sv, idxInScene, sc) {
+  const sn = sceneNumOf(sc);
+  const num = Number.isFinite(idxInScene) ? idxInScene + 1 : (sv.row.shot_number || 1);
+  return `${sn || 1}.${num}`;
+}
+
+function entityFilterMatch(sv, sc, f) {
+  if (!f) return true;
+  const r = sv.row;
+  const hay = `${r.description || ''} ${r.subject || ''} ${r.action || ''}`.toLowerCase();
+  const dlgHay = `${hay} ${r.dialogue || ''}`.toLowerCase();
+  const nm = (f.name || '').toLowerCase().trim();
+  if (!nm) return true;
+  if (f.type === 'char') {
+    if (dlgHay.includes(nm)) return true;
+    const first = nm.split(/\s+/)[0];
+    if (first && first.length >= 3 && dlgHay.includes(first)) return true;
+    if (S.charFilter === f.id) return true;
+    return false;
+  }
+  if (f.type === 'loc') {
+    const locNm = ((sc && sc.location_name) || '').toLowerCase();
+    return locNm === nm || hay.includes(nm) || (sc && sc.id === f.id);
+  }
+  return hay.includes(nm);
+}
+
+function passesFilters(sv, sc) {
+  const r = sv.row;
+  const actF = sbActFilter || S.activeActFilter;
+  if (actF && r.act_id !== actF) return false;
+  if (S.statusFilter && r.status !== S.statusFilter) return false;
+  if (sbEntityFilter && !entityFilterMatch(sv, sc, sbEntityFilter)) return false;
+  if (S.charFilter && !(sbEntityFilter && sbEntityFilter.type === 'char' && sbEntityFilter.id === S.charFilter)) {
+    const ch = ((S.bundle && S.bundle.characters) || []).find(c => c.id === S.charFilter);
+    if (ch && !entityFilterMatch(sv, sc, { type: 'char', name: ch.name })) return false;
+  }
+  if (S.locFilter) {
+    const locNm = ((sc && sc.location_name) || '').toLowerCase();
+    if (locNm !== String(S.locFilter).toLowerCase() && !(r.description || '').toLowerCase().includes(String(S.locFilter).toLowerCase())) return false;
+  }
+  if (sbSearch.trim()) {
+    const q = sbSearch.trim().toLowerCase();
+    const locTxt = sc ? `${sc.location_name || ''} ${sc.heading || ''}` : '';
+    const txt = `${r.description || ''} ${r.dialogue || ''} ${r.sound || ''} ${r.subject || ''} ${r.action || ''} ${labelFrom(SIZE_OPTS, r.size) || ''} ${locTxt}`.toLowerCase();
+    if (!txt.includes(q)) return false;
+  }
+  return true;
+}
+
+function shortKeyDir(kd) {
+  if (!kd) return '';
+  return kd.replace('camera ', '').replace(' degrees', '');
+}
+
+function lightCellInnerHtml(r) {
+  const top = r.kelvin ? `${r.kelvin}K` : '';
+  const sub = r.key_dir ? shortKeyDir(r.key_dir) : '';
+  if (!top && !sub) return '<span class="dim">—</span>';
+  if (top && sub) return `${esc(top)}<span class="sub">${esc(sub)}</span>`;
+  return esc(top || sub);
+}
+
+function fmtPillSec(ms) {
+  const s = (Number(ms) || 0) / 1000;
+  if (!s) return '';
+  return (Number.isInteger(s) ? String(s) : s.toFixed(1)) + 's';
+}
+
+function speechSvg() {
+  return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-8 8H5l-3 2 1-5a9 9 0 1 1 18-5z"/></svg>';
+}
+function musicSvg() {
+  return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>';
+}
+
+function dotStyle(st) {
+  const m = STATUS_META[st] || STATUS_META.todo;
+  return m.color || '#6e7787';
+}
+
+/* ============================ Render shell & areas ============================ */
+
+function toolbarHtml(scenesCount, shotsCount) {
+  const picMode = S.picMode || 'frame';
+  const acts = actRows();
+  return `<div class="sb-topbar">
+    ${standaloneMode ? `<div class="sb-switch" role="tablist">
+      <button type="button" class="sb-switch-tab" data-sb-switch="script" role="tab" aria-selected="false">Script</button>
+      <button type="button" class="sb-switch-tab active" data-sb-switch="storyboard" role="tab" aria-selected="true">Storyboard</button>
+    </div>` : ''}
+    <span class="sb-top-count" id="sb-top-count">${shotsCount} shot${shotsCount === 1 ? '' : 's'}${scenesCount !== null ? ` · ${scenesCount} scene${scenesCount === 1 ? '' : 's'}` : ''}</span>
+    <div style="flex:1"></div>
+    ${acts.length > 1 ? `<select class="sel" id="sb-act-select" title="Filter by act" style="width:auto;font-size:12px;padding:4px 8px;background:#faf9f8;border-color:#e4e2de">
+      <option value="">All acts</option>
+      ${acts.map(a => `<option value="${esc(a.id)}" ${(sbActFilter || S.activeActFilter) === a.id ? 'selected' : ''}>${esc(a.title || a.name || 'Act')}</option>`).join('')}
+    </select>` : ''}
+    <div class="sb-seg" title="Picture column source">
+      ${['frame', 'sketch', 'video'].map(m => `<button type="button" class="${picMode === m ? 'active' : ''}" data-picmode="${m}">${m === 'frame' ? 'Frame' : m === 'sketch' ? 'Sketch' : 'Video'}</button>`).join('')}
+    </div>
+    <input type="text" class="inp sb-search-inp" id="sb-search-inp" placeholder="Filter shots…" value="${esc(sbSearch)}" title="Search description, dialogue, sound or size">
+    <button type="button" class="btn sm" id="sb-plan-top-btn" title="Plan shots across all script scenes">${icon('spark', 12)} Plan shots</button>
+    <button type="button" class="btn ghost sm" id="sb-export-top-btn" title="Export visible shots as CSV">${icon('download', 13)}</button>
+    <button type="button" class="btn ghost sm" id="sb-refresh-btn" title="Refresh storyboard">${icon('undo', 13)}</button>
+  </div>`;
+}
+
+function activeFilterStripHtml() {
+  const pills = [];
+  if (sbEntityFilter) {
+    pills.push({ key: 'entity', label: `${sbEntityFilter.type === 'char' ? 'Character' : sbEntityFilter.type === 'loc' ? 'Location' : 'Prop'}: ${sbEntityFilter.name}` });
+  }
+  if (S.charFilter) {
+    const ch = ((S.bundle && S.bundle.characters) || []).find(c => c.id === S.charFilter);
+    if (ch) pills.push({ key: 'schar', label: `Cast filter: ${ch.name}` });
+  }
+  if (S.locFilter) pills.push({ key: 'sloc', label: `Location filter: ${S.locFilter}` });
+  if (S.statusFilter) pills.push({ key: 'status', label: `Status: ${(STATUS_META[S.statusFilter] || {}).label || S.statusFilter}` });
+  const actF = sbActFilter || S.activeActFilter;
+  if (actF) {
+    const a = actRows().find(x => x.id === actF);
+    if (a) pills.push({ key: 'act', label: `Act: ${a.title || a.name || ''}` });
+  }
+  if (!pills.length && !sbSearch.trim()) return '';
+  return `<div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+    ${pills.map(p => `<span class="sb-filter-pill">${esc(p.label)}<button type="button" data-clear-f="${esc(p.key)}" title="Clear filter">×</button></span>`).join('')}
+    ${sbSearch.trim() ? `<span class="muted" style="font-size:11.5px">Search: “${esc(sbSearch.trim())}”</span>` : ''}
+    ${pills.length || sbSearch.trim() ? `<button type="button" class="sb-scene-mini-btn" data-clear-f="all">Clear all filters</button>` : ''}
+  </div>`;
+}
+
+function isFilteringActive() {
+  return !!(sbEntityFilter || S.charFilter || S.locFilter || S.statusFilter || sbSearch.trim() || sbActFilter || S.activeActFilter);
+}
+
+function tableHtml() {
+  const scenes = orderedScenes().filter(sc => !(sbActFilter || S.activeActFilter) || sc.act_id === (sbActFilter || S.activeActFilter));
+  const scMap = sceneMapById();
+  const visible = allShotsOrdered().filter(sv => passesFilters(sv, scMap[sv.row.scene_id]));
+  const totalShots = (S.sbShots || []).length;
+  const visScenes = scenes.filter(sc => visible.some(sv => sv.row.scene_id === sc.id));
+
+  const topCount = document.getElementById('sb-top-count');
+  if (topCount && activeSbRoot && activeSbRoot.contains(topCount)) {
+    const nSc = isFilteringActive() ? visScenes.length : scenes.length;
+    topCount.textContent = `${visible.length} shot${visible.length === 1 ? '' : 's'}${scenes.length ? ` · ${nSc} scene${nSc === 1 ? '' : 's'}` : ''}`;
+  }
+
+  if (totalShots === 0) return emptyStateHtml(scenes);
+  if (visible.length === 0) {
+    return `<div class="sb-table-scroll" style="display:flex;align-items:center;justify-content:center">
+      <div style="text-align:center;padding:40px">
+        <div style="font-size:16px;color:#333;margin-bottom:8px">No shots match the current filter</div>
+        <div class="muted" style="font-size:12.5px;margin-bottom:16px">Try clearing entity chips, search text or act/status filters.</div>
+        <button type="button" class="btn sm" data-clear-f="all">Clear all filters</button>
+      </div>
+    </div>`;
+  }
+
+  const colgroup = `<colgroup>
+    <col style="width:34px"><col style="width:58px"><col style="width:192px"><col>
+    <col style="width:126px"><col style="width:142px"><col style="width:114px"><col style="width:138px">
+    <col style="width:138px"><col style="width:76px"><col style="width:132px"><col style="width:76px">
+  </colgroup>`;
+
+  const thead = `<thead><tr>
+    <th style="text-align:center;padding-left:0;padding-right:0"><input type="checkbox" class="sb-chk" id="sb-chk-all" title="Select all visible shots"></th>
+    <th title="Shot number — click handle for menu, drag to reorder">#</th>
+    <th><span class="sb-th-in">${icon('image', 13)} Picture</span></th>
+    <th><span class="sb-th-in">${icon('type', 13)} Description</span></th>
+    <th><span class="sb-th-in">${icon('frame', 13)} Shot size</span></th>
+    <th><span class="sb-th-in">${icon('video', 13)} Camera</span></th>
+    <th><span class="sb-th-in">${icon('sun', 13)} Lighting</span></th>
+    <th><span class="sb-th-in">${speechSvg()} Dialogue</span></th>
+    <th><span class="sb-th-in">${icon('audio', 13)} Sound</span></th>
+    <th><span class="sb-th-in">${icon('clock', 13)} Length</span></th>
+    <th><span class="sb-th-in">${icon('check', 13)} Status</span></th>
+    <th><span class="sb-th-in">${icon('layers', 13)} Takes</span></th>
+  </tr></thead>`;
+
+  let rowsHtml = '';
+  const orderedScList = (isFilteringActive() ? scenes.filter(sc => visible.some(sv => sv.row.scene_id === sc.id)) : scenes);
+  orderedScList.forEach(sc => {
+    const allScShots = allShotsOrdered().filter(sv => sv.row.scene_id === sc.id);
+    const shots = allScShots.filter(sv => passesFilters(sv, sc));
+    if (!shots.length && isFilteringActive()) return;
+    const scN = sceneNumOf(sc);
+    const collapsed = collapsedScenes.has(sc.id);
+    const nLabel = `${shots.length} shot${shots.length === 1 ? '' : 's'}`;
+    rowsHtml += `<tr class="sb-scene-hdr" data-scene-hdr="${esc(sc.id)}">
+      <td colspan="12" class="sb-scene-cell">
+        <div class="sb-scene-hdr-inner">
+          <div class="sb-scene-hdr-left" data-sc-toggle="${esc(sc.id)}" title="${collapsed ? 'Expand scene rows' : 'Collapse scene rows'}">
+            <span class="sb-scene-chev ${collapsed ? 'closed' : ''}">${icon('chevD', 15)}</span>
+            <span class="sb-scene-tag">SCENE ${esc(String(scN))}</span>
+            <span class="sb-scene-heading">${esc(sc.heading || sc.location_name || 'Untitled scene')}</span>
+          </div>
+          <div class="sb-scene-hdr-right">
+            <span class="sb-scene-count">${nLabel}</span>
+            <button type="button" class="sb-scene-mini-btn" data-sc-plan="${esc(sc.id)}" title="Plan AI coverage shots for this scene">Plan shots</button>
+            <button type="button" class="sb-scene-make-btn" data-sc-board="${esc(sc.id)}" title="Stage storyboard frames for this scene's shots">${icon('spark', 13)} Make storyboard</button>
+            <button type="button" class="sb-scene-mini-btn" data-sc-menu="${esc(sc.id)}" title="Scene storyboard options" style="font-size:15px;padding:2px 8px">⋯</button>
+          </div>
+        </div>
+      </td>
+    </tr>`;
+    if (collapsed) return;
+
+    if (!shots.length) {
+      rowsHtml += `<tr class="sb-shot-row"><td colspan="12" class="sb-cell sb-empty-scene-cell">No shots in this scene yet — use Plan shots above or + Add shot below.</td></tr>`;
+    }
+
+    shots.forEach(sv => {
+      const idxInSc = allScShots.indexOf(sv);
+      rowsHtml += shotRowHtml(sv, idxInSc, sc);
+    });
+
+    rowsHtml += `<tr class="sb-add-shot-row" data-drop-scene="${esc(sc.id)}">
+      <td colspan="12" class="sb-add-shot-cell"><button type="button" class="sb-add-shot-btn" data-add-shot="${esc(sc.id)}">${icon('plus', 13)} Add shot</button></td>
+    </tr>`;
+  });
+
+  return `<div class="sb-table-scroll" id="sb-table-scroll">
+    <table class="sb-table sb-table-flick">${colgroup}${thead}<tbody>${rowsHtml}</tbody></table>
+  </div>`;
+}
+
+function shotRowHtml(sv, idxInScene, sc) {
+  const r = sv.row;
+  const selected = S.sbSelected.has(r.id);
+  const numLabel = shotNumLabel(sv, idxInScene, sc);
+  const pic = mediaThumbForShot(sv);
+  const durPill = sv.video_asset || S.picMode === 'video' ? (fmtPillSec(r.duration_ms) || '▷') : '';
+
+  const camTxt = `${labelFrom(ANGLE_OPTS, r.angle) || r.angle || 'Eye Level'} · ${labelFrom(MOVE_OPTS, r.move_kind) || r.move_kind || 'Static'}`;
+  const secVal = Number(r.duration_ms || 0) > 0 ? +(Number(r.duration_ms) / 1000).toFixed(2) : '';
+
+  return `<tr class="sb-shot-row ${selected ? 'selected' : ''}" data-shot-row="${esc(r.id)}" data-scene-row="${esc(sc.id)}">
+    <td class="sb-cell" style="text-align:center;padding-left:0;padding-right:0"><input type="checkbox" class="sb-chk sb-row-chk" data-sid="${esc(r.id)}" ${selected ? 'checked' : ''} title="Select shot"></td>
+    <td class="sb-cell">
+      <div class="sb-num-cell-wrap">
+        <span class="sb-num-handle" draggable="true" data-num-handle="${esc(r.id)}" title="Shot ${esc(numLabel)} — click for menu, drag to reorder"><span style="font-size:11px;opacity:.45">⠿</span> ${esc(numLabel)}</span>
+      </div>
+    </td>
+    <td class="sb-cell">
+      <div class="sb-thumb-wrap">
+        <div class="sb-thumb-box" data-preview-shot="${esc(r.id)}" title="Open Large Shot details">
+          ${pic ? `<img src="${esc(pic)}" loading="lazy" alt="">` : `<div class="sb-thumb-empty">${icon('image', 22)}<span>+ Add frame</span></div>`}
+          ${sv.video_asset && durPill ? `<span class="sb-dur-pill">▷ ${esc(durPill)}</span>` : ''}
+        </div>
+        <div class="sb-thumb-actions">
+          <button type="button" class="sb-takes-link" data-takes-shot="${esc(r.id)}" title="Open Takes tab">${sv.takes_count || 0} take${(sv.takes_count || 0) === 1 ? '' : 's'}</button>
+          ${!pic ? `<button type="button" class="sb-row-mini-btn" data-quick-frame="${esc(r.id)}" title="Generate storyboard frame">Stage</button>` : `<span>${esc(labelFrom(SIZE_OPTS, r.size) || '')}</span>`}
+        </div>
+      </div>
+    </td>
+    <td class="sb-cell">
+      <textarea class="sb-cell-ta sb-auto-ta" rows="2" data-shot="${esc(r.id)}" data-field="description" placeholder="Shot description…">${esc(r.description || '')}</textarea>
+    </td>
+    <td class="sb-cell">
+      <select class="sb-sel-clean sb-inline-sel" data-shot="${esc(r.id)}" data-field="size" title="Shot size">
+        ${SIZE_OPTS.map(o => `<option value="${esc(o[0])}" ${r.size === o[0] ? 'selected' : ''}>${esc(o[1])}</option>`).join('')}
+      </select>
+    </td>
+    <td class="sb-cell">
+      <button type="button" class="sb-pop-btn" data-cam-pop="${esc(r.id)}" title="Edit angle, camera movement and focal length">
+        ${esc(camTxt)}<span class="sub">${r.focal_mm || 35}mm</span>
+      </button>
+    </td>
+    <td class="sb-cell">
+      <button type="button" class="sb-pop-btn" data-light-pop="${esc(r.id)}" title="Edit lighting kelvin &amp; key direction">
+        ${lightCellInnerHtml(r)}
+      </button>
+    </td>
+    <td class="sb-cell">
+      <textarea class="sb-cell-ta" rows="2" data-shot="${esc(r.id)}" data-field="dialogue" placeholder="—">${esc(r.dialogue || '')}</textarea>
+    </td>
+    <td class="sb-cell">
+      <div class="sb-sound-wrap">
+        <input type="text" class="sb-cell-inp" data-shot="${esc(r.id)}" data-field="sound" value="${esc(r.sound || '')}" placeholder="—" title="${esc(r.sound || '')}">
+        <button type="button" class="sb-sound-btn" data-sound-menu="${esc(r.id)}" title="Quick sound cue presets">${musicSvg()}</button>
+      </div>
+    </td>
+    <td class="sb-cell">
+      <div class="sb-len-wrap">
+        <input type="number" class="sb-cell-inp" data-shot="${esc(r.id)}" data-field="duration_ms" step="0.5" min="0.5" value="${secVal}" title="Duration in seconds">
+        <span class="sb-len-sfx">s</span>
+      </div>
+    </td>
+    <td class="sb-cell">
+      <div class="sb-status-cell" data-status-wrap="${esc(r.id)}">
+        <span class="status-dot" style="background:${dotStyle(r.status)}"></span>
+        <select class="sb-sel-clean sb-inline-sel" data-shot="${esc(r.id)}" data-field="status" title="Shot status">
+          ${Object.entries(STATUS_META).map(([k, m]) => `<option value="${k}" ${r.status === k ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}
+        </select>
+      </div>
+    </td>
+    <td class="sb-cell">
+      <div style="display:flex;flex-direction:column;align-items:flex-start;gap:2px">
+        <button type="button" class="sb-row-mini-btn" data-row-takes="${esc(r.id)}" title="Open takes in Large Shot" style="font-weight:600;color:#333">${sv.takes_count || 0}</button>
+        <button type="button" class="sb-row-mini-btn" data-row-more="${esc(r.id)}" title="Shot actions menu" style="font-size:14px">⋯</button>
+      </div>
+    </td>
+  </tr>`;
+}
+
+function emptyStateHtml(scenes) {
+  const scCount = scenes.length;
+  const scNoun = scCount === 1 ? '1 scene' : `${scCount} scenes`;
+  const hasScript = scriptLineCount > 0 || sbMetaPid !== S.projectId;
+  const sceneSelect = scenes.map(sc => `<option value="${esc(sc.id)}" ${sc.id === (S.activeSceneId || (scenes[0] && scenes[0].id)) ? 'selected' : ''}>Sc ${esc(String(sceneNumOf(sc)))} · ${esc((sc.heading || '').slice(0, 50))}</option>`).join('');
+
+  if (scCount === 0 || (!hasScript && scriptLineCount === 0 && sbMetaPid === S.projectId)) {
+    return `<div class="sb-empty-state">
+      <p class="sb-empty-msg">${scCount === 0 ? 'Your project does not have any scenes yet.' : `Your script has ${scNoun}.`} Write or import a screenplay first — or let the Director agent draft an opening scene from your idea.</p>
+      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+        <button type="button" class="sb-plan-my-btn" data-empty-act="write-story" style="min-width:0;font-size:13.5px;padding:10px 18px">Write in Story</button>
+        <button type="button" class="btn" data-empty-act="import-script" style="padding:10px 18px;font-size:13.5px">Import script…</button>
+        <button type="button" class="btn" data-empty-act="ask-agent" style="padding:10px 18px;font-size:13.5px">${icon('spark', 14)} Ask Director agent to write the script</button>
+      </div>
+      <div style="margin-top:24px">
+        <button type="button" class="sb-by-hand-btn" data-empty-act="by-hand">or plan / add shots anyway</button>
+      </div>
+      <div class="sb-noscript-card">
+        <div style="font-size:12.5px;color:#666;line-height:1.5">The planner needs a scene heading and a few action or dialogue lines to break coverage into shots.</div>
+      </div>
+    </div>`;
+  }
+
+  return `<div class="sb-empty-state">
+    <p class="sb-empty-msg">Your script has ${scNoun}. Agent can<br>break it into shots for you to edit.</p>
+    <button type="button" class="sb-plan-my-btn" id="sb-empty-plan-btn" data-empty-act="plan-my">Plan my shots</button>
+    <button type="button" class="sb-by-hand-btn" data-empty-act="by-hand">or add shots by hand</button>
+    <div class="muted" style="margin-top:28px;font-size:11.5px">
+      ${scCount > 0 ? `<span>Manual shot goes to: <select class="sel" id="sb-empty-sc-sel" style="width:auto;display:inline-block;font-size:11px;padding:2px 6px">${sceneSelect}</select></span>` : ''}
+      <button type="button" class="sb-scene-mini-btn" id="sb-empty-plan-opts" style="margin-left:8px">Plan options…</button>
+    </div>
+  </div>`;
+}
+
+function renderTableArea(opts = {}) {
+  if (!activeSbRoot || !activeSbRoot.isConnected) return;
+  const mount = activeSbRoot.querySelector('#sb-table-mount');
+  if (!mount) return;
+  const oldScroll = activeSbRoot.querySelector('#sb-table-scroll');
+  const st = oldScroll ? oldScroll.scrollTop : 0;
+  const sl = oldScroll ? oldScroll.scrollLeft : 0;
+
+  mount.innerHTML = tableHtml();
+  mount.querySelectorAll('.sb-auto-ta').forEach(ta => autoSizeTa(ta));
+
+  if (opts.preserveScroll !== false && oldScroll) {
+    const nScroll = activeSbRoot.querySelector('#sb-table-scroll');
+    if (nScroll) { nScroll.scrollTop = st; nScroll.scrollLeft = sl; }
+  }
+  if (sbLastFocusShotId) {
+    const target = activeSbRoot.querySelector(`textarea[data-shot="${CSS.escape(sbLastFocusShotId)}"][data-field="description"]`);
+    sbLastFocusShotId = null;
+    if (target) {
+      setTimeout(() => {
+        try { target.focus(); target.select(); target.scrollIntoView({ block: 'nearest' }); } catch {}
+      }, 30);
+    }
+  }
+  syncSelectAllCheckbox();
+  renderBulkBar();
+  renderFilterStrip();
+}
+
+function renderFilterStrip() {
+  if (!activeSbRoot) return;
+  const el = activeSbRoot.querySelector('#sb-filter-strip');
+  if (!el) return;
+  const html = activeFilterStripHtml();
+  el.innerHTML = html;
+  el.style.display = html ? 'flex' : 'none';
+  el.style.paddingBottom = html ? '10px' : '0';
+}
+
+function renderEntityBarsArea() {
+  if (!activeSbRoot) return;
+  const wrap = activeSbRoot.querySelector('#sb-ent-wrap');
+  if (!wrap) return;
+  wrap.innerHTML = renderEntityBarsHtml({
+    filter: sbEntityFilter, collapsed: collapsedEntBars, castNames: projectCastNames,
+  });
+  bindEntityBars(wrap, {
+    getFilter: () => sbEntityFilter,
+    getCastNames: () => projectCastNames,
+    onFilter: (f) => {
+      sbEntityFilter = f;
+      renderEntityBarsArea();
+      renderTableArea({ force: true });
+    },
+    onToggleBar: (key) => {
+      if (collapsedEntBars.has(key)) collapsedEntBars.delete(key); else collapsedEntBars.add(key);
+      renderEntityBarsArea();
+    },
+    onEntitiesChanged: () => {
+      renderEntityBarsArea();
+      renderTableArea({ force: true });
+    },
+    onChanged: () => {
+      renderEntityBarsArea();
+      renderTableArea({ force: true });
+    },
+  });
+}
+
+function autoSizeTa(ta) {
+  if (!ta) return;
+  ta.style.height = 'auto';
+  ta.style.height = Math.max(34, Math.min(190, ta.scrollHeight + 2)) + 'px';
+}
+
+function syncSelectAllCheckbox() {
+  if (!activeSbRoot) return;
+  const allBox = activeSbRoot.querySelector('#sb-chk-all');
+  if (!allBox) return;
+  const visIds = visibleShotIds();
+  const selVis = visIds.filter(id => S.sbSelected.has(id)).length;
+  allBox.checked = visIds.length > 0 && selVis === visIds.length;
+  allBox.indeterminate = selVis > 0 && selVis < visIds.length;
+}
+
+function visibleShotIds() {
+  const scMap = sceneMapById();
+  return allShotsOrdered().filter(sv => passesFilters(sv, scMap[sv.row.scene_id])).map(sv => sv.row.id);
+}
+
+export async function renderStoryboardView(targetEl = null) {
+  const isEl = targetEl && typeof targetEl.querySelector === 'function';
+  standaloneMode = !isEl || targetEl === document.getElementById('view');
+  const host = isEl ? targetEl : document.getElementById('view');
+  if (!host) return;
+
+  const viewEl = document.getElementById('view');
+  if (viewEl && host !== viewEl) viewEl.classList.remove('flick-light', 'sb-page', 'sb-embedded');
+
+  if (sbTimer) { clearInterval(sbTimer); sbTimer = null; }
+  activeSbRoot = host;
+  activeSbRoot.classList.add('flick-light', 'sb-page');
+  activeSbRoot.classList.toggle('sb-embedded', !standaloneMode);
+  activeSbRoot.dataset.sbMounted = '';
+  bindRootDelegates(activeSbRoot);
+  ensureViewObserver();
+
+  const hasCache = !!(S.sbLoadedOnce && Array.isArray(S.sbShots) && (S.sbShots.length || S.sbScenes.length));
+  if (!hasCache) {
+    activeSbRoot.innerHTML = `${standaloneMode ? toolbarHtml(0, 0) : ''}<div class="sb-empty-state"><span class="muted">Loading shot table…</span></div>`;
+    try {
+      await loadStoryboardData();
+    } catch (e) {
+      if (activeSbRoot === host && host.isConnected) host.innerHTML = `<div class="empty-state"><div class="empty-title">Failed to load storyboard</div><div class="muted">${esc(e.message)}</div></div>`;
+      return;
+    }
+    if (activeSbRoot !== host || !host.isConnected) return;
+  } else if (Date.now() - sbLastLoadAt > 4000) {
+    loadStoryboardData().then(() => {
+      if (activeSbRoot === host && host.isConnected) {
+        safeBackgroundTableRender();
+        renderEntityBarsArea();
+      }
+    }).catch(() => {});
+  }
+
+  drawShellAndTable(host);
+
+  sbTimer = setInterval(async () => {
+    if (!activeSbRoot || activeSbRoot !== host || !host.isConnected) {
+      clearInterval(sbTimer); sbTimer = null;
+      cleanupOrphanClasses();
+      return;
+    }
+    if (standaloneMode && S.tab !== 'storyboard') {
+      clearInterval(sbTimer); sbTimer = null;
+      host.classList.remove('flick-light', 'sb-page', 'sb-embedded');
+      return;
+    }
+    if (isLargeShotOpen() || document.hidden) return;
+    const activeGens = (S.gens || []).some(g => ['queued', 'running', 'submitted'].includes(g.status));
+    if (activeGens && Date.now() - sbLastLoadAt > 3500) {
+      await loadStoryboardData().catch(() => {});
+      safeBackgroundTableRender();
+    }
+  }, 3500);
+}
+
+function drawShellAndTable(host) {
+  host.innerHTML = `${toolbarHtml(null, 0)}
+    <div class="sb-ent-wrap" id="sb-ent-wrap"></div>
+    <div class="sb-filter-strip" id="sb-filter-strip" style="display:none"></div>
+    <div id="sb-table-mount" style="flex:1;min-height:0;display:flex;flex-direction:column"></div>
+    <div id="sb-bulk-mount"></div>`;
+  host.dataset.sbMounted = '1';
+  host.querySelector('#sb-act-select') && (host.querySelector('#sb-act-select').value = sbActFilter || S.activeActFilter || '');
+  renderEntityBarsArea();
+  renderTableArea({ preserveScroll: false });
+}
+
+function ensureViewObserver() {
+  if (viewObserver || typeof MutationObserver === 'undefined') return;
+  const viewEl = document.getElementById('view');
+  if (!viewEl) return;
+  viewObserver = new MutationObserver(() => { cleanupOrphanClasses(); });
+  viewObserver.observe(viewEl, { childList: true });
+}
+
+function cleanupOrphanClasses() {
+  const viewEl = document.getElementById('view');
+  if (!viewEl) return;
+  const stillHere = viewEl.querySelector('#sb-table-mount');
+  if (!stillHere) {
+    viewEl.classList.remove('flick-light', 'sb-page', 'sb-embedded');
+    if (sbTimer) { clearInterval(sbTimer); sbTimer = null; }
+  }
+}
+
+/* ============================ Event delegation ============================ */
+
+function bindRootDelegates(root) {
+  if (sbBoundRoot === root) return;
+  sbBoundRoot = root;
+  root.onclick = onRootClick;
+  root.onchange = onRootChange;
+  root.oninput = onRootInput;
+  root.onkeydown = onRootKeydown;
+  root.onfocusout = onRootFocusOut;
+  root.ondragstart = onRootDragStart;
+  root.ondragover = onRootDragOver;
+  root.ondragleave = onRootDragLeave;
+  root.ondrop = onRootDrop;
+  root.ondragend = onRootDragEnd;
+}
+
+function onRootClick(e) {
+  if (!activeSbRoot || activeSbRoot !== e.currentTarget) return;
+  const t = e.target;
+  if (!t || !t.closest) return;
+
+  const clearF = t.closest('[data-clear-f]');
+  if (clearF) {
+    clearFilterByKey(clearF.dataset.clearF);
+    return;
+  }
+
+  const sw = t.closest('[data-sb-switch]');
+  if (sw) {
+    if (sw.dataset.sbSwitch === 'script') {
+      if (window.__appActions && window.__appActions.switchTab) window.__appActions.switchTab('story');
+    }
+    return;
+  }
+
+  const picBtn = t.closest('[data-picmode]');
+  if (picBtn) {
+    S.picMode = picBtn.dataset.picmode;
+    activeSbRoot.querySelectorAll('[data-picmode]').forEach(b => b.classList.toggle('active', b.dataset.picmode === S.picMode));
+    renderTableArea({ force: true });
+    return;
+  }
+
+  if (t.closest('#sb-plan-top-btn')) { openPlanAllModal(); return; }
+  if (t.closest('#sb-export-top-btn')) { exportShotsCsv(visibleShotIds()); return; }
+  if (t.closest('#sb-refresh-btn')) {
+    loadStoryboardData().then(() => { renderEntityBarsArea(); renderTableArea({ force: true }); toast('Storyboard refreshed'); }).catch(err => toast(err.message, true));
+    return;
+  }
+
+  const emptyBtn = t.closest('[data-empty-act]');
+  if (emptyBtn) { handleEmptyAction(emptyBtn.dataset.emptyAct, emptyBtn); return; }
+  if (t.closest('#sb-empty-plan-opts')) { openPlanAllModal({ mode: 'append', make_frames: false }); return; }
+
+  const scTog = t.closest('[data-sc-toggle]');
+  if (scTog) {
+    const sid = scTog.dataset.scToggle;
+    if (collapsedScenes.has(sid)) collapsedScenes.delete(sid); else collapsedScenes.add(sid);
+    renderTableArea();
+    return;
+  }
+  const scPlan = t.closest('[data-sc-plan]');
+  if (scPlan) { openPlanModal(scPlan.dataset.scPlan); return; }
+  const scBoard = t.closest('[data-sc-board]');
+  if (scBoard) {
+    makeSceneStoryboard(scBoard.dataset.scBoard);
+    return;
+  }
+  const scMenu = t.closest('[data-sc-menu]');
+  if (scMenu) {
+    openSceneMenu(e.clientX, e.clientY, scMenu.dataset.scMenu);
+    return;
+  }
+  const addBtn = t.closest('[data-add-shot]');
+  if (addBtn) {
+    const sid = addBtn.dataset.addShot;
+    const list = shotsInScene(sid);
+    const afterId = list.length ? list[list.length - 1].row.id : '';
+    addShotToScene(sid, afterId, {}, true).catch(err => toast(err.message, true));
+    return;
+  }
+
+  const prevBox = t.closest('[data-preview-shot]');
+  if (prevBox) { openShotDetailsModal(prevBox.dataset.previewShot); return; }
+  const takesLink = t.closest('[data-takes-shot]');
+  if (takesLink) { openTakesModal(takesLink.dataset.takesShot); return; }
+  const quickFrame = t.closest('[data-quick-frame]');
+  if (quickFrame) {
+    const id = quickFrame.dataset.quickFrame;
+    const sv = (S.sbShots || []).find(x => x.row.id === id);
+    if (sv) stageItemsModal([{ kind: 'frame', shot_id: id, scene_id: sv.row.scene_id }], 'Stage frame');
+    return;
+  }
+  const rowTakes = t.closest('[data-row-takes]');
+  if (rowTakes) { openTakesModal(rowTakes.dataset.rowTakes); return; }
+  const moreBtn = t.closest('[data-row-more]') || t.closest('[data-num-handle]');
+  if (moreBtn) {
+    if (moreBtn.dataset.numHandle && Date.now() - lastDragEndAt < 280) return;
+    const id = moreBtn.dataset.rowMore || moreBtn.dataset.numHandle;
+    const sv = (S.sbShots || []).find(x => x.row.id === id);
+    if (sv) openRowMenu(e.clientX, e.clientY, id, sv.row.scene_id);
+    return;
+  }
+
+  const camBtn = t.closest('[data-cam-pop]');
+  if (camBtn) { openCameraPopover(camBtn, camBtn.dataset.camPop); return; }
+  const lightBtn = t.closest('[data-light-pop]');
+  if (lightBtn) { openLightingPopover(lightBtn, lightBtn.dataset.lightPop); return; }
+  const sndBtn = t.closest('[data-sound-menu]');
+  if (sndBtn) { openSoundMenu(sndBtn, sndBtn.dataset.soundMenu); return; }
+
+  const chk = t.closest('.sb-row-chk');
+  if (chk) {
+    handleRowCheckbox(chk, e.shiftKey);
+  }
+}
+
+function clearFilterByKey(key) {
+  if (key === 'all') {
+    sbEntityFilter = null; sbSearch = ''; sbActFilter = '';
+    S.charFilter = ''; S.locFilter = ''; S.statusFilter = ''; S.activeActFilter = '';
+    const si = activeSbRoot && activeSbRoot.querySelector('#sb-search-inp');
+    if (si) si.value = '';
+    const asel = activeSbRoot && activeSbRoot.querySelector('#sb-act-select');
+    if (asel) asel.value = '';
+  } else if (key === 'entity') sbEntityFilter = null;
+  else if (key === 'schar') S.charFilter = '';
+  else if (key === 'sloc') S.locFilter = '';
+  else if (key === 'status') S.statusFilter = '';
+  else if (key === 'act') { sbActFilter = ''; S.activeActFilter = ''; const asel = activeSbRoot.querySelector('#sb-act-select'); if (asel) asel.value = ''; }
+  renderEntityBarsArea();
+  renderTableArea();
+}
+
+function onRootChange(e) {
+  const t = e.target;
+  if (!t || !activeSbRoot || !activeSbRoot.contains(t)) return;
+  if (t.id === 'sb-chk-all') {
+    const ids = visibleShotIds();
+    if (t.checked) ids.forEach(id => S.sbSelected.add(id)); else ids.forEach(id => S.sbSelected.delete(id));
+    activeSbRoot.querySelectorAll('.sb-row-chk').forEach(c => {
+      c.checked = S.sbSelected.has(c.dataset.sid);
+      const tr = c.closest('tr');
+      if (tr) tr.classList.toggle('selected', c.checked);
+    });
+    renderBulkBar();
+    return;
+  }
+  if (t.id === 'sb-act-select') {
+    sbActFilter = t.value;
+    renderTableArea();
+    return;
+  }
+  if (t.id === 'sb-empty-sc-sel') {
+    S.activeSceneId = t.value;
+    return;
+  }
+  if (t.id && t.id.startsWith('sb-bulk-')) {
+    handleBulkControlChange(t);
+    return;
+  }
+  const id = t.dataset.shot;
+  const field = t.dataset.field;
+  if (id && field) {
+    if (field === 'duration_ms') {
+      const sec = Math.max(0.5, parseFloat(t.value || '4') || 4);
+      t.value = String(+(Math.round(sec * 1000) / 1000).toFixed(2));
+      applyShotPatch(id, { duration_ms: Math.round(sec * 1000) }, false);
+      return;
+    }
+    if (t.tagName === 'SELECT') {
+      applyShotPatch(id, { [field]: t.value }, false, () => {
+        if (field === 'status') {
+          const wrap = t.closest('.sb-status-cell');
+          const dot = wrap && wrap.querySelector('.status-dot');
+          if (dot) dot.style.background = dotStyle(t.value);
+        }
+      });
+      return;
+    }
+    if (t.dataset.field === 'sound') scheduleTextPatch(id, field, t.value, true);
+  }
+}
+
+function onRootInput(e) {
+  const t = e.target;
+  if (!t || !activeSbRoot || !activeSbRoot.contains(t)) return;
+  if (t.id === 'sb-search-inp') {
+    sbSearch = t.value;
+    clearTimeout(t._sbDeb);
+    t._sbDeb = setTimeout(() => { renderTableArea(); }, 140);
+    return;
+  }
+  if (t.classList.contains('sb-auto-ta')) autoSizeTa(t);
+  const id = t.dataset.shot;
+  const field = t.dataset.field;
+  if (id && field && t.tagName === 'TEXTAREA') scheduleTextPatch(id, field, t.value, false);
+}
+
+function onRootKeydown(e) {
+  const t = e.target;
+  if (!t || !activeSbRoot || !activeSbRoot.contains(t)) return;
+  if (t.dataset && t.dataset.field === 'sound' && e.key === 'Enter') {
+    e.preventDefault();
+    scheduleTextPatch(t.dataset.shot, 'sound', t.value, true);
+    t.blur();
+  }
+}
+
+function safeBackgroundTableRender() {
+  if (!activeSbRoot || !activeSbRoot.isConnected) return;
+  const ae = document.activeElement;
+  if (ae && activeSbRoot.contains(ae) && ae.closest && ae.closest('tbody')) {
+    sbDeferredRedraw = true;
+    return;
+  }
+  renderTableArea({ force: true });
+}
+
+function onRootFocusOut(e) {
+  if (!sbDeferredRedraw) return;
+  const next = e.relatedTarget;
+  if (next && activeSbRoot && activeSbRoot.contains(next) && next.closest && next.closest('tbody')) return;
+  sbDeferredRedraw = false;
+  setTimeout(() => { if (activeSbRoot && activeSbRoot.isConnected) renderTableArea({ force: true }); }, 80);
+}
+
+function handleRowCheckbox(chk, shiftKey) {
+  const ids = visibleShotIds();
+  const id = chk.dataset.sid;
+  const idx = ids.indexOf(id);
+  const targetChecked = chk.checked;
+  if (shiftKey && lastChkIdx >= 0 && lastChkIdx < ids.length && idx >= 0) {
+    const a = Math.min(lastChkIdx, idx), b = Math.max(lastChkIdx, idx);
+    for (let i = a; i <= b; i++) {
+      if (targetChecked) S.sbSelected.add(ids[i]); else S.sbSelected.delete(ids[i]);
+    }
+    activeSbRoot.querySelectorAll('.sb-row-chk').forEach(c => {
+      const on = S.sbSelected.has(c.dataset.sid);
+      c.checked = on;
+      const tr = c.closest('tr');
+      if (tr) tr.classList.toggle('selected', on);
+    });
+  } else {
+    if (targetChecked) S.sbSelected.add(id); else S.sbSelected.delete(id);
+    const tr = chk.closest('tr');
+    if (tr) tr.classList.toggle('selected', targetChecked);
+  }
+  lastChkIdx = idx;
+  syncSelectAllCheckbox();
+  renderBulkBar();
+}
+
+/* ============================ Inline PATCH helpers ============================ */
+
+async function applyShotPatch(shotId, patchBody, redraw = false, afterFn = null, forceFields = null) {
+  try {
+    const updated = await api(`/api/v1/shots/${shotId}`, 'PATCH', patchBody);
+    const sv = (S.sbShots || []).find(x => x.row.id === shotId);
+    if (sv && updated) {
+      const oldRow = sv.row;
+      if (updated.row) {
+        Object.assign(sv, updated);
+        sv.row = Object.assign({}, oldRow, updated.row);
+      } else {
+        sv.row = Object.assign({}, oldRow, updated);
+      }
+      if (forceFields) Object.assign(sv.row, forceFields);
+    }
+    if (afterFn) afterFn(updated);
+    if (redraw) renderTableArea();
+  } catch (e) {
+    toast(e.message, true, 4500);
+  }
+}
+
+function scheduleTextPatch(shotId, field, value, immediate) {
+  const key = `${shotId}:${field}`;
+  const cur = textPatchMap.get(key);
+  if (cur && cur.timer) clearTimeout(cur.timer);
+  const sv = (S.sbShots || []).find(x => x.row.id === shotId);
+  const baseVal = lastSentText.has(key) ? lastSentText.get(key) : (sv && sv.row ? (sv.row[field] || '') : '');
+  if (value === baseVal) {
+    textPatchMap.delete(key);
+    return;
+  }
+  const run = async () => {
+    textPatchMap.delete(key);
+    lastSentText.set(key, value);
+    if (sv && sv.row) sv.row[field] = value;
+    await applyShotPatch(shotId, { [field]: value }, false, null, { [field]: value });
+  };
+  if (immediate) {
+    run().catch(() => {});
+    return;
+  }
+  const timer = setTimeout(() => { run().catch(() => {}); }, 520);
+  textPatchMap.set(key, { timer, value });
+}
+
+/* ============================ Camera / Lighting / Sound popovers ============================ */
+
+function openCameraPopover(anchorEl, shotId) {
+  const sv = (S.sbShots || []).find(x => x.row.id === shotId);
+  if (!sv) return;
+  const r = sv.row;
+  const rowHtml = `<div class="sb-pop-card">
+    <h4>Camera · ${esc(labelFrom(SIZE_OPTS, r.size) || r.size)}</h4>
+    <label>Angle<select data-c-angle>${ANGLE_OPTS.map(o => `<option value="${esc(o[0])}" ${r.angle === o[0] ? 'selected' : ''}>${esc(o[1])}</option>`).join('')}</select></label>
+    <label style="margin-top:6px">Movement<select data-c-move>${MOVE_OPTS.map(o => `<option value="${esc(o[0])}" ${r.move_kind === o[0] ? 'selected' : ''}>${esc(o[1])}</option>`).join('')}</select></label>
+    <label style="margin-top:6px">Focal length (mm)<input type="number" data-c-focal value="${r.focal_mm || 35}" min="8" max="600" step="1"></label>
+    <div class="sb-pop-chips">${[18, 24, 28, 35, 50, 85].map(f => `<button type="button" class="sb-pop-chip ${r.focal_mm === f ? 'active' : ''}" data-c-fchip="${f}">${f}mm</button>`).join('')}</div>
+    <div class="sb-pop-foot"><button type="button" class="sb-pop-btn-dark" data-c-done>Done</button></div>
+  </div>`;
+  showExtMenu(anchorEl.getBoundingClientRect().left, anchorEl.getBoundingClientRect().bottom + 4, [
+    { rowHtml, bind: (card) => {
+      const refreshBtn = () => {
+        if (!activeSbRoot) return;
+        const btn = activeSbRoot.querySelector(`[data-cam-pop="${CSS.escape(shotId)}"]`);
+        const svNow = (S.sbShots || []).find(x => x.row.id === shotId);
+        if (btn && svNow) {
+          btn.innerHTML = `${esc(labelFrom(ANGLE_OPTS, svNow.row.angle))} · ${esc(labelFrom(MOVE_OPTS, svNow.row.move_kind))}<span class="sub">${svNow.row.focal_mm || 35}mm</span>`;
+        }
+      };
+      const patchField = (body) => {
+        applyShotPatch(shotId, body, false).then(refreshBtn);
+      };
+      card.querySelector('[data-c-angle]').addEventListener('change', (e) => patchField({ angle: e.target.value }));
+      card.querySelector('[data-c-move]').addEventListener('change', (e) => patchField({ move_kind: e.target.value }));
+      const focInp = card.querySelector('[data-c-focal]');
+      focInp.addEventListener('change', () => {
+        const v = Math.max(8, Math.min(600, parseInt(focInp.value || '35', 10) || 35));
+        focInp.value = String(v);
+        card.querySelectorAll('[data-c-fchip]').forEach(c => c.classList.toggle('active', Number(c.dataset.cFchip) === v));
+        patchField({ focal_mm: v });
+      });
+      card.querySelectorAll('[data-c-fchip]').forEach(chip => {
+        chip.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const v = Number(chip.dataset.cFchip);
+          focInp.value = String(v);
+          card.querySelectorAll('[data-c-fchip]').forEach(c => c.classList.toggle('active', c === chip));
+          patchField({ focal_mm: v });
+        });
+      });
+      card.querySelector('[data-c-done]').addEventListener('click', (e) => { e.stopPropagation(); closeExtMenus(); });
     } },
   ]);
 }
 
-async function insertShotNear(sceneId, afterId, prevShot, _unused) {
-  try {
-    const base = prevShot || {};
-    await api(`/api/v1/scenes/${sceneId}/shots`, 'POST', {
-      description: base.description || 'Inserted shot', size: base.size || 'medium',
-      angle: base.angle || 'eye_level', focal_mm: base.focal_mm || 35, duration_ms: 3500,
-      after_shot_id: afterId === '__start__' ? '' : afterId,
-    });
-    await loadStoryboardData(); drawStoryboard(); toast('Shot inserted');
-  } catch (e) { toast(e.message, true); }
-}
-
-function openMoveShotModal(shotId) {
-  const opts = (S.sbScenes || []).map(sc => `<option value="${esc(sc.id)}">Sc ${sc.scene_num} — ${esc(sc.heading)}</option>`).join('');
-  openModal('Move shot to scene', `<select class="sel" id="move-sc-sel" style="width:100%">${opts}</select>`,
-    `<button class="btn ghost" onclick="document.getElementById('modal-root').innerHTML=''">Cancel</button><button class="btn primary" id="move-sc-ok">Move shot</button>`);
-  document.getElementById('move-sc-ok').onclick = async () => {
-    const target = document.getElementById('move-sc-sel').value;
-    try {
-      await api('/api/v1/shots/move-to-scene', 'POST', { shot_ids: [shotId], scene_id: target, after_shot_id: '' });
-      closeModal(); await loadStoryboardData(); drawStoryboard(); toast('Shot moved');
-    } catch (e) { toast(e.message, true); }
-  };
-}
-
-export async function openShotDetailsModal(shotId) {
-  let sv = (S.sbShots || []).find(x => x.row.id === shotId);
-  if (!sv) { sv = await api(`/api/v1/shots/${shotId}`); }
+function openLightingPopover(anchorEl, shotId) {
+  const sv = (S.sbShots || []).find(x => x.row.id === shotId);
+  if (!sv) return;
   const r = sv.row;
-  const sc = (S.sbScenes || []).find(s => s.id === r.scene_id) || { heading: '' };
-  openModal(`Shot #${r.shot_number} — ${sc.heading}`, `
-    <div style="display:grid;grid-template-columns:1.25fr 1fr;gap:20px">
-      <div>
-        <div id="sd-media-box" style="background:#05070b;border-radius:10px;overflow:hidden;border:1px solid var(--line-strong);aspect-ratio:2.39/1;display:flex;align-items:center;justify-content:center">
-          ${sv.frame_asset ? `<img src="${esc(mediaUrl(sv.frame_asset))}" style="width:100%;height:100%;object-fit:contain">` : `<div class="muted">No frame yet</div>`}
-        </div>
-        <div style="display:flex;gap:7px;margin-top:10px;flex-wrap:wrap">
-          <button class="btn sm primary" id="sd-gen-frame">${icon('image', 12)} Render frame</button>
-          <button class="btn sm" id="sd-gen-video">${icon('film', 12)} Animate to video</button>
-          <button class="btn sm ghost" id="sd-takes">All takes (${sv.takes_count})</button>
-          <button class="btn sm ghost" id="sd-prompt-prev">Prompt preview</button>
-        </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:14px">
-          <div><label class="field-label">Status</label>${statusSelectHtml(r.status, 'class="sel" id="sd-status" style="width:100%"')}</div>
-          <div><label class="field-label">Duration (ms)</label><input type="number" class="inp" id="sd-dur" value="${r.duration_ms}" style="width:100%"></div>
-          <div><label class="field-label">Shot size</label><select class="sel" id="sd-size" style="width:100%">${SIZE_OPTS.map(o => `<option value="${o[0]}" ${r.size === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
-          <div><label class="field-label">Angle</label><select class="sel" id="sd-angle" style="width:100%">${ANGLE_OPTS.map(o => `<option value="${o[0]}" ${r.angle === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
-          <div><label class="field-label">Camera move</label><select class="sel" id="sd-move" style="width:100%">${MOVE_OPTS.map(o => `<option value="${o[0]}" ${r.move_kind === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></div>
-          <div><label class="field-label">Focal length (mm)</label><input type="number" class="inp" id="sd-focal" value="${r.focal_mm}" style="width:100%"></div>
-          <div><label class="field-label">Color temp (K)</label><input type="number" class="inp" id="sd-kelvin" value="${r.kelvin}" style="width:100%"></div>
-          <div><label class="field-label">Key direction</label><input class="inp" id="sd-keydir" value="${esc(r.key_dir)}" style="width:100%"></div>
-        </div>
-      </div>
-      <div>
-        <label class="field-label"><span>Description</span></label>
-        <textarea class="txt" id="sd-desc" style="width:100%">${esc(r.description)}</textarea>
-        <label class="field-label"><span>Action (motion prompt basis)</span></label>
-        <textarea class="txt" id="sd-action" style="width:100%;min-height:54px">${esc(r.action)}</textarea>
-        <label class="field-label"><span>Dialogue</span></label>
-        <textarea class="txt" id="sd-dlg" style="width:100%;min-height:48px">${esc(r.dialogue)}</textarea>
-        <label class="field-label"><span>Sound design</span></label>
-        <input class="inp" id="sd-sound" value="${esc(r.sound)}" style="width:100%">
-        <label class="field-label"><span>Prompt override</span></label>
-        <textarea class="txt" id="sd-pov" style="width:100%;min-height:54px" placeholder="Leave blank to use compiled prompt">${esc(r.prompt_override)}</textarea>
-        <div class="prompt-box" style="margin-top:12px;font-size:11px">${esc(sv.prompt_preview || '')}</div>
-      </div>
-    </div>
-  `, `<button class="btn ghost" id="sd-close">Close</button><button class="btn primary" id="sd-save">Save changes</button>`, 'xl');
-  document.getElementById('sd-close').onclick = closeModal;
-  document.getElementById('sd-takes').onclick = () => openTakesModal(shotId);
-  document.getElementById('sd-prompt-prev').onclick = async () => {
-    const res = await api('/api/v1/prompt-preview', 'POST', { subject: document.getElementById('sd-desc').value, action: document.getElementById('sd-action').value, size: document.getElementById('sd-size').value, angle: document.getElementById('sd-angle').value, focal_mm: parseInt(document.getElementById('sd-focal').value, 10), kelvin: parseInt(document.getElementById('sd-kelvin').value, 10), style: S.bundle.project.style_prompt || 'noir' });
-    openModal('Compiled prompt preview', `<div class="prompt-box" style="font-size:13px;line-height:1.6">${esc(res.prompt || res.image_prompt || JSON.stringify(res))}</div>`, '', 'wide');
-  };
-  document.getElementById('sd-gen-frame').onclick = async () => {
-    closeModal();
-    await stageItemsModal([{ kind: 'frame', shot_id: shotId, scene_id: r.scene_id, place_node: true }], 'Generate shot frame');
-  };
-  document.getElementById('sd-gen-video').onclick = async () => {
-    closeModal();
-    await stageItemsModal([{ kind: 'video', shot_id: shotId, scene_id: r.scene_id, place_node: true }], 'Generate motion clip');
-  };
-  document.getElementById('sd-save').onclick = async () => {
-    const patch = {
-      description: document.getElementById('sd-desc').value, action: document.getElementById('sd-action').value,
-      dialogue: document.getElementById('sd-dlg').value, sound: document.getElementById('sd-sound').value,
-      prompt_override: document.getElementById('sd-pov').value, status: document.getElementById('sd-status').value,
-      size: document.getElementById('sd-size').value, angle: document.getElementById('sd-angle').value,
-      move_kind: document.getElementById('sd-move').value,
-      focal_mm: parseInt(document.getElementById('sd-focal').value || '35', 10),
-      kelvin: parseInt(document.getElementById('sd-kelvin').value || '3200', 10),
-      key_dir: document.getElementById('sd-keydir').value,
-      duration_ms: parseInt(document.getElementById('sd-dur').value || '4000', 10),
-    };
-    try {
-      await api(`/api/v1/shots/${shotId}`, 'PATCH', patch);
-      closeModal();
-      S.sbLoadedOnce = false;
-      await renderStoryboardView();
-      toast('Shot saved');
-    } catch (e) { toast(e.message, true); }
-  };
+  const kelvinPresets = [[2700, '2700K warm tungsten'], [3200, '3200K tungsten'], [4300, '4300K neutral'], [5600, '5600K daylight'], [6500, '6500K overcast']];
+  const dirPresets = ['front', 'side left', 'side right', 'back', 'top', 'practical'];
+  const rowHtml = `<div class="sb-pop-card" style="min-width:284px">
+    <h4>Lighting</h4>
+    <label>Color temperature (K)<input type="number" data-l-kelvin value="${r.kelvin || ''}" placeholder="e.g. 5600" step="100" min="0" max="20000"></label>
+    <div class="sb-pop-chips">${kelvinPresets.map(([k, lbl]) => `<button type="button" class="sb-pop-chip" data-l-kchip="${k}" title="${esc(lbl)}">${k}K</button>`).join('')}</div>
+    <label>Key direction<input type="text" data-l-keydir value="${esc(r.key_dir || '')}" placeholder="e.g. camera left 45 degrees"></label>
+    <div class="sb-pop-chips">${dirPresets.map(d => `<button type="button" class="sb-pop-chip" data-l-dchip="${esc(d)}">${esc(d)}</button>`).join('')}</div>
+    <label>Light mood / contrast<input type="text" data-l-mood value="${esc(r.light_mood || '')}" placeholder="low-key / high-key"></label>
+    <div class="sb-pop-foot"><button type="button" class="sb-pop-btn-light" data-l-clear>Clear</button><button type="button" class="sb-pop-btn-dark" data-l-done>Done</button></div>
+  </div>`;
+  showExtMenu(anchorEl.getBoundingClientRect().left, anchorEl.getBoundingClientRect().bottom + 4, [
+    { rowHtml, bind: (card) => {
+      const patchLight = (body) => {
+        applyShotPatch(shotId, body, false).then(() => {
+          if (!activeSbRoot) return;
+          const svNow = (S.sbShots || []).find(x => x.row.id === shotId);
+          const btn = activeSbRoot.querySelector(`[data-light-pop="${CSS.escape(shotId)}"]`);
+          if (btn && svNow) btn.innerHTML = lightCellInnerHtml(svNow.row);
+        });
+      };
+      const kel = card.querySelector('[data-l-kelvin]');
+      const kd = card.querySelector('[data-l-keydir]');
+      const mood = card.querySelector('[data-l-mood]');
+      kel.addEventListener('change', () => patchLight({ kelvin: Math.max(0, parseInt(kel.value || '0', 10) || 0) }));
+      kd.addEventListener('change', () => patchLight({ key_dir: kd.value.trim() }));
+      mood.addEventListener('change', () => patchLight({ light_mood: mood.value.trim() }));
+      card.querySelectorAll('[data-l-kchip]').forEach(b => b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        kel.value = b.dataset.lKchip;
+        patchLight({ kelvin: Number(b.dataset.lKchip) });
+      }));
+      card.querySelectorAll('[data-l-dchip]').forEach(b => b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        kd.value = b.dataset.lDchip;
+        patchLight({ key_dir: b.dataset.lDchip });
+      }));
+      card.querySelector('[data-l-clear]').addEventListener('click', (e) => {
+        e.stopPropagation();
+        kel.value = ''; kd.value = ''; mood.value = '';
+        patchLight({ kelvin: 0, key_dir: '', light_mood: '' });
+      });
+      card.querySelector('[data-l-done]').addEventListener('click', (e) => { e.stopPropagation(); closeExtMenus(); });
+    } },
+  ]);
 }
 
-export async function openTakesModal(shotId, focusKind = '') {
-  let takes = await api(`/api/v1/shots/${shotId}/takes`);
-  let sv = (S.sbShots || []).find(x => x.row.id === shotId);
-  if (!sv) sv = await api(`/api/v1/shots/${shotId}`);
-  const r = sv.row;
-  let compareIds = [];
-  const renderGrid = (kindFilter) => {
-    const list = takes.filter(t => !kindFilter || t.kind === kindFilter);
-    const cards = list.map(t => {
-      const isVid = t.kind === 'video' || (t.asset_path || '').endsWith('.mp4');
-      const inUse = (kindFilter === 'video' || (!kindFilter && t.kind === 'video')) ? r.video_take_id === t.id : (t.kind === 'sketch' ? r.sketch_take_id === t.id : r.frame_take_id === t.id);
-      return `<div class="take-card ${inUse ? 'in-use' : ''}" style="display:flex;flex-direction:column">
-        <div style="position:relative;cursor:pointer" data-play-take="${esc(t.id)}" data-asset="${esc(mediaUrl(t.asset_path))}" data-kind="${esc(t.kind)}">
-          ${t.thumb_path ? `<img src="${esc(mediaUrl(t.thumb_path))}" loading="lazy">` : `<div style="aspect-ratio:2.39/1;display:flex;align-items:center;justify-content:center;background:var(--bg-3)">${esc(t.status)}</div>`}
-          ${isVid && t.status === 'succeeded' ? `<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center"><span style="background:rgba(0,0,0,.55);border-radius:50%;padding:8px 10px;color:#fff">${icon('play', 18)}</span></div>` : ''}
-          ${t.status !== 'succeeded' ? `<div class="badge gold" style="position:absolute;top:7px;left:7px">${esc(t.status)}</div>` : ''}
-          ${inUse ? `<div class="badge green" style="position:absolute;top:7px;right:7px">In cut</div>` : ''}
-        </div>
-        <div style="padding:8px 9px;font-size:10.5px;color:var(--text-2);flex:1">
-          <div style="color:var(--text-0);font-weight:500">${esc(t.label || t.kind)} · ${esc(t.model || '')}</div>
-          <div class="mono" style="margin-top:3px">seed ${t.seed} · ${t.duration_ms || 0}ms · $${((t.cost_cents || 0) / 100).toFixed(2)}</div>
-        </div>
-        <div style="padding:7px 8px;border-top:1px solid var(--line);display:flex;gap:5px;flex-wrap:wrap">
-          ${t.status === 'succeeded' ? `<button class="btn sm primary" data-use-take="${esc(t.id)}" data-tkind="${esc(t.kind)}">Use this take</button>` : ''}
-          ${t.status === 'succeeded' && t.kind !== 'video' ? `<button class="btn sm" data-anim-take="${esc(t.id)}">Animate</button>` : ''}
-          ${t.status === 'succeeded' ? `<button class="btn sm ghost" data-cmp-take="${esc(t.id)}" title="Compare side-by-side">A/B</button>` : ''}
-          <button class="btn sm ghost" data-del-take="${esc(t.id)}" style="margin-left:auto;color:var(--red)">×</button>
-        </div>
-      </div>`;
-    }).join('');
-    return cards || `<div class="muted" style="padding:24px;text-align:center">No ${esc(kindFilter || '')} takes yet.</div>`;
-  };
-
-  openModal(`Takes — Shot #${r.shot_number}`, `
-    <div style="display:flex;gap:6px;align-items:center;margin-bottom:14px;flex-wrap:wrap">
-      <div class="seg-control" id="takes-filter">
-        <button class="seg-btn active" data-tk="">All</button>
-        <button class="seg-btn" data-tk="frame">Frames</button>
-        <button class="seg-btn" data-tk="video">Video</button>
-        <button class="seg-btn" data-tk="sketch">Sketches</button>
-      </div>
-      <div style="flex:1"></div>
-      <button class="btn sm" id="tk-new-frame">+ New frame take</button>
-      <button class="btn sm" id="tk-new-video">+ New video take</button>
-    </div>
-    <div id="tk-grid" class="takes-grid" style="grid-template-columns:repeat(3,1fr)"></div>
-    <div id="tk-player" style="margin-top:14px"></div>
-    <div id="tk-compare" style="margin-top:14px"></div>
-  `, `<button class="btn ghost" id="tk-close">Close</button>`, 'xl');
-
-  const drawGrid = (kf = '') => {
-    document.getElementById('tk-grid').innerHTML = renderGrid(kf);
-    document.querySelectorAll('#tk-grid [data-use-take]').forEach(b => {
-      b.onclick = async () => {
-        const t = takes.find(x => x.id === b.dataset.useTake);
-        try {
-          const kind = b.dataset.tkind === 'video' ? 'video' : b.dataset.tkind === 'sketch' ? 'sketch' : 'frame';
-          await api(`/api/v1/shots/${shotId}/select-take`, 'POST', { kind, take_id: t.id });
-          toast('Take placed in cut');
-          closeModal();
-          S.sbLoadedOnce = false;
-          if (S.tab === 'storyboard') await renderStoryboardView();
-          if (window.__appActions) window.__appActions.refreshCurrentView(true);
-        } catch (e) { toast(e.message, true); }
-      };
-    });
-    document.querySelectorAll('#tk-grid [data-anim-take]').forEach(b => {
-      b.onclick = async () => {
-        closeModal();
-        await stageItemsModal([{ kind: 'video', shot_id: shotId, scene_id: r.scene_id, prompt: '', place_node: true }], 'Animate frame');
-      };
-    });
-    document.querySelectorAll('#tk-grid [data-del-take]').forEach(b => {
-      b.onclick = async () => {
-        if (!confirm('Delete this take?')) return;
-        try {
-          await api(`/api/v1/takes/${b.dataset.delTake}`, 'DELETE');
-          takes = takes.filter(t => t.id !== b.dataset.delTake);
-          drawGrid(kf);
-        } catch (e) { toast(e.message, true); }
-      };
-    });
-    document.querySelectorAll('#tk-grid [data-cmp-take]').forEach(b => {
-      b.onclick = () => {
-        if (compareIds.includes(b.dataset.cmpTake)) compareIds = compareIds.filter(x => x !== b.dataset.cmpTake);
-        else { compareIds.push(b.dataset.cmpTake); if (compareIds.length > 2) compareIds.shift(); }
-        const chosen = compareIds.map(id => takes.find(t => t.id === id)).filter(Boolean);
-        document.getElementById('tk-compare').innerHTML = chosen.length === 2 ? `
-          <div style="font-weight:600;font-size:12px;color:var(--gold);margin-bottom:8px">A / B Compare</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">${chosen.map((t, i) => `
-            <div style="border:1px solid var(--line-strong);border-radius:9px;overflow:hidden">
-              <div style="padding:6px 10px;background:var(--bg-3);font-size:11px;color:var(--text-0)">${i === 0 ? 'A' : 'B'} — ${esc(t.label || t.id)} · seed ${t.seed}</div>
-              ${t.kind === 'video' || (t.asset_path || '').endsWith('.mp4') ? `<video src="${esc(mediaUrl(t.asset_path))}" controls loop style="width:100%"></video>` : `<img src="${esc(mediaUrl(t.asset_path))}" style="width:100%;display:block">`}
-            </div>`).join('')}</div>` : `<div class="muted" style="font-size:11px;margin-top:4px">${chosen.length}/2 selected for comparison</div>`;
-      };
-    });
-    document.querySelectorAll('#tk-grid [data-play-take]').forEach(b => {
-      b.onclick = () => {
-        if (b.dataset.kind !== 'video' && !b.dataset.asset.endsWith('.mp4')) return;
-        document.getElementById('tk-player').innerHTML = `<video src="${esc(b.dataset.asset)}" controls autoplay loop style="width:100%;max-height:420px;border-radius:10px;background:#000"></video>`;
-        window.__stopModalMedia = () => { const v = document.querySelector('#tk-player video'); if (v) v.pause(); };
-      };
-    });
-  };
-  drawGrid(focusKind || '');
-  document.querySelectorAll('#takes-filter .seg-btn').forEach(b => {
-    b.onclick = () => {
-      document.querySelectorAll('#takes-filter .seg-btn').forEach(x => x.classList.toggle('active', x === b));
-      drawGrid(b.dataset.tk);
-    };
+function openSoundMenu(anchorBtn, shotId) {
+  const sv = (S.sbShots || []).find(x => x.row.id === shotId);
+  if (!sv) return;
+  const cues = ['Silence', 'Room tone', 'Wind', 'Footsteps', 'Rain', 'Score swell', 'Distant traffic', 'Door creak'];
+  const items = cues.map(c => ({
+    label: c, icon: 'audio',
+    action: () => {
+      const inp = activeSbRoot && activeSbRoot.querySelector(`input[data-shot="${CSS.escape(shotId)}"][data-field="sound"]`);
+      if (inp) inp.value = c;
+      scheduleTextPatch(shotId, 'sound', c, true);
+    },
+  }));
+  items.push({ divider: true }, {
+    label: 'Clear sound text', action: () => {
+      const inp = activeSbRoot && activeSbRoot.querySelector(`input[data-shot="${CSS.escape(shotId)}"][data-field="sound"]`);
+      if (inp) inp.value = '';
+      scheduleTextPatch(shotId, 'sound', '', true);
+    },
   });
-  document.getElementById('tk-close').onclick = closeModal;
-  document.getElementById('tk-new-frame').onclick = async () => {
-    closeModal();
-    await stageItemsModal([{ kind: 'frame', shot_id: shotId, scene_id: r.scene_id }], 'New frame take');
+  const r = anchorBtn.getBoundingClientRect();
+  showExtMenu(r.right - 210, r.bottom + 4, items);
+}
+
+/* ============================ Drag & drop + shot CRUD ============================ */
+
+function shotsInScene(sid) {
+  return allShotsOrdered().filter(sv => sv.row.scene_id === sid);
+}
+
+function cleanDragIndicators() {
+  if (!activeSbRoot) return;
+  activeSbRoot.querySelectorAll('.drop-before, .drop-after, .sb-dragging').forEach(el => {
+    el.classList.remove('drop-before', 'drop-after', 'sb-dragging');
+  });
+}
+
+function onRootDragStart(e) {
+  const h = e.target && e.target.closest ? e.target.closest('[data-num-handle]') : null;
+  if (!h) return;
+  dragShotId = h.dataset.numHandle;
+  try {
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', dragShotId);
+  } catch {}
+  const tr = h.closest('tr');
+  if (tr) setTimeout(() => tr.classList.add('sb-dragging'), 0);
+}
+
+function onRootDragOver(e) {
+  if (!dragShotId) return;
+  const t = e.target && e.target.closest ? e.target.closest('tr[data-shot-row], tr[data-drop-scene]') : null;
+  if (!t) return;
+  e.preventDefault();
+  try { e.dataTransfer.dropEffect = 'move'; } catch {}
+  activeSbRoot.querySelectorAll('.drop-before, .drop-after').forEach(el => el.classList.remove('drop-before', 'drop-after'));
+  if (t.dataset.shotRow === dragShotId) return;
+  if (t.classList.contains('sb-add-shot-row')) {
+    t.classList.add('drop-before');
+  } else {
+    const rect = t.getBoundingClientRect();
+    t.classList.add(e.clientY < rect.top + rect.height / 2 ? 'drop-before' : 'drop-after');
+  }
+}
+
+function onRootDragLeave(e) {
+  const t = e.target && e.target.closest ? e.target.closest('tr[data-shot-row], tr[data-drop-scene]') : null;
+  if (t && (!e.relatedTarget || !t.contains(e.relatedTarget))) t.classList.remove('drop-before', 'drop-after');
+}
+
+async function onRootDrop(e) {
+  if (!dragShotId) return;
+  const t = e.target && e.target.closest ? e.target.closest('tr[data-shot-row], tr[data-drop-scene]') : null;
+  if (!t) { cleanDragIndicators(); return; }
+  e.preventDefault();
+  e.stopPropagation();
+
+  const draggedId = dragShotId;
+  const draggedSv = (S.sbShots || []).find(x => x.row.id === draggedId);
+  if (!draggedSv) { dragShotId = null; cleanDragIndicators(); return; }
+  const srcScene = draggedSv.row.scene_id;
+  const targetScene = t.dataset.shotRow ? t.dataset.sceneRow : t.dataset.dropScene;
+  if (!targetScene) { dragShotId = null; cleanDragIndicators(); return; }
+
+  let orderedIds = shotsInScene(targetScene).map(sv => sv.row.id).filter(id => id !== draggedId);
+  let insertIdx = orderedIds.length;
+  if (t.dataset.shotRow && t.dataset.shotRow !== draggedId) {
+    const tid = t.dataset.shotRow;
+    const baseIdx = orderedIds.indexOf(tid);
+    if (baseIdx >= 0) {
+      const rect = t.getBoundingClientRect();
+      const after = e.clientY >= rect.top + rect.height / 2;
+      insertIdx = baseIdx + (after ? 1 : 0);
+    }
+  }
+  orderedIds.splice(insertIdx, 0, draggedId);
+
+  dragShotId = null;
+  lastDragEndAt = Date.now();
+  cleanDragIndicators();
+  try {
+    if (srcScene !== targetScene) {
+      const prevId = insertIdx > 0 ? orderedIds[insertIdx - 1] : '';
+      await api('/api/v1/shots/move-to-scene', 'POST', { shot_ids: [draggedId], scene_id: targetScene, after_shot_id: prevId });
+    }
+    await api('/api/v1/shots/reorder', 'POST', { project_id: S.projectId, scene_id: targetScene, ordered_ids: orderedIds });
+    await loadStoryboardData();
+    renderTableArea();
+    toast(srcScene !== targetScene ? 'Shot moved & ordered' : 'Shot order updated');
+  } catch (err) {
+    toast(err.message, true, 5000);
+    loadStoryboardData().then(() => renderTableArea()).catch(() => {});
+  }
+}
+
+function onRootDragEnd() {
+  if (dragShotId) lastDragEndAt = Date.now();
+  dragShotId = null;
+  cleanDragIndicators();
+}
+
+async function addShotToScene(sceneId, afterShotId = '', overrides = {}, focusAfter = true) {
+  if (!sceneId) { toast('No scene available — create a scene first', true); return null; }
+  const body = Object.assign({
+    description: 'New shot', purpose: 'coverage', size: 'medium', angle: 'eye_level',
+    focal_mm: 35, move_kind: 'static', move_speed: 'slow', duration_ms: 4000, after_shot_id: afterShotId || '',
+  }, overrides, { after_shot_id: afterShotId || '' });
+  const res = await api(`/api/v1/scenes/${sceneId}/shots`, 'POST', body);
+  collapsedScenes.delete(sceneId);
+  await loadStoryboardData();
+  const newRow = res && (res.row || res);
+  const newId = newRow && newRow.id;
+  if (focusAfter && newId) sbLastFocusShotId = newId;
+  if (activeSbRoot && activeSbRoot.isConnected) renderTableArea();
+  return res;
+}
+
+async function reorderWithinScene(sceneId, ids) {
+  try {
+    await api('/api/v1/shots/reorder', 'POST', { project_id: S.projectId, scene_id: sceneId, ordered_ids: ids });
+    await loadStoryboardData();
+    renderTableArea();
+  } catch (e) { toast(e.message, true, 5000); }
+}
+
+async function moveShotIdsToScene(ids, targetSceneId) {
+  try {
+    await api('/api/v1/shots/move-to-scene', 'POST', { shot_ids: ids, scene_id: targetSceneId, after_shot_id: '' });
+    ids.forEach(id => S.sbSelected.delete(id));
+    await loadStoryboardData();
+    renderTableArea({ force: true });
+    toast(`${ids.length} shot${ids.length === 1 ? '' : 's'} moved`);
+  } catch (e) { toast(e.message, true, 5000); }
+}
+
+async function deleteShotIds(ids, labelCount) {
+  if (!ids.length) return;
+  try {
+    const res = await api('/api/v1/shots/delete', 'POST', { ids });
+    const n = res && res.n !== undefined ? res.n : ids.length;
+    ids.forEach(id => S.sbSelected.delete(id));
+    await loadStoryboardData();
+    renderTableArea({ force: true });
+    toast(`${labelCount || n} shot${(labelCount || n) === 1 ? '' : 's'} deleted (Ctrl+Z to undo)`);
+  } catch (e) { toast(e.message, true, 5000); }
+}
+
+async function makeSceneStoryboard(sid) {
+  const list = shotsInScene(sid);
+  if (!list.length) { toast('No shots in this scene yet — plan or add shots first', true); return; }
+  const items = list.map(sv => ({ kind: 'frame', shot_id: sv.row.id, scene_id: sid, place_node: true }));
+  const sc = orderedScenes().find(s => s.id === sid);
+  await stageItemsModal(items, `Make storyboard — SC ${sc ? sceneNumOf(sc) : ''} frames`);
+}
+
+function openSceneMenu(x, y, sid) {
+  showExtMenu(x, y, [
+    { label: 'Plan shots with Director…', icon: 'spark', action: () => openPlanModal(sid) },
+    { label: '+ Add shot', icon: 'plus', action: () => { const l = shotsInScene(sid); addShotToScene(sid, l.length ? l[l.length - 1].row.id : '', {}, true); } },
+    { label: 'Make storyboard frames', icon: 'image', action: () => makeSceneStoryboard(sid) },
+    { label: 'Open scene canvas', icon: 'canvas', action: () => { if (window.__appActions && window.__appActions.openScene) window.__appActions.openScene(sid); } },
+    { divider: true },
+    { label: 'Expand all scenes', action: () => { collapsedScenes.clear(); renderTableArea(); } },
+    { label: 'Collapse all scenes', action: () => { orderedScenes().forEach(s => collapsedScenes.add(s.id)); renderTableArea(); } },
+  ]);
+}
+
+function openRowMenu(x, y, shotId, sceneId) {
+  const list = shotsInScene(sceneId);
+  const idx = list.findIndex(s => s.row.id === shotId);
+  const sv = idx >= 0 ? list[idx] : (S.sbShots || []).find(x => x.row.id === shotId);
+  if (!sv) return;
+  const r = sv.row;
+  const scenes = orderedScenes();
+
+  const insertAbove = () => {
+    const prevId = idx > 0 ? list[idx - 1].row.id : '';
+    return addShotToScene(sceneId, prevId, {}, true).catch(e => toast(e.message, true));
   };
-  document.getElementById('tk-new-video').onclick = async () => {
-    closeModal();
-    await stageItemsModal([{ kind: 'video', shot_id: shotId, scene_id: r.scene_id }], 'New motion take');
+  const insertBelow = () => addShotToScene(sceneId, shotId, {}, true).catch(e => toast(e.message, true));
+  const duplicate = () => addShotToScene(sceneId, shotId, {
+    description: r.description || 'Shot copy', purpose: r.purpose || 'coverage', size: r.size || 'medium',
+    angle: r.angle || 'eye_level', focal_mm: r.focal_mm || 35, move_kind: r.move_kind || 'static', duration_ms: r.duration_ms || 4000,
+  }, false).then(() => toast('Shot duplicated')).catch(e => toast(e.message, true));
+
+  const moveBy = async (delta) => {
+    const ids = list.map(s => s.row.id);
+    const j = idx + delta;
+    if (j < 0 || j >= ids.length || idx < 0) return;
+    const tmp = ids[idx]; ids[idx] = ids[j]; ids[j] = tmp;
+    await reorderWithinScene(sceneId, ids);
+  };
+
+  const copyCam = () => {
+    const cam = { size: r.size, angle: r.angle, move_kind: r.move_kind, focal_mm: r.focal_mm, kelvin: r.kelvin, key_dir: r.key_dir };
+    sbCamClipboard = [cam];
+    if (navigator.clipboard) navigator.clipboard.writeText(JSON.stringify(cam, null, 2)).catch(() => {});
+    toast('Camera settings copied');
+  };
+  const pasteCam = async () => {
+    if (!sbCamClipboard.length) return;
+    const c = sbCamClipboard[0];
+    const body = { shot_ids: [shotId], size: c.size, angle: c.angle, move_kind: c.move_kind, focal_mm: c.focal_mm, kelvin: c.kelvin };
+    await api('/api/v1/shots/batch-patch', 'POST', body);
+    await loadStoryboardData();
+    renderTableArea();
+    toast('Camera settings pasted');
+  };
+
+  showExtMenu(x, y, [
+    { label: 'Open shot details', icon: 'frame', action: () => openShotDetailsModal(shotId) },
+    { label: 'Open takes', icon: 'layers', action: () => openTakesModal(shotId) },
+    { divider: true },
+    { label: 'Insert shot above', icon: 'plus', action: insertAbove },
+    { label: 'Insert shot below', icon: 'plus', action: insertBelow },
+    { label: 'Move up', icon: 'chevD', disabled: idx <= 0, action: () => moveBy(-1) },
+    { label: 'Move down', icon: 'chevD', disabled: idx < 0 || idx >= list.length - 1, action: () => moveBy(1) },
+    { label: 'Duplicate shot', icon: 'studio', action: duplicate },
+    { label: 'Move to scene…', icon: 'map', disabled: scenes.length <= 1, children: scenes.filter(s => s.id !== sceneId).map(s => ({
+      label: `Sc ${sceneNumOf(s)} · ${(s.heading || '').slice(0, 32)}`,
+      action: () => moveShotIdsToScene([shotId], s.id),
+    })) },
+    { divider: true },
+    { label: 'Copy camera settings', icon: 'film', action: copyCam },
+    { label: 'Paste camera settings', icon: 'film', disabled: !sbCamClipboard.length, action: () => pasteCam().catch(e => toast(e.message, true)) },
+    { divider: true },
+    { label: 'Stage storyboard frame', icon: 'image', action: () => stageItemsModal([{ kind: 'frame', shot_id: shotId, scene_id: sceneId }], 'Stage storyboard frame') },
+    { label: 'Stage video', icon: 'video', action: () => stageItemsModal([{ kind: 'video', shot_id: shotId, scene_id: sceneId }], 'Stage shot video') },
+    { label: 'Reset take selection to auto', icon: 'undo', action: async () => {
+      try {
+        await api(`/api/v1/shots/${shotId}/reset-selection`, 'POST');
+        await loadStoryboardData();
+        renderTableArea();
+        toast('Take selection reset to newest finished takes');
+      } catch (e) { toast(e.message, true, 4000); }
+    } },
+    { divider: true },
+    { label: 'Delete shot', icon: 'x', danger: true, action: () => {
+      if (!confirm('Delete this shot? Takes are unlinked (Ctrl+Z undo is available).')) return;
+      deleteShotIds([shotId]);
+    } },
+  ]);
+}
+
+/* ============================ Bulk bar ============================ */
+
+function renderBulkBar() {
+  if (!activeSbRoot) return;
+  const mount = activeSbRoot.querySelector('#sb-bulk-mount');
+  if (!mount) return;
+  const n = S.sbSelected.size;
+  if (!n) { mount.innerHTML = ''; mount.style.display = 'none'; return; }
+  mount.style.display = 'block';
+  const scenes = orderedScenes();
+  mount.innerHTML = `<div class="sb-bulk-bar" role="toolbar" aria-label="Bulk shot actions">
+    <span class="sb-bulk-count">${n} selected</span>
+    <button type="button" data-bulk="clear" title="Clear selection" style="padding:4px 8px">×</button>
+    <span class="sb-bulk-sep"></span>
+    <select id="sb-bulk-status" title="Set status for selected shots"><option value="">Status…</option>${Object.entries(STATUS_META).map(([k, m]) => `<option value="${k}">${esc(m.label)}</option>`).join('')}</select>
+    <select id="sb-bulk-size" title="Set shot size for selected shots"><option value="">Shot size…</option>${SIZE_OPTS.map(o => `<option value="${esc(o[0])}">${esc(o[1])}</option>`).join('')}</select>
+    <select id="sb-bulk-angle" title="Set camera angle"><option value="">Angle…</option>${ANGLE_OPTS.map(o => `<option value="${esc(o[0])}">${esc(o[1])}</option>`).join('')}</select>
+    <select id="sb-bulk-move" title="Set camera movement"><option value="">Move…</option>${MOVE_OPTS.map(o => `<option value="${esc(o[0])}">${esc(o[1])}</option>`).join('')}</select>
+    <span class="sb-bulk-sep"></span>
+    <button type="button" data-bulk="stage-frames">Stage frames</button>
+    <button type="button" data-bulk="stage-videos">Stage videos</button>
+    <button type="button" data-bulk="copy-cam">Copy camera</button>
+    <button type="button" data-bulk="paste-cam" ${sbCamClipboard.length ? '' : 'disabled'} title="Apply first copied camera settings to selected shots">Paste camera</button>
+    <span class="sb-bulk-sep"></span>
+    <select id="sb-bulk-move-scene" title="Move selected shots to another scene"><option value="">Move to scene…</option>${scenes.map(s => `<option value="${esc(s.id)}">Sc ${esc(String(sceneNumOf(s)))} · ${esc((s.heading || '').slice(0, 26))}</option>`).join('')}</select>
+    <button type="button" data-bulk="export" title="Export selected shots to CSV">Export CSV</button>
+    <button type="button" class="sb-bulk-danger" data-bulk="delete">Delete</button>
+  </div>`;
+
+  mount.querySelectorAll('[data-bulk]').forEach(b => {
+    b.addEventListener('click', async () => {
+      const act = b.dataset.bulk;
+      const ids = Array.from(S.sbSelected);
+      if (!ids.length && act !== 'clear') return;
+      if (act === 'clear') { S.sbSelected.clear(); renderTableArea(); return; }
+      if (act === 'stage-frames') {
+        const items = ids.map(id => { const sv = (S.sbShots || []).find(x => x.row.id === id); return { kind: 'frame', shot_id: id, scene_id: sv ? sv.row.scene_id : '' }; });
+        await stageItemsModal(items, `Stage storyboard frames (${ids.length} shots)`);
+      } else if (act === 'stage-videos') {
+        const items = ids.map(id => { const sv = (S.sbShots || []).find(x => x.row.id === id); return { kind: 'video', shot_id: id, scene_id: sv ? sv.row.scene_id : '' }; });
+        await stageItemsModal(items, `Stage videos (${ids.length} shots)`);
+      } else if (act === 'copy-cam') {
+        const cams = ids.map(id => {
+          const r = ((S.sbShots || []).find(x => x.row.id === id) || { row: {} }).row;
+          return { shot_id: id, size: r.size, angle: r.angle, move_kind: r.move_kind, focal_mm: r.focal_mm, kelvin: r.kelvin, key_dir: r.key_dir };
+        });
+        sbCamClipboard = cams;
+        if (navigator.clipboard) navigator.clipboard.writeText(JSON.stringify(cams, null, 2)).catch(() => {});
+        toast(`Copied camera for ${ids.length} shots`);
+        renderBulkBar();
+      } else if (act === 'paste-cam') {
+        if (!sbCamClipboard.length) return;
+        const c = sbCamClipboard[0];
+        try {
+          await api('/api/v1/shots/batch-patch', 'POST', { shot_ids: ids, size: c.size, angle: c.angle, move_kind: c.move_kind, focal_mm: c.focal_mm, kelvin: c.kelvin });
+          await loadStoryboardData();
+          renderTableArea();
+          toast(`Camera settings pasted to ${ids.length} shot(s) (Ctrl+Z to undo)`);
+        } catch (e) { toast(e.message, true, 4500); }
+      } else if (act === 'export') {
+        exportShotsCsv(ids);
+      } else if (act === 'delete') {
+        if (!confirm(`Delete ${ids.length} selected shots? Undo is available via Ctrl+Z.`)) return;
+        await deleteShotIds(ids, ids.length);
+      }
+    });
+  });
+}
+
+async function handleBulkControlChange(sel) {
+  const ids = Array.from(S.sbSelected);
+  const v = sel.value;
+  if (!ids.length || !v) return;
+  sel.value = '';
+  if (sel.id === 'sb-bulk-status') await bulkPatch(ids, { status: v });
+  else if (sel.id === 'sb-bulk-size') await bulkPatch(ids, { size: v });
+  else if (sel.id === 'sb-bulk-angle') await bulkPatch(ids, { angle: v });
+  else if (sel.id === 'sb-bulk-move') await bulkPatch(ids, { move_kind: v });
+  else if (sel.id === 'sb-bulk-move-scene') await moveShotIdsToScene(ids, v);
+}
+
+async function bulkPatch(ids, body) {
+  if (!ids.length) return;
+  try {
+    await api('/api/v1/shots/batch-patch', 'POST', Object.assign({ shot_ids: ids }, body));
+    await loadStoryboardData();
+    renderTableArea();
+    toast(`Updated ${ids.length} shot${ids.length === 1 ? '' : 's'} (Ctrl+Z to undo)`);
+  } catch (e) { toast(e.message, true, 4500); }
+}
+
+function csvCell(v) {
+  const s = v === null || v === undefined ? '' : String(v);
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+function exportShotsCsv(ids) {
+  const idSet = ids ? new Set(ids) : null;
+  const scMap = sceneMapById();
+  const list = allShotsOrdered().filter(sv => (!idSet || idSet.has(sv.row.id)));
+  if (!list.length) { toast('No shots to export'); return; }
+  const head = ['scene_num', 'shot_number', 'description', 'size', 'angle', 'move_kind', 'focal_mm', 'kelvin', 'key_dir', 'dialogue', 'sound', 'duration_ms', 'status'];
+  const lines = [head.join(',')];
+  list.forEach(sv => {
+    const r = sv.row;
+    const sc = scMap[r.scene_id] || {};
+    lines.push([
+      sceneNumOf(sc), r.shot_number, r.description || '', r.size || '', r.angle || '', r.move_kind || '',
+      r.focal_mm || 0, r.kelvin || 0, r.key_dir || '', r.dialogue || '', r.sound || '', r.duration_ms || 0, r.status || '',
+    ].map(csvCell).join(','));
+  });
+  downloadTextFile('storyboard-shots.csv', '\ufeff' + lines.join('\n'), 'text/csv;charset=utf-8');
+  toast(`Exported ${list.length} shots to CSV`);
+}
+
+/* ============================ Empty state & planning modals ============================ */
+
+async function handleEmptyAction(act, btn) {
+  if (act === 'write-story') {
+    if (window.__appActions && window.__appActions.switchTab) window.__appActions.switchTab('story');
+    return;
+  }
+  if (act === 'import-script') {
+    const m = await import('./views_story.js').catch(() => null);
+    if (m && m.openImportModal) m.openImportModal();
+    return;
+  }
+  if (act === 'ask-agent') {
+    if (window.__appActions && window.__appActions.switchTab) {
+      await window.__appActions.switchTab('canvas');
+      setTimeout(() => {
+        const ta = document.getElementById('chat-textarea');
+        if (ta) {
+          ta.value = 'Help me write the opening scene of my film in screenplay format from my idea. ';
+          ta.focus();
+        }
+      }, 250);
+    }
+    return;
+  }
+  if (act === 'by-hand') {
+    const scenes = orderedScenes();
+    const sel = activeSbRoot && activeSbRoot.querySelector('#sb-empty-sc-sel');
+    const sid = (sel && sel.value) || S.activeSceneId || (scenes[0] && scenes[0].id);
+    if (!sid) { toast('Create a scene in Story first to add a shot', true); return; }
+    try {
+      collapsedScenes.clear();
+      await addShotToScene(sid, '', {}, true);
+      toast('Added a shot — type its description below Picture');
+    } catch (e) { toast(e.message, true, 5000); }
+    return;
+  }
+  if (act === 'plan-my') {
+    btn.disabled = true;
+    btn.textContent = 'Planning shots…';
+    try {
+      const res = await api('/api/v1/storyboard/plan-all', 'POST', {
+        project_id: S.projectId, mode: 'append', make_frames: false, density: 'standard',
+      });
+      toast(`Planned ${res.shots_created || 0} shots across ${res.scenes_planned || 0} scenes`);
+      await loadStoryboardData();
+      if (activeSbRoot && activeSbRoot.isConnected) {
+        drawShellAndTable(activeSbRoot);
+      }
+      if (window.__appActions && window.__appActions.triggerPoll) window.__appActions.triggerPoll();
+    } catch (e) {
+      toast(e.message, true, 5000);
+      btn.disabled = false;
+      btn.textContent = 'Plan my shots';
+    }
+  }
+}
+
+export function openPlanModal(sid, onDone) {
+  const scenes = orderedScenes();
+  sid = sid || S.activeSceneId || (scenes[0] && scenes[0].id);
+  if (!sid) { toast('No scene found — add a scene in Story first', true); return; }
+  const sc = scenes.find(s => s.id === sid) || { heading: 'Scene', scene_num: '' };
+  const existingCount = (S.sbShots || []).filter(sv => sv.row.scene_id === sid).length;
+
+  openModal(`Plan shots — SC ${sceneNumOf(sc) || ''}`, `
+    <div class="muted" style="font-size:12.5px;margin-bottom:12px">${esc(sc.heading || 'Scene')} · currently ${existingCount} shot(s)</div>
+    <label class="field-label"><span>Coverage density</span></label>
+    <div class="preset-chips" id="sb-plan-density">
+      <button type="button" class="preset-chip" data-d="lean">Lean (essential)</button>
+      <button type="button" class="preset-chip active" data-d="standard">Standard (film-literate)</button>
+      <button type="button" class="preset-chip" data-d="rich">Rich (full coverage)</button>
+    </div>
+    <label class="field-label" style="margin-top:14px"><span>Shot table update</span></label>
+    <select class="sel" id="sb-plan-mode" style="width:100%">
+      <option value="append">Add to existing shots (append)</option>
+      <option value="replace">Replace existing shots</option>
+    </select>
+    <div id="sb-plan-replace-warn" style="display:none;margin-top:9px;padding:9px 11px;border-radius:7px;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;font-size:12px;line-height:1.45">
+      Replace existing ${existingCount} shots (undoable) — planned shots will atomically replace this scene's current shots. Press Ctrl+Z to undo.
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:12.5px;color:#333;cursor:pointer">
+      <input type="checkbox" class="sb-check" id="sb-plan-make-frames"> Also stage storyboard frames for the planned shots
+    </label>
+    <div class="muted" style="font-size:11.5px;margin-top:8px;line-height:1.5">The film-literate planner reads script beats, dialogue and action and lays out coverage with lens, angle, lighting and sound. Storyboard frames follow your approval policy.</div>
+  `, `<button type="button" class="btn ghost" id="sb-plan-cancel">Cancel</button><button type="button" class="btn primary sb-btn-dark" id="sb-plan-go">Plan shots</button>`, 'wide light-modal sb-light-modal');
+
+  const root = document.getElementById('modal-root');
+  const scope = root.querySelector('.modal') || root;
+  let density = 'standard';
+  scope.querySelectorAll('#sb-plan-density .preset-chip').forEach(b => {
+    b.addEventListener('click', () => {
+      density = b.dataset.d;
+      scope.querySelectorAll('#sb-plan-density .preset-chip').forEach(x => x.classList.toggle('active', x === b));
+    });
+  });
+  scope.querySelector('#sb-plan-mode').addEventListener('change', (e) => {
+    scope.querySelector('#sb-plan-replace-warn').style.display = e.target.value === 'replace' ? 'block' : 'none';
+  });
+  scope.querySelector('#sb-plan-cancel').onclick = closeModal;
+  scope.querySelector('#sb-plan-go').onclick = async () => {
+    const btn = scope.querySelector('#sb-plan-go');
+    btn.disabled = true;
+    btn.textContent = 'Planning…';
+    const mode = scope.querySelector('#sb-plan-mode').value;
+    const make_frames = scope.querySelector('#sb-plan-make-frames').checked;
+    try {
+      const res = await api(`/api/v1/scenes/${sid}/plan-shots`, 'POST', { density, mode, make_frames });
+      closeModal();
+      const nMade = (res.shots || []).length;
+      const extraMsg = make_frames && !res.approval_id && res.enqueued ? ` · ${res.enqueued} frame job(s) queued` : '';
+      toast(`Planned ${nMade} shot${nMade === 1 ? '' : 's'}${mode === 'replace' ? ' (replaced previous)' : ''}${extraMsg}`);
+      await loadStoryboardData().catch(() => {});
+      if (activeSbRoot && activeSbRoot.isConnected) renderTableArea({ force: true });
+      if (onDone) { try { onDone(res); } catch {} }
+      if (window.__appActions && window.__appActions.triggerPoll) window.__appActions.triggerPoll();
+      if (res.approval_id) {
+        const av = await api(`/api/v1/approvals/${res.approval_id}`);
+        renderApprovalDecisionUI(av, `Approve storyboard frames — SC ${sceneNumOf(sc)}`);
+      }
+    } catch (e) {
+      btn.disabled = false;
+      btn.textContent = 'Plan shots';
+      toast(e.message, true, 5500);
+    }
+  };
+}
+
+function openPlanAllModal(preset = null) {
+  const scenes = orderedScenes();
+  const p = preset || {};
+  const initMode = p.mode || 'append';
+  const totalShots = (S.sbShots || []).length;
+
+  openModal('Plan shots across script', `
+    <div class="muted" style="font-size:12.5px;margin-bottom:12px">Breaks ${scenes.length} scene(s) into shot coverage using the film-literate planner.</div>
+    <label class="field-label"><span>Coverage density</span></label>
+    <div class="preset-chips" id="sb-pall-density">
+      <button type="button" class="preset-chip" data-d="lean">Lean</button>
+      <button type="button" class="preset-chip active" data-d="standard">Standard</button>
+      <button type="button" class="preset-chip" data-d="rich">Rich</button>
+    </div>
+    <label class="field-label" style="margin-top:12px"><span>Mode</span></label>
+    <select class="sel" id="sb-pall-mode" style="width:100%">
+      <option value="append" ${initMode === 'append' ? 'selected' : ''}>Append to existing shots</option>
+      <option value="replace" ${initMode === 'replace' ? 'selected' : ''}>Replace existing planned shots</option>
+    </select>
+    <div id="sb-pall-warn" style="display:${initMode === 'replace' ? 'block' : 'none'};margin-top:8px;padding:9px 11px;border-radius:7px;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;font-size:12px">
+      Replaces current shots in scenes that get planned (undoable with Ctrl+Z). Existing total: ${totalShots} shots.
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:12.5px;color:#333;cursor:pointer">
+      <input type="checkbox" class="sb-check" id="sb-pall-frames" ${p.make_frames ? 'checked' : ''}> Also stage storyboard frames for newly planned shots
+    </label>
+  `, `<button type="button" class="btn ghost" id="sb-pall-cancel">Cancel</button><button type="button" class="btn primary sb-btn-dark" id="sb-pall-go">Plan all shots</button>`, 'wide light-modal sb-light-modal');
+
+  const scope = document.getElementById('modal-root').querySelector('.modal');
+  let density = 'standard';
+  scope.querySelectorAll('#sb-pall-density .preset-chip').forEach(b => {
+    b.addEventListener('click', () => {
+      density = b.dataset.d;
+      scope.querySelectorAll('#sb-pall-density .preset-chip').forEach(x => x.classList.toggle('active', x === b));
+    });
+  });
+  scope.querySelector('#sb-pall-mode').addEventListener('change', (e) => {
+    scope.querySelector('#sb-pall-warn').style.display = e.target.value === 'replace' ? 'block' : 'none';
+  });
+  scope.querySelector('#sb-pall-cancel').onclick = closeModal;
+  scope.querySelector('#sb-pall-go').onclick = async () => {
+    const btn = scope.querySelector('#sb-pall-go');
+    btn.disabled = true; btn.textContent = 'Planning…';
+    const mode = scope.querySelector('#sb-pall-mode').value;
+    const make_frames = scope.querySelector('#sb-pall-frames').checked;
+    try {
+      const res = await api('/api/v1/storyboard/plan-all', 'POST', { project_id: S.projectId, mode, make_frames, density });
+      closeModal();
+      toast(`Planned ${res.shots_created || 0} shots across ${res.scenes_planned || 0} scenes${res.approval_id ? '' : make_frames ? ' — storyboard frame jobs handled by approval policy' : ''}`);
+      await loadStoryboardData().catch(() => {});
+      if (activeSbRoot && activeSbRoot.isConnected) renderTableArea({ force: true });
+      if (window.__appActions && window.__appActions.triggerPoll) window.__appActions.triggerPoll();
+      if (res.approval_id) {
+        const av = await api(`/api/v1/approvals/${res.approval_id}`);
+        renderApprovalDecisionUI(av, 'Approve planned storyboard frames');
+      }
+    } catch (e) {
+      btn.disabled = false; btn.textContent = 'Plan all shots';
+      toast(e.message, true, 5500);
+    }
   };
 }
