@@ -1,118 +1,173 @@
-# Release Summary — H3 Image on RunPod, AI Refinement & Skills, Linking, Scale Management & Continuity
+# FLICKLONG Studio — Release Summary (Media Persistence, Inline AI Refine, 3D Stage, Reuse, Design & Mood Boards, Sketch Studio)
 
-**Main implementation commit:** `8c72c055409efce1654e5abe4dd281546ee1e416` (`Add RunPod H3 Image, AI prompt/story skill refine, episodes, scene scale management and unified light UI`) — pushed to `origin/main` on `https://github.com/techlitinc-dev/blood-ai-movie-studio.git` together with this summary commit.
+**Repository:** `https://github.com/techlitinc-dev/blood-ai-movie-studio` (`main`)
 
-**Scope honored:** Image generation focused and implemented now. **Video generation and RunPod auto-managed Pod lifecycle** (network volume creation, pod auto-create, idle auto-delete, pod pack/model provisioning) are **deferred** per your instruction — their designs remain in `runpod-integration.md` and `gap-videos.md`. Motion prompt *text* refinement is included now because you asked for AI refinement on both image and video prompts.
+This release is delivered in two pushed commits on `main`:
 
-Detailed gap analysis, architecture, API contracts, skill attributions and full verification log are in [`images-final.md`](images-final.md).
+1. **`262baa028ce74925f71da67511d14c75c70f3911`** — `Add embedded 3D Stage, inline two-step prompt refine, canvas reference auto-insert and media persistence fixes`
+2. **`72ba02471eb81bd974e42417968f5ec896f8ec3a`** — `Add Design & Mood boards, Sketch Studio with Storyboarder import, cross-scene media reuse and connector styles` plus a follow-up documentation commit adding this `summary.md`.
 
----
-
-## 1. What was implemented
-
-### A. Image generation — RunPod APIs + MiniMax H3 Image from RunPod
-
-- **RunPod Public Endpoints (14 image models)** retained and integrated: Flux Schnell/Dev/Kontext, Qwen Image T2I/Edit/Edit-2511, Seedream 4 T2I/Edit, Nano Banana Pro/2 edit, P-Image T2I/Edit, Z-Image Turbo, Wan 2.6 T2I — with per-image cost labels in every model dropdown and on Run buttons, reference-role prompt composition, and local post-ops (Adjust Color & Light, Lanczos Upscale, chromakey Remove Background, inpaint mask merge).
-- **MiniMax H3 Image (`minimax-h3-image`) on RunPod Serverless ComfyUI** (new `server/gen_h3_image.blood`):
-  - Runs on your RunPod Serverless ComfyUI endpoint via `input.workflow` (raw API-format graph) + base64 `input.images` matching `LoadImage` node names (`h3_ref_1.jpg` … `h3_ref_16.jpg`).
-  - Graph: `MiniMaxH3ImageConditioning` + H3 image UNET, Qwen3-VL 32B text encoder, **image VAE** (`minimax_h3_image_vae_fp16.safetensors`), `ConditioningZeroOut` negative (`supports_negative: false` — panel hides negative input with a note instead), 6-step `KSampler` at `cfg 1.0` (`euler`/`simple`), `SaveImage`. Batch size 1; multi-count expands to separate jobs.
-  - T2I **and** multi-reference edit up to **16 reference images** via `ImageScaleToTotalPixels` and `<Picture 1>` … `<Picture N>` role legend + explicit preservation instructions.
-  - 4 MP 32-aligned dimensions per aspect (`16:9` 2720×1536, `2.39:1` 3088×1280, plus 9:16, 1:1, 4:3, 3:4, 21:9, 2.35:1), snapped server-side so callers can’t stretch or pass invalid sizes.
-  - Endpoint configuration: top-bar **Settings → RunPod → MiniMax H3 Image serverless endpoint ID** (`runpod_h3_ep`, falling back to main `runpod_img_ep`) + `runpod_key`. Without key/endpoint the dropdown shows `$0.06/img` cost with a clear unavailable hint — never silently falls back to another provider.
-  - Cost: dropdown & Run pill show `~$0.06` GPU estimate (`cost_usd_micros: 60000`, `$0.06/img` label); on completion cost is computed from real serverless `executionTime` ms × hourly GPU rate (`h3_gpu_hour_cents` default 179 = $1.79/hr) into `take_extras.cost_micros`, with `cost_basis: "gpu_seconds_estimate"` stored in `takes.meta_json`. Uses actual `executionTime` rather than pretending a flat per-image invoice.
-  - One-time **MiniMax H3 Image licence modal** before first generation (`GET/POST /api/v1/h3-image/status` and `/terms`, rids 456–457), separate from H3 video licence; enforced at run-panel, job enqueue and worker step. Cancel support hits RunPod serverless `/cancel/{job}`.
-- **Required endpoint setup by user for live H3 renders:** a RunPod Serverless endpoint running ComfyUI with MiniMax H3 Image weights installed (`minimax_h3_image_pruned_int8_convrot.safetensors`, `qwen3vl_32b_minimax_h3_int4_convrot.safetensors`, `minimax_h3_image_vae_fp16.safetensors`); RunPod’s official guide uses an 80 GB GPU (`https://www.runpod.io/blog/minimax-h3-image-runpod-comfyui`).
-
-### B. AI agent prompt refinement (image & motion prompt text)
-
-- **`✨ Refine` buttons** added to Canvas Image Studio panel (`#cv-imgpanel`, linked-note safe — dispatches `input` so prompt-edge note sync & saves still run), `#cv-genpanel`, Canvas Generate Image modal (`#cv-gen-prompt`), Storyboard `stageItemsModal` per-item prompt editors, and Storyboard approval rows (using each row’s selected model).
-- Backend `POST /api/v1/prompts/refine` (rid 461, `server/ai_refine.blood`) is **model-aware** (H3 `<Picture N>` & positive preservation/no-negative rules; Flux, Qwen, Seedream, Nano Banana/Kontext, Z-Image, P-Image grammars; motion 3-sentence subject/camera/keep rules for `kind: "video"`) and **reference/canon-aware** (attached ref roles, node titles, linked text-note bodies, incoming ref edges, project style/palette/lens kit/memory, scene time/weather/mood, matching character & location canon bibles).
-- Preview-first shared overlay (`server/web_static/js/prompt_refine_ui.js`, `z-index: 1000` so it never wipes open modals or panels): shows mode badge (`✦ AI agent · <model>` vs `Local craft expansion · template`), Original vs editable Refined text, changes bullets, optional extra-direction input (`Refine again`), `Compare local version`, and `Apply to prompt`. Refine **never** submits a generation job.
-- LLM HTTP errors fail clearly with upstream error detail (`502 llm_refine_failed`) rather than silently pretending a template is AI. Local craft fallback works offline at $0 and is explicitly labeled template-based, not generative AI.
-
-### C. Story AI refinement with GitHub-researched craft skills
-
-- Researched GitHub `SKILL.md` packs and cloned/distilled three strong sources (full attribution and license notices in `server/SKILLS_ATTRIBUTION.md`, `images-final.md` Appendix A and `agent_skills.blood`):
-  - [`smixs/visual-skills`](https://github.com/smixs/visual-skills) — **CC-BY-4.0 · Serge Shima** (dramaturgy, scene formula, three physical details, Murch editing priority, blocking, prompt framework).
-  - [`jtydhr88/screenwriting-skills`](https://github.com/jtydhr88/screenwriting-skills) — **MIT · Terry Jia** (`sw-dialogue`, `sw-scene-craft`, `sw-series-structure` distilled from McKee, Walter, Hicks, Egri, Snyder, Calvisi, Oberg, Douglas, Landau and others).
-  - [`LCnKeo/roletrace`](https://github.com/LCnKeo/roletrace) — **MIT · RoleTrace contributors** (character decision/identity, knowledge boundaries, evidence hierarchy, preserve strong lines).
-- **5 assignable skills** (`GET /api/v1/skills`, rid 460): `director` (Director & Dramaturgy), `acting` (Acting & Performance), `dialogue` (Dialogue & Subtext), `series` (Series Showrunner — episode hooks/act-outs/cliffhangers/A-B-C weaving), `continuity` (Continuity & Bible Guardian — canon evidence & character knowledge limits). Checked skills persist in `localStorage` and show GitHub source links + license tags.
-- Story UI: top-bar `✨ Refine`, `Skills` buttons and per-scene header `AI` button open `#sr-overlay` dialog; choose scope (`Scene`, `Line(s)`, `Block`), assign skills, add optional direction, run, then edit the preview (per-line kind/speaker/text editor with speaker cascade and `+ Add line`, or block textarea) **before** clicking `Apply changes`. Local offline fallback only normalizes formatting/speaker casing and clearly says it is not an AI rewrite.
-- `POST /api/v1/story/apply-refine` (rid 463) applies scene lines or block text in one transaction, keeps `kind: "scene"` heading rows, keeps new lines inside the same Script box (`script_line_docs`), and records **one `save_undo_group`** — top-bar **Undo** reverts an entire AI scene edit in a single click. Native tests and live browser E2E verified undo restores original lines byte-for-byte.
-
-### D. LLM Mode dropdown in Settings (added on your follow-up)
-
-Top-bar **Settings → LLM Director Brain → LLM mode** (`#set-llm-mode`), persisted as `llm_mode` on `GenKeys` and returned in `PublicSettings` (`auto` default):
-
-- **`auto` — Auto:** uses LLM when an API key is saved, local fallback otherwise.
-- **`ai_only` — AI only:** prompt and story refinement require a key and fail with `400 llm_key_required` when missing — never silently use local templates.
-- **`local_only` — Local only:** forces `mode: "local"` for prompt & story refinement even with a key saved (zero LLM HTTP requests) and switches Director creative chat (`creative_answer_turn` in `agent_craft.blood`) to the offline local brain — no LLM API calls while keeping your key stored.
-
-Also fixed a real transport limitation: Blood’s default `http.Client.Host` fails closed on cleartext `http://` and private/loopback IPs, which blocked Ollama/local LLM base URLs. `main.blood` now nests `http.Client.Reactor` with `allow_http: true, allow_private_ips: true` so `http://127.0.0.1:...` and Ollama endpoints work (and report real `ClientError` details in `llm_refine_failed` messages instead of a generic message).
-
-### E. Story ↔ Storyboard ↔ Scene Canvas linking
-
-- Shared navigation helpers (`js/scene_links.js` using `sessionStorage` pending keys + timestamp-deduped `flick:story-jump` / `flick:sb-jump` events, and `app.js` `openScene` resetting Canvas to `sceneMode = 'active'` and refreshing when already on Canvas).
-- Buttons in every view:
-  - Story scene headers: **`AI`**, **`Board`**, **`Canvas`**, **`Note`** (creates scene-linked note block via new `story_block_scenes` side table, rendered inside the scene card with normal save/undo; off-window linked notes remain visible at bottom with Open/Unlink).
-  - Storyboard scene headers: **`Script`** (opens linked scene in Story), **`Canvas`** (opens exact scene on Scene Canvas).
-  - Canvas filter bar: active-scene dropdown + `‹`/`›` prev/next scene buttons + **`Story`** and **`Board`** jump buttons + **`Scenes`** manager button.
-  - Scene Manager & Continuity V2 rows: **`Story` / `Board` / `Canvas`** jump buttons on every row/finding (close overlay first so destination is unobstructed).
-- Verified end-to-end in headless Chromium: Story → Board → Canvas → Story lands on the exact scene each time, with filters/episode windows expanded to include target and flash highlight applied.
-
-### F. Web series episodes & 2-hour feature continuity
-
-- Migration **v9** adds side tables only (`episodes`, `scene_episodes`, `story_block_scenes`, `project_series_meta`) — zero alterations to existing table column lists and zero `sql.Row` struct mismatches.
-- Project format **Feature film** (default 120 min target) or **Web series (episodes)** selectable in **New Project modal** (with target runtime and initial episode count, default 8) and **`Episodes & format…` modal** (project menu, Story `Format` button, Scene Manager `Episodes…` button).
-- Each episode has its own home Act (`act_id`) so existing Act ordering/Storyboard grouping keep working, plus `scene_episodes` links with one documented effective-membership rule (explicit link first, else Act fallback) shared by every endpoint so counts never disagree. Deleting an episode **never deletes scenes, shots, script lines or canvases** (reassigns or unlinks; UI uses two-click confirmation).
-- All episodes inside one project share **one canon**: characters/appearance/personality, wardrobe matrix per Act, location bibles/plates, props and prop states, style/palette/lens kit, memory.
-- Expanded continuity report (`GET /projects/{id}/continuity` rid 187 extended, `continuity_svc.blood`) keeps the 4 original rules and adds `canon_speaker`, `canon_location` (with `match_location` fix), `duplicate_scene_num` (with `renumber_scenes` fix), `missing_board_shots` (script exists but 0 board shots), `missing_story_text` (board shots but no script), and `episode_runtime` (>20% off target), plus film/series total runtime vs target, scene/shot totals and per-episode runtime summaries. Capped at 1,500 findings for bounded payloads; set-based queries run in ~81 ms on 1,205 scenes / 9,617 shots.
-- **Continuity V2 dashboard** on top-bar compass button (`#tb-continuity`) shows summary cards, per-episode pacing table, episode/rule/category filters, `Fix` buttons and `Story` / `Board` / `Canvas` jump buttons per finding.
-
-### G. Management for 1,000 scenes & many shots (tested at 1,205 scenes / 9,617 shots)
-
-- **Story windowing:** loads `/scenes/index` (all-scene lightweight index) + **one** `/script-window` call (default 40 scenes per window, selectable 20/40/80) instead of 1,000 scene-detail calls — eliminating the estimated ~150k DOM nodes. Window pager (`Scenes X–Y of N` Prev/Next/window-size/Jump-to-scene dialog) + episode filter + outline flyout search across **all** scenes. Global scene numbers stay `41`, `42`… on window 2, reorder sends full ID list, dirty edits flushed before window changes, linked notes stay visible, `findLineInData` cached in a WeakMap for O(1) keystroke lookups.
-- **Storyboard server pagination (`/storyboard/page`)** automatic when project has >50 scenes (≤50 keep legacy full load): page sizes 10/25/50/100 scenes with pager bar, episode filter and **server-wide search/filter** across all scenes. Scene headers use film-global numbering (`26.1` on page 2, not restarting at 1). Batch `ShotView` builder (`build_shot_views_batch` in `store_shots.blood`) produces identical fields to single-shot builder with preloaded takes/cast/locations/costumes. Global `S.sceneTiles` is never overwritten with page subsets. Search input never loses focus on page turns.
-- **Scene Manager modal (`scene_manager.js`)**: server-paged search, episode/status filters, sorting, “Only issues” filter, totals across all filtered scenes (runtime vs target and open issues), per-row Story/Board/Canvas jumps, bulk `Set status`, `Move to episode` (syncs `act_id` too), `Renumber sequentially` (canonical film order, project or episode scope, with confirmation), and `Stage missing frames` (chunked ≤50 scenes/request, normal approvals & budget caps apply, skips existing/in-flight frames).
-- **Canvas scale protection:** multi-scene loads batched 8 concurrent requests and capped at **50 scenes per load** with visible cap note; DOM-only viewport culling in `syncNodesDom` (focused/dragging/selected exempt) driven by coalesced `requestAnimationFrame` on camera moves while `visibleNodesForRender()` stays full-index for minimap, fit and wires.
-- **Canonical film order fix (after follow-up check):** scale endpoints and Story client now all use `list_all_scenes` canonical film order (`act.ord` then `scenes.ord`) rather than sorting by act-local `scenes.ord`. Renumber operations also follow this canonical order.
-
-### H. Rightmost vertical toolbar removed & Settings moved to top
-
-- Verified in live DOM that the full-height element on the right edge was the right-docked AI chat dock (`.flick-side`, 332 px wide, auto-expanded on Canvas by `switchTab`). Chat now renders as a **floating bottom-right panel** (no `flick-side` class on any tab, `chat-side-open` margin removed), **starts collapsed** on boot and every tab switch, and is toggled from a new top-bar **`AI Director`** button or the compact bottom bar. Existing chat exports and composer isolation are preserved.
-- Added top-bar **`Settings`** button (`#tb-settings`) wired on every top-bar render to `openSettingsModal` (left-rail gear also kept). Tightened top-bar gaps so Settings, AI Director and all existing buttons fit at 1440px; below 1280px Settings/AI Director text labels collapse to icon-only cleanly.
+The live server on `http://127.0.0.1:8080` runs the rebuilt binary with migrations applied through **v13**. Refresh the browser (`Ctrl+R` / `Ctrl+F5`) to load the new ES modules.
 
 ---
 
-## 2. Verification performed (all passing)
+## 1. Every request and what was delivered
 
-- **Blood gates on final code:** `blood test` **exit 0** (`picked=48 executed=34 passed=48 failed=0 skipped=0 refused=0`, including 6 H3 Image tests, 7 AI/skills/LLM-mode tests, 4 scale/episode/continuity tests); `blood check .` **exit 0**; `blood lint .` **exit 0**; `blood build server.main -o bin/flicklong-server` **exit 0**.
-- **JS linking:** Node 22 `vm.SourceTextModule` link checks passed for 9 entry modules (32 modules in full app graph). `oxlint` is not installed on this machine; browser E2E confirmed 0 runtime/undefined-variable errors.
-- **Headless Chromium E2E (Playwright `chrome-headless-shell`, isolated servers & `/tmp` DBs):**
-  - Feature pass: shell Settings/chat/no-right-dock assertions, H3 `$0.06/img` dropdown & Run labels, real local mock-LLM HTTP AI prompt refine & Apply into `#cs-ig-prompt`, AI motion prompt refine, local fallback, Story AI refine with 5 skill cards → preview → Apply → top-bar Undo, Story↔Board↔Canvas bidirectional jumps, Episodes modal create series/episodes/add scene, Scene Manager, Continuity V2 — **all passed, 0 page errors**.
-  - Scale pass at **1,205 scenes and 9,617 shots**:
-    - Story window loaded in **397 ms** with **40 scene cards** and **2,598 DOM elements** (vs ~153,000 unwindowed); page 2 first number `41`; jump dialog to index 1100 rendered scene **1101**.
-    - Storyboard paged loaded in **1,095 ms** (`Scenes 1–25 of 1,205 · Page 1 of 49`, **177 shot rows** instead of ~9,600); cross-page server search found exact late scene (`Scenes 1–1 of 1`) with input preserved.
-    - Scene Manager server filter narrowed to 1 row; bulk `Set status` persisted to DB; `Story` jump closed overlay and landed on target scene.
-    - Canvas dropdown had **1,205 options**; `All scenes in film` fired **exactly 50** canvas requests with cap notice visible; Continuity V2 rendered findings + episode table; floating chat opened at ~370×477 without docking.
-  - Post-follow-up pass on isolated server: `/script-window` slices match `/scenes/index` order verbatim; normal `Add scene` inserts immediately after window end and renders the new card on screen; episode-filtered `Add scene` also renders the new scene; `LLM Mode` dropdown saves/reloads `local_only` and `auto` — all passed with **0 failed API calls and 0 page errors**.
-- **Live server on port 8080 restarted on rebuilt binary** (real DB migrated additively to v9; SQLite online backup before restart saved at `/tmp/flicklong_db_pre_v9_backup.db`). Read-only live smoke on port 8080 confirmed `/healthz`, `/skills` (5), `/episodes`, `/script-window`, Settings LLM Mode dropdown and Story view — **0 failed API calls, 0 page errors**. Your real project data was not modified by smoke tests.
+### A. "Refine the prompt with AI and then continue" + inline progress + no popup
+- **Two-step inline flow in the Image Generator (`#cv-imgpanel`):**
+  1. Clicking the inline **Refine** action shows a small **progress bar inside the generator panel** reading that the prompt is being refined.
+  2. When refinement finishes, the **refined prompt is written directly into the generator's own prompt textarea** — **no popup/modal opens**. A small status line shows whether it came from the AI agent or the offline local craft expansion.
+  3. You review/edit that refined prompt right there, then click **Generate Image** to run generation with the text you approved. Refining never silently submits a job.
+- **LLM `HTTP 401 — Invalid Authentication` fixed:**
+  - Root cause: Kimi Coding keys (`sk-kimi-…`) were pointed at the wrong base URL / model or rejected the default sampling temperature.
+  - Fix in `server/ai_refine.blood` + Settings UI: Kimi Coding endpoint preset `https://api.kimi.com/coding/v1`, `temperature: 1` for Kimi Coding models with an **automatic retry on HTTP 400 temperature errors**, and Settings base-URL presets (`https://openrouter.ai/api/v1` for OpenRouter, `https://api.kimi.com/coding/v1` for Kimi Coding, plus custom localhost/Ollama base URLs — allowed via `allow_http: true, allow_private_ips: true`).
+  - If an AI provider still returns 401/502, the error message is explicit and you can still run the clearly-labeled offline local craft expansion. `llm_mode = local_only` forces local refinement without calling any cloud LLM.
 
-## 3. Honest boundaries / what still needs your keys or later work
+### B. "When I reopen the project, generated images and videos are missing"
+Root causes were addressed together in `262baa0` (backend + storage):
+- **Scene/shot deletes no longer destroy generated media:** deleting a scene or shot unlinks `takes.shot_id` instead of deleting takes/files, and scene delete moves generated `gen_*` cards onto a surviving canvas.
+- **Canvas payload completeness:** `canvas_payload.takes` now includes **every take referenced by canvas nodes' `ref_id` or node-linked gens** (not only takes whose `shot_id` matches the current shot), and asset-linked takes limit was raised. Reloading a project or scene therefore re-resolves cards and their media URLs.
+- **Project restore & last-scene memory:** reopening a project restores its last open scene and canvas reliably; `bin/data` is unified with repo `data/` via symlink and existing media was merged so previously generated files under `bin/data` and `data/media` resolve on one path.
+- **Recovery safety net for cards already lost earlier:**
+  - New route `POST /api/v1/canvases/{id}/recover-media` (rid 309, `recover_media_to_canvas_full`) finds project `succeeded` takes with a real `asset_path` that have **no card on any project canvas** and places them into a `Saved Generated Media` section.
+  - UI button `#cv-recover-media-btn` on Scene Canvas runs recovery in one click.
 
-- **Live cloud H3 Image generation** on a real RunPod Serverless endpoint was not run here (needs your RunPod API key and H3-Image-equipped serverless endpoint; H3 pipeline was verified with stubbed HTTP + real `ffmpeg` conversion tests). One-time H3 Image licence acceptance is required on first Run in the UI.
-- **Hosted LLM APIs (OpenRouter/Kimi/OpenAI)** were not billed during verification — tested with Blood `http.ClientStubCtrl` stubs and a real local HTTP mock OpenAI-compatible server. Set `llm_base` (e.g. `https://openrouter.ai/api/v1`), `llm_key` and `llm_model` in Settings and LLM Mode `Auto` or `AI only` to use Kimi on OpenRouter.
-- **Prompt/story refinement context is text-based** (reference roles, note bodies, canon bibles) — not vision `image_url` pixel input, so the LLM is not told it “saw” image pixels. Local mode is clearly labeled template/craft tidy, never AI.
-- **Video generation and RunPod auto-pod creation/volume/idle-delete features remain deferred** per your instruction (`runpod-integration.md` Slices 1–4, `gap-videos.md` roadmap). Canvas `Video › → Motion prompt guide…` read-only guide from the previous turn remains available.
-- Pixel-level VLM visual QA on rendered frames is not implemented (canon/script/axis/runtime continuity rules are implemented and linked to Story/Board/Canvas).
+### C. Canvas image references auto-insert & no duplicate nodes
+- **Auto-insert references into the image generation node:**
+  - Wiring an image card into an image generator card (`identity` / ref edge) immediately adds it to `#cv-imgpanel` references (and `run-panel` backend `wired_image_refs_for_node` also merges incoming non-`prompt` image wires into `child_refs`, deduped and capped to model limits).
+  - **Drag-and-drop:** dropping an image card onto a `gen_frame` node auto-wires it as a reference (and tidies dropped cards left of the target); dropping OS image files onto a generator card uploads and attaches them; dropping files onto `#cv-imgpanel` uploads and attaches them.
+  - Chip `×` suppresses that wired chip for the current panel session (`suppressedWired`) without breaking the canvas wire; clicking a chip opens its reference-role menu; `+ Selected cards` wires selected canvas images; when refs are attached to a model with `max_identity_refs === 0`, the panel offers/auto-switches to an available Edit-capable model (`ensureRefCapableModelForRefs`).
+- **No duplicate nodes:**
+  - `createImagePlaceholderAndOpenPanel` reuses rapid repeat calls (`< 2.2s`) or an already-selected empty staged placeholder and guards concurrent calls.
+  - Global keyboard handler ignores `e.repeat` so holding `I`/`G` never spawns stacked cards.
+  - **First candidate binds to the original card:** `run-panel` (`bind_first_candidate_to_anchor`) puts candidate 0's new take and generation directly onto the original placeholder node and removes the redundant separate child card (extra candidates for count > 1 still sit beside it). Candidate-0 binding also runs when an approval record is present; the image panel no longer auto-opens an Approvals popup.
+  - Prompt edges sync linked note bodies only into `staged` template generations.
 
-## 4. Running & using
+### D. Connector styles like ComfyUI (straight pipeline)
+- Three persisted connector modes (`cvWireStyle` in localStorage via `getPrefs().wireStyle` / `setPref('wireStyle', …)`):
+  - `spline` — smooth curved bezier (default)
+  - `straight` — direct straight lines
+  - `pipeline` — right-angle 90° elbows with rounded corners and slight per-wire `midOffset` fan-out so parallel pipelines stay legible
+- All wires, live wire-draft previews and polyline hit-testing follow the mode (`traceWirePath` in `views_canvas.js`).
+- Change it from **three places**: top-bar **Lines → Connector style** submenu, **wire right-click → Connector style**, or **Canvas settings → Connectors** segmented row (`Curved / Straight / Pipeline`).
 
-- Server is already running on **`http://127.0.0.1:8080`** with the rebuilt binary and new routes live.
-- To start manually from repo root: `./run.sh` (supports `FLICK_PORT`, `FLICK_DB_PATH`, `SKIP_BUILD=1`, `RUN_TESTS=1`).
-- Where to find the new UI:
-  - **Settings** (top bar, gear) → RunPod H3 Image endpoint ID and **LLM Mode** dropdown; Save refreshes model availability.
-  - **Image panel** (`+` → `Generate Image` or image node `Image ›`): pick `MiniMax H3 Image (RunPod Serverless)` or a RunPod Public model → `✨ Refine` → review/apply → Run.
-  - **Story:** top-bar `✨ Refine` / `Skills` / `Scenes` / episode dropdown, window pager, scene header `AI` / `Board` / `Canvas` / `Note` buttons; `Series`/`Feature` button opens Episodes & format modal.
-  - **Storyboard:** pager bar with Episode dropdown, `Manage scenes`, scene header `Script` / `Canvas` buttons; stage modal `Individual prompts & AI refine` and approval row `✨ Refine`.
-  - **Canvas:** filter bar scene dropdown + prev/next + `Story` / `Board` / `Scenes` buttons; top-bar compass icon opens Continuity V2.
+### E. Reuse images/videos/audio from one scene in another scene
+Implemented in `server/web_static/js/scene_reuse.js` + `scene_reuse` backend support:
+1. **Direct card copy/link:** right-click any image/video/audio card (or multi-selection) on Scene Canvas → **`Send / Copy to another scene…`** → pick target scene and `Add` (stay) or `Add & open`. The target scene's canvas gets cards pointing to the **same take `ref_id` or `/media/` URL** — **no file copy and no regeneration cost** ($0 reuse).
+2. **Save into Project Assets and place anywhere:** right-click → **`Save to Project Assets`** (`POST /api/v1/takes/{id}/save-to-assets`, rid 342 → `save_take_as_asset_full` in `store_assets.blood`; idempotently creates a `reference_assets` row with `saved=1` pointing to the take's existing `asset_path`, zero file copy).
+3. **Assets drawer `Generated` tab + target-scene picker:** the Assets drawer has a **`Generated`** folder row listing all project takes, plus a **target-scene dropdown** (`#as-place-target-sel`) and selection-bar **`Send to scene…`** so you can pull generated media into any scene without opening its canvas first.
+4. Boards and Sketch Studio also reuse this exact pipeline (`Send to scene…`, `Send sketch to scene…`).
+
+### F. Embedded 3D Stage from `topview-3d-builder` (Phase 1, local & $0)
+- Full research and architecture doc: `topview-3d-integration.md`. Upstream pinned at commit `631c08c8fd352b4ff83df33aa9a74a4563f4674b` (`@topview/3d-builder` 1.0.12).
+- **Integration choice:** prebundled React `<DirectorStudio>` to a self-contained static ESM (`server/web_static/stage3d/stage3d.mjs`, rebuilt via `node scripts/build_stage3d.mjs`), mounted same-origin in a FLICKLONG light overlay `#flk-stage3d-overlay` via `js/stage3d_overlay.js`. No Topview Next.js server, no iframe, no Topview OAuth/cloud MCP, **zero non-local requests during 3D work**.
+- **Persistence:** new `stage_scenes` table (migration **v12**, 15 columns) + Blood routes **rids 520–526** (`stage_api.blood`, `dispatch_stage_ext`). `FlickHostAdapter` saves `DirectorDocument` + FCurves via `PUT /api/v1/stage-scenes/{id}` with `rev` optimistic concurrency (409 re-sync) and saves cover thumbnails.
+- **Canvas integration:** `canvas_nodes.kind = 'stage_scene'`, `ref_id = stage_scenes.id`. Entry points: `+ → 3D Stage Scene`, blank-canvas right-click `New 3D Stage scene`, image card right-click `Convert to 3D scene` (links `lineage` wire), and card `Open in 3D Stage` / double-click. Host bar has camera selector, clean-capture toggles (`No labels`, `No grid`), resolution (`540p/720p/1080p`) and duration presets.
+- **Into the film pipeline:**
+  - **Capture Still** → PNG uploaded and stored as a `frame` take + `gen_frame` card on canvas with `lineage` wire.
+  - **Record Camera Take** → camera motion recorded (WebCodecs MP4/WebM fallback) and transcoded by backend ffmpeg into an **H.264 MP4 video take** (`gen_video` card on canvas with `lineage` wire), ready for Storyboard, Video Editor, or video-to-video references.
+
+### G. Separate Design boards + categorized Mood Boards ("Design & Mood" tab)
+New top tab **`Design & Mood`** (left rail + top tabs in `app.js`) with `js/views_boards.js` and `boards_api.blood` (migration **v13**: `boards` + `board_item_meta`; routes **rids 535–541**, `dispatch_boards_ext`):
+
+- **Four separate board types** in the left sidebar, each with its own `+` button and its own persistent infinite canvas:
+  - **Character Design** — starter sections: Costume & Silhouette, Face & Hair, Expression & Turnaround (customizable section frames with color dot and inline title).
+  - **Props Design** — starter sections for hero props, details/states, wear & materials.
+  - **Environment Design** — starter sections: Wide & Establishing, Angles & Plates, Palette & Light.
+  - **Mood Boards** — **categorized by user-defined categories** (`+ New mood category` and per-category `+` create boards grouped under headings like `Lighting Mood`, `Color Palette`, `Costumes`), plus per-card tags and a tag filter bar.
+- **Canvas-like Mood & Design boards (unified light theme):**
+  - Infinite pan/zoom viewport with dot grid, zoom controls, `Fit`, marquee & shift multi-select, drag/multi-drag cards, resizable cards, sticky notes, text labels, colored section frames.
+  - SVG wires with port-dot drag-to-connect honoring the chosen `cvWireStyle` (curved / straight / pipeline).
+  - **Upload** (button or file input), **`Ctrl+V` paste** directly from clipboard (screenshots, copied image files, and image URLs), and **OS drag-and-drop** of image, video and audio files — rendered as real `<img>`, `<video controls>` and `<audio controls>` cards. Files are stored once via `/api/v1/assets/upload` and also appear in Project Assets.
+  - Board organization: search box, type filter (`All types`, `Images`, `Video`, `Audio`, `Notes`, `Sections`), tag chips + tag filter, card tagging modal, board rename, category edit, duplicate board, delete board, `Tidy` layout, board camera position persistence, and a **client inverse-op Undo/Redo stack** (`Ctrl+Z` / `Ctrl+Y` and toolbar buttons).
+
+### H. Professional, smooth data flow & consistency between bibles, scenes, mood and AI
+The system keeps one source of truth (SQLite `canvases` / `canvas_nodes` / `takes` / `reference_assets` / canon tables) and links every layer without duplicating media files:
+
+- **Board → Canon Bible (one-click push from a linked card's `Link` chip):**
+  - Link a card to a **Character** (`link_kind = 'character'`) → actions **Set as … Character Sheet** (`POST /characters/{id}/refs` kind `character_sheet` + `POST /characters/{id}/refs/select` target `sheet`) and **Set as … Face Close-up** (`face_closeup` / `face`). This immediately drives `character_card` art on every scene canvas (`characters.sheet_path || face_path`) and character reference pickers.
+  - Link a card to a **Location / Environment** → **Set as … Master Plate** (`POST /locations/{id}/plates` with `angle_code: 'master_clean'`, replacing the master plate so scene `location_card` uses it) or **Add as plate to …** for alternate angles / times of day.
+  - Link a card to a **Prop** → **Set as … Main Prop Image** (`PATCH /api/v1/props/{id}` with `asset_path` — `PatchPropBody` now supports `asset_path`, directly updating `props.asset_path` used by scene `prop_card`) or **Add as Prop State** for story-state variations.
+- **Canon/Scene → Board:** `Link entity` toolbar button creates entity-linked cards pulling their current bible image; on any scene canvas right-click media → **`Send to board (Character / Props / Mood)…`** (`openSendToBoardModalFromSceneNodes`) adds it to an existing board or creates a new board in the same flow.
+- **Board/Sketch → AI generation & scenes:** any board media card's **`✎ Sketch`** button opens Sketch Studio over that reference; `Send to scene…` or `Use sketch in AI` feeds boards and sketches straight back into scene canvases and `#cv-imgpanel` as role-labeled references (`composition`, etc.), so refined prompts, references, canon bibles, RunPod/OpenAI/pod image models and H3/LTX video models all draw from the same consistent visual canon.
+
+### I. Sketch Studio & `wonderunit/storyboarder` integration (clean-room, license-respecting)
+- **Why we did NOT copy Storyboarder source code:** we cloned `https://github.com/wonderunit/storyboarder` (v3.0.0) and verified it has **no LICENSE file**, `"license": "None"` in `package.json`, and Wonder Unit's own public statement ([thoughts on free and open source](https://wonderunit.com/thoughts-on-free-and-open-source/)) explicitly notes its end-user application code was never released under an open-source license grant (source-available only). Its code is also tightly coupled to Electron (`ipcRenderer`, Node `fs`, Electron menu APIs). Bundling or adapting its JS into a proprietary-connected web app would violate copyright and break architecture.
+- **What we built instead — `js/sketch_studio.js` (`#flk-sketch-overlay`, z-index 1300, same FLICKLONG light UI):**
+  - Clean-room Storyboarder-*style* drawing studio built from scratch: canvas layers (**Pencil / Ink / Notes**, add/duplicate/delete layers), tools **Pen, Pencil, Marker, Eraser, Arrow, Line, Rect, Circle, Text** with keyboard shortcuts, size/color/opacity, stroke-level undo/redo, **onion skin** across panels, composition **guides**, and **tracing reference image** (imported image shown under drawing layers with adjustable opacity).
+  - **Export modes:** `clean` (pure drawing) vs `composite` (drawing composited over reference).
+  - **Sequence filmstrip:** multiple sketch panels side-by-side, `+ Panel` (optionally pre-filled with reference or previous panel for iterative shot blocking), and **`Save all`** to place the whole sequence on canvas/board.
+  - **Three outputs:** `Save to board` (on a Design/Mood board), **`Send sketch to scene…`** (any scene canvas), and **`Use sketch in AI`** — uploads the PNG to `/api/v1/assets/upload`, closes the sketch overlay, switches to Scene Canvas, creates an image placeholder and opens `#cv-imgpanel` with the sketch attached as a **`composition`** reference so an AI image model can follow your drawn blocking/layout while rendering it in film style.
+  - Scene Canvas image context menu also includes **`Sketch / annotate over this…`** so you can draw arrows/blocking directly over any generated frame and send the annotated sketch straight back to AI.
+- **Real Wonder Unit `.storyboarder` project import:** on Design & Mood boards, **`Import Storyboarder`** (`#bd-sb-dir-inp`, directory picker) reads a real Storyboarder project folder (`.storyboarder` JSON manifest + `images/*.png` rendered panel files, using only the user's own files), matches panel images to board numbers/actions/notes, uploads panel images as project assets and lays them out as labeled cards with `storyboarder-import` and `shot-*` tags. Verified against Wonder Unit's own repository test fixture (`Scene-3-EXT-HOUSE-DAY-3-0VAZK.storyboarder` → 4 panel cards imported with exact action text).
+
+---
+
+## 2. Backend & schema reference (added in this release)
+
+- **Migrations (`server/schema.blood`):**
+  - `v12` → `stage_scenes` (15 columns, 3D scene documents + rev + camera/cover metadata).
+  - `v13` → `boards` (9 columns: `id, project_id, kind, category, title, canvas_id, linked_entity_id, created_ns, updated_ns`) and `board_item_meta` (6 columns: `node_id, board_id, tags_json, link_kind, link_id, link_label`). Board backing `canvases` rows store `scene_id = 'board:' + boardId` so board nodes never collide with scene queries; node CRUD/rev reuse `apply_canvas_batch`.
+- **Routes:**
+  - Rids `309` (`recover-media`) in `ext_canvas_api.blood`; rid `342` (`takes/{id}/save-to-assets`) in `ext_assets_api.blood`.
+  - Rids `520–526` in `stage_api.blood` (`dispatch_stage_ext`, band `520–534` in `api_ext.blood`).
+  - Rids `535–541` in `boards_api.blood` (`dispatch_boards_ext`, band `535–559` in `api_ext.blood`):
+    - `535 GET /api/v1/projects/{id}/boards` → `{items}`
+    - `536 POST /api/v1/projects/{id}/boards` → full `BoardPayload` (`board, canvas, nodes, edges, extras, takes, metas`) with starter sections
+    - `537 GET /api/v1/boards/{id}` → `BoardPayload` (includes takes referenced by board cards' `ref_id`)
+    - `538 PATCH /api/v1/boards/{id}` (`title, category, linked_entity_id, cam_x, cam_y, cam_zoom`) → `BoardRow`
+    - `539 DELETE /api/v1/boards/{id}` → deletes board, its canvas nodes/edges/extras/meta and board row
+    - `540 PUT /api/v1/boards/{id}/items/{nodeId}/meta` and `541 POST /api/v1/boards/{id}/meta-batch` → card tags and entity links
+  - `PATCH /api/v1/props/{id}` (rid 451) now also updates `props.asset_path` (`PatchPropBody.asset_path`).
+
+---
+
+## 3. Verification performed
+
+All backend gates were run from the repo root with `PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"` and `BLOOD_JOBS=1 BLOOD_THREADS=2`:
+
+- `blood check .` — **passed**
+- `blood lint .` — **exit 0** (advice-only findings only; no `warning lint`)
+- `blood test` — **passed** (includes `stage_api_tests.blood` 3D still/export + `save_take_as_asset_full` idempotency test, and `boards_api_tests.blood` board CRUD/meta/canvas node isolation tests)
+- `blood build server.main -o bin/flicklong-server` — **passed**; live server restarted on port `8080` with migration v13 applied to `data/flicklong.db`.
+
+Browser E2E runs (headless Chromium via Playwright, isolated server on port `8095` with isolated SQLite DB and symlinked temp `data/`, so real `data/` was not touched by test uploads):
+
+- **Design & Mood + Sketch + Storyboarder E2E: PASS**
+  - Sidebar exposes all 4 kinds; Character board created with 3 starter sections.
+  - Real `ClipboardEvent` paste uploaded PNG and added a `.bd-media` card.
+  - Linked card to character NEHA and pushed via UI menu → character `sheet_path` updated to the new `/media/assets/...` path.
+  - Custom mood category `Lighting Mood` → board `Dusk References` grouped in sidebar under category; tags modal produced working `#warm` filter chip.
+  - Sketch pen stroke + arrow drawn, `Save to board` added uploaded sketch card tagged `sketch`; `Use sketch in AI` switched to Scene Canvas and opened `#cv-imgpanel` with 1 sketch reference attached.
+  - Imported real `.storyboarder` fixture directory via `#bd-sb-dir-inp` → 4 Storyboarder panel cards created with correct captions.
+- **Environment & Prop canon push E2E: PASS**
+  - Environment board upload → linked to Location `Ferry Terminal` → `Set as Ferry Terminal — Master Plate` created/updated `location_plates` row with `angle_code = 'master_clean'` and new `asset_path`.
+  - Props board upload → linked to Prop `Brass Compass` → `Set as … Main Prop Image` updated `props.asset_path` to the uploaded `/media/assets/...` URL.
+- **Scene → Board bridge E2E: PASS**
+  - `openSendToBoardModalFromSceneNodes` from Scene Canvas listed boards and placed the media card onto `Ferry Env Verify 3` (verified in `GET /api/v1/boards/{id}` nodes), without copying the media file.
+- **Earlier session E2E (`262baa0`) verified:** inline two-step prompt refine writes refined text into `#cv-imgpanel` textarea with progress bar and no modal; canvas wire/drop auto-insert into `P.refs` with role chips and model auto-switch; no duplicate placeholders on rapid clicks/key-repeat; candidate 0 bound onto original card; recover-media restores unreferenced succeeded takes; embedded 3D Stage loads `<DirectorStudio>`, saves to SQLite `stage_scenes` with rev checks, captures PNG still and records H.264 MP4 take onto canvas with `lineage` wires and 0 external network requests.
+- **JS module graph check:** `vm.SourceTextModule` + `link()` from `js/app.js` links **41 ES modules** cleanly with all named imports/exports resolved.
+
+---
+
+## 4. Attribution & licensing
+
+- **Topview 3D Builder / Scene3D (`@topview/3d-builder`):**
+  - Code bundled under **Apache-2.0** (`server/web_static/stage3d/LICENSE` and `NOTICE` included).
+  - Built-in 3D assets, mannequins, pose covers and bundled fonts carry their own licenses in `server/web_static/stage3d/builtin/` — built-in assets credited as `Scene3D built-in assets © Topview, CC BY 4.0`; fonts under **SIL Open Font License**; Mediabunny muxer under **MPL-2.0** (bundled unmodified as part of the Apache-2.0 build).
+  - Full analysis, upstream commit pin and rebuild instructions: `topview-3d-integration.md` and `scripts/build_stage3d.mjs`.
+- **Wonder Unit Storyboarder (`https://github.com/wonderunit/storyboarder`):**
+  - Referenced for product/workflow concepts and `.storyboarder` JSON file-format interoperability only.
+  - **No Storyboarder source code, styles or icons are copied or redistributed.** Sketch Studio is an original clean-room implementation in FLICKLONG's own UI. Users import `.storyboarder` folders they already own locally at runtime. Storyboarder remains a project of Wonder Unit; see its repository and Wonder Unit's licensing statement for its terms.
+
+---
+
+## 5. Known limitations & next steps (honest list)
+
+- **3D Stage (Phase 1):**
+  - Only Topview's 5 procedural primitives and 4 built-in mannequins are bundled by default; custom `.glb` prop upload into `searchAssets({kind:'prop'})` is a clean Phase-2 hook (engine supports `metadata.modelUrl`).
+  - Built-in mannequins ship **121 static poses** and 0 walk/run animation clips; motion comes from root FCurve keyframes or host-supplied Mixamo-rig FBX clips (FBX ingest UI is Phase 2).
+  - Lighting is Topview's fixed 3-light rig + solid sky color (no HDRI/time-of-day dial in stock package).
+  - `Convert to 3D scene` currently creates a blockout scene beside the source image with lineage (manual blocking); an automated VLM image→3D-operations compiler (using the server's Kimi LLM key so it never touches browser JS) is Phase 2.
+- **Storyboarder:** `.storyboarder` **import** (folder → boards/canvas) is implemented; writing back a full `.storyboarder` folder round-trip export is not implemented. Sketch Studio natively persists/exports PNG panels into FLICKLONG assets, boards and takes. Because Storyboarder is Electron-only with unlicensed source, embedding its Electron window inside the browser SPA is not possible — the clean-room Sketch Studio is the supported drawing experience.
+- **Cloud generation credentials:** local Studio Concept Art, Studio Motion Clip, 3D Stage, Sketch Studio, local craft prompt expansion, boards and media persistence all work offline at $0. Cloud refine / RunPod / OpenAI image & video models still require valid API keys and endpoints in **Settings** (Kimi Coding keys use base URL `https://api.kimi.com/coding/v1`).
