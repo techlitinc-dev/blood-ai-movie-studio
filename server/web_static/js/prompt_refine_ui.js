@@ -43,6 +43,31 @@ function ensureStyles() {
   document.head.appendChild(st);
 }
 
+let inlineBarStyleDone = false;
+function ensureInlineBarStyle() {
+  if (inlineBarStyleDone || document.getElementById('flk-inline-refine-style')) return;
+  inlineBarStyleDone = true;
+  const st = document.createElement('style');
+  st.id = 'flk-inline-refine-style';
+  st.textContent = '@keyframes flkInlineRefineSlide { 0% { transform: translateX(-110%); } 100% { transform: translateX(285%); } }';
+  document.head.appendChild(st);
+}
+
+export function inlineRefineBarHtml(bar) {
+  if (!bar || !bar.text) return '';
+  ensureInlineBarStyle();
+  const active = bar.mode === 'refining' || bar.mode === 'generating';
+  const bg = bar.mode === 'warn' ? '#fff8eb' : bar.mode === 'error' ? '#fdf0ef' : (bar.mode === 'refined' || bar.mode === 'done') ? '#eef8f2' : '#f7f6f3';
+  const bd = bar.mode === 'warn' ? '#f0dfb4' : bar.mode === 'error' ? '#f3cfcb' : (bar.mode === 'refined' || bar.mode === 'done') ? '#cde8d6' : '#e4e2dd';
+  return `<div class="cs-ig-inline-bar" data-mode="${esc(bar.mode)}" style="margin:6px 0 4px;padding:7px 10px;border-radius:7px;background:${bg};border:1px solid ${bd};box-sizing:border-box">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;line-height:1.35;color:#2e2d29">
+      <span>${esc(bar.text)}</span>
+      ${bar.mode === 'refined' ? `<button type="button" data-inline-rerun-refine="1" style="border:1px solid #d8d5ce;background:#fff;border-radius:5px;font-size:10px;padding:2px 7px;cursor:pointer;white-space:nowrap">Re-refine</button>` : ''}
+    </div>
+    ${active ? `<div style="margin-top:6px;height:4px;border-radius:999px;background:#e5e3dc;overflow:hidden"><div style="height:100%;width:38%;border-radius:999px;background:#e05a44;animation:flkInlineRefineSlide 1.1s ease-in-out infinite"></div></div>` : ''}
+  </div>`;
+}
+
 export async function ensureH3ImageTermsAccepted() {
   let st;
   try { st = await api('/api/v1/h3-image/status'); }
@@ -302,6 +327,44 @@ export async function ensurePodTermsForModel(model) {
 }
 
 export { showH3VideoTermsModal, showH3ImagePodTermsModal };
+
+export async function autoRefineImagePrompt(opts = {}) {
+  const prompt = String(opts.prompt || '').trim();
+  const silent = !!opts.silent;
+  if (!prompt) return { prompt: '', negativePrompt: opts.negativePrompt || '', mode: 'skip', errorMsg: '' };
+  if (!silent) toast('✦ Refining prompt with AI…');
+  try {
+    const res = await api('/api/v1/prompts/refine', 'POST', {
+      project_id: opts.projectId || '',
+      kind: 'image',
+      prompt,
+      negative_prompt: opts.negativePrompt || '',
+      model: opts.model || '',
+      edit_mode: opts.editMode || '',
+      aspect_ratio: opts.aspectRatio || '',
+      scene_id: opts.sceneId || '',
+      source_node_id: opts.sourceNodeId || '',
+      refs: Array.isArray(opts.refs) ? opts.refs.map(r => ({
+        node_id: r.node_id || r.nodeId || '',
+        path: typeof r.path === 'string' ? r.path : '',
+        role: r.role || 'reference',
+      })) : [],
+      extra_context: opts.extraContext || '',
+      use_local: false,
+    });
+    const out = res && typeof res.prompt === 'string' ? res.prompt.trim() : '';
+    if (res && res.mode === 'ai' && out) {
+      if (!silent) toast('✦ Prompt refined with AI');
+      return { prompt: out, negativePrompt: res.negative_prompt || '', mode: 'ai', errorMsg: '' };
+    }
+    if (!silent) toast('AI prompt refinement unavailable — continuing with your prompt', false, 5200);
+    return { prompt, negativePrompt: opts.negativePrompt || '', mode: (res && res.mode) || 'original', errorMsg: (res && res.note) || '' };
+  } catch (e) {
+    const msg = (e && e.message) || 'error';
+    if (!silent) toast(`AI prompt refine failed (${msg})`, true, 5200);
+    return { prompt, negativePrompt: opts.negativePrompt || '', mode: 'error', errorMsg: msg };
+  }
+}
 
 export function refinePromptModal(opts = {}) {
   ensureStyles();

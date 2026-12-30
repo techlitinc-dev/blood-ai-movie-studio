@@ -26,6 +26,9 @@ pub fn mime_for_path(p: str) -> str {
     if lp.ends_with(".pdf") { return "application/pdf" }
     if lp.ends_with(".xml") || lp.ends_with(".fdx") { return "application/xml; charset=utf-8" }
     if lp.ends_with(".csv") { return "text/csv; charset=utf-8" }
+    if lp.ends_with(".wasm") { return "application/wasm" }
+    if lp.ends_with(".glb") { return "model/gltf-binary" }
+    if lp.ends_with(".woff2") { return "font/woff2" }
     "application/octet-stream"
 }
 
@@ -115,6 +118,7 @@ pub fn serve_disk_file(disk_path: str, range_header: str, cache_secs: i64) -> ht
 
 fn web_root_dir() -> str needs { std.sys.Fs } {
     if (std.sys.Fs.exists("server/web_static/index.html") ?? false) { return "server/web_static" }
+    if (std.sys.Fs.exists("../server/web_static/index.html") ?? false) { return "../server/web_static" }
     "web_static"
 }
 

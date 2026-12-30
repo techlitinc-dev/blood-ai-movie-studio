@@ -1,0 +1,90 @@
+namespace server
+
+test "stage_scenes CRUD, rev conflict and canvas_payload stage_scenes metadata" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Stage Scene Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. MAP ROOM - DAY" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let out = create_stage_scene_full(p.id, StageCreateBody {
+            scene_id: sc.id.clone(), canvas_id: cv.id.clone(), name: "Map Room 3D",
+            doc_json: "{\"type\":\"biz/scene3d-director-document\",\"content\":{\"nodes\":[]}}",
+            camera_count: 2, x: 120.0, y: 240.0,
+        })?
+        assert out.node_id != "" && out.scene.id.starts_with("stg_")
+
+        let node = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${out.node_id}")?
+        assert node.kind == "stage_scene" && node.ref_id == out.scene.id
+
+        let pay = canvas_payload(cv.id)?
+        assert pay.stage_scenes.len() == 1 && pay.stage_scenes[0].id == out.scene.id
+        assert pay.stage_scenes[0].camera_count == 2
+
+        let sr = http.call(.Put, "/api/v1/stage-scenes/${out.scene.id}", "Content-Type: application/json",
+            "{\"base_rev\":1,\"doc_json\":\"{\\\"type\\\":\\\"biz/scene3d-director-document\\\",\\\"v\\\":2}\",\"name\":\"Renamed 3D\"}")
+        assert sr.status == 200u16
+        assert jdec<StageRevOut>(t_body_str(sr))?.rev == 2
+
+        let conflict = http.call(.Put, "/api/v1/stage-scenes/${out.scene.id}", "Content-Type: application/json",
+            "{\"base_rev\":1,\"doc_json\":\"{\\\"type\\\":\\\"x\\\"}\"}")
+        assert conflict.status == 409u16
+
+        let node2 = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${out.node_id}")?
+        assert node2.title == "Renamed 3D"
+
+        let lr = http.call(.Get, "/api/v1/projects/${p.id}/stage-scenes", "", "")
+        assert lr.status == 200u16
+    }
+}
+
+test "stage export-still route writes PNG take, gen_frame node, lineage wire and thumbnail" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Stage Export Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. STAGE - NIGHT" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+        let out = create_stage_scene_full(p.id, StageCreateBody {
+            scene_id: sc.id.clone(), canvas_id: cv.id.clone(), name: "Night Stage",
+            doc_json: "{\"type\":\"biz/scene3d-director-document\"}", camera_count: 1,
+        })?
+
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        let tr = http.call(.Post, "/api/v1/stage-scenes/${out.scene.id}/export-still", "Content-Type: application/json",
+            "{\"label\":\"Cam A still\",\"png_b64\":\"${png_b64}\",\"width\":1280,\"height\":720}")
+        assert tr.status == 200u16
+        let ex = jdec<StageExportOut>(t_body_str(tr))?
+        assert ex.take_id.starts_with("tk_") && ex.node_id != ""
+
+        let tk = get_take_by_id(ex.take_id)?
+        assert tk.status == "succeeded" && tk.kind == "frame" && tk.model == "stage_3d_render"
+        assert (std.sys.Fs.exists(local_path_from_url(tk.asset_path)) ?? false)
+
+        let nodes = list_canvas_nodes(cv.id)?
+        let has_node = false
+        for n in nodes { if n.id == ex.node_id && n.kind == "gen_frame" && n.ref_id == ex.take_id { has_node = true } }
+        assert has_node
+
+        let edges = list_canvas_edges(cv.id)?
+        let has_wire = false
+        for e in edges { if e.src_id == out.node_id && e.dst_id == ex.node_id && e.role == "lineage" { has_wire = true } }
+        assert has_wire
+
+        let pay = canvas_payload(cv.id)?
+        let in_takes = false
+        for t in pay.takes { if t.id == ex.take_id { in_takes = true } }
+        assert in_takes
+
+        let th = http.call(.Post, "/api/v1/stage-scenes/${out.scene.id}/thumbnail", "Content-Type: application/json",
+            "{\"data_b64\":\"${png_b64}\"}")
+        assert th.status == 200u16
+        let th_out = jdec<StageThumbOut>(t_body_str(th))?
+        assert th_out.thumb_path.starts_with("/media/stage_thumbs/")
+
+        let _ = remove_quiet(local_path_from_url(tk.asset_path))
+        if !tk.thumb_path.is_empty() { let _ = remove_quiet(local_path_from_url(tk.thumb_path)) }
+        let _ = remove_quiet(local_path_from_url(th_out.thumb_path))
+    }
+}

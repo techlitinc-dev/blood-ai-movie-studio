@@ -7,7 +7,7 @@ import {
   genForNode, ASPECT_LIST, runBatch,
 } from './cv_util.js';
 import { scheduleNoteSave } from './cv_nodes.js';
-import { refinePromptModal, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
 import {
   modelOptionsHtmlRich, modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, openaiSizeDimsJs,
   openRefPicker, openExploreStylesModal,
@@ -37,6 +37,9 @@ const P = {
   styleOverride: '',
   showGear: false,
   refs: [],
+  suppressedWired: [],
+  refineStage: 'idle',
+  inlineBar: null,
   running: false,
   quality: 'medium',
   complexity: 'medium',
@@ -68,7 +71,45 @@ function panelEl() {
     el.dataset.stopDrag = '1';
     shell.appendChild(el);
   }
+  bindPanelRefDrop(el);
   return el;
+}
+
+function bindPanelRefDrop(panel) {
+  if (!panel || panel._flkRefDropBound) return;
+  panel._flkRefDropBound = true;
+  panel.addEventListener('dragover', e => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+    const ov = document.getElementById('cv-drop-overlay');
+    if (ov) ov.style.display = 'none';
+    panel.style.outline = '2px dashed #7c5cff';
+    panel.style.outlineOffset = '-3px';
+  });
+  panel.addEventListener('dragleave', e => {
+    if (!e.relatedTarget || !panel.contains(e.relatedTarget)) panel.style.outline = '';
+  });
+  panel.addEventListener('drop', async e => {
+    if (!e.dataTransfer || !e.dataTransfer.files || !e.dataTransfer.files.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    panel.style.outline = '';
+    const all = Array.from(e.dataTransfer.files);
+    const imgs = all.filter(f => (f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(f.name || ''));
+    if (!imgs.length) { toast('Drop image files to attach them as reference images', true); return; }
+    ensureRefCapableModelForRefs();
+    const objs = [];
+    for (const f of imgs.slice(0, 16)) {
+      try {
+        const b64 = await readFileAsB64(f);
+        const up = await api('/api/v1/uploads', 'POST', { filename: f.name, data_b64: b64 });
+        if (up && up.url) objs.push({ path: up.url, role: 'reference', img: up.url, title: f.name });
+      } catch (err) { toast(`${f.name}: ${err.message || 'upload failed'}`, true, 4200); }
+    }
+    if (objs.length) await addRefsToImagePanel(objs, { wire: false });
+  });
 }
 
 function safeParams(g) {
@@ -182,6 +223,178 @@ function refCountLabel() {
   return `${used} of ${cap}`;
 }
 
+function refKeyOf(r) {
+  return (r && (r.node_id || r.path)) || '';
+}
+
+export function isRefImageNode(n) {
+  if (!n || n.kind === 'section' || n.kind === 'text_note' || n.kind === 'text_label') return false;
+  return ['gen_frame', 'gen_image', 'image_ref', 'shot_card', 'character_card', 'location_card', 'prop_card'].includes(n.kind) && !!imageUrlForNode(n);
+}
+
+function edgeRoleToPanelRole(er) {
+  const map = { identity: 'character', environment: 'scene', style: 'style', costume: 'outfit', composition: 'sketch', pose: 'pose', lighting: 'lighting', start_frame: 'base', edit_target: 'base' };
+  return map[er] || 'reference';
+}
+
+function refCapForPanel() {
+  return maxModelRefs() > 0 ? Math.max(0, maxSelectableRefs()) : 16;
+}
+
+function computeWiredRefs() {
+  const out = [];
+  if (!P.open || !P.anchorNodeId || !Array.isArray(CV.edges)) return out;
+  for (const e of CV.edges) {
+    if (e.dst_id !== P.anchorNodeId || e.role === 'prompt') continue;
+    const src = CV.nodes.get(e.src_id);
+    if (!src || src.id === P.anchorNodeId || !isRefImageNode(src)) continue;
+    const wireKey = `${e.id}:${src.id}`;
+    if (P.suppressedWired.includes(wireKey)) continue;
+    const img = imageUrlForNode(src);
+    out.push({ node_id: src.id, role: edgeRoleToPanelRole(e.role), img, title: nodeDisplayTitle(src), wired: true, edgeId: e.id, wireKey });
+  }
+  return out;
+}
+
+function mergedRefsWithWired(baseRefs) {
+  const out = [];
+  const seen = new Set();
+  for (const r of (baseRefs || [])) {
+    if (r.wired) continue;
+    const k = refKeyOf(r);
+    if (!k || seen.has(k)) continue;
+    if (P.fixedBase && P.sourceNodeId && k === P.sourceNodeId) continue;
+    seen.add(k);
+    out.push(r);
+  }
+  for (const w of computeWiredRefs()) {
+    const k = refKeyOf(w);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(w);
+  }
+  const cap = refCapForPanel();
+  return out.slice(0, cap);
+}
+
+function refListSig(list) {
+  return (list || []).map(r => `${refKeyOf(r)}|${r.role}|${r.wired ? 1 : 0}|${r.img || ''}`).join(';');
+}
+
+export function syncImagePanelWiredRefs() {
+  if (!P.open || !P.anchorNodeId) return;
+  const next = mergedRefsWithWired(P.refs);
+  if (refListSig(next) !== refListSig(P.refs)) {
+    P.refs = next;
+    renderImagePanel({ keepFocus: true });
+  }
+}
+
+function ensureRefCapableModelForRefs() {
+  const cur = modelInfo(P.model);
+  if (maxModelRefs(cur) > 0) return true;
+  let avail = [];
+  try { avail = availableFrameModels() || []; } catch { avail = []; }
+  const usable = avail.filter(m => m && m.supports_edit && Number(m.max_identity_refs || 0) > 0);
+  const preferred = ['qwen-image-edit-2511', 'p-image-edit', 'seedream-v4-edit', 'gpt-image-2.6-flare']
+    .map(id => usable.find(m => m.id === id)).filter(Boolean);
+  const sameProv = cur ? usable.find(m => m.provider === cur.provider) : null;
+  const pick = sameProv || preferred[0] || usable[0] || null;
+  if (pick) {
+    P.model = pick.id;
+    try { normalizeResolution(); } catch {}
+    toast(`Switched to ${pick.label || pick.id} — previous model takes no reference images`, false, 4200);
+    return true;
+  }
+  if (cur) toast(`${cur.label || cur.id} does not use reference images — choose an Edit model to use attached images`, true, 4200);
+  return false;
+}
+
+export async function addRefsToImagePanel(items, opts = {}) {
+  if (!P.open) {
+    if (!opts.silent) toast('Open an image generation node panel first, then add references', true);
+    return false;
+  }
+  if (!items || !items.length) return false;
+  ensureRefCapableModelForRefs();
+  const cap = refCapForPanel();
+  const seen = new Set(P.refs.map(refKeyOf).filter(Boolean));
+  let addedCount = 0;
+  const addedNodeIds = [];
+  for (const it of items) {
+    if (P.refs.length >= cap) break;
+    let obj = null;
+    if (typeof it === 'string') {
+      const n = CV.nodes.get(it);
+      if (!n || !imageUrlForNode(n)) continue;
+      obj = { ...refFromNode(n), role: opts.role || 'reference' };
+    } else if (it && typeof it === 'object') {
+      const key = it.node_id || it.path || '';
+      if (!key) continue;
+      const n = it.node_id ? CV.nodes.get(it.node_id) : null;
+      obj = { node_id: it.node_id || '', path: it.path || '', role: it.role || opts.role || 'reference', img: it.img || (n ? imageUrlForNode(n) : '') || it.path || '', title: it.title || (n ? nodeDisplayTitle(n) : 'Reference') };
+    }
+    if (!obj) continue;
+    const k = refKeyOf(obj);
+    if (!k || seen.has(k)) continue;
+    if (P.fixedBase && P.sourceNodeId && k === P.sourceNodeId) continue;
+    seen.add(k);
+    P.refs.push(obj);
+    addedCount += 1;
+    if (obj.node_id) addedNodeIds.push(obj.node_id);
+  }
+  P.suppressedWired = P.suppressedWired.filter(k => !addedNodeIds.includes(String(k.split(':')[1] || '')));
+
+  const anchor = P.anchorNodeId ? CV.nodes.get(P.anchorNodeId) : null;
+  if (opts.wire !== false && anchor && addedNodeIds.length) {
+    const ops = [];
+    for (const nid of addedNodeIds) {
+      const sn = CV.nodes.get(nid);
+      if (!sn || sn.canvas_id !== anchor.canvas_id || sn.id === anchor.id) continue;
+      if (CV.edges.some(ed => ed.src_id === nid && ed.dst_id === anchor.id && ed.role !== 'prompt')) continue;
+      ops.push({ op: 'edge_add', src_id: nid, dst_id: anchor.id, role: 'identity' });
+    }
+    if (ops.length) {
+      try { await runBatch(anchor.canvas_id, ops); } catch {}
+    }
+    P.refs = mergedRefsWithWired(P.refs);
+  }
+  if (addedCount > 0) {
+    renderImagePanel({ keepFocus: true });
+    if (opts.toast !== false) toast(`Added ${addedCount} reference image(s) to generation node`);
+  }
+  return addedCount > 0;
+}
+
+function openRefChipRoleMenu(idx, anchorEl) {
+  const r = P.refs[idx];
+  if (!r || !anchorEl) return;
+  const roles = [
+    ['reference', 'Reference (general)'], ['character', 'Character / identity'], ['scene', 'Scene / environment'],
+    ['style', 'Style reference'], ['pose', 'Pose reference'], ['sketch', 'Composition / sketch'],
+    ['outfit', 'Costume / outfit'], ['lighting', 'Lighting reference'], ['base', 'Base / edit source'],
+  ];
+  const items = roles.map(([rv, label]) => ({
+    label, icon: 'image', right: r.role === rv ? '✓' : '',
+    action: () => { if (P.refs[idx]) { P.refs[idx].role = rv; renderImagePanel({ keepFocus: true }); } },
+  }));
+  if (r.wired && r.edgeId) {
+    const eid = r.edgeId;
+    items.push({ divider: true });
+    items.push({
+      label: 'Disconnect wire & remove ref', icon: 'x',
+      action: async () => {
+        const an = P.anchorNodeId ? CV.nodes.get(P.anchorNodeId) : null;
+        if (an) { try { await runBatch(an.canvas_id, [{ op: 'edge_del', id: eid }]); } catch {} }
+        P.refs = P.refs.filter(x => x.edgeId !== eid);
+        renderImagePanel({ keepFocus: true });
+      },
+    });
+  }
+  const rect = anchorEl.getBoundingClientRect();
+  showExtMenu(rect.right + 6, rect.top, items);
+}
+
 export function positionImagePanel() {
   if (!P.open) return;
   const panel = document.getElementById('cv-imgpanel');
@@ -221,6 +434,11 @@ function startPosLoop() {
   const tick = () => {
     if (!P.open) { posRaf = 0; return; }
     positionImagePanel();
+    const now = Date.now();
+    if (now - (P.wiredSyncAt || 0) > 1000) {
+      P.wiredSyncAt = now;
+      syncImagePanelWiredRefs();
+    }
     posRaf = requestAnimationFrame(tick);
   };
   posRaf = requestAnimationFrame(tick);
@@ -339,10 +557,12 @@ function renderRefChipsHtml() {
       <span class="cs-ig-base-tag">Base</span>
     </div>`);
   }
+  const shortRole = { reference: 'Ref', character: 'Char', scene: 'Scene', style: 'Style', pose: 'Pose', sketch: 'Comp', outfit: 'Outfit', lighting: 'Light', base: 'Base' };
   P.refs.forEach((r, i) => {
-    parts.push(`<div class="cs-ig-ref-chip" title="${esc(r.title || 'Reference')}">
+    parts.push(`<div class="cs-ig-ref-chip" data-ig-ref-idx="${i}" title="${esc(r.title || 'Reference')} — click to change reference role${r.wired ? ' (auto-inserted from wire)' : ''}" style="cursor:pointer">
       ${r.img ? `<img src="${esc(mediaUrl(r.img))}" alt="" />` : `<span class="cs-ig-ref-fallback">${icon('image', 18)}</span>`}
       <button type="button" class="cs-ig-ref-x" data-ig-remove-ref="${i}" title="Remove reference">×</button>
+      <span class="cs-ig-ref-role-tag" style="position:absolute;left:2px;bottom:2px;font-size:9px;line-height:1.2;padding:1px 4px;border-radius:4px;background:rgba(255,255,255,.92);color:#374151;font-weight:600;pointer-events:none">${esc(shortRole[r.role] || 'Ref')}${r.wired ? '·W' : ''}</span>
     </div>`);
   });
   parts.push(`<button type="button" class="cs-ig-ref-add" data-ig-act="add-ref" title="Pick reference images from canvas or library">
@@ -428,6 +648,10 @@ export function renderImagePanel(opts = {}) {
         ${atCap && maxRefs > 0 ? `<span class="cs-ig-ref-cap-note">max</span>` : ''}
       </div>
       <div class="cs-ig-refs-strip" data-role="refstrip">${renderRefChipsHtml()}</div>
+      <div class="cs-ig-refs-quick" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:2px 0 6px">
+        <button type="button" class="cs-ig-pill-btn" data-ig-act="wire-selected" style="font-size:10.5px" title="Add selected image cards on canvas as references and wire them in">+ Selected cards</button>
+        <span style="font-size:10.5px;color:#6b7280">${P.refs.some(r => r.wired) ? `${P.refs.filter(r => r.wired).length} from wires (auto-synced)` : 'Connect or drop images onto card to auto-add'}</span>
+      </div>
       ${hints.join('')}
       ${isOpenAi ? `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin:6px 0;padding:7px 8px;background:#f6f8fb;border:1px solid #e4e9f2;border-radius:8px">
         <label style="font-size:10.5px;color:#475467;font-weight:600">Quality
@@ -460,6 +684,7 @@ export function renderImagePanel(opts = {}) {
         <textarea id="cs-ig-prompt" class="cs-ig-prompt ${linkedEdge ? 'linked' : ''}" placeholder="${esc(placeholder)}" spellcheck="true">${esc(promptVal)}</textarea>
         <div class="cs-ig-mention" id="cs-ig-mention" style="display:none"></div>
       </div>
+      <div id="cs-ig-inline-bar-host">${inlineRefineBarHtml(P.inlineBar)}</div>
       <div class="cs-ig-lint-host">${lintTipsHtml(promptVal)}</div>
       <div class="cs-ig-foot">
         <span class="cs-ig-foot-left">${m ? esc(isOpenAi ? modelCostRangeLabel(m, { quality: P.quality || 'medium', width: rs.w, height: rs.h, promptLength: promptVal.length, refCount: P.refs.length }) : modelCostRangeLabel(m)) : ''}</span>
@@ -470,7 +695,7 @@ export function renderImagePanel(opts = {}) {
           <select class="cs-ig-sel cs-ig-count" data-ig-change="count" title="Number of images">
             ${[1, 2, 3, 4].map(n => `<option value="${n}" ${P.count === n ? 'selected' : ''}>${n}x</option>`).join('')}
           </select>
-          <button type="button" class="cs-ig-run ${rs.disabled ? 'disabled' : ''}" data-ig-act="run" ${rs.disabled ? 'disabled' : ''} title="${esc(rs.disabled ? rs.reason : 'Run image generation')}">
+          <button type="button" class="cs-ig-run ${rs.disabled || P.running ? 'disabled' : ''}" data-ig-act="run" ${rs.disabled || P.running ? 'disabled' : ''} title="${esc(P.running ? 'Refining prompt & generating…' : (rs.disabled ? rs.reason : 'Run image generation'))}">
             <span class="cs-ig-run-dot"></span><span class="cs-ig-run-cost">${esc(rs.costLabel)}</span><span class="cs-ig-run-arr">↑</span>
           </button>
         </div>
@@ -505,16 +730,22 @@ function updateRunAndLintOnly() {
   const panel = document.getElementById('cv-imgpanel');
   if (!panel || !P.open) return;
   const rs = computeRunState();
+  panel.dataset.refineStage = P.refineStage || 'idle';
   const btn = panel.querySelector('[data-ig-act="run"]');
   if (btn) {
-    btn.disabled = rs.disabled;
-    btn.classList.toggle('disabled', rs.disabled);
-    btn.title = rs.disabled ? rs.reason : 'Run image generation';
+    btn.disabled = rs.disabled || P.running;
+    btn.classList.toggle('disabled', rs.disabled || P.running);
+    btn.title = P.running ? (P.refineStage === 'refining' ? 'Refining prompt…' : 'Generating…') : (rs.disabled ? rs.reason : (P.refineStage === 'refined' ? 'Generate image' : 'Refine prompt with AI first'));
     const c = btn.querySelector('.cs-ig-run-cost');
     if (c) c.textContent = rs.costLabel;
   }
   const lh = panel.querySelector('.cs-ig-lint-host');
   if (lh) lh.innerHTML = lintTipsHtml(effectivePromptText());
+}
+
+function updateInlineBarOnly() {
+  const host = document.getElementById('cs-ig-inline-bar-host');
+  if (host) host.innerHTML = inlineRefineBarHtml(P.inlineBar);
 }
 
 // ---------------- @ mention autocomplete ----------------
@@ -738,8 +969,71 @@ function switchToEditModel() {
   renderImagePanel();
 }
 
+async function runInlineRefineStep(rawPrompt, m) {
+  const anchor = CV.nodes.get(P.anchorNodeId);
+  P.refineStage = 'refining';
+  P.inlineBar = { mode: 'refining', text: 'Refining prompt with AI…' };
+  updateInlineBarOnly();
+  updateRunAndLintOnly();
+  const ref = await autoRefineImagePrompt({
+    prompt: rawPrompt,
+    negativePrompt: (m && m.supports_negative === false) ? '' : (P.negativePrompt || ''),
+    model: P.model,
+    editMode: P.editMode || '',
+    aspectRatio: P.ratio || '',
+    sceneId: (anchor && anchor.scene_id) || S.activeSceneId || '',
+    sourceNodeId: P.sourceNodeId || P.anchorNodeId || '',
+    refs: P.refs,
+    projectId: S.projectId || '',
+    silent: true,
+  });
+  P.refineStage = 'refined';
+  if (ref.mode === 'ai' && ref.prompt) {
+    P.prompt = ref.prompt;
+    if (typeof ref.negativePrompt === 'string' && ref.negativePrompt && !(m && m.supports_negative === false)) {
+      P.negativePrompt = ref.negativePrompt;
+      const negInp = document.querySelector('#cv-imgpanel [data-ig-input="negative"]');
+      if (negInp) negInp.value = ref.negativePrompt;
+    }
+    const ta = document.querySelector('#cv-imgpanel #cs-ig-prompt');
+    if (ta) { ta.value = ref.prompt; ta.dispatchEvent(new Event('input', { bubbles: true })); }
+    const { note } = linkedPromptInfo(P.anchorNodeId);
+    if (note) {
+      try { scheduleNoteSave(note.id, ref.prompt); } catch {}
+      try { await runBatch(note.canvas_id, [{ op: 'update', id: note.id, body: ref.prompt }]); } catch {}
+    }
+    P.inlineBar = { mode: 'refined', text: 'Prompt refined by AI — review or edit it above, then click Generate Image.' };
+  } else {
+    P.inlineBar = { mode: 'warn', text: `AI refine unavailable${ref.errorMsg ? ` (${String(ref.errorMsg).slice(0, 80)})` : ''} — your prompt is above. Edit or click Generate Image.` };
+  }
+  updateInlineBarOnly();
+  updateRunAndLintOnly();
+}
+
 async function runPanelGenerate() {
   if (P.running) return;
+  if (P.refs.length > 0 && maxModelRefs() === 0) ensureRefCapableModelForRefs();
+  const mPre = modelInfo(P.model);
+
+  if (P.refineStage !== 'refined') {
+    const ta0 = document.querySelector('#cv-imgpanel #cs-ig-prompt');
+    const { note: n0 } = linkedPromptInfo(P.anchorNodeId);
+    const raw = (ta0 && ta0.value.trim()) || (n0 ? noteText(n0).trim() : (P.prompt || '').trim());
+    if (!raw) { toast('Write a prompt first', true); return; }
+    P.running = true;
+    try {
+      await runInlineRefineStep(raw, mPre);
+    } catch (e) {
+      P.refineStage = 'refined';
+      P.inlineBar = { mode: 'warn', text: `AI refine failed (${(e && e.message) || 'error'}) — prompt kept. Edit or click Generate Image.` };
+    } finally {
+      P.running = false;
+      updateRunAndLintOnly();
+      updateInlineBarOnly();
+    }
+    return;
+  }
+
   const rs = computeRunState();
   if (rs.disabled) { toast(rs.reason || 'Generation unavailable', true, 4200); return; }
   const m = rs.m;
@@ -747,7 +1041,7 @@ async function runPanelGenerate() {
     if (!(await ensureH3ImageTermsAccepted())) return;
   }
   if (!(await ensurePodTermsForModel(P.model))) return;
-  const negForRun = (m && m.supports_negative === false) ? '' : (P.negativePrompt || '');
+  let negForRun = (m && m.supports_negative === false) ? '' : (P.negativePrompt || '');
   const fmtForRun = P.background === 'transparent' ? 'png' : P.format;
   const extraParams = {
     quality: P.quality || 'medium',
@@ -758,14 +1052,18 @@ async function runPanelGenerate() {
     extraParams.loras = P.loras.map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(x => x.lora_id);
   }
   P.running = true;
+  P.inlineBar = { mode: 'generating', text: 'Generating image…' };
   updateRunAndLintOnly();
+  updateInlineBarOnly();
   try {
     const { note } = linkedPromptInfo(P.anchorNodeId);
-    const prompt = note ? (noteText(note).trim()) : (P.prompt || '').trim();
-    if (note) {
-      try { await runBatch(note.canvas_id, [{ op: 'update', id: note.id, body: note.body || prompt }]); } catch {}
-    }
     const anchor = CV.nodes.get(P.anchorNodeId);
+    const ta = document.querySelector('#cv-imgpanel #cs-ig-prompt');
+    const prompt = (ta && ta.value.trim()) || (note ? noteText(note).trim() : (P.prompt || '').trim());
+    if (!prompt) { P.running = false; renderImagePanel({ keepFocus: true }); return; }
+    if (note) {
+      try { await runBatch(note.canvas_id, [{ op: 'update', id: note.id, body: prompt }]); } catch {}
+    }
     const extraRefs = P.refs
       .filter(r => !(P.fixedBase && r.node_id && r.node_id === P.sourceNodeId))
       .map(r => {
@@ -818,23 +1116,21 @@ async function runPanelGenerate() {
     }
 
     if (res && res.approval_id) {
-      toast('Staged for approval — review in Approvals or press Run on the staged card', false, 4800);
-    } else if (m.provider === 'local') {
-      toast('Rendering locally on this machine…');
-    } else if (m.provider === 'openai') {
-      toast('Running on OpenAI GPT Image 2.6…');
-    } else if (m.provider === 'runpod_pod') {
-      toast('Queued on RunPod Pod — auto-starts pod and stops when idle (hourly GPU billing)…', false, 5200);
-      toast('Rendering locally on this machine…');
-    } else if (P.model === 'minimax-h3-image') {
-      toast('Running MiniMax H3 Image on RunPod…');
+      P.inlineBar = { mode: 'warn', text: 'Staged for approval — click Approvals (bell icon in top bar) to approve and start rendering.' };
+      toast('Staged for approval — open Approvals from the top bar to review', false, 4200);
     } else {
-      toast('Running on RunPod Public Endpoints…');
+      P.inlineBar = { mode: 'done', text: m.provider === 'local' ? 'Rendering locally — generated image lands on this card…' : 'Generation started — result will appear on this card…' };
+      if (m.provider === 'local') toast('Rendering locally on this machine…');
+      else if (m.provider === 'openai') toast('Running on OpenAI GPT Image 2.6…');
+      else if (m.provider === 'runpod_pod') toast('Queued on RunPod Pod — auto-starts pod and stops when idle (hourly GPU billing)…', false, 5200);
+      else if (P.model === 'minimax-h3-image') toast('Running MiniMax H3 Image on RunPod…');
+      else toast('Running on RunPod Public Endpoints…');
     }
     await refreshCanvasAfterRun();
     scheduleGensSettle(res && res.gen_ids);
     positionImagePanel();
   } catch (e) {
+    P.inlineBar = { mode: 'warn', text: `Generation failed: ${(e && e.message) ? e.message : 'error'}` };
     toast(e && e.message ? e.message : 'Generation failed', true, 5600);
   } finally {
     P.running = false;
@@ -892,6 +1188,8 @@ export function openImagePanel(opts = {}) {
   P.styleOverride = opts.stylePromptOverride || '';
   P.showGear = false;
   P.running = false;
+  P.refineStage = 'idle';
+  P.inlineBar = null;
   mention = null;
 
   const { note: linkedNote } = linkedPromptInfo(n.id);
@@ -899,6 +1197,7 @@ export function openImagePanel(opts = {}) {
   else if (linkedNote) P.prompt = noteText(linkedNote);
   else P.prompt = params.prompt !== undefined && params.prompt !== null ? String(params.prompt) : ((g && g.prompt) || '');
 
+  P.suppressedWired = [];
   if (Array.isArray(opts.initialRefs)) {
     P.refs = opts.initialRefs.slice(0, maxSelectableRefs() || opts.initialRefs.length);
   } else {
@@ -906,6 +1205,7 @@ export function openImagePanel(opts = {}) {
     const maxSel = maxSelectableRefs();
     P.refs = maxSel > 0 ? fromParams.slice(0, maxSel) : (maxModelRefs() === 0 ? [] : fromParams);
   }
+  P.refs = mergedRefsWithWired(P.refs);
 
   panelEl();
   renderImagePanel({ keepFocus: false });
@@ -951,8 +1251,20 @@ export function initImageStudioPanel() {
     const rm = e.target.closest('[data-ig-remove-ref]');
     if (rm) {
       const idx = Number(rm.dataset.igRemoveRef);
-      if (idx >= 0 && idx < P.refs.length) P.refs.splice(idx, 1);
+      if (idx >= 0 && idx < P.refs.length) {
+        const r = P.refs[idx];
+        if (r.wired && r.wireKey) {
+          P.suppressedWired.push(r.wireKey);
+          toast('Removed from panel (wire kept on canvas)');
+        }
+        P.refs.splice(idx, 1);
+      }
       renderImagePanel();
+      return;
+    }
+    const chip = e.target.closest('[data-ig-ref-idx]');
+    if (chip && !e.target.closest('[data-ig-remove-ref]')) {
+      openRefChipRoleMenu(Number(chip.dataset.igRefIdx), chip);
       return;
     }
     const rmLora = e.target.closest('[data-ig-lora-rm]');
@@ -962,12 +1274,18 @@ export function initImageStudioPanel() {
       renderImagePanel({ keepFocus: false });
       return;
     }
+    if (e.target.closest('[data-inline-rerun-refine]')) { P.refineStage = 'idle'; await runPanelGenerate(); return; }
     const b = e.target.closest('[data-ig-act]');
     if (!b) return;
     const act = b.dataset.igAct;
     if (act === 'close') { closeImagePanel(); }
     else if (act === 'gear') { P.showGear = !P.showGear; renderImagePanel(); }
     else if (act === 'add-ref') { openImageRefPicker(b); }
+    else if (act === 'wire-selected') {
+      const selImgs = Array.from(S.canvasSel || []).map(id => CV.nodes.get(id)).filter(isRefImageNode);
+      if (!selImgs.length) toast('Select one or more image cards on canvas first', true);
+      else await addRefsToImagePanel(selImgs.map(n => n.id), { wire: true });
+    }
     else if (act === 'use-edit-model') { switchToEditModel(); }
     else if (act === 'ratio') { openRatioMenu(b); }
     else if (act === 'style') { openStyleExplorer(); }
@@ -981,38 +1299,8 @@ export function initImageStudioPanel() {
     }
     else if (act === 'open-lora-studio') { openLoraStudio({ zIndex: 1010 }); }
     else if (act === 'refine') {
-      const anchor = P.anchorNodeId ? CV.nodes.get(P.anchorNodeId) : null;
-      refinePromptModal({
-        kind: 'image',
-        getContext: () => {
-          const ta = document.querySelector('#cv-imgpanel #cs-ig-prompt');
-          const { note } = linkedPromptInfo(P.anchorNodeId);
-          return {
-            prompt: ta ? ta.value : (note ? noteText(note) : (P.prompt || '')),
-            negativePrompt: P.negativePrompt || '',
-            model: P.model,
-            refs: P.refs,
-            sceneId: (anchor && anchor.scene_id) || S.activeSceneId || '',
-            sourceNodeId: P.anchorNodeId || '',
-            editMode: P.editMode || '',
-            aspectRatio: P.ratio || '',
-            projectId: S.projectId || '',
-          };
-        },
-        onApply: (next, neg) => {
-          const ta = document.querySelector('#cv-imgpanel #cs-ig-prompt');
-          if (ta) {
-            ta.value = next;
-            ta.dispatchEvent(new Event('input', { bubbles: true }));
-          } else {
-            P.prompt = next;
-          }
-          const curM = modelInfo(P.model);
-          if (curM && curM.supports_negative === false) P.negativePrompt = '';
-          else if (typeof neg === 'string' && neg) P.negativePrompt = neg;
-          updateRunAndLintOnly();
-        },
-      });
+      P.refineStage = 'idle';
+      await runPanelGenerate();
     }
     else if (act === 'disconnect') {
       const eid = b.dataset.eid;

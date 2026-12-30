@@ -15,7 +15,7 @@ pub struct NodeSeed {
 }
 
 pub fn node_insert_q(n: NodeRow) -> sql.Query {
-    sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES(${n.id}, ${n.canvas_id}, ${n.scene_id}, ${n.kind}, ${n.ref_id}, ${n.parent_id}, ${n.x}, ${n.y}, ${n.w}, ${n.h}, ${n.locked}, ${n.title}, ${n.body}, ${n.rev})"
+    sql"INSERT OR REPLACE INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES(${n.id}, ${n.canvas_id}, ${n.scene_id}, ${n.kind}, ${n.ref_id}, ${n.parent_id}, ${n.x}, ${n.y}, ${n.w}, ${n.h}, ${n.locked}, ${n.title}, ${n.body}, ${n.rev})"
 }
 
 pub fn node_seed_row(canvas_id: str, scene_id: str, seed: NodeSeed) -> NodeRow needs { std.sys.Clock } {

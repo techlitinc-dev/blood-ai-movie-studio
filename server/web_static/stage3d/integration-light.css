@@ -1,0 +1,129 @@
+/* FLICKLONG light-theme token overrides for embedded Scene3D (@topview/3d-builder).
+   Scoped to our overlay so nothing leaks into FLICKLONG's own DOM. */
+.flk-stage3d-scope .t3d-root,
+.flk-stage3d-scope .t3d-portal-root {
+  --t3d-bg: #f7f6f3;
+  --t3d-bg-header: #ffffff;
+  --t3d-bg-panel: #ffffff;
+  --t3d-bg-input: #f1f0ec;
+  --t3d-bg-button: #ffffff;
+  --t3d-bg-hover: #ebe9e3;
+  --t3d-bg-viewport: #22252b;
+  --t3d-bg-black: #161616;
+  --t3d-bg-track-name: #ffffff;
+  --t3d-bg-track-name-selected: #fde7e2;
+  --t3d-bg-row: #faf9f7;
+  --t3d-bg-input-deep: #f3f2ef;
+  --t3d-bg-card: #ffffff;
+  --t3d-bg-card-hover: #f3f2ee;
+  --t3d-bg-tab-active: #e8e6e0;
+  --t3d-bg-segment: #efede8;
+  --t3d-bg-segment-active: #ffffff;
+  --t3d-bg-active: #e05a44;
+  --t3d-bg-danger: #fdeceb;
+  --t3d-bg-pose-hint: #fff4d6;
+  --t3d-bg-wash: rgba(0, 0, 0, 0.06);
+  --t3d-bg-wash-soft: rgba(0, 0, 0, 0.035);
+  --t3d-text: #1d1d1f;
+  --t3d-text-secondary: #4f4e49;
+  --t3d-text-muted: #6f6d66;
+  --t3d-text-title: #141413;
+  --t3d-text-label: rgba(29, 29, 31, 0.6);
+  --t3d-text-toggle: #1d1d1f;
+  --t3d-text-dim: rgba(29, 29, 31, 0.55);
+  --t3d-text-hint: #8a887f;
+  --t3d-text-empty: #8a887f;
+  --t3d-text-node: #1d1d1f;
+  --t3d-text-track: #4f4e49;
+  --t3d-text-input: #1d1d1f;
+  --t3d-text-inverse: #ffffff;
+  --t3d-text-accent-soft: #b83a28;
+  --t3d-text-video: #4a2fb5;
+  --t3d-border: #e4e2dd;
+  --t3d-border-input: #d8d5ce;
+  --t3d-border-subtle: #eceae5;
+  --t3d-border-input-deep: #d8d5ce;
+  --t3d-border-active: #e05a44;
+  --t3d-accent: #e05a44;
+  --t3d-accent-strong: #181818;
+  --t3d-accent-strong-hover: #2e2e2e;
+  --t3d-accent-strong-active: #000000;
+  --t3d-warn: #b7791f;
+  --t3d-ok: #1b7a4a;
+  --t3d-danger: #d93025;
+  --t3d-key: #e05a44;
+  --t3d-key-hover: #c94834;
+  --t3d-key-border: #c94834;
+  --t3d-playhead: #e05a44;
+  color: #1d1d1f;
+}
+
+.flk-stage3d-scope a[href*="topview.ai"] {
+  display: none !important;
+}
+
+.flk-stage3d-scope .t3d-root button,
+.flk-stage3d-scope .t3d-portal-root button {
+  font-family: var(--t3d-font-sans);
+}
+
+/* Keep scrollbars subtle on light chrome */
+.flk-stage3d-scope .t3d-root ::-webkit-scrollbar-thumb,
+.flk-stage3d-scope .t3d-portal-root ::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.flk-stage3d-scope .t3d-root,
+.flk-stage3d-scope .t3d-portal-root {
+  --t3d-dock-surface: rgba(255, 255, 255, 0.94);
+  --t3d-dock-border: rgba(0, 0, 0, 0.1);
+  --t3d-ui-hover: rgba(0, 0, 0, 0.06);
+  --t3d-ui-active: rgba(0, 0, 0, 0.1);
+  --t3d-ui-active-strong: rgba(224, 90, 68, 0.16);
+  --t3d-btn-icon: #2a2a28;
+  --t3d-dropdown-bg: #ffffff;
+  --t3d-dropdown-border: #e4e2dd;
+  --t3d-dropdown-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  --t3d-dropdown-item: #2e2d29;
+  --t3d-dropdown-item-hover: #f3f2ee;
+  --t3d-dropdown-item-active: #fde7e2;
+  --t3d-switch-track: #d8d5ce;
+  --t3d-switch-on: #e05a44;
+  --t3d-switch-knob: #ffffff;
+  --t3d-switch-knob-on: #ffffff;
+  --t3d-scrollbar-thumb: rgba(0, 0, 0, 0.18);
+  --t3d-scrollbar-thumb-hover: rgba(0, 0, 0, 0.3);
+  --t3d-dropdown-scrollbar-thumb: rgba(0, 0, 0, 0.18);
+  --t3d-dropdown-scrollbar-thumb-hover: rgba(0, 0, 0, 0.3);
+  --t3d-tick-major: rgba(0, 0, 0, 0.25);
+  --t3d-fcurve: #8a887f;
+  --t3d-clip-camera: #f6d5ce;
+  --t3d-clip-camera-text: #7a2a1b;
+  --t3d-clip-motion: #e9e4fb;
+  --t3d-clip-motion-text: #43289e;
+  --t3d-clip-path: #dceee4;
+  --t3d-clip-path-text: #1f5e3d;
+  --t3d-film-surface: #ffffff;
+  --t3d-film-sunken: #f5f4f0;
+  --t3d-shadow-dialog: 0 16px 48px rgba(0, 0, 0, 0.18);
+  --t3d-shadow-float: 0 4px 12px rgba(0, 0, 0, 0.12);
+}
+
+.flk-stage3d-scope .t3d-leftrail-rail {
+  background: #ffffff !important;
+  border-right: 1px solid #e4e2dd !important;
+}
+
+.flk-stage3d-scope .t3d-boot,
+.flk-stage3d-scope .t3d-boot-title,
+.flk-stage3d-scope .t3d-boot-caption {
+  background-color: #f7f6f3;
+  color: #2e2d29;
+}
+
+/* Top-left topbar brand group sometimes paints bg-black/dark surface via bg utility */
+.flk-stage3d-scope .t3d-topbar-left,
+.flk-stage3d-scope .t3d-brand,
+.flk-stage3d-scope [class*="brand"] {
+  color: #1d1d1f;
+}

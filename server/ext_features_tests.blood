@@ -202,3 +202,194 @@ test "Story blocks, PDF generator, line scene split, rename everywhere, project 
         assert !mcp_txt.contains("result_raw")
     }
 }
+
+priv fn make_persist_test_take(pid: str, shot_id: str, kind: str, status: str, path: str) -> TakeRow needs { std.sys.Clock } {
+    TakeRow {
+        id: new_id("tk"), project_id: pid.clone(), shot_id: shot_id.clone(), kind: kind.clone(), status: status.clone(),
+        label: "Saved test take", asset_path: path.clone(), thumb_path: if kind == "video" { "" } else { path.clone() },
+        prompt: "persistent generated media", negative_prompt: "", seed: 1,
+        model: "studio_concept", provider: "local", cost_cents: 0, duration_ms: 0,
+        in_use: 0, error: "", created_ns: now_ns(),
+    }
+}
+
+test "canvas_payload loads canvas-only takes referenced by node ref_id and generation node_id" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Persist Canvas Takes", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. LAB - NIGHT" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+        let tk = make_persist_test_take(p.id, "", "frame", "succeeded", "/media/test_persist_canvas_only.png")
+        q_exec(take_insert_q(tk.clone()))?
+        let gid = new_id("gn")
+        let _ = q_exec(sql"INSERT INTO generations(id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns) VALUES(${gid}, ${p.id}, ${sc.id}, '', '', 'frame', 'local', 'studio_concept', 'succeeded', 'p', '', '{}', '[]', 1, 0, 0, '', ${tk.id}, '', 100, 1280, 720, 0, 1, 1)")?
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "add", kind: "gen_frame", ref_id: .Some(tk.id.clone()), x: .Some(50.0), y: .Some(60.0) }] })?
+        let pay = try { canvas_payload(cv.id)? } catch { e => { dbg(e.code.clone()); dbg(e.detail.clone()); fail e } }
+        let found: bool = false
+        for t in pay.takes { if t.id == tk.id && t.asset_path == "/media/test_persist_canvas_only.png" { found = true } }
+        assert found
+    }
+}
+
+test "shot delete and replan preserve takes with cleared shot_id" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Persist Shot Takes", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. PIER - DAWN" }, Vec.new())?
+        let sh = create_manual_shot_full(sc.id, ShotInput { description: "Wide shot", after_shot_id: "" }, "")?
+        let tk = make_persist_test_take(p.id, sh.row.id.clone(), "video", "succeeded", "/media/test_persist_clip.mp4")
+        q_exec(take_insert_q(tk.clone()))?
+        delete_shots_full([sh.row.id.clone()])?
+        let after_del = get_take_by_id(tk.id)?
+        assert after_del.shot_id == "" && after_del.asset_path == "/media/test_persist_clip.mp4"
+
+        let sh2 = create_manual_shot_full(sc.id, ShotInput { description: "Medium shot", after_shot_id: "" }, "")?
+        let tk2 = make_persist_test_take(p.id, sh2.row.id.clone(), "frame", "succeeded", "/media/test_persist_frame.jpg")
+        q_exec(take_insert_q(tk2.clone()))?
+        let _ = replace_scene_shots_full(sc.id, "normal")?
+        let after_replan = get_take_by_id(tk2.id)?
+        assert after_replan.shot_id == "" && after_replan.status == "succeeded"
+    }
+}
+
+test "scene delete keeps takes and moves generated media cards to surviving canvas" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Persist Scene Takes", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc1 = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. FIRST - DAY" }, Vec.new())?
+        let sc2 = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. SECOND - DAY" }, Vec.new())?
+        let cv1 = get_canvas_by_scene(sc1.id)?
+        let cv2 = get_canvas_by_scene(sc2.id)?
+        let sh = create_manual_shot_full(sc1.id, ShotInput { description: "Close up", after_shot_id: "" }, "")?
+        let shot_tk = make_persist_test_take(p.id, sh.row.id.clone(), "frame", "succeeded", "/media/test_scene_shot_take.jpg")
+        q_exec(take_insert_q(shot_tk.clone()))?
+        let cv_tk = make_persist_test_take(p.id, "", "video", "succeeded", "/media/test_scene_canvas_take.mp4")
+        q_exec(take_insert_q(cv_tk.clone()))?
+        let _ = apply_canvas_batch(cv1.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "add", kind: "gen_video", ref_id: .Some(cv_tk.id.clone()), x: .Some(100.0), y: .Some(100.0) }] })?
+
+        delete_scene_cascade_full(sc1.id)?
+        assert get_take_by_id(shot_tk.id)?.shot_id == ""
+        assert get_take_by_id(cv_tk.id)?.asset_path == "/media/test_scene_canvas_take.mp4"
+        let nodes2 = list_canvas_nodes(cv2.id)?
+        let moved_found: bool = false
+        for n in nodes2 { if n.ref_id == cv_tk.id && n.kind == "gen_video" { moved_found = true } }
+        assert moved_found
+    }
+}
+
+test "recover_media_to_canvas_full restores only unlinked succeeded takes and route dedups" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Recover Media Route Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. ROAD - DAY" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+        let orphan_tk = make_persist_test_take(p.id, "", "frame", "succeeded", "/media/test_recover_orphan.png")
+        q_exec(take_insert_q(orphan_tk.clone()))?
+        let linked_tk = make_persist_test_take(p.id, "", "frame", "succeeded", "/media/test_recover_linked.png")
+        q_exec(take_insert_q(linked_tk.clone()))?
+        let staged_tk = make_persist_test_take(p.id, "", "frame", "staged", "")
+        q_exec(take_insert_q(staged_tk.clone()))?
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: [CanvasOpItem { op: "add", kind: "gen_frame", ref_id: .Some(linked_tk.id.clone()), x: .Some(0.0), y: .Some(0.0) }] })?
+
+        let r1 = recover_media_to_canvas_full(cv.id)?
+        assert r1.restored == 1 && r1.node_ids.len() == 1
+        let r2 = recover_media_to_canvas_full(cv.id)?
+        assert r2.restored == 0
+        let pay = canvas_payload(cv.id)?
+        let found: bool = false
+        for t in pay.takes { if t.id == orphan_tk.id { found = true } }
+        assert found
+
+        let extra_tk = make_persist_test_take(p.id, "", "video", "succeeded", "/media/test_recover_http.mp4")
+        q_exec(take_insert_q(extra_tk.clone()))?
+        let hr = http.call(.Post, "/api/v1/canvases/${cv.id}/recover-media", "Content-Type: application/json", "{}")
+        assert hr.status == 200u16
+        let out = jdec<RecoverMediaOut>(t_body_str(hr))?
+        assert out.restored == 1
+    }
+}
+
+test "run-panel binds first candidate result onto placeholder card and keeps extra candidates separate" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Anchor Bind Film", act_mode: "preset3" })?
+        let _ = q_exec(sql"UPDATE projects SET approval_mode = 'auto' WHERE id = ${p.id}")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. FIELD - DAY" }, Vec.new())?
+        let ph = create_placeholder_full(PlaceholderBody { project_id: p.id.clone(), scene_id: sc.id.clone(), model: "studio_concept", provider: "local", title: "Image" })?
+        let orig_tid = ph.gen.take_id.clone()
+        let res = run_panel_full(ph.gen_id, PanelRunBody { prompt: "paper boat in stream", model: "studio_concept", provider: "local", count: 2 })?
+        assert res.staged == 2 && res.node_ids.len() == 2 && res.gen_ids.len() == 2
+        assert res.node_ids[0] == ph.node_id
+        assert get_gen(ph.gen_id)?.status == "staged"
+        let g_first = get_gen(res.gen_ids[0])?
+        assert g_first.node_id == ph.node_id
+        let anchor_node = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${ph.node_id}")?
+        assert anchor_node.ref_id == g_first.take_id && anchor_node.ref_id != orig_tid
+        let extra_gen = get_gen(res.gen_ids[1])?
+        assert !extra_gen.node_id.is_empty() && extra_gen.node_id != ph.node_id
+
+        for k in 0..6 {
+            let n = advance_jobs(p.id, 4)?
+            if n == 0 { break }
+        }
+        let t_fin = get_take_by_id(g_first.take_id)?
+        assert t_fin.status == "succeeded" && t_fin.asset_path.starts_with("/media/")
+        let _ = remove_quiet(local_path_from_url(t_fin.asset_path))
+        let _ = remove_quiet(local_path_from_url(t_fin.thumb_path))
+        let t2 = get_take_by_id(extra_gen.take_id)?
+        if !t2.asset_path.is_empty() {
+            let _ = remove_quiet(local_path_from_url(t2.asset_path))
+            let _ = remove_quiet(local_path_from_url(t2.thumb_path))
+        }
+    }
+}
+
+test "run-panel auto-inserts wired image nodes into refs, dedups, and avoids duplicate card in manual approval mode" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Wire Ref Auto Film", act_mode: "preset3" })?
+        let _ = q_exec(sql"UPDATE projects SET approval_mode = 'manual' WHERE id = ${p.id}")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. STUDIO - DAY" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+        let ph = create_placeholder_full(PlaceholderBody { project_id: p.id.clone(), scene_id: sc.id.clone(), model: "studio_concept", provider: "local", title: "Image" })?
+
+        let src1 = "nd_wire_src_one"
+        let src2 = "nd_wire_src_two"
+        let ops: Vec<CanvasOpItem> = [
+            CanvasOpItem { op: "add", id: src1.clone(), kind: "image_ref", ref_id: .Some("/media/test_wire_src1.png"), x: .Some(0.0), y: .Some(0.0) },
+            CanvasOpItem { op: "add", id: src2.clone(), kind: "image_ref", ref_id: .Some("/media/test_wire_src2.png"), x: .Some(0.0), y: .Some(350.0) },
+        ]
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops })?
+        let eops: Vec<CanvasOpItem> = [
+            CanvasOpItem { op: "edge_add", src_id: src1.clone(), dst_id: ph.node_id.clone(), role: "lineage" },
+            CanvasOpItem { op: "edge_add", src_id: src2.clone(), dst_id: ph.node_id.clone(), role: "identity" },
+        ]
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: eops })?
+
+        let brefs: Vec<StageRefIn> = [StageRefIn { node_id: src1.clone(), role: "reference" }]
+        let res = run_panel_full(ph.gen_id, PanelRunBody { prompt: "hero portrait in workshop", model: "studio_concept", provider: "local", count: 1, refs: brefs })?
+        assert res.approval_id != ""
+        assert res.node_ids.len() == 1 && res.node_ids[0] == ph.node_id
+        let child = get_gen(res.gen_ids[0])?
+        assert child.node_id == ph.node_id
+        let cp = jdec<StageItemIn>(child.params_json)?
+        let found_s2 = false
+        let s1_hits: i64 = 0
+        for r in cp.refs {
+            if r.node_id == src1 { s1_hits += 1 }
+        }
+        for r in cp.refs {
+            if r.node_id == src2 { found_s2 = true }
+        }
+        assert s1_hits == 1 && found_s2
+        assert cp.refs.len() == 2
+        let anchor = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${ph.node_id}")?
+        assert anchor.ref_id == child.take_id
+    }
+}

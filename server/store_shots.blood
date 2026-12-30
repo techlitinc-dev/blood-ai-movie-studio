@@ -612,6 +612,7 @@ pub fn delete_shots_full(ids: [str]) -> i64 needs { sql.Db, std.sys.Clock } fail
                 }
                 qs.push(sql"DELETE FROM shot_cast WHERE shot_id = ${id}")
                 qs.push(sql"DELETE FROM shot_lines WHERE shot_id = ${id}")
+                qs.push(sql"UPDATE takes SET shot_id = '', in_use = 0 WHERE shot_id = ${id}")
                 qs.push(sql"DELETE FROM shots WHERE id = ${id}")
             },
             .None => (),
@@ -735,6 +736,7 @@ pub fn replace_scene_shots_full(scene_id: str, density: str) -> Vec<ShotRow> nee
         }
         qs.push(sql"DELETE FROM shot_cast WHERE shot_id = ${s.id}")
         qs.push(sql"DELETE FROM shot_lines WHERE shot_id = ${s.id}")
+        qs.push(sql"UPDATE takes SET shot_id = '', in_use = 0 WHERE shot_id = ${s.id}")
         qs.push(sql"DELETE FROM shots WHERE id = ${s.id}")
     }
     if qs.len() > 0 { run_queries_tx(qs)? }

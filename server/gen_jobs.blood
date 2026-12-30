@@ -913,7 +913,7 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
                     let src_id_c = sn.id.clone()
                     let ops2: Vec<CanvasOpItem> = Vec.new()
                     ops2.push(CanvasOpItem { op: "update", id: node_id.clone(), x: .Some(nx), y: .Some(ny) })
-                    ops2.push(CanvasOpItem { op: "reparent", id: node_id.clone(), parent_id: nparent, node_ids: Vec.new() })
+                    ops2.push(CanvasOpItem { op: "reparent", id: node_id.clone(), parent_id: nparent.clone(), node_ids: Vec.new() })
                     ops2.push(CanvasOpItem { op: "edge_add", src_id: src_id_c, dst_id: node_id.clone(), role: er, label: "" })
                     if it.kind == "video" && !it.source_node_id.is_empty() && it.source_node_id != sn.id {
                         let sr_role = if m_info.supports_start_frame { "start_frame" } else { "identity" }
@@ -939,6 +939,7 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
                         }
                     }
                     try { let _ = apply_canvas_batch(sn.canvas_id, CanvasBatchBody { base_rev: -1, ops: ops2 })? } catch { _ => {} }
+                    let _ = q_exec(sql"UPDATE canvas_nodes SET x = ${nx}, y = ${ny}, parent_id = ${nparent} WHERE id = ${node_id}")?
                 },
                 .None => (),
             }

@@ -4,8 +4,9 @@ import {
   CV, modelInfo, modelsForKind, modelLabel, pickModel, takeForNode, genForNode,
   nodeDims, nodePrompt, nodeDisplayTitle, imageUrlForNode, imageNodeGroups,
   loadAssetImageItems, assetByPathOrId, reindexAssets, reindexGens, ASPECT_LIST, viewportCenterWorld,
+  runBatchAndSync,
 } from './cv_util.js';
-import { openImagePanel, openEditMergeImagePanel, scheduleGensSettle } from './cv_imgpanel.js';
+import { openImagePanel, openEditMergeImagePanel, scheduleGensSettle, addRefsToImagePanel } from './cv_imgpanel.js';
 import { modelOptionsHtmlRich, modelCostRangeLabel, formatUsdMicros, estimateModelCostMicros } from './cv_image_studio.js';
 
 export async function reloadCanvas(opts = {}) {
@@ -97,29 +98,87 @@ function lsLastRatio() {
   try { return localStorage.getItem('cvLastRatio') || ''; } catch { return ''; }
 }
 
+let createPhInFlight = false;
+let lastPhCreated = { nodeId: '', genId: '', at: 0 };
+
+export function isCanvasImageRefNode(n) {
+  if (!n || n.kind === 'section' || n.kind === 'text_note' || n.kind === 'text_label') return false;
+  return ['gen_frame', 'gen_image', 'image_ref', 'shot_card', 'character_card', 'location_card', 'prop_card'].includes(n.kind) && !!imageUrlForNode(n);
+}
+
 export async function createImagePlaceholderAndOpenPanel(opts = {}) {
+  const explicitRefIds = Array.isArray(opts.initialRefIds) ? opts.initialRefIds : null;
   const selNote = Array.from(S.canvasSel || []).map(id => CV.nodes.get(id)).find(n => n && n.kind === 'text_note');
-  if (selNote && !opts.ignoreSelectedNote) {
+  if (selNote && !opts.ignoreSelectedNote && !explicitRefIds) {
     if (CV.actions && CV.actions.openGenPanelForNote) CV.actions.openGenPanelForNote(selNote.id, 'frame');
     return null;
   }
+  if (createPhInFlight) return null;
+
+  const selectedImgs = (explicitRefIds
+    ? explicitRefIds.map(id => CV.nodes.get(id)).filter(Boolean)
+    : Array.from(S.canvasSel || []).map(id => CV.nodes.get(id)).filter(Boolean)
+  ).filter(isCanvasImageRefNode);
+
+  const now = Date.now();
+  if (!opts.forceNew) {
+    if (lastPhCreated.nodeId && now - lastPhCreated.at < 2200 && CV.nodes.has(lastPhCreated.nodeId)) {
+      const n = CV.nodes.get(lastPhCreated.nodeId);
+      openImagePanel({ nodeId: n.id, genId: lastPhCreated.genId });
+      return { node_id: n.id, gen_id: lastPhCreated.genId, reused: true };
+    }
+    // Reuse a selected empty, never-run placeholder instead of stacking a duplicate on top of it
+    const selEmptyPh = Array.from(S.canvasSel || []).map(id => CV.nodes.get(id)).find(n => {
+      if (!n || n.kind !== 'gen_frame') return false;
+      const g = genForNode(n);
+      if (!g || g.status !== 'staged') return false;
+      let p = {};
+      try { p = g.params_json ? (JSON.parse(g.params_json) || {}) : {}; } catch {}
+      return !String(p.prompt || g.prompt || '').trim();
+    });
+    if (selEmptyPh) {
+      const sg = genForNode(selEmptyPh);
+      openImagePanel({ nodeId: selEmptyPh.id, genId: sg ? sg.id : '', initialRefs: selectedImgs.map(n => ({ node_id: n.id, role: 'reference', img: imageUrlForNode(n), title: nodeDisplayTitle(n) })) });
+      if (selectedImgs.length && selectedImgs[0].canvas_id === selEmptyPh.canvas_id) {
+        const ops = selectedImgs.map(sn => ({ op: 'edge_add', src_id: sn.id, dst_id: selEmptyPh.id, role: 'identity' }));
+        runBatchAndSync(selEmptyPh.canvas_id, ops, { silentSkip: true }).then(() => { if (addRefsToImagePanel) addRefsToImagePanel(selectedImgs.map(n => n.id)); }).catch(() => {});
+      }
+      return { node_id: selEmptyPh.id, gen_id: sg ? sg.id : '', reused: true };
+    }
+  }
+
+  createPhInFlight = true;
   try {
     const out = await createImagePlaceholder({
       title: 'Image',
       world: opts.world || { x: viewportCenterWorld().x, y: viewportCenterWorld().y - 120 },
       aspectRatio: opts.aspectRatio || lsLastRatio() || (S.bundle && S.bundle.project && S.bundle.project.aspect_ratio) || '16:9',
     });
+    lastPhCreated = { nodeId: out.node_id, genId: out.gen_id, at: Date.now() };
     const node = CV.nodes.get(out.node_id);
     if (!node) { toast('Placeholder was created — select it to open settings', true); return out; }
+
+    let refsForOpen = selectedImgs.map(n => ({ node_id: n.id, role: 'reference', img: imageUrlForNode(n), title: nodeDisplayTitle(n) }));
+    if (selectedImgs.length) {
+      const sameCanvas = selectedImgs.filter(sn => sn.canvas_id === node.canvas_id);
+      refsForOpen = sameCanvas.map(n => ({ node_id: n.id, role: 'reference', img: imageUrlForNode(n), title: nodeDisplayTitle(n) }));
+      if (sameCanvas.length) {
+        const ops = sameCanvas.map(sn => ({ op: 'edge_add', src_id: sn.id, dst_id: node.id, role: 'identity' }));
+        await runBatchAndSync(node.canvas_id, ops, { silentSkip: true }).catch(() => null);
+      }
+    }
     openImagePanel({
       nodeId: node.id,
       genId: out.gen_id,
       model: (out.gen && out.gen.model) || undefined,
+      initialRefs: refsForOpen,
     });
     return out;
   } catch (e) {
     toast(e.message || 'Could not create image placeholder', true, 5000);
     return null;
+  } finally {
+    createPhInFlight = false;
   }
 }
 

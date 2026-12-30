@@ -17,17 +17,19 @@ import {
 } from './cv_util.js';
 import {
   initImageStudioPanel, openImagePanel, closeImagePanel, isImagePanelOpen, imagePanelAnchorId, positionImagePanel,
+  addRefsToImagePanel, syncImagePanelWiredRefs,
 } from './cv_imgpanel.js';
 import { openVideoGuide } from './video_guide.js';
+import { openStageSceneEditor, createStageSceneOnCanvas } from './stage3d_overlay.js';
 import { openVideoPanelForNode, openVideoGenSettings, openVideoPromptModal, isVideoPanelOpen, closeVideoPanel, retryVideoGenNoAudio, openCompareForVariants, findAbcVariantGroup, estimateVideoUnitMicros } from './cv_video_panel.js';
 import { formatMoneyMicros } from './cv_image_studio.js';
 import { openOverlay } from './pod_common.js';
-import { refinePromptModal, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
 import { openSceneInStory, openSceneInStoryboard } from './scene_links.js';
 import {
   createImagePlaceholderAndOpenPanel, openSmartSettingsForNode, actionEditMerge, actionAdjustColor,
   actionInpaint, actionRemoveBg, actionChangeStyle, actionChangeAngle, actionCharacterRef, actionUpscale,
-  actionSaveAsStyle, folderMenuItemsForNode, showFolderMenuForNode, openAddToStoryboardModal, addImageToTimeline,
+  actionSaveAsStyle, folderMenuItemsForNode, showFolderMenuForNode, openAddToStoryboardModal, addImageToTimeline, isCanvasImageRefNode,
   openCompareForNodes, openCompareRelatedForNode,
 } from './cv_imgactions.js';
 import {
@@ -70,7 +72,7 @@ function defaultCanvasId() {
 // ---------------- Index & data loading ----------------
 
 function rebuildIndex() {
-  const nodes = new Map(), edges = new Map(), shots = new Map(), takes = new Map(), extras = new Map(), takeExtras = new Map();
+  const nodes = new Map(), edges = new Map(), shots = new Map(), takes = new Map(), extras = new Map(), takeExtras = new Map(), stageScenes = new Map();
   for (const b of CV.bundles) {
     const d = b.data || {};
     for (const n of (d.nodes || [])) if (n && n.id && !nodes.has(n.id)) nodes.set(n.id, n);
@@ -79,6 +81,7 @@ function rebuildIndex() {
     for (const t of (d.takes || [])) if (t && t.id && !takes.has(t.id)) takes.set(t.id, t);
     for (const ex of (d.extras || [])) if (ex && ex.node_id) extras.set(ex.node_id, ex);
     for (const te of (d.take_extras || [])) if (te && te.take_id) takeExtras.set(te.take_id, te);
+    for (const ss of (d.stage_scenes || [])) if (ss && ss.id) stageScenes.set(ss.id, ss);
   }
   // Supplemental succeeded takes from /projects/{id}/assets (covers shot_id='' takes)
   for (const t of (CV.suppTakes || [])) {
@@ -96,6 +99,7 @@ function rebuildIndex() {
   CV.takes = takes;
   CV.extras = extras;
   CV.takeExtras = takeExtras;
+  CV.stageScenes = stageScenes;
 
   // Synthesize take views from gens for staged/fresh gen cards whose take row wasn't in payload
   for (const g of CV.gensList) {
@@ -771,6 +775,7 @@ function filterBarHtml() {
     <span class="cv-top-flex"></span>
     <button type="button" class="cv-top-btn" id="cv-local-undo" title="Undo canvas change">${icon('undo', 13)}</button>
     <button type="button" class="cv-top-btn" id="cv-fit-btn" title="Fit all nodes in view (0)">${icon('compass', 14)}</button>
+    <button type="button" class="cv-top-btn" id="cv-recover-media-btn" title="Restore any saved generated images & videos that have no card back onto this canvas">${icon('grid', 13)} <span>Saved media</span></button>
     <button type="button" class="cv-top-btn" id="cv-focus-btn" title="Focus mode (Esc exits)">${icon('frame', 13)}</button>
     <button type="button" class="cv-top-btn ${S.inspectorOpen ? 'cv-active' : ''}" id="cv-insp-toggle" title="Toggle Inspector panel">${icon('panel', 13)} <span>Inspector</span></button>
     <button type="button" class="cv-top-btn cv-icon-only" id="cv-gear-btn" title="Canvas settings">${icon('settings', 14)}</button>
@@ -1396,8 +1401,10 @@ async function handleFilesUpload(fileList, worldPoint, opts = {}) {
 
   // Compute proper aspect-fit card heights and section wrap in ONE batch per canvas
   const nw = placed[0].node.canvas_id || canvasId;
+  const gnAttach = opts.attachToGenId ? CV.nodes.get(opts.attachToGenId) : null;
   const ops = [];
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  let attachImgCount = 0;
   placed.forEach(({ node, asset }) => {
     const live = CV.nodes.get(node.id) || node;
     let w = live.w || 360, h = live.h || 260;
@@ -1407,6 +1414,14 @@ async function handleFilesUpload(fileList, worldPoint, opts = {}) {
       const mediaH = Math.max(120, Math.min(440, Math.round(w * (ah / aw))));
       w = 360; h = mediaH + 96;
     }
+    if (gnAttach && asset.kind === 'image') {
+      const idx = attachImgCount++;
+      const ax = Math.round(gnAttach.x - 430 - Math.floor(idx / 2) * 420);
+      const ay = Math.round(gnAttach.y + (idx % 2) * 310);
+      ops.push({ op: 'update', id: live.id, w, h, x: ax, y: ay });
+      ops.push({ op: 'edge_add', src_id: live.id, dst_id: gnAttach.id, role: 'identity' });
+      return;
+    }
     if (live.x < minX) minX = live.x;
     if (live.y < minY) minY = live.y;
     if (live.x + w > maxX) maxX = live.x + w;
@@ -1415,7 +1430,9 @@ async function handleFilesUpload(fileList, worldPoint, opts = {}) {
   });
 
   const newIds = placed.map(p => p.node.id);
-  if (placed.length >= 2) {
+  if (gnAttach) {
+    S.canvasSel = new Set(newIds);
+  } else if (placed.length >= 2) {
     const secId = nodeUid('sec');
     const allImages = placed.every(p => p.asset.kind === 'image');
     const secTitle = allImages ? 'Reference Images' : 'Uploaded Media';
@@ -1442,7 +1459,12 @@ async function handleFilesUpload(fileList, worldPoint, opts = {}) {
     }
   }
   syncAll();
-  toast(`Placed ${placed.length} item(s) on canvas`);
+  if (gnAttach) {
+    if (isImagePanelOpen() && imagePanelAnchorId() === gnAttach.id) syncImagePanelWiredRefs();
+    toast(`Uploaded & inserted ${attachImgCount} reference image(s) into generation card`);
+  } else {
+    toast(`Placed ${placed.length} item(s) on canvas`);
+  }
 }
 
 function triggerUploadPicker(opts = {}) {
@@ -1657,6 +1679,7 @@ async function handleNodeAction(act, n, btnEl, ev) {
   if (!n) return;
   switch (act) {
     case 'del': deleteNodes([n.id]); break;
+    case 'open-3d-stage': openStageSceneEditor(n.ref_id); break;
     case 'dup': duplicateNodes(n && S.canvasSel.has(n.id) && S.canvasSel.size > 1 ? undefined : [n.id]); break;
     case 'download': downloadNodeAsset(n); break;
     case 'fullscreen': openNodeFullscreen(n); break;
@@ -2016,6 +2039,10 @@ function openNodeContextMenu(x, y, n) {
   const targets = selNodes.length > 1 && selNodes.some(s => s.id === n.id) ? selNodes : [n];
   CV._menuSrcNodeId = n.id;
   const items = [];
+  if (n.kind === 'stage_scene') {
+    items.push({ label: 'Open in 3D Stage', icon: 'grid', action: () => openStageSceneEditor(n.ref_id) });
+    items.push({ divider: true });
+  }
   const t = takeForNode(n), g = genForNode(n);
   const isVid = n.kind === 'gen_video' || n.kind === 'video_ref';
 
@@ -2096,10 +2123,22 @@ function openNodeContextMenu(x, y, n) {
       label: 'Video', icon: 'video', children: imageNodeVideoMenuItems(n),
     });
     items.push({ label: 'Wire as identity reference', icon: 'link', action: () => armWireWithRole(n.id, 'identity') });
+    items.push({ label: 'Add as reference to open image panel', icon: 'plus', action: () => addRefsToImagePanel([n.id], { wire: true }) });
+    items.push({
+      label: S.canvasSel && S.canvasSel.size > 1 ? 'Generate Image with selected image refs' : 'Generate Image with this as reference',
+      icon: 'image',
+      action: () => {
+        const ids = (S.canvasSel && S.canvasSel.has(n.id))
+          ? Array.from(S.canvasSel).filter(id => isCanvasImageRefNode(CV.nodes.get(id)))
+          : [n.id];
+        createImagePlaceholderAndOpenPanel({ forceNew: true, ignoreSelectedNote: true, initialRefIds: ids, world: { x: n.x, y: n.y - 420 } });
+      },
+    });
     items.push({ label: 'Save as Style', icon: 'spark', action: () => actionSaveAsStyle(n) });
     items.push({ divider: true });
     items.push({ label: 'Add to storyboard', icon: 'board', action: () => openAddToStoryboardModal(n) });
     items.push({ label: 'Add to Timeline', icon: 'film', action: () => addImageToTimeline(n) });
+    items.push({ label: 'Convert to 3D scene', icon: 'grid', subtitle: 'Block and shoot in local 3D Stage', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: n.scene_id || S.activeSceneId, canvasId: n.canvas_id, sourceNodeId: n.id, name: `${n.title || 'Image'} 3D`, x: n.x + n.w + 100, y: n.y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) });
     items.push({ divider: true });
   }
 
@@ -2285,6 +2324,7 @@ function openCanvasContextMenu(x, y, wpt) {
     { label: 'Upload files…', icon: 'image', subtitle: 'Image, video or audio', action: () => triggerUploadPicker() },
     { label: 'Generate Image', icon: 'spark', action: () => createImagePlaceholderAndOpenPanel({ world: { x: wpt.x, y: wpt.y - 120 } }) },
     { label: 'Generate Video', icon: 'video', action: () => openVideoPromptModal({ world: { x: wpt.x, y: wpt.y } }) },
+    { label: 'New 3D Stage scene', icon: 'grid', subtitle: '3D blocking, cameras & motion takes', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: S.activeSceneId, canvasId: defaultCanvasId(), name: '3D Scene', x: wpt.x, y: wpt.y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) },
   ];
   if (CV.clipboard && CV.clipboard.nodes.length) items.push({ label: 'Paste copied nodes', icon: 'plus', action: () => pasteClipboardNodes(wpt) });
   items.push({ divider: true });
@@ -2338,6 +2378,7 @@ async function createWireBetween(src, dst, role) {
     toast(`Connected: ${ROLE_LABELS[role] || role}`);
     await loadCanvasData({ quiet: true });
     syncAll();
+    if (isImagePanelOpen() && imagePanelAnchorId() === dst.id) syncImagePanelWiredRefs();
   } catch (e) {
     toast(e.message || 'Wire rejected (duplicate, cycle, or cardinality)', true, 4600);
   }
@@ -2578,11 +2619,20 @@ function openStagePromptModal(kind, sourceNode) {
   openModal(kind === 'video' ? 'Generate Video' : 'Generate Image', `
     <div style="display:flex;align-items:center;justify-content:space-between"><label class="field-label">Prompt</label><button type="button" class="btn ghost sm" id="cv-gen-refine" style="margin-left:8px">✨ Refine</button></div>
     <textarea class="txt" id="cv-gen-prompt" style="width:100%;min-height:110px" placeholder="Describe shot, subject, lighting…">${esc(sourceNode ? (nodePrompt(sourceNode) || '') : '')}</textarea>
+    <div id="cv-gen-inline-bar"></div>
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px">
       <div><label class="field-label">Model</label><select class="sel" id="cv-gen-model" style="width:100%">${modelOptionsHtml(kind, pickModel(kind, sourceNode && takeForNode(sourceNode) ? takeForNode(sourceNode).model : '').model)}</select></div>
       <div><label class="field-label">Aspect ratio</label><select class="sel" id="cv-gen-ratio" style="width:100%">${ASPECT_LIST.map(r => `<option value="${r}" ${getPrefsRatioInit() === r ? 'selected' : ''}>${r}</option>`).join('')}</select></div>
     </div>`,
     `<button class="btn ghost" data-modal-close="1">Cancel</button>${kind === 'video' ? '<button type="button" class="btn ghost" id="cv-gen-guide">Motion guide</button>' : ''}<button class="btn primary" id="cv-gen-go">Generate on canvas</button>`);
+  let modalRefined = false;
+  const renderModalBar = bar => {
+    const host = document.getElementById('cv-gen-inline-bar');
+    if (!host) return;
+    host.innerHTML = inlineRefineBarHtml(bar);
+    const rr = host.querySelector('[data-inline-rerun-refine]');
+    if (rr) rr.onclick = () => { modalRefined = false; const gb = document.getElementById('cv-gen-go'); if (gb) gb.click(); };
+  };
   const guideBtn = document.getElementById('cv-gen-guide');
   if (guideBtn) guideBtn.onclick = () => openVideoGuide('frame');
   const refineBtn = document.getElementById('cv-gen-refine');
@@ -2609,18 +2659,40 @@ function openStagePromptModal(kind, sourceNode) {
     });
   };
   document.getElementById('cv-gen-go').onclick = async () => {
-    const prompt = document.getElementById('cv-gen-prompt').value.trim();
+    const ta = document.getElementById('cv-gen-prompt');
+    let prompt = (ta ? ta.value : '').trim();
     if (!prompt) { toast('Write a prompt first', true); return; }
     const mSel = document.getElementById('cv-gen-model');
     const chosen = pickModel(kind, mSel.value);
-    if (chosen.model === 'minimax-h3-image') {
-      if (!(await ensureH3ImageTermsAccepted())) return;
-    }
-    if (!(await ensurePodTermsForModel(chosen.model))) return;
     const mi = modelInfo(chosen.model);
     if (mi && !mi.available) { toast('Model unavailable — pick a model with key configured', true); return; }
     const ratio = document.getElementById('cv-gen-ratio').value;
     const dims = ASPECT_DIMS[ratio] || [1280, 720];
+
+    if (kind !== 'video' && !modalRefined) {
+      const goBtn = document.getElementById('cv-gen-go');
+      if (goBtn) { goBtn.disabled = true; goBtn.textContent = 'Refining…'; }
+      renderModalBar({ mode: 'refining', text: 'Refining prompt with AI…' });
+      const ref = await autoRefineImagePrompt({
+        prompt, model: chosen.model, aspectRatio: ratio,
+        sceneId: (sourceNode && sourceNode.scene_id) || S.activeSceneId || '',
+        sourceNodeId: sourceNode ? sourceNode.id : '',
+        projectId: S.projectId || '', silent: true,
+      });
+      prompt = ref.prompt || prompt;
+      if (ta) ta.value = prompt;
+      modalRefined = true;
+      renderModalBar(ref.mode === 'ai'
+        ? { mode: 'refined', text: 'Prompt refined by AI — edit above, then click Generate Image.' }
+        : { mode: 'warn', text: 'AI refine unavailable — edit or click Generate Image to continue with your prompt.' });
+      if (goBtn) { goBtn.disabled = false; goBtn.textContent = 'Generate Image'; }
+      return;
+    }
+
+    if (chosen.model === 'minimax-h3-image') {
+      if (!(await ensureH3ImageTermsAccepted())) return;
+    }
+    if (!(await ensurePodTermsForModel(chosen.model))) return;
     closeModal();
     const t = sourceNode ? takeForNode(sourceNode) : null;
     const isNote = sourceNode && sourceNode.kind === 'text_note';
@@ -2731,6 +2803,7 @@ function openPlusMenu(btn) {
     { label: 'Text Label', icon: 'type', hint: 'T plain', action: () => createNodeOfKind('text_label', viewportCenterWorld()) },
     { label: 'Generate Image', icon: 'image', hint: 'I', action: () => createImagePlaceholderAndOpenPanel() },
     { label: 'Generate Video', icon: 'video', subtitle: 'Frame to Video & Omni Reference panel', action: () => openVideoPromptModal({}) },
+    { label: '3D Stage Scene', icon: 'grid', subtitle: 'Local 3D blocking, cameras & takes', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: S.activeSceneId, canvasId: defaultCanvasId(), name: '3D Scene', x: viewportCenterWorld().x, y: viewportCenterWorld().y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) },
     { label: 'Import ComfyUI workflow…', icon: 'layers', subtitle: 'Custom Pod video workflow from ComfyUI JSON', action: () => openImportWorkflowFromCanvas() },
     { label: 'Generate Emotion', icon: 'spark', subtitle: 'Performance / emotion reference video', action: () => openEmotionFromCanvas(viewportCenterWorld()) },
     { label: 'Section', icon: SVG_SECTION, hint: 'S', action: () => createNodeOfKind('section', viewportCenterWorld()) },
@@ -2759,11 +2832,45 @@ function openZoomMenu(btn) {
   ]);
 }
 
+async function recoverGeneratedMediaToCanvas() {
+  let cid = '';
+  const activeBundle = (CV.bundles || []).find(b => b.scene && b.scene.id === S.activeSceneId) || (CV.bundles || [])[0];
+  if (activeBundle && activeBundle.canvas) cid = activeBundle.canvas.id;
+  if (!cid && S.activeSceneId) {
+    const d = await api(`/api/v1/canvases/by-scene/${encodeURIComponent(S.activeSceneId)}`).catch(() => null);
+    if (d && d.canvas) cid = d.canvas.id;
+  }
+  if (!cid) { toast('No canvas open for this scene', true); return; }
+  const btn = document.getElementById('cv-recover-media-btn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api(`/api/v1/canvases/${encodeURIComponent(cid)}/recover-media`, 'POST', {});
+    await loadCanvasData({ quiet: true });
+    if (res && Number(res.restored) > 0) {
+      const restoredNodes = (res.node_ids || []).map(id => CV.nodes.get(id)).filter(Boolean);
+      syncAll();
+      if (restoredNodes.length) fitNodes(restoredNodes);
+      toast(`Restored ${res.restored} saved generated media item(s) to canvas`);
+    } else {
+      toast('All saved generated media already has cards on this project');
+    }
+  } catch (e) {
+    toast((e && e.message) || 'Could not restore saved media', true, 4800);
+  } finally {
+    const b2 = document.getElementById('cv-recover-media-btn');
+    if (b2) b2.disabled = false;
+  }
+}
+
 async function jumpCanvasToScene(sceneId) {
   if (!sceneId) return;
   S.activeSceneId = sceneId;
   S.canvasSel.clear();
-  try { sessionStorage.setItem('flick:canvas-active-scene', String(sceneId)); } catch {}
+  try {
+    sessionStorage.setItem('flick:canvas-active-scene', String(sceneId));
+    if (S.projectId) localStorage.setItem('flick:lastScene:' + S.projectId, String(sceneId));
+  } catch {}
+  if (S.projectId) api(`/api/v1/projects/${S.projectId}`, 'PATCH', { active_scene_id: sceneId }).catch(() => {});
   const f = cvFilters();
   f.sceneMode = 'active';
   f.query = '';
@@ -2981,6 +3088,7 @@ function bindShellEvents(shell) {
       fitNodes(s.length ? s : null);
       return;
     }
+    if (target.closest('#cv-recover-media-btn')) { await recoverGeneratedMediaToCanvas(); return; }
     if (target.closest('#cv-local-undo')) { undoLocal(); return; }
     if (target.closest('#cv-focus-btn')) { document.body.classList.toggle('focus-mode'); return; }
     if (target.closest('#cv-wires-btn')) {
@@ -3040,6 +3148,7 @@ function bindShellEvents(shell) {
     const n = nodeFromEvent(e);
     if (n) {
       if (n.kind === 'shot_card') { openTakesModal(n.ref_id); return; }
+      if (n.kind === 'stage_scene') { openStageSceneEditor(n.ref_id); return; }
       if (n.kind === 'character_card') { openCharacterDetailModal(n.ref_id); return; }
       if (n.kind === 'text_note' || n.kind === 'text_label') { focusTextareaForNode(n.id); return; }
       if (n.kind === 'section') {
@@ -3143,7 +3252,10 @@ function bindShellEvents(shell) {
     const ov = document.getElementById('cv-drop-overlay');
     if (ov) ov.style.display = 'none';
     const wpt = screenToWorld(e.clientX, e.clientY);
-    handleFilesUpload(e.dataTransfer.files, wpt);
+    const cardEl = e.target && e.target.closest ? e.target.closest('.cv-node') : null;
+    const targetNode = (cardEl && CV.nodes.get(cardEl.dataset.nid)) || nodeAtPoint(e.clientX, e.clientY, { skipSection: true });
+    const attachToGenId = targetNode && targetNode.kind === 'gen_frame' ? targetNode.id : '';
+    handleFilesUpload(e.dataTransfer.files, wpt, attachToGenId ? { attachToGenId } : {});
   });
 }
 
@@ -3388,6 +3500,57 @@ function onGlobalPointerMove(e) {
   }
 }
 
+async function afterMoveDropToGen(d, clientX, clientY) {
+  if (!d || !Array.isArray(d.ids)) return;
+  let imgNodes = d.ids.map(id => CV.nodes.get(id)).filter(isCanvasImageRefNode);
+  if (!imgNodes.length) return;
+
+  const pnl = document.getElementById('cv-imgpanel');
+  if (isImagePanelOpen() && pnl && pnl.style.display !== 'none') {
+    const r = pnl.getBoundingClientRect();
+    if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+      await addRefsToImagePanel(imgNodes.map(n => n.id), { wire: true });
+      return;
+    }
+  }
+
+  const shellEl = document.getElementById('canvas-shell');
+  const sr = shellEl ? shellEl.getBoundingClientRect() : { left: 0, top: 0 };
+  const cam = S.canvasCam;
+  const wx = cam.x + (clientX - sr.left) / cam.zoom;
+  const wy = cam.y + (clientY - sr.top) / cam.zoom;
+  const prim = CV.nodes.get(d.primaryId);
+  const primCx = prim ? prim.x + prim.w / 2 : wx;
+  const primCy = prim ? prim.y + prim.h / 2 : wy;
+  const nonDraggedGen = Array.from(CV.nodes.values()).filter(n => !d.ids.includes(n.id) && n.kind === 'gen_frame' && !n.locked);
+  let target = nonDraggedGen.find(n => wx >= n.x && wx <= n.x + n.w && wy >= n.y && wy <= n.y + n.h)
+    || nonDraggedGen.find(n => primCx >= n.x && primCx <= n.x + n.w && primCy >= n.y && primCy <= n.y + n.h)
+    || null;
+  if (!target) return;
+  imgNodes = imgNodes.filter(n => n.id !== target.id);
+  if (!imgNodes.length) return;
+
+  const ops = [];
+  imgNodes.forEach((n, i) => {
+    if (!CV.edges.some(ed => ed.src_id === n.id && ed.dst_id === target.id && ed.role !== 'prompt')) {
+      ops.push({ op: 'edge_add', src_id: n.id, dst_id: target.id, role: 'identity' });
+    }
+    if (!isGeomLocked(n)) {
+      const col = Math.floor(i / 2);
+      const row = i % 2;
+      const px = target.x - 430 - col * 420;
+      const py = target.y + row * 310;
+      ops.push({ op: 'update', id: n.id, x: Math.round(px), y: Math.round(py) });
+    }
+  });
+  if (ops.length) await runBatchAndSync(target.canvas_id, ops, { silentSkip: true }).catch(() => null);
+  if (isImagePanelOpen() && imagePanelAnchorId() === target.id) {
+    await addRefsToImagePanel(imgNodes.map(n => n.id), { wire: false, toast: false });
+    syncImagePanelWiredRefs();
+  }
+  toast(`Added ${imgNodes.length} image(s) as references to generation card`);
+}
+
 function onGlobalPointerUp(e) {
   const d = CV.drag;
   if (!d) return;
@@ -3467,7 +3630,10 @@ function onGlobalPointerUp(e) {
       const sn = CV.nodes.get(secId);
       if (sn) pushOp(sn.canvas_id, { op: 'update', id: secId, locked: 1 });
     }
-    runBatchesByCanvas(opsByCanvas).then(() => { syncAll(); });
+    runBatchesByCanvas(opsByCanvas).then(() => {
+      afterMoveDropToGen(d, e.clientX, e.clientY).catch(() => {});
+      syncAll();
+    });
     return;
   }
 
@@ -3567,6 +3733,7 @@ function isTypingTarget(t) {
 
 function onGlobalKeyDown(e) {
   if (S.tab !== 'canvas') return;
+  if (document.getElementById('flk-stage3d-overlay')) return;
   const shell = document.getElementById('canvas-shell');
   if (!shell) return;
   if (document.querySelector('.modal-backdrop')) return;
@@ -3586,6 +3753,7 @@ function onGlobalKeyDown(e) {
     return;
   }
 
+  if (e.repeat) return;
   const inInput = isTypingTarget(e.target) || isInputFocused();
   const mod = e.ctrlKey || e.metaKey;
 
@@ -3722,6 +3890,7 @@ function pasteClipboardNodes(dropWorld) {
 
 function onGlobalPaste(e) {
   if (S.tab !== 'canvas') return;
+  if (document.getElementById('flk-stage3d-overlay')) return;
   if (isInputFocused() || document.querySelector('.modal-backdrop')) return;
   const shell = document.getElementById('canvas-shell');
   if (!shell) return;

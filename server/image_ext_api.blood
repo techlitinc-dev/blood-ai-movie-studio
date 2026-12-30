@@ -445,7 +445,64 @@ fn run_video_panel_full(g0: GenRow, p0: StageItemIn, b: PanelRunBody) -> StageBa
         video_action: va_v, steps: steps_v, mention_map_json: mm_v,
         param_overrides_json: po_v, ref_image_size: ris_v,
     }
-    stage_items_full(g0.project_id, [child], "")?
+    bind_first_candidate_to_anchor(g0, stage_items_full(g0.project_id, [child], "")?)?
+}
+
+priv fn wired_image_refs_for_node(anchor_id: str) -> Vec<StageRefIn> needs { sql.Db } fails { ApiError } {
+    let out: Vec<StageRefIn> = Vec.new()
+    if anchor_id.is_empty() { return out }
+    let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${anchor_id} AND role != 'prompt' ORDER BY id ASC")?
+    for e in edges {
+        if out.len() >= 16 { break }
+        if e.src_id == anchor_id { continue }
+        let dup: bool = false
+        for o in out { if o.node_id == e.src_id { dup = true } }
+        if dup { continue }
+        match node_row_by_id_sql(e.src_id.clone())? {
+            .Some(n) => {
+                let k = n.kind.clone()
+                if k == "gen_frame" || k == "gen_image" || k == "image_ref" || k == "shot_card" || k == "character_card" || k == "location_card" || k == "prop_card" {
+                    let rr0 = edge_role_to_ref_role(e.role.clone())
+                    let rr = if rr0.is_empty() { "reference" } else { rr0 }
+                    out.push(StageRefIn { node_id: n.id.clone(), path: "", role: rr.clone(), kind: "" })
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn bind_first_candidate_to_anchor(g0: GenRow, res: StageBatchResult) -> StageBatchResult needs { sql.Db } fails { ApiError } {
+    if res.gen_ids.is_empty() || g0.node_id.is_empty() { return res.clone() }
+    let anchor_nid = g0.node_id.clone()
+    match node_row_by_id_sql(anchor_nid)? {
+        .None => return res.clone(),
+        .Some(anchor) => {
+            let g_first = get_gen(res.gen_ids[0])?
+            let tid = g_first.take_id.clone()
+            if tid.is_empty() { return res.clone() }
+            let child_nid = g_first.node_id.clone()
+            let body_t = g_first.prompt.clone()
+            let qs: Vec<sql.Query> = Vec.new()
+            qs.push(sql"UPDATE canvas_nodes SET ref_id = ${tid}, body = ${body_t}, rev = rev + 1 WHERE id = ${anchor_nid}")
+            qs.push(sql"UPDATE generations SET node_id = ${anchor_nid} WHERE id = ${g_first.id}")
+            if !child_nid.is_empty() && child_nid != anchor_nid {
+                qs.push(sql"DELETE FROM canvas_edges WHERE src_id = ${child_nid} OR dst_id = ${child_nid}")
+                qs.push(sql"DELETE FROM node_extras WHERE node_id = ${child_nid}")
+                qs.push(sql"DELETE FROM canvas_nodes WHERE id = ${child_nid}")
+            }
+            let acv = anchor.canvas_id.clone()
+            qs.push(sql"UPDATE canvases SET rev = rev + 1 WHERE id = ${acv}")
+            run_queries_tx(qs)?
+            let eff_nodes: Vec<str> = Vec.new()
+            eff_nodes.push(anchor_nid.clone())
+            for nid in res.node_ids {
+                if nid != child_nid && nid != anchor_nid { eff_nodes.push(nid.clone()) }
+            }
+            StageBatchResult { staged: res.staged, enqueued: res.enqueued, approval_id: res.approval_id.clone(), gen_ids: res.gen_ids.clone(), total_cost_cents: res.total_cost_cents, node_ids: eff_nodes }
+        },
+    }
 }
 
 pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
@@ -503,6 +560,11 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
     } else {
         for r3 in b.refs { child_refs.push(r3.clone()) }
     }
+    for wr in wired_image_refs_for_node(place_anchor)? {
+        let has_wr: bool = false
+        for cr in child_refs { if cr.node_id == wr.node_id { has_wr = true } }
+        if !has_wr { child_refs.push(wr.clone()) }
+    }
     if max_ref_cap > 0 && child_refs.len().to_i64() > max_ref_cap {
         child_refs = child_refs.slice(0, max_ref_cap.to_u64())
     }
@@ -544,7 +606,7 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
         place_anchor_id: place_anchor, seed: seed_v,
         quality: q_panel, complexity: cx_panel, background: bg_panel, loras: loras_panel,
     }
-    stage_items_full(g0.project_id, [child], "")?
+    bind_first_candidate_to_anchor(g0, stage_items_full(g0.project_id, [child], "")?)?
 }
 
 pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {

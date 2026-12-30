@@ -1,0 +1,6 @@
+{
+  "upstream": "https://github.com/topviewai/topview-3d-builder.git",
+  "commit": "631c08c8fd352b4ff83df33aa9a74a4563f4674b",
+  "builder_version": "1.0.12",
+  "built_at": "2026-12-30T18:22:35.175Z"
+}

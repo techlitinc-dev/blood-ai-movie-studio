@@ -10,7 +10,7 @@ import {
 } from './cv_util.js';
 import { estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, videoDurationsFor, videoDurationLabel } from './cv_image_studio.js';
 import { scheduleNoteSave } from './cv_nodes.js';
-import { refinePromptModal, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
 
 function escAttr(v) { return esc(v); }
 
@@ -476,6 +476,7 @@ export function openGenPanelFor(anchorNodeId, kind = 'frame', opts = {}) {
   const prevNode = CV.genPanel.nodeId;
   const gp = CV.genPanel;
   gp.open = true;
+  gp.refineStage = 'idle';
   gp.nodeId = anchorNodeId;
   gp.kind = kind === 'video' ? 'video' : 'frame';
   if (opts.openNote && n.kind === 'text_note') {
@@ -627,6 +628,7 @@ export function syncGenPanel() {
           ${isLinkedNote ? `<button type="button" class="cv-gp-disconnect" data-gp-act="disconnect" data-eid="${esc(linkedEdge.id)}">Disconnect</button>` : note ? `<span class="cv-gp-hint">Will auto-link on Generate</span>` : `<button type="button" class="cv-gp-disconnect" data-gp-act="link-note">Link text note</button>`}
         </div>
         <textarea id="cv-gp-prompt" class="cv-gp-prompt ${isLinkedNote ? 'linked' : ''}" placeholder="${isLinkedNote ? 'Prompt from connected text note — edits sync to the note…' : 'Describe the shot, lighting, action…'}">${esc(promptVal)}</textarea>
+        <div id="cv-gp-inline-bar"></div>
         <div class="cv-gp-bottom-row">
           <span class="cv-gp-status-note" id="cv-gp-status-note">${targetGen && targetGen.status === 'staged' && isLinkedNote ? 'Target card is staged — Run uses current prompt' : mInfo ? `${esc(mInfo.label)}` : ''} <span id="cv-gp-eta">${gp.etaMs ? `· ~${Math.max(1, Math.round(gp.etaMs / 1000))}s` : ''}</span></span>
           <div class="cv-gp-actions">
@@ -794,36 +796,9 @@ function bindGpEventsOnce(panel) {
       return;
     }
     if (act === 'refine') {
-      const ctx = gpContext();
-      if (!ctx) return;
       const gp = CV.genPanel;
-      const panelKind = (gp.kind === 'video' || (ctx.targetGen && ctx.targetGen.kind === 'video')) ? 'video' : 'image';
-      refinePromptModal({
-        kind: panelKind,
-        getContext: () => {
-          const t = document.getElementById('cv-gp-prompt');
-          const targetRefs = ctx.targetNode
-            ? CV.edges.filter(e => e.dst_id === ctx.targetNode.id && e.role !== 'prompt').map(e => ({ node_id: e.src_id, role: 'reference' }))
-            : [];
-          const extraRefs = (gp.pendingRefs || []).map(id => ({ node_id: id, role: 'reference' }));
-          return {
-            prompt: t ? t.value : (ctx.note ? (ctx.note.body || '') : (gp.promptDraft || '')),
-            model: gp.model || (ctx.targetGen && ctx.targetGen.model) || '',
-            refs: [...targetRefs, ...extraRefs],
-            sceneId: ctx.anchor.scene_id || S.activeSceneId || '',
-            sourceNodeId: ctx.anchor.id || '',
-            aspectRatio: gp.ratio || '',
-            projectId: S.projectId || '',
-          };
-        },
-        onApply: next => {
-          const t = document.getElementById('cv-gp-prompt');
-          if (t) {
-            t.value = next;
-            t.dispatchEvent(new Event('input', { bubbles: true }));
-          }
-        },
-      });
+      gp.refineStage = 'idle';
+      await runGenPanelGenerate();
       return;
     }
     if (act === 'run-staged') {
@@ -862,8 +837,42 @@ async function runGenPanelGenerate() {
     if (!(await ensureH3ImageTermsAccepted())) return;
   }
   if (!(await ensurePodTermsForModel(chosen.model || gp.model))) return;
-  const prompt = ctx.note ? (ctx.note.body || '').trim() : (gp.promptDraft || '').trim();
+  const taInit = document.getElementById('cv-gp-prompt');
+  let prompt = (taInit && taInit.value.trim()) || (ctx.note ? (ctx.note.body || '').trim() : (gp.promptDraft || '').trim());
   if (!prompt) { toast('Write a prompt first', true); return; }
+  if (gp.kind !== 'video' && gp.refineStage !== 'refined') {
+    if (gp.running) return;
+    gp.running = true;
+    const host = document.getElementById('cv-gp-inline-bar');
+    if (host) {
+      host.innerHTML = inlineRefineBarHtml({ mode: 'refining', text: 'Refining prompt with AI…' });
+      host.onclick = e => { if (e.target.closest('[data-inline-rerun-refine]')) { gp.refineStage = 'idle'; runGenPanelGenerate(); } };
+    }
+    try {
+      const ref = await autoRefineImagePrompt({
+        prompt, model: chosen.model, aspectRatio: gp.ratio || '',
+        sceneId: (ctx.anchor && ctx.anchor.scene_id) || S.activeSceneId || '',
+        sourceNodeId: (ctx.anchor && ctx.anchor.id) || '',
+        refs: (gp.pendingRefs || []).map(id => ({ node_id: id, role: 'reference' })),
+        projectId: S.projectId || '', silent: true,
+      });
+      gp.refineStage = 'refined';
+      prompt = (ref.mode === 'ai' && ref.prompt) ? ref.prompt : prompt;
+      gp.promptDraft = prompt;
+      if (ctx.note) { ctx.note.body = prompt; try { scheduleNoteSave(ctx.note.id, prompt); } catch {} }
+      const ta = document.getElementById('cv-gp-prompt');
+      if (ta) { ta.value = prompt; ta.dispatchEvent(new Event('input', { bubbles: true })); }
+      if (host) host.innerHTML = inlineRefineBarHtml(ref.mode === 'ai'
+        ? { mode: 'refined', text: 'Prompt refined by AI — edit above, then click Generate.' }
+        : { mode: 'warn', text: 'AI refine unavailable — edit or click Generate to use your prompt.' });
+    } catch (e) {
+      gp.refineStage = 'refined';
+      if (host) host.innerHTML = inlineRefineBarHtml({ mode: 'warn', text: 'AI refine failed — prompt kept. Edit or click Generate.' });
+    } finally {
+      gp.running = false;
+    }
+    return;
+  }
 
   const count = ctx.note ? Math.max(1, Math.min(4, gp.count || 1)) : 1;
   const dims = ASPECT_DIMS[gp.ratio] || [1280, 720];
@@ -896,8 +905,7 @@ async function runGenPanelGenerate() {
           await api(`/api/v1/canvases/${encodeURIComponent(ctx.note.canvas_id)}/edges`, 'POST', { src_id: gp.pendingRefs[0], dst_id: dstId, role: 'identity' }).catch(() => {});
         }
         if (res.approval_id) {
-          toast('Approval needed — opening approvals');
-          try { const m2 = await import('./views_chat.js'); await m2.openApprovalsModal(); } catch {}
+          toast('Approval needed — open Approvals from the top bar to review', false, 4800);
           break;
         }
       } catch (err) {

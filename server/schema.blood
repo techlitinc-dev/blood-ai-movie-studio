@@ -253,6 +253,26 @@ CREATE TABLE timeline_clip_audio(
   orig_volume REAL NOT NULL DEFAULT 1
 );"
     out.push(sql.Migration { version: 11, name: "pod_workflows_media_jobs_timeline_audio", up: v11 })
+    let v12 = "CREATE TABLE IF NOT EXISTS stage_scenes(
+id TEXT PRIMARY KEY,
+project_id TEXT NOT NULL,
+scene_id TEXT NOT NULL DEFAULT '',
+canvas_id TEXT NOT NULL DEFAULT '',
+canvas_node_id TEXT NOT NULL DEFAULT '',
+name TEXT NOT NULL DEFAULT '3D Scene',
+doc_json TEXT NOT NULL DEFAULT '',
+fcurves_json TEXT NOT NULL DEFAULT '',
+rev INTEGER NOT NULL DEFAULT 1,
+thumb_path TEXT NOT NULL DEFAULT '',
+cover_take_id TEXT NOT NULL DEFAULT '',
+source_node_id TEXT NOT NULL DEFAULT '',
+camera_count INTEGER NOT NULL DEFAULT 1,
+created_ns INTEGER NOT NULL DEFAULT 0,
+updated_ns INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS stage_scenes_proj_idx ON stage_scenes(project_id);
+CREATE INDEX IF NOT EXISTS stage_scenes_canvas_node_idx ON stage_scenes(canvas_node_id);"
+    out.push(sql.Migration { version: 12, name: "stage_scenes", up: v12 })
     out
 }
 

@@ -50,7 +50,7 @@ pub fn patch_act_full(id: str, body: PatchActBody) -> ActRow needs { sql.Db } fa
     get_act(id)?
 }
 
-pub fn delete_scene_cascade_full(id: str) -> () needs { sql.Db } fails { ApiError } {
+pub fn delete_scene_cascade_full(id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let s = get_scene(id)?
     let lines = list_scene_lines(id)?
     let qs: Vec<sql.Query> = Vec.new()
@@ -61,16 +61,55 @@ pub fn delete_scene_cascade_full(id: str) -> () needs { sql.Db } fails { ApiErro
     let shots = list_scene_shots(id)?
     for sh in shots {
         let shid = sh.id.clone()
-        qs.push(sql"DELETE FROM takes WHERE shot_id = ${shid}")
+        qs.push(sql"UPDATE takes SET shot_id = '', in_use = 0 WHERE shot_id = ${shid}")
         qs.push(sql"DELETE FROM shots WHERE id = ${shid}")
+    }
+    let other_cv_rows = q_all<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE project_id = ${s.project_id} AND scene_id != ${id} ORDER BY id ASC")?
+    let tcv_opt: Option<CanvasRow> = if other_cv_rows.len() > 0 { .Some(other_cv_rows[0].clone()) } else { .None }
+    if tcv_opt.is_none() {
+        let other_scenes = list_all_scenes(s.project_id)?
+        for sc in other_scenes {
+            if sc.id != id {
+                tcv_opt = .Some(get_canvas_by_scene(sc.id)?)
+                break
+            }
+        }
     }
     let cv_rows = q_all<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE scene_id = ${id}")?
     for cv in cv_rows {
         let cid = cv.id.clone()
-        qs.push(sql"DELETE FROM canvas_edges WHERE canvas_id = ${cid}")
-        qs.push(sql"DELETE FROM canvas_nodes WHERE canvas_id = ${cid}")
-        qs.push(sql"DELETE FROM canvases WHERE id = ${cid}")
+        match tcv_opt {
+            .Some(tcv) => {
+                let media_nodes = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${cid} AND kind IN ('gen_frame', 'gen_video', 'gen_image') ORDER BY y ASC, x ASC")?
+                let tnodes = list_canvas_nodes(tcv.id.clone())?
+                let base_bottom: f64 = 0.0
+                for tn in tnodes {
+                    if tn.kind != "section" && tn.y + tn.h > base_bottom { base_bottom = tn.y + tn.h }
+                }
+                let mi: i64 = 0
+                for n in media_nodes {
+                    let col = (mi % 5).to_f64()
+                    let row = (mi / 5).to_f64()
+                    let nx = col * 410.0
+                    let ny = base_bottom + 120.0 + row * 300.0
+                    let nid = n.id.clone()
+                    let ncid = tcv.id.clone()
+                    let nsid = tcv.scene_id.clone()
+                    qs.push(sql"UPDATE canvas_nodes SET canvas_id = ${ncid}, scene_id = ${nsid}, parent_id = '', x = ${nx}, y = ${ny}, rev = rev + 1 WHERE id = ${nid}")
+                    mi += 1
+                }
+                qs.push(sql"DELETE FROM canvas_edges WHERE canvas_id = ${cid}")
+                qs.push(sql"DELETE FROM canvas_nodes WHERE canvas_id = ${cid}")
+                qs.push(sql"DELETE FROM canvases WHERE id = ${cid}")
+            },
+            .None => {
+                qs.push(sql"DELETE FROM canvas_edges WHERE canvas_id = ${cid}")
+                qs.push(sql"DELETE FROM canvas_nodes WHERE canvas_id = ${cid} AND kind NOT IN ('gen_frame', 'gen_video', 'gen_image')")
+                qs.push(sql"UPDATE canvas_nodes SET parent_id = '' WHERE canvas_id = ${cid}")
+            },
+        }
     }
+    qs.push(sql"DELETE FROM node_extras WHERE node_id NOT IN (SELECT id FROM canvas_nodes)")
     let sid = id.clone()
     qs.push(sql"DELETE FROM scenes WHERE id = ${sid}")
     run_queries_tx(qs)?

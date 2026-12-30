@@ -25,6 +25,7 @@ pub struct CanvasPayload {
     pub takes: Vec<TakeRow> = [],
     pub extras: Vec<NodeExtraRow> = [],
     pub take_extras: Vec<TakeExtraRow> = [],
+    pub stage_scenes: Vec<StageSceneMetaRow> = [],
 }
 
 pub fn canvas_payload(canvas_id: str) -> CanvasPayload needs { sql.Db } fails { ApiError } {
@@ -33,11 +34,12 @@ pub fn canvas_payload(canvas_id: str) -> CanvasPayload needs { sql.Db } fails { 
     let edges = list_canvas_edges(canvas_id)?
     let shots = if cv.scene_id.is_empty() { Vec.new() } else { list_scene_shot_views(cv.scene_id)? }
     let sid = cv.scene_id.clone()
-    let takes = if sid.is_empty() { Vec.new() } else { q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ${sid})")? }
+    let takes = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ${sid}) OR id IN (SELECT ref_id FROM canvas_nodes WHERE canvas_id = ${canvas_id} AND ref_id != '') OR id IN (SELECT take_id FROM generations WHERE node_id IN (SELECT id FROM canvas_nodes WHERE canvas_id = ${canvas_id}))")?
     let extras = list_canvas_node_extras(canvas_id)?
     let pid = cv.project_id.clone()
     let take_extras = q_all<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id, cost_micros FROM take_extras WHERE take_id IN (SELECT id FROM takes WHERE project_id = ${pid})")?
-    CanvasPayload { canvas: cv, nodes, edges, shots, takes, extras, take_extras }
+    let stage_scenes = list_stage_scene_metas(pid.clone())?
+    CanvasPayload { canvas: cv, nodes, edges, shots, takes, extras, take_extras, stage_scenes }
 }
 
 @derive(std.Json)
@@ -570,4 +572,75 @@ fn dst_kind_check_is_sec(n: Option<NodeRow>) -> bool {
     }
 }
 
+@derive(sql.Row)
+priv struct RecoverUsedRefRow {
+    pub ref_id: str,
+}
 
+@derive(std.Json)
+pub struct RecoverMediaOut {
+    pub restored: i64 = 0,
+    pub node_ids: Vec<str> = [],
+}
+
+pub fn recover_media_to_canvas_full(canvas_id: str) -> RecoverMediaOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cv = get_canvas_by_id(canvas_id)?
+    let pid = cv.project_id.clone()
+    let cid = cv.id.clone()
+    let used_rows = q_all<RecoverUsedRefRow>(sql"SELECT ref_id FROM canvas_nodes WHERE ref_id != '' AND canvas_id IN (SELECT id FROM canvases WHERE project_id = ${pid})")?
+    let used_ids: Vec<str> = Vec.new()
+    for u in used_rows { used_ids.push(u.ref_id.clone()) }
+    let candidates = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE project_id = ${pid} AND status = 'succeeded' AND asset_path != '' ORDER BY created_ns DESC LIMIT 2000")?
+    let missing: Vec<TakeRow> = Vec.new()
+    for t in candidates {
+        if missing.len() >= 500 { break }
+        if !contains_str_id(used_ids.view_of(), t.id) { missing.push(t.clone()) }
+    }
+    if missing.len() == 0 { return RecoverMediaOut { restored: 0, node_ids: [] } }
+
+    let existing = list_canvas_nodes(canvas_id)?
+    let max_right: f64 = 0.0
+    let min_y: f64 = 0.0
+    let has_n: bool = false
+    for n in existing {
+        if n.kind == "section" { continue }
+        if !has_n {
+            max_right = n.x + n.w
+            min_y = n.y
+            has_n = true
+        } else {
+            if n.x + n.w > max_right { max_right = n.x + n.w }
+            if n.y < min_y { min_y = n.y }
+        }
+    }
+    let bx = if has_n { max_right + 160.0 } else { 0.0 }
+    let by = if has_n { min_y } else { 0.0 }
+    let cols: u64 = 6
+    let total: u64 = missing.len()
+    let rows: u64 = (total + cols - 1) / cols
+    let sec_w = cols.to_f64() * 415.0 + 40.0
+    let sec_h = rows.to_f64() * 305.0 + 85.0
+
+    let sec_node = node_seed_row(canvas_id, cv.scene_id.clone(), NodeSeed { kind: "section", title: "Saved Generated Media", body: "Saved generated images and videos — every take is stored in the project database and media folder", x: bx, y: by, w: sec_w, h: sec_h, locked: 0 })
+    let sec_id = sec_node.id.clone()
+    let qs: Vec<sql.Query> = Vec.new()
+    qs.push(node_insert_q(sec_node))
+    qs.push(sql"INSERT INTO node_extras(node_id, color, collapsed, favorite) VALUES(${sec_id}, '', 0, 0) ON CONFLICT(node_id) DO UPDATE SET collapsed = 0")
+
+    let node_ids: Vec<str> = Vec.new()
+    for i in 0..total {
+        let t = missing[i].clone()
+        let col = (i % cols).to_f64()
+        let row = (i / cols).to_f64()
+        let nx = bx + 20.0 + col * 415.0
+        let ny = by + 55.0 + row * 305.0
+        let nkind = if t.kind == "video" { "gen_video" } else { "gen_frame" }
+        let ntitle = if t.kind == "video" { "Saved Video" } else { "Saved Image" }
+        let node = node_seed_row(canvas_id, cv.scene_id.clone(), NodeSeed { kind: nkind, title: ntitle, ref_id: t.id.clone(), parent_id: sec_id.clone(), body: t.prompt.clone(), x: nx, y: ny, w: 390.0, h: 275.0, locked: 0 })
+        node_ids.push(node.id.clone())
+        qs.push(node_insert_q(node))
+    }
+    qs.push(sql"UPDATE canvases SET rev = rev + 1 WHERE id = ${cid}")
+    run_queries_tx(qs)?
+    RecoverMediaOut { restored: node_ids.len().to_i64(), node_ids }
+}

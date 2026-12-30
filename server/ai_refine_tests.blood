@@ -305,3 +305,10 @@ test "LLM mode setting controls auto, AI-only and local-only behavior with persi
         assert prAiOnly.status == 200u16 && jdec<PromptRefineOut>(ai_t_body(prAiOnly))?.mode == "ai"
     }
 }
+
+test "LLM temperature retry predicate matches only 400 temperature errors" {
+    assert refine_needs_temp_retry(400u16, "{\"error\":{\"message\":\"invalid temperature: only 1 is allowed for this model\"}}")
+    assert refine_needs_temp_retry(400u16, "Temperature value unsupported")
+    assert !refine_needs_temp_retry(401u16, "invalid temperature")
+    assert !refine_needs_temp_retry(400u16, "{\"error\":{\"message\":\"model not found\"}}")
+}

@@ -246,16 +246,31 @@ priv fn client_err_desc(e: http.ClientError) -> str {
     }
 }
 
+priv fn refine_needs_temp_retry(status: u16, body: str) -> bool {
+    status == 400u16 && core.low(body).contains("temperature")
+}
+
+priv fn exec_refine_llm_req(url: str, body_json: str, key: str) -> http.ClientResponse needs { http.Client } fails { ApiError } {
+    let b = http.ClientRequest.post(url).with_json_body(body_json).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 90_000, idle_ms: 45_000 }).with_max_response_bytes(16 * 1024 * 1024)
+    let req = try { b.with_bearer(key)? } catch { _ => fail api_err(400, "header", "Invalid LLM API key header") }
+    try { http.Client.execute(req)? } catch { e => fail api_err(502, "llm_refine_failed", "LLM endpoint unreachable (${url}): ${client_err_desc(e)}") }
+}
+
 priv fn call_refine_llm(sys_prompt: str, user_prompt: str, temp_in: f64, keys: GenKeys) -> str needs { http.Client } fails { ApiError } {
     let temp = if temp_in < 0.2 { 0.2 } else if temp_in > 1.2 { 1.2 } else { temp_in }
     let msgs: Vec<LlmMsg> = Vec.new()
     msgs.push(LlmMsg { role: "system", content: sys_prompt.clone() })
     msgs.push(LlmMsg { role: "user", content: user_prompt.clone() })
-    let body_json = jenc(RefineLlmReq { model: keys.llm_model.clone(), messages: msgs, temperature: temp })
     let url = llm_endpoint_url(keys.llm_base)
-    let b = http.ClientRequest.post(url).with_json_body(body_json).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 90_000, idle_ms: 45_000 }).with_max_response_bytes(16 * 1024 * 1024)
-    let req = try { b.with_bearer(keys.llm_key)? } catch { _ => fail api_err(400, "header", "Invalid LLM API key header") }
-    let resp = try { http.Client.execute(req)? } catch { e => fail api_err(502, "llm_refine_failed", "LLM endpoint unreachable (${url}): ${client_err_desc(e)}") }
+    let is_kimi_coding = core.low(url).contains("api.kimi.com/coding")
+    let first_temp = if is_kimi_coding { 1.0 } else { temp }
+    let body_json = jenc(RefineLlmReq { model: keys.llm_model.clone(), messages: msgs.clone(), temperature: first_temp })
+    let resp = exec_refine_llm_req(url.clone(), body_json, keys.llm_key.clone())?
+    let b1_txt = if resp.status == 400u16 { std.text.from_utf8_slice(resp.body.view_of()) ?? "" } else { "" }
+    if refine_needs_temp_retry(resp.status, b1_txt) {
+        let retry_json = jenc(RefineLlmReq { model: keys.llm_model.clone(), messages: msgs, temperature: 1.0 })
+        resp = exec_refine_llm_req(url.clone(), retry_json, keys.llm_key.clone())?
+    }
     if resp.status < 200 || resp.status >= 300 {
         let txt = try { resp.text()? } catch { _ => "" }
         let env = try { std.json.decode<OaErrEnvelope>(txt)? } catch { _ => OaErrEnvelope {} }

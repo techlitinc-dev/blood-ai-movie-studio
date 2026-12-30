@@ -305,7 +305,7 @@ export function takeForNode(n) {
 export function genForNode(n) {
   if (!n) return null;
   const byNode = CV.gensByNode.get(n.id);
-  if (byNode && byNode.length) return byNode[0];
+  if (byNode && byNode.length) return byNode.find(g => g && g.take_id && g.take_id === n.ref_id) || byNode[0];
   const byTake = n.ref_id ? CV.gensByTake.get(n.ref_id) : null;
   if (byTake && byTake.length) return byTake[0];
   return null;

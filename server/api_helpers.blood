@@ -319,7 +319,7 @@ pub fn patch_project_full(id: str, body: PatchProjectBody) -> ProjectRow needs {
 }
 
 pub fn list_project_media_assets(project_id: str) -> Vec<TakeRow> needs { sql.Db } fails { ApiError } {
-    q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE project_id = ${project_id} AND status = 'succeeded' AND asset_path != '' ORDER BY created_ns DESC LIMIT 300")?
+    q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE project_id = ${project_id} AND status = 'succeeded' AND asset_path != '' ORDER BY created_ns DESC LIMIT 10000")?
 }
 
 pub fn build_poll_payload(project_id: str, working_project: str) -> PollPayload needs { sql.Db, std.sys.Clock } fails { ApiError } {

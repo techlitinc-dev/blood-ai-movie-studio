@@ -1,0 +1,332 @@
+namespace server
+
+@derive(sql.Row, std.Json)
+pub struct StageSceneRow {
+    pub id: str,
+    pub project_id: str,
+    pub scene_id: str,
+    pub canvas_id: str,
+    pub canvas_node_id: str,
+    pub name: str,
+    pub doc_json: str,
+    pub fcurves_json: str,
+    pub rev: i64,
+    pub thumb_path: str,
+    pub cover_take_id: str,
+    pub source_node_id: str,
+    pub camera_count: i64,
+    pub created_ns: i64,
+    pub updated_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct StageSceneMetaRow {
+    pub id: str,
+    pub project_id: str,
+    pub scene_id: str,
+    pub canvas_id: str,
+    pub canvas_node_id: str,
+    pub name: str,
+    pub rev: i64,
+    pub thumb_path: str,
+    pub cover_take_id: str,
+    pub source_node_id: str,
+    pub camera_count: i64,
+    pub created_ns: i64,
+    pub updated_ns: i64,
+}
+
+@derive(std.Json)
+pub struct StageListOut {
+    pub items: Vec<StageSceneMetaRow> = [],
+}
+
+@derive(std.Json)
+pub struct StageCreateBody {
+    pub scene_id: str = "",
+    pub canvas_id: str = "",
+    pub canvas_node_id: str = "",
+    pub name: str = "3D Scene",
+    pub doc_json: str = "",
+    pub fcurves_json: str = "",
+    pub camera_count: i64 = 1,
+    pub source_node_id: str = "",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub w: f64 = 420.0,
+    pub h: f64 = 300.0,
+}
+
+@derive(std.Json)
+pub struct StageCreateOut {
+    pub scene: StageSceneMetaRow,
+    pub node_id: str = "",
+}
+
+@derive(std.Json)
+pub struct StageSaveBody {
+    pub base_rev: i64 = 0,
+    pub doc_json: str = "",
+    pub fcurves_json: str = "",
+    pub name: str = "",
+    pub camera_count: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct StageRevOut {
+    pub rev: i64,
+}
+
+@derive(std.Json)
+pub struct StageThumbBody {
+    pub data_b64: str = "",
+}
+
+@derive(std.Json)
+pub struct StageThumbOut {
+    pub thumb_path: str = "",
+}
+
+@derive(std.Json)
+pub struct StageStillExportBody {
+    pub label: str = "3D Still",
+    pub png_b64: str = "",
+    pub width: i64 = 1280,
+    pub height: i64 = 720,
+    pub frame: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct StageVideoExportBody {
+    pub label: str = "3D Take",
+    pub video_b64: str = "",
+    pub container: str = "mp4",
+    pub duration_ms: i64 = 0,
+    pub width: i64 = 1280,
+    pub height: i64 = 720,
+}
+
+@derive(std.Json)
+pub struct StageExportOut {
+    pub take_id: str = "",
+    pub node_id: str = "",
+    pub url: str = "",
+    pub thumb_url: str = "",
+    pub duration_ms: i64 = 0,
+}
+
+@derive(std.Json)
+struct StageTakeMeta {
+    pub source: str = "stage_3d",
+    pub stage_scene_id: str = "",
+    pub label: str = "",
+    pub frame: i64 = 0,
+}
+
+pub fn list_stage_scene_metas(project_id: str) -> Vec<StageSceneMetaRow> needs { sql.Db } fails { ApiError } {
+    q_all<StageSceneMetaRow>(sql"SELECT id, project_id, scene_id, canvas_id, canvas_node_id, name, rev, thumb_path, cover_take_id, source_node_id, camera_count, created_ns, updated_ns FROM stage_scenes WHERE project_id = ${project_id} ORDER BY created_ns DESC, id DESC")?
+}
+
+pub fn get_stage_scene_row(id: str) -> StageSceneRow needs { sql.Db } fails { ApiError } {
+    q_one<StageSceneRow>(sql"SELECT id, project_id, scene_id, canvas_id, canvas_node_id, name, doc_json, fcurves_json, rev, thumb_path, cover_take_id, source_node_id, camera_count, created_ns, updated_ns FROM stage_scenes WHERE id = ${id}")?
+}
+
+priv fn stage_meta_one(id: str) -> StageSceneMetaRow needs { sql.Db } fails { ApiError } {
+    q_one<StageSceneMetaRow>(sql"SELECT id, project_id, scene_id, canvas_id, canvas_node_id, name, rev, thumb_path, cover_take_id, source_node_id, camera_count, created_ns, updated_ns FROM stage_scenes WHERE id = ${id}")?
+}
+
+pub fn create_stage_scene_full(project_id: str, b: StageCreateBody) -> StageCreateOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _proj = get_project(project_id)?
+    if !b.doc_json.trim().starts_with("{") { fail api_err(400, "bad_stage_doc", "doc_json must be a JSON object") }
+    let id = new_id("stg")
+    let now = now_ns()
+    let name = if b.name.trim().is_empty() { "3D Scene" } else { b.name.trim().clone() }
+    let fc_json = if b.fcurves_json.trim().is_empty() { "null" } else { b.fcurves_json.clone() }
+    let cid: str = if !b.canvas_id.is_empty() { b.canvas_id.clone() } else if !b.scene_id.is_empty() { get_canvas_by_scene(b.scene_id)?.id } else { "" }
+
+    let node_id: str = if !b.canvas_node_id.is_empty() {
+        b.canvas_node_id.clone()
+    } else if !cid.is_empty() {
+        let nid = new_id("nd")
+        let ops: Vec<CanvasOpItem> = Vec.new()
+        ops.push(CanvasOpItem { op: "add", id: nid.clone(), kind: "stage_scene", ref_id: .Some(id.clone()), title: .Some(name.clone()), body: .Some(""), x: .Some(b.x), y: .Some(b.y), w: .Some(b.w), h: .Some(b.h) })
+        if !b.source_node_id.is_empty() && b.source_node_id != nid {
+            ops.push(CanvasOpItem { op: "edge_add", src_id: b.source_node_id.clone(), dst_id: nid.clone(), role: "lineage" })
+        }
+        let _ = apply_canvas_batch(cid.clone(), CanvasBatchBody { base_rev: -1, ops })?
+        nid
+    } else { "" }
+
+    q_exec(sql"INSERT INTO stage_scenes(id, project_id, scene_id, canvas_id, canvas_node_id, name, doc_json, fcurves_json, rev, thumb_path, cover_take_id, source_node_id, camera_count, created_ns, updated_ns) VALUES(${id}, ${project_id}, ${b.scene_id}, ${cid}, ${node_id}, ${name}, ${b.doc_json}, ${fc_json}, 1, '', '', ${b.source_node_id}, ${b.camera_count}, ${now}, ${now})")?
+    StageCreateOut { scene: stage_meta_one(id)?, node_id }
+}
+
+pub fn save_stage_scene_full(id: str, b: StageSaveBody) -> StageRevOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_stage_scene_row(id)?
+    let now = now_ns()
+    let doc_j = if b.doc_json.trim().is_empty() { cur.doc_json.clone() } else { b.doc_json.clone() }
+    let fc_j = if b.fcurves_json.is_empty() { cur.fcurves_json.clone() } else { b.fcurves_json.clone() }
+    let name = if b.name.trim().is_empty() { cur.name.clone() } else { b.name.trim().clone() }
+    let cam_c = if b.camera_count > 0 { b.camera_count } else { cur.camera_count }
+    let new_rev = cur.rev + 1
+    let changed = q_exec(sql"UPDATE stage_scenes SET doc_json = ${doc_j}, fcurves_json = ${fc_j}, name = ${name}, camera_count = ${cam_c}, rev = ${new_rev}, updated_ns = ${now} WHERE id = ${id} AND rev = ${b.base_rev}")?
+    if changed == 0 { fail api_err(409, "stage_rev_conflict", "Scene was modified elsewhere — refresh and retry") }
+    if cur.canvas_node_id != "" && name != cur.name {
+        let _ = q_exec(sql"UPDATE canvas_nodes SET title = ${name} WHERE id = ${cur.canvas_node_id}")?
+    }
+    StageRevOut { rev: new_rev }
+}
+
+pub fn save_stage_thumbnail_full(id: str, b: StageThumbBody) -> StageThumbOut needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    let cur = get_stage_scene_row(id)?
+    let bytes = b64_decode(b.data_b64)?
+    if bytes.len() == 0 { fail api_err(400, "empty_thumb", "Thumbnail payload empty") }
+    if bytes.len().to_i64() > 30_000_000 { fail api_err(413, "thumb_too_large", "Thumbnail too large") }
+    let is_png = bytes.len() >= 2 && bytes[0] == 137u8 && bytes[1] == 80u8
+    let ext = if is_png { "png" } else { "jpg" }
+    ensure_dir("data/media/stage_thumbs")?
+    let fid = new_id("sth")
+    let disk = "data/media/stage_thumbs/${fid}.${ext}"
+    write_file_bytes(disk, bytes)?
+    let url = "/media/stage_thumbs/${fid}.${ext}"
+    let now = now_ns()
+    let _ = q_exec(sql"UPDATE stage_scenes SET thumb_path = ${url}, updated_ns = ${now} WHERE id = ${id}")?
+    if !cur.thumb_path.is_empty() && cur.thumb_path != url {
+        let old_disk = local_path_from_url(cur.thumb_path)
+        let _ = remove_quiet(old_disk)
+    }
+    StageThumbOut { thumb_path: url }
+}
+
+priv fn place_stage_export_node(st: StageSceneRow, tid: str, nkind: str, label: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cv_id: str = if !st.canvas_id.is_empty() { st.canvas_id.clone() } else if !st.scene_id.is_empty() { get_canvas_by_scene(st.scene_id)?.id } else { "" }
+    if cv_id.is_empty() { return "" }
+    let _cv = get_canvas_by_id(cv_id)?
+    let nodes = list_canvas_nodes(cv_id)?
+    let card_id: str = ""
+    for n in nodes {
+        if n.kind == "stage_scene" && (n.id == st.canvas_node_id || n.ref_id == st.id) { card_id = n.id.clone() }
+    }
+    let existing_count: i64 = 0
+    if !card_id.is_empty() {
+        for e in list_canvas_edges(cv_id)? {
+            if e.role == "lineage" && e.src_id == card_id { existing_count += 1 }
+        }
+    }
+
+    let node_id = new_id("nd")
+    let ops: Vec<CanvasOpItem> = Vec.new()
+    let x0: f64 = 120.0
+    let y0: f64 = 120.0
+    if !card_id.is_empty() {
+        for n in nodes {
+            if n.id == card_id {
+                x0 = n.x + n.w + 80.0 + ((existing_count % 3).to_f64()) * 410.0
+                y0 = n.y + ((existing_count / 3).to_f64()) * 320.0
+            }
+        }
+        ops.push(CanvasOpItem { op: "add", id: node_id.clone(), kind: nkind.clone(), ref_id: .Some(tid.clone()), title: .Some(label.clone()), body: .Some(""), x: .Some(x0), y: .Some(y0), w: .Some(390.0), h: .Some(290.0) })
+        if card_id != node_id { ops.push(CanvasOpItem { op: "edge_add", src_id: card_id, dst_id: node_id.clone(), role: "lineage" }) }
+    } else {
+        ops.push(CanvasOpItem { op: "add", id: node_id.clone(), kind: nkind.clone(), ref_id: .Some(tid.clone()), title: .Some(label.clone()), body: .Some(""), x: .Some(x0), y: .Some(y0), w: .Some(390.0), h: .Some(290.0) })
+    }
+    let _ = apply_canvas_batch(cv_id, CanvasBatchBody { base_rev: -1, ops })?
+    node_id
+}
+
+pub fn export_stage_still_full(id: str, b: StageStillExportBody) -> StageExportOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let st = get_stage_scene_row(id)?
+    let bytes = b64_decode(b.png_b64)?
+    if bytes.len() < 8 || bytes[0] != 137u8 || bytes[1] != 80u8 { fail api_err(400, "bad_png", "Still export is not a valid PNG") }
+    if bytes.len().to_i64() > 60_000_000 { fail api_err(413, "still_too_large", "Still PNG too large") }
+    ensure_dir("data/media/stage_takes")?
+    let tid = new_id("tk")
+    let fid = new_id("stk")
+    let png_disk = "data/media/stage_takes/${fid}.png"
+    let thumb_disk = "data/media/stage_takes/${fid}_thumb.jpg"
+    write_file_bytes(png_disk.clone(), bytes)?
+    let label = if b.label.trim().is_empty() { "3D Still" } else { b.label.trim().clone() }
+    let targs: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", png_disk.clone(), "-frames:v", "1", "-vf", "scale=480:-2", thumb_disk.clone()] { targs.push(a.clone()) }
+    try { run_cmd_args(targs)? } catch { _ => {} }
+    let has_thumb = std.sys.Fs.exists(thumb_disk) ?? false
+    let url = "/media/stage_takes/${fid}.png"
+    let thumb_url = if has_thumb { "/media/stage_takes/${fid}_thumb.jpg" } else { url.clone() }
+    let w = if b.width > 0 { b.width } else { 1280 }
+    let h = if b.height > 0 { b.height } else { 720 }
+    let now = now_ns()
+    let take = TakeRow { id: tid.clone(), project_id: st.project_id.clone(), shot_id: "", kind: "frame", status: "succeeded", label: label.clone(), asset_path: url.clone(), thumb_path: thumb_url.clone(), prompt: label.clone(), negative_prompt: "", seed: -1, model: "stage_3d_render", provider: "local", cost_cents: 0, duration_ms: 0, in_use: 0, error: "", created_ns: now }
+    let _ = q_exec(take_insert_q(take))?
+    let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height) VALUES(${tid}, ${w}, ${h}) ON CONFLICT(take_id) DO UPDATE SET width = ${w}, height = ${h}")?
+    let mj = jenc(StageTakeMeta { stage_scene_id: id.clone(), label: label.clone(), frame: b.frame })
+    let _ = q_exec(sql"UPDATE takes SET meta_json = ${mj} WHERE id = ${tid}")?
+    let node_id = place_stage_export_node(st, tid.clone(), "gen_frame", label)?
+    StageExportOut { take_id: tid, node_id, url, thumb_url, duration_ms: 0 }
+}
+
+pub fn export_stage_video_full(id: str, b: StageVideoExportBody) -> StageExportOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let st = get_stage_scene_row(id)?
+    let bytes = b64_decode(b.video_b64)?
+    if bytes.len() == 0 { fail api_err(400, "empty_video", "Video payload empty") }
+    if bytes.len().to_i64() > 220_000_000 { fail api_err(413, "video_too_large", "Video payload exceeds 220 MB") }
+    ensure_dir("data/media/stage_takes")?
+    let raw_ext = if b.container == "mp4" { "mp4" } else { "webm" }
+    let tid = new_id("tk")
+    let fid = new_id("stkv")
+    let raw_disk = "data/media/stage_takes/raw_${fid}.${raw_ext}"
+    let mp4_disk = "data/media/stage_takes/take_${fid}.mp4"
+    let thumb_disk = "data/media/stage_takes/take_${fid}_thumb.jpg"
+    write_file_bytes(raw_disk.clone(), bytes)?
+    let fargs: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_disk.clone(), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", mp4_disk.clone()] { fargs.push(a.clone()) }
+    try { run_cmd_args(fargs)? } catch { e => {
+        let _ = remove_quiet(raw_disk.clone())
+        fail e
+    } }
+    let _ = remove_quiet(raw_disk)
+    let probe = probe_media_info(mp4_disk.clone())
+    let dur_ms = if probe.2 > 0 { probe.2 } else { b.duration_ms }
+    let pargs: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-ss", "0.05", "-i", mp4_disk.clone(), "-frames:v", "1", "-vf", "scale=480:-2", thumb_disk.clone()] { pargs.push(a.clone()) }
+    try { run_cmd_args(pargs)? } catch { _ => {} }
+    let has_thumb = std.sys.Fs.exists(thumb_disk) ?? false
+    let url = "/media/stage_takes/take_${fid}.mp4"
+    let thumb_url = if has_thumb { "/media/stage_takes/take_${fid}_thumb.jpg" } else { "" }
+    let label = if b.label.trim().is_empty() { "3D Take" } else { b.label.trim().clone() }
+    let w = if probe.0 > 0 { probe.0 } else { b.width }
+    let h = if probe.1 > 0 { probe.1 } else { b.height }
+    let now = now_ns()
+    let take = TakeRow { id: tid.clone(), project_id: st.project_id.clone(), shot_id: "", kind: "video", status: "succeeded", label: label.clone(), asset_path: url.clone(), thumb_path: thumb_url.clone(), prompt: label.clone(), negative_prompt: "", seed: -1, model: "stage_3d_video", provider: "local", cost_cents: 0, duration_ms: dur_ms, in_use: 0, error: "", created_ns: now }
+    let _ = q_exec(take_insert_q(take))?
+    let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height) VALUES(${tid}, ${w}, ${h}) ON CONFLICT(take_id) DO UPDATE SET width = ${w}, height = ${h}")?
+    let mj = jenc(StageTakeMeta { stage_scene_id: id.clone(), label: label.clone(), frame: 0 })
+    let _ = q_exec(sql"UPDATE takes SET meta_json = ${mj} WHERE id = ${tid}")?
+    let node_id = place_stage_export_node(st, tid.clone(), "gen_video", label)?
+    StageExportOut { take_id: tid, node_id, url, thumb_url, duration_ms: dur_ms }
+}
+
+pub fn dispatch_stage_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if rid == 520 { return ok_json(StageListOut { items: list_stage_scene_metas(param_or(req, 0))? }) }
+    if rid == 521 {
+        let b = req_json<StageCreateBody>(req)?
+        return created_json(create_stage_scene_full(param_or(req, 0), b)?)
+    }
+    if rid == 522 { return ok_json(get_stage_scene_row(param_or(req, 0))?) }
+    if rid == 523 {
+        let b = req_json<StageSaveBody>(req)?
+        return ok_json(save_stage_scene_full(param_or(req, 0), b)?)
+    }
+    if rid == 524 {
+        let b = req_json<StageThumbBody>(req)?
+        return ok_json(save_stage_thumbnail_full(param_or(req, 0), b)?)
+    }
+    if rid == 525 {
+        let b = req_json<StageStillExportBody>(req)?
+        return ok_json(export_stage_still_full(param_or(req, 0), b)?)
+    }
+    if rid == 526 {
+        let b = req_json<StageVideoExportBody>(req)?
+        return ok_json(export_stage_video_full(param_or(req, 0), b)?)
+    }
+    http.Response.text(404, "unknown stage ext route")
+}

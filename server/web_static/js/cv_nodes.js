@@ -373,6 +373,32 @@ function shortDur(ms) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
+function stageSceneCardHtml(n) {
+  const s = (CV.stageScenes && CV.stageScenes.get(n.ref_id)) || null;
+  const title = n.title || (s && s.name) || '3D Scene';
+  const thumb = (s && s.thumb_path) || '';
+  const cams = (s && s.camera_count) || 1;
+  const poster = thumb
+    ? `<img class="cv-media-img" src="${escAttr(mediaUrl(thumb))}" draggable="false" alt="" style="object-fit:cover;background:#eef0f4" />`
+    : `<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:180px;background:linear-gradient(135deg,#eef1f6,#dfe5ee);color:#394150"><div style="font-size:34px;font-weight:700;letter-spacing:-1px">3D</div><div style="font-size:11.5px;color:#5b6575;margin-top:2px">Stage blockout</div></div>`;
+  return `${nodeTopToolbarHtml(n, title)}
+    <div class="cv-media-card" style="position:relative">
+      <div class="cv-media-box" style="position:relative;background:#eef1f6">${poster}
+        <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:linear-gradient(to bottom,rgba(255,255,255,0.06),rgba(20,24,30,0.2));pointer-events:none">
+          <div style="text-align:center;pointer-events:auto" data-stop-drag="1">
+            <div style="font-size:13px;font-weight:700;color:#fff;text-shadow:0 1px 4px rgba(0,0,0,.5);margin-bottom:6px">Direct Scene</div>
+            <button type="button" class="btn sm primary" data-act="open-3d-stage" data-stop-drag="1" style="box-shadow:0 4px 14px rgba(0,0,0,.24)">Open in 3D Stage</button>
+          </div>
+        </div>
+      </div>
+      <div class="cv-media-footer cv-fb-body" style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <span class="cv-kind-chip">3D Stage</span>
+        <span style="font-size:10.5px;color:#5b6575">${cams} camera${cams === 1 ? '' : 's'} · rev ${s ? s.rev : 1}</span>
+      </div>
+    </div>
+    <div class="cv-port-out" data-port-out="${esc(n.id)}"></div>`;
+}
+
 function fallbackCardHtml(n) {
   const rawImg = resolveImageSrc(n);
   const img = rawImg && !isVideoUrlStr(rawImg) ? rawImg : '';
@@ -413,6 +439,7 @@ function nodeSig(n) {
   const a = isAudioNodeKind(n, t) ? resolveAudioInfo(n) : null;
   const sv = n.kind === 'shot_card' ? shotForNode(n) : null;
   const pe = n.kind === 'text_note' ? promptEdgeForNote(n) : null;
+  const stg = n.kind === 'stage_scene' && CV.stageScenes ? CV.stageScenes.get(n.ref_id) : null;
   return JSON.stringify([
     n.kind, n.ref_id, n.parent_id, n.locked, n.title || '',
     nodeColor(n.id), isSectionCollapsed(n.id), Number(extraFor(n.id).favorite || 0),
@@ -425,6 +452,7 @@ function nodeSig(n) {
     ent ? [ent.title, ent.img, ent.sub] : '',
     sv ? [sv.row.status, sv.row.size, sv.row.description, sv.frame_asset, sv.sketch_asset] : '',
     CV.expandedPrompts.has(n.id), CV.busyNodes.get(n.id) || '', pe ? pe.id : '',
+    stg ? [stg.rev, stg.thumb_path, stg.camera_count, stg.name] : '',
   ]);
 }
 
@@ -440,7 +468,7 @@ function ensureCardClass(el, n) {
   else if (n.kind === 'text_note') cls += ' cv-note';
   else if (n.kind === 'text_label') cls += ' cv-label';
   else if (isAudioNodeKind(n, takeForNode(n))) cls += ' cv-audio';
-  else if (isMediaNodeKind(n) || n.kind === 'shot_card' || entityInfo(n)) cls += ' cv-card';
+  else if (isMediaNodeKind(n) || n.kind === 'shot_card' || entityInfo(n) || n.kind === 'stage_scene') cls += ' cv-card';
   else cls += ' cv-fallback';
   el.className = cls;
 }
@@ -547,6 +575,7 @@ export function syncNodesDom() {
       else if (isMediaNodeKind(n)) el.innerHTML = mediaCardHtml(n);
       else if (n.kind === 'shot_card') el.innerHTML = shotCardHtml(n);
       else if (entityInfo(n)) el.innerHTML = entityCardHtml(n);
+      else if (n.kind === 'stage_scene') el.innerHTML = stageSceneCardHtml(n);
       else el.innerHTML = fallbackCardHtml(n);
       el.dataset.sig = sig;
       if (focusInfo) {

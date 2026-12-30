@@ -15,7 +15,7 @@ pub fn apply_undo_group(group_id: str) -> UndoResult needs { sql.Db } fails { Ap
     }
     let steps = jdec<Vec<UndoStep>>(g.steps_json)?
     let totals = apply_steps_undo(steps)
-    if totals.0 > 0 || totals.1 == 0 {
+    if totals.0 > 0 && totals.1 == 0 {
         let _ = q_exec(sql"UPDATE op_groups SET undone = 1 WHERE id = ${group_id}")?
     }
     UndoResult { group_id: g.id, label: g.label, reverted: totals.0, skipped: totals.1 }

@@ -109,6 +109,7 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Delete, "/api/v1/canvas-edges/{id}", 306)?
         b.add(.Get, "/api/v1/canvases/{id}/ops", 307)?
         b.add(.Post, "/api/v1/canvases/{id}/nodes-by-ids", 308)?
+        b.add(.Post, "/api/v1/canvases/{id}/recover-media", 309)?
 
         b.add(.Post, "/api/v1/assets/upload", 330)?
         b.add(.Get, "/api/v1/assets", 331)?
@@ -249,6 +250,13 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Delete, "/api/v1/pod/workflows/{id}", 514)?
         b.add(.Post, "/api/v1/pod/workflows/{id}/resolve-model", 515)?
         b.add(.Post, "/api/v1/pod/workflows/{id}/preflight", 516)?
+        b.add(.Get, "/api/v1/projects/{id}/stage-scenes", 520)?
+        b.add(.Post, "/api/v1/projects/{id}/stage-scenes", 521)?
+        b.add(.Get, "/api/v1/stage-scenes/{id}", 522)?
+        b.add(.Put, "/api/v1/stage-scenes/{id}", 523)?
+        b.add(.Post, "/api/v1/stage-scenes/{id}/thumbnail", 524)?
+        b.add(.Post, "/api/v1/stage-scenes/{id}/export-still", 525)?
+        b.add(.Post, "/api/v1/stage-scenes/{id}/export-video", 526)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

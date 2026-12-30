@@ -52,7 +52,11 @@ export async function loadBundleAndScenes() {
   S.sceneTiles = tiles;
   if (!S.activeSceneId || !S.sceneTiles.some(t => t.row.id === S.activeSceneId)) {
     const projActive = bundle.project && bundle.project.active_scene_id;
-    S.activeSceneId = (projActive && S.sceneTiles.some(t => t.row.id === projActive)) ? projActive : (S.sceneTiles[0] ? S.sceneTiles[0].row.id : '');
+    let lastScene = '';
+    try { lastScene = localStorage.getItem('flick:lastScene:' + pid) || ''; } catch {}
+    const pickId = (lastScene && S.sceneTiles.some(t => t.row.id === lastScene)) ? lastScene
+      : ((projActive && S.sceneTiles.some(t => t.row.id === projActive)) ? projActive : (S.sceneTiles[0] ? S.sceneTiles[0].row.id : ''));
+    S.activeSceneId = pickId;
   }
   const savedStyles = await api(`/api/v1/projects/${pid}/styles`).catch(() => []);
   S.styles = savedStyles;
@@ -64,6 +68,8 @@ export async function switchProject(pid) {
   localStorage.setItem('flickPid', pid);
   S.activeSceneId = null;
   S.canvasData = null; S.storyData = null; S.sbLoadedOnce = false; S.sbShots = [];
+  S.gens = [];
+  S.cvFilters = { actId: '', sceneMode: 'active', customSceneIds: [], shotStatus: '', sizeFilter: '', query: '' };
   S.timelineKey = ''; S.timeline = null; S.tlPlayhead = 0; S.tlSelectedClip = null;
   S.activeChatId = null; S.chatMessages = []; S.locPlatesCache = {}; S.platesByLoc = {}; S.canvasSel = new Set();
   await loadBundleAndScenes();
@@ -453,7 +459,15 @@ function openSettingsModal() {
           <option value="ai_only" ${st.llm_mode === 'ai_only' ? 'selected' : ''}>AI only — always call LLM (error if no key)</option>
           <option value="local_only" ${st.llm_mode === 'local_only' ? 'selected' : ''}>Local only — offline brain &amp; craft templates (never call LLM API)</option>
         </select>
-        <label class="field-label">Base URL</label><input class="inp" id="set-llm-base" value="${esc(st.llm_base || '')}" style="width:100%">
+        <label class="field-label">Base URL</label><input class="inp" id="set-llm-base" list="set-llm-base-presets" value="${esc(st.llm_base || '')}" style="width:100%">
+        <datalist id="set-llm-base-presets">
+          <option value="https://api.kimi.com/coding/v1">Kimi Coding (sk-kimi-… keys)</option>
+          <option value="https://api.moonshot.ai/v1">Moonshot AI global</option>
+          <option value="https://api.moonshot.cn/v1">Moonshot AI China</option>
+          <option value="https://openrouter.ai/api/v1">OpenRouter</option>
+          <option value="https://api.openai.com/v1">OpenAI</option>
+          <option value="http://127.0.0.1:11434/v1">Ollama local</option>
+        </datalist>
         <label class="field-label">Model</label><input class="inp" id="set-llm-model" value="${esc(st.llm_model || '')}" style="width:100%">
       </div>
       <div style="border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg-1)">

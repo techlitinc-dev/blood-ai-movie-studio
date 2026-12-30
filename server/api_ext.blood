@@ -26,6 +26,9 @@ pub fn route_ext(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
     if rid >= 500 && rid < 510 {
         return runpod_pod_files_api(rid, mut req) catch { e => http.Response.json(e.status, e) }
     }
+    if rid >= 520 && rid < 535 {
+        return dispatch_stage_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
     if rid >= 440 {
         return dispatch_images_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
     }
