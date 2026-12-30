@@ -109,7 +109,7 @@ pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.
     if max_refs <= 0 { return out }
 
     let cand: Vec<RefInputItem> = Vec.new()
-    let scene_tod = if g.scene_id.is_empty() { "" } else { get_scene(g.scene_id)?.time_of_day }
+    let scene_tod = match get_scene_opt(g.scene_id) { .Some(sc) => sc.time_of_day, .None => "" }
 
     if p.edit_mode == "edit" || p.edit_mode == "style" || p.edit_mode == "camera_angle" || p.edit_mode == "remove_bg" || p.edit_mode == "inpaint" {
         let base_disk = resolve_still_image_disk(p.source_node_id.clone(), "", p.source_take_id.clone())?

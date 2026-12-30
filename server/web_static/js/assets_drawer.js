@@ -1,6 +1,6 @@
 import { api, esc, icon, toast, openModal, closeModal, mediaUrl, debounce, readFileAsB64 } from './api.js';
 import { S } from './state.js';
-import { CV } from './cv_util.js';
+import { CV, isCanvasSurfaceTab } from './cv_util.js';
 import { showExtMenu, downloadUrl } from './ui_ext.js';
 import { openSendToSceneModal, payloadsFromDrawerAssets, saveTakeIdToProjectAssets } from './scene_reuse.js';
 
@@ -126,13 +126,13 @@ function ensureDrawerElement() {
 
 function mountDrawerInRightHost() {
   if (!drawerEl) return;
-  const shell = S.tab === 'canvas' ? document.getElementById('canvas-shell') : null;
+  const shell = isCanvasSurfaceTab() ? document.getElementById('canvas-shell') : null;
   if (shell) {
     if (drawerEl.parentElement !== shell) shell.appendChild(drawerEl);
     drawerEl.classList.add('as-docked');
     drawerEl.classList.remove('as-overlay');
     if (drawerOpen) drawerEl.style.display = '';
-  } else if (S.tab !== 'canvas') {
+  } else if (!isCanvasSurfaceTab()) {
     drawerEl.style.display = 'none';
   } else {
     if (drawerEl.parentElement !== document.body) document.body.appendChild(drawerEl);
@@ -755,7 +755,7 @@ async function handleAssetFilesSelected(fileInp) {
 /* ---------- Placement on canvas ---------- */
 
 async function resolveTargetCanvas() {
-  if (!placeTargetSceneId && S.tab === 'canvas' && S.canvasData && S.canvasData.canvas && S.canvasData.canvas.id) {
+  if (!placeTargetSceneId && isCanvasSurfaceTab() && S.canvasData && S.canvasData.canvas && S.canvasData.canvas.id) {
     const cv = S.canvasData.canvas;
     return {
       canvasId: cv.id,
@@ -777,7 +777,7 @@ async function resolveTargetCanvas() {
       canvasId: cv.id,
       sceneId: sid,
       cam: { x: cv.cam_x || 0, y: cv.cam_y || 0, zoom: cv.cam_zoom || 1 },
-      onScreen: S.tab === 'canvas' && S.activeSceneId === sid,
+      onScreen: isCanvasSurfaceTab() && S.activeSceneId === sid,
     };
   } catch (e) { toast(e.message, true); return null; }
 }
@@ -848,7 +848,7 @@ async function placeAssetsOnCanvas(assetList, originOverride = null, forceCanvas
     placed.forEach(n => byId.set(n.id, n));
     if (placedImages.length >= 2) {
       try {
-        const fresh = await api(`/api/v1/canvases/by-scene/${target.sceneId}`);
+        const fresh = await api(`/api/v1/canvases/${target.canvasId}`);
         S.canvasData = fresh;
       } catch { S.canvasData.nodes = Array.from(byId.values()); }
     } else S.canvasData.nodes = Array.from(byId.values());
@@ -861,11 +861,10 @@ async function placeAssetsOnCanvas(assetList, originOverride = null, forceCanvas
   if (drawerOpen) renderDrawerLists();
 
   if (placed.length) {
-    if (S.tab !== 'canvas') {
-      toast(`Added to Scene Canvas (${placed.length} item${placed.length === 1 ? '' : 's'})`);
-      if (window.__appActions?.switchTab) await window.__appActions.switchTab('canvas');
-    } else {
-      if (target.sceneId && target.sceneId !== S.activeSceneId) {
+    if (isCanvasSurfaceTab()) {
+      await CV.hooks.loadCanvasData({ quiet: true }).catch(() => {});
+      if (CV.hooks.syncAll) CV.hooks.syncAll();
+      if (target.sceneId && !String(target.sceneId).startsWith('board:') && target.sceneId !== S.activeSceneId) {
         const scRow = scenesList().find(s => s.id === target.sceneId);
         toast(`Added ${placed.length} item(s) to Scene ${scRow ? scRow.scene_num : ''} canvas`);
       } else {
@@ -913,7 +912,7 @@ document.addEventListener('drop', async (e) => {
   if (!list.length) return;
 
   const cvs = document.getElementById('scene-canvas-el');
-  if (cvs && S.tab === 'canvas') {
+  if (cvs && isCanvasSurfaceTab()) {
     const r = cvs.getBoundingClientRect();
     const z = S.canvasCam?.zoom || 1;
     const wx = (e.clientX - r.left) / z + (S.canvasCam?.x || 0) - 180;

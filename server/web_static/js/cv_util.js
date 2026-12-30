@@ -163,6 +163,10 @@ export function cvFilters() {
   return f;
 }
 
+export function isCanvasSurfaceTab() {
+  return S.tab === 'canvas' || (S.tab === 'design' && !!S.designBoardCtx);
+}
+
 export function allSceneRows() {
   return (S.sceneTiles || []).map(t => t.row || t);
 }

@@ -13,7 +13,7 @@ import {
   runBatchesByCanvas, undoCanvasLocal, toastWithUndo, openColorRowAt, copyText, copyImageToClipboard,
   downloadNodeAsset, handleStageResult, stageItems, runGenById, retryNodeGen, extractFrameFromNode,
   openCharacterModalSafe, openShotTakesSafe, openShotDetailsSafe, openPlanModalSafe, svgIconRaw,
-  SVG_CURSOR, SVG_SECTION, SVG_LABEL, SVG_BUBBLE, resolveImageSrc, resolveVideoSrc, imageUrlForNode,
+  SVG_CURSOR, SVG_SECTION, SVG_LABEL, SVG_BUBBLE, resolveImageSrc, resolveVideoSrc, imageUrlForNode, isCanvasSurfaceTab,
 } from './cv_util.js';
 import {
   initImageStudioPanel, openImagePanel, closeImagePanel, isImagePanelOpen, imagePanelAnchorId, positionImagePanel,
@@ -163,6 +163,38 @@ function mergeGensList(a, b) {
 let loadSeq = 0;
 let lastScopeCapKey = '';
 
+async function loadDesignBoardCanvasData(opts, seq) {
+  const ctx = S.designBoardCtx;
+  const f = cvFilters();
+  f.shotStatus = ''; f.sizeFilter = ''; f.actId = '';
+  const boardsP = api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/boards`)
+    .then(r => { CV.designBoardsList = (r && r.items) || []; }).catch(() => {});
+  const gensP = api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/generations`)
+    .then(r => Array.isArray(r) ? r : ((r && r.items) || [])).catch(() => null);
+  const assetsP = api(`/api/v1/assets?project_id=${encodeURIComponent(S.projectId)}`)
+    .then(r => { reindexAssets((r && r.items) || [], (r && r.folders) || []); CV.assetsLoaded = true; CV.lastAssetsFetch = Date.now(); }).catch(() => {});
+  const mediaTakesP = api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/assets`)
+    .then(r => { CV.suppTakes = Array.isArray(r) ? r : ((r && r.items) || []); }).catch(() => {});
+  const d = await api(`/api/v1/canvases/${encodeURIComponent(ctx.canvasId)}`);
+  if (seq !== loadSeq || !S.designBoardCtx || S.designBoardCtx.boardId !== ctx.boardId) return S.canvasData;
+  ctx.sceneKey = d.canvas.scene_id || ('board:' + ctx.boardId);
+  const sceneShim = { id: ctx.sceneKey, project_id: S.projectId, act_id: '', scene_num: 0, ord: 0, heading: ctx.title || 'Design Board' };
+  CV.bundles = [{ scene: sceneShim, canvas: d.canvas, data: d }];
+  const [gens] = await Promise.all([gensP, boardsP, assetsP, mediaTakesP]);
+  if (seq !== loadSeq) return S.canvasData;
+  if (gens) reindexGens(mergeGensList(S.gens || [], gens));
+  rebuildIndex();
+  const c = d.canvas || {};
+  if (CV.camLoadedFor !== c.id) {
+    CV.camLoadedFor = c.id;
+    if (typeof c.cam_x === 'number' && typeof c.cam_y === 'number' && c.cam_zoom > 0 && (c.cam_x !== 0 || c.cam_y !== 0)) {
+      S.canvasCam.x = c.cam_x; S.canvasCam.y = c.cam_y; S.canvasCam.zoom = c.cam_zoom;
+    }
+  }
+  ensureLocationPlatesLoaded();
+  return S.canvasData;
+}
+
 export async function loadCanvasData(sceneIdOrOpts) {
   let opts = {};
   if (typeof sceneIdOrOpts === 'string') {
@@ -173,6 +205,7 @@ export async function loadCanvasData(sceneIdOrOpts) {
   }
   const seq = ++loadSeq;
   if (!S.projectId) return S.canvasData;
+  if (S.tab === 'design' && S.designBoardCtx) return loadDesignBoardCanvasData(opts, seq);
 
   const allScenes = visibleSceneRows();
   const f = cvFilters();
@@ -274,12 +307,12 @@ function ensureLocationPlatesLoaded() {
       .catch(() => { S.locPlatesCache[id] = []; })
       .finally(() => { CV._locPlateInflight.delete(id); });
   })).then(() => {
-    if (S.tab === 'canvas' && document.getElementById('cv-world')) syncNodesDom();
+    if (isCanvasSurfaceTab() && document.getElementById('cv-world')) syncNodesDom();
   });
 }
 
 export async function updateCanvasFromServer() {
-  if (S.tab !== 'canvas') return S.canvasData;
+  if (!isCanvasSurfaceTab()) return S.canvasData;
   const shell = document.getElementById('canvas-shell');
   if (!shell || CV.shellEl !== shell) return S.canvasData;
   // Preserve any active inline text input content (already debounce-saved); preserve camera & selection
@@ -306,7 +339,7 @@ function scheduleViewportCullDom() {
   cullRafPending = true;
   requestAnimationFrame(() => {
     cullRafPending = false;
-    if (S.tab === 'canvas' && document.getElementById('cv-world')) syncNodesDom();
+    if (isCanvasSurfaceTab() && document.getElementById('cv-world')) syncNodesDom();
   });
 }
 
@@ -336,7 +369,7 @@ export function applyCamera(opts = {}) {
     clearTimeout(camSaveTimer);
     camSaveTimer = setTimeout(() => {
       const cid = defaultCanvasId();
-      if (!cid || S.tab !== 'canvas') return;
+      if (!cid || !isCanvasSurfaceTab()) return;
       const c = S.canvasCam;
       runBatch(cid, [{ op: 'set_view', cam_x: c.x, cam_y: c.y, cam_zoom: c.zoom }]).catch(() => {});
     }, 1800);
@@ -406,7 +439,7 @@ function runFlashLoop() {
     if (!CV.highlight || Date.now() > CV.highlight.until) {
       CV.highlight = null;
       CV._flashRaf = null;
-      if (S.tab === 'canvas' && document.getElementById('cv-world')) syncNodesDom();
+      if (isCanvasSurfaceTab() && document.getElementById('cv-world')) syncNodesDom();
       requestCanvasDraw();
       return;
     }
@@ -803,7 +836,115 @@ function sceneJumpOptionLabel(s, idx) {
   return `Sc ${idx + 1} · ${short || 'Scene'}`;
 }
 
+const DESIGN_KIND_LABELS = { character: 'Character Design', props: 'Props Design', environment: 'Environment Design', moodboard: 'Mood Board' };
+
+function designBoardOptionsHtml(selId) {
+  const list = CV.designBoardsList || [];
+  const groups = [['character', 'Character Design'], ['props', 'Props Design'], ['environment', 'Environment Design'], ['moodboard', 'Mood Boards']];
+  let html = '';
+  for (const [k, label] of groups) {
+    const rows = list.filter(b => b.kind === k);
+    if (!rows.length) continue;
+    html += `<optgroup label="${label}">` + rows.map(b => `<option value="${esc(b.id)}" ${b.id === selId ? 'selected' : ''}>${esc(b.title)}${b.category ? ' · ' + esc(b.category) : ''}</option>`).join('') + '</optgroup>';
+  }
+  return html || `<option value="${esc(selId)}">${esc((S.designBoardCtx && S.designBoardCtx.title) || 'Current board')}</option>`;
+}
+
+function designBoardFilterBarHtml(ctx) {
+  const km = DESIGN_KIND_LABELS[ctx.kind] || 'Design Board';
+  return `<div class="cv-filter-bar cv-top-filter-bar" id="cv-filter-bar" data-design-bar="1">
+    <span class="cv-tb-scene-lbl" id="cv-tb-scene-lbl" style="font-weight:700">${esc(km)} · ${esc(ctx.title)}</span>
+    <span class="cv-tb-count" id="cv-tb-count">0</span>
+    <span class="cv-filter-sep"></span>
+    <select class="cv-filter-sel" id="cv-design-board-sel" title="Switch board" data-stop-drag="1">${designBoardOptionsHtml(ctx.boardId)}</select>
+    <button type="button" class="cv-top-btn" id="cv-design-add-entity" title="Add a Character, Prop or Location bible card node">${icon('users', 13)} Entity card</button>
+    <button type="button" class="cv-top-btn" id="cv-design-sketch-btn" title="Draw a sketch and place it on this board">${icon('pen', 13)} Sketch</button>
+    <button type="button" class="cv-top-btn" id="cv-design-sb-import-btn" title="Import a .storyboarder project folder onto this board">${icon('upload', 13)} Import SB</button>
+    <input class="cv-filter-input" id="cv-f-query" placeholder="Search cards" title="Search cards by text or prompt" value="${esc(cvFilters().query || '')}" />
+    <div class="cv-wires-split">
+      <button type="button" class="cv-top-btn" id="cv-wires-btn" title="Show / hide wires">${icon('link', 13)} <span id="cv-wires-label">All</span></button>
+      <button type="button" class="cv-top-btn cv-caret-btn" id="cv-wires-menu-btn" title="Lines mode">${icon('chevD', 11)}</button>
+    </div>
+    <div class="cv-wires-split">
+      <button type="button" class="cv-top-btn" id="cv-tidy-btn" title="Tidy layout">${icon('grid', 13)} Tidy</button>
+      <button type="button" class="cv-top-btn cv-caret-btn" id="cv-tidy-menu-btn" title="Tidy mode">${icon('chevD', 11)}</button>
+    </div>
+    <span class="cv-top-flex"></span>
+    <button type="button" class="cv-top-btn" id="cv-local-undo" title="Undo">${icon('undo', 13)}</button>
+    <button type="button" class="cv-top-btn" id="cv-fit-btn" title="Fit all nodes (0)">${icon('compass', 14)}</button>
+    <button type="button" class="cv-top-btn" id="cv-focus-btn" title="Focus mode">${icon('frame', 13)}</button>
+    <button type="button" class="cv-top-btn ${S.inspectorOpen ? 'cv-active' : ''}" id="cv-insp-toggle" title="Toggle Inspector">${icon('panel', 13)} <span>Inspector</span></button>
+    <button type="button" class="cv-top-btn cv-icon-only" id="cv-gear-btn" title="Canvas settings">${icon('settings', 14)}</button>
+  </div>`;
+}
+
+export function openDesignEntityCardModal(presetTab = '') {
+  const kindTabMap = { character: 'character', props: 'prop', environment: 'location', prop: 'prop', location: 'location' };
+  let tab = kindTabMap[presetTab] || kindTabMap[S.designBoardCtx && S.designBoardCtx.kind] || 'character';
+  const renderBody = () => {
+    const b = S.bundle || {};
+    const list = tab === 'character' ? (b.characters || []).map(x => x.row || x) : tab === 'location' ? (b.locations || []).map(x => x.row || x) : (b.props || []).map(x => x.row || x);
+    const el = document.getElementById('cv-design-ent-body');
+    if (!el) return;
+    el.innerHTML = `
+      <div style="display:flex;gap:6px;margin-bottom:10px">
+        ${[['character', 'Characters'], ['prop', 'Props'], ['location', 'Locations / Env']].map(([k, l]) => `<button type="button" class="btn sm ${tab === k ? 'primary' : ''}" data-cde-tab="${k}">${l}</button>`).join('')}
+      </div>
+      <div style="max-height:44vh;overflow-y:auto;display:grid;grid-template-columns:1fr 1fr;gap:6px">
+        ${list.length ? list.map(e => `<button type="button" class="btn sm" data-cde-pick="${esc(e.id)}" style="justify-content:flex-start;text-align:left;padding:9px 11px;font-weight:600">${esc(e.name || 'Untitled')}</button>`).join('') : `<div class="muted" style="padding:10px">No entries yet — create them in World &amp; Cast or add text notes first.</div>`}
+      </div>`;
+    el.querySelectorAll('[data-cde-tab]').forEach(btn => { btn.onclick = () => { tab = btn.dataset.cdeTab; renderBody(); }; });
+    el.querySelectorAll('[data-cde-pick]').forEach(btn => {
+      btn.onclick = async () => {
+        const e = list.find(x => x.id === btn.dataset.cdePick);
+        closeModal();
+        const nodeKind = tab === 'character' ? 'character_card' : tab === 'location' ? 'location_card' : 'prop_card';
+        await createNodeOfKind(nodeKind, viewportCenterWorld(), { refId: btn.dataset.cdePick, title: e ? e.name : '', w: 320, h: 380, edit: false });
+        toast(`Placed ${tab} bible card node — wire it into a generator or push designs to it`);
+      };
+    });
+  };
+  openModal('Add bible entity node to design canvas', `<div id="cv-design-ent-body"></div>`, `<button class="btn ghost" data-modal-close="1">Cancel</button>`);
+  renderBody();
+}
+
+function openDesignSketchModal() {
+  if (!S.designBoardCtx) return;
+  import('./sketch_studio.js').then(m => m.openSketchStudio({
+    projectId: S.projectId,
+    boardId: S.designBoardCtx.boardId,
+    boardTitle: S.designBoardCtx.title,
+    prompt: '',
+    onSaveToBoard: async (asset, pm) => {
+      const wpt = viewportCenterWorld();
+      await createNodeOfKind('image_ref', wpt, { refId: asset.asset_path, body: asset.asset_path, title: (pm && pm.title) || 'Sketch', w: 420, h: 285, edit: false });
+    },
+  })).catch(e => toast(e.message || 'Could not open Sketch Studio', true));
+}
+
+function triggerDesignStoryboarderPicker() {
+  const cid = S.designBoardCtx && S.designBoardCtx.canvasId;
+  if (!cid) return;
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.webkitdirectory = true;
+  inp.multiple = true;
+  inp.style.display = 'none';
+  document.body.appendChild(inp);
+  inp.onchange = async () => {
+    const files = Array.from(inp.files || []);
+    inp.remove();
+    if (!files.length) return;
+    try {
+      const m = await import('./views_boards.js');
+      await m.importStoryboarderFilesToCanvas(files, cid);
+    } catch (e) { toast(e.message || 'Storyboarder import failed', true, 5000); }
+  };
+  inp.click();
+}
+
 function filterBarHtml() {
+  if (S.tab === 'design' && S.designBoardCtx) return designBoardFilterBarHtml(S.designBoardCtx);
   const acts = ((S.bundle && S.bundle.acts) || []).map(a => a.row || a);
   const f = cvFilters();
   const jumpRows = sceneJumpRowsOrdered();
@@ -926,6 +1067,27 @@ function updateSelectionClassesFast() {
 }
 
 function updateTopBarMeta() {
+  if (S.tab === 'design' && S.designBoardCtx) {
+    const ctx = S.designBoardCtx;
+    const lbl = document.getElementById('cv-tb-scene-lbl');
+    if (lbl) { lbl.textContent = `${DESIGN_KIND_LABELS[ctx.kind] || 'Design'} · ${ctx.title}`; lbl.title = ctx.title; }
+    const cnt = document.getElementById('cv-tb-count');
+    if (cnt) cnt.textContent = `${visibleNodesForRender().length}`;
+    const qInp = document.getElementById('cv-f-query');
+    const fq = cvFilters().query || '';
+    if (qInp && document.activeElement !== qInp && qInp.value !== fq) qInp.value = fq;
+    const sel = document.getElementById('cv-design-board-sel');
+    if (sel) {
+      const list = CV.designBoardsList || [];
+      const sig = list.map(b => b.id + b.title).join('|') + '#' + ctx.boardId;
+      if (sel.dataset.sig !== sig && document.activeElement !== sel) { sel.innerHTML = designBoardOptionsHtml(ctx.boardId); sel.dataset.sig = sig; }
+      if (document.activeElement !== sel && sel.value !== ctx.boardId) sel.value = ctx.boardId;
+    }
+    syncWiresLabel();
+    const emptyHint = document.getElementById('cv-empty-canvas-hint');
+    if (emptyHint) emptyHint.style.display = visibleNodesForRender().length === 0 && CV.bundles.length > 0 && !CV._loading ? 'block' : 'none';
+    return;
+  }
   const f = cvFilters();
   const cur = allSceneRows().find(s => s.id === S.activeSceneId) || visibleSceneRows()[0];
   const lbl = document.getElementById('cv-tb-scene-lbl');
@@ -988,13 +1150,15 @@ function syncAll() {
   requestCanvasDraw();
 }
 
-export async function renderSceneCanvasView() {
-  const host = document.getElementById('view');
+export async function renderSceneCanvasView(targetHost = null) {
+  const host = targetHost || document.getElementById('view');
   if (!host) return;
   bindGlobalListenersOnce();
+  const mountKey = (S.tab === 'design' && S.designBoardCtx) ? S.designBoardCtx.boardId : 'scene';
 
   let shell = document.getElementById('canvas-shell');
-  if (shell && CV.shellEl === shell && shell.dataset.cvBuilt === '1') {
+  if (shell && !host.contains(shell)) shell = null;
+  if (shell && CV.shellEl === shell && shell.dataset.cvBuilt === '1' && (CV.mountedBoardKey || 'scene') === mountKey) {
     // Re-entry while shell still mounted (e.g. force refresh / undo) — keep DOM & camera
     applyTheme();
     await loadCanvasData({ quiet: true, keepCam: true });
@@ -1008,6 +1172,8 @@ export async function renderSceneCanvasView() {
   if (CV.shellEl && CV.shellEl !== shell) cleanupMediaPools();
   else if (!shell) cleanupMediaPools();
   CV.domNodes.clear();
+  CV.mountedBoardKey = mountKey;
+  if (mountKey !== 'scene') { CV.camLoadedFor = ''; CV.bundles = []; rebuildIndex(); }
 
   if (!S.canvasData || CV.camLoadedFor === '' || !CV.bundles.length || optsFreshFilter()) {
     CV._loading = true;
@@ -1032,7 +1198,7 @@ export async function renderSceneCanvasView() {
   syncAll();
 
   await loadCanvasData({ quiet: true });
-  if (S.tab !== 'canvas' || !shell.isConnected) return;
+  if (!isCanvasSurfaceTab() || !shell.isConnected) return;
   CV._loading = false;
 
   // If first time and DB cam wasn't meaningful (0,0 or default), fit nodes into view nicely
@@ -2221,6 +2387,14 @@ function openNodeContextMenu(x, y, n) {
       import('./sketch_studio.js').then(m => m.openSketchStudio({
         projectId: S.projectId, sceneId: n.scene_id || S.activeSceneId, referenceUrl: u, referenceTitle: n.title || 'Scene frame',
         prompt: '',
+        onSaveToBoard: async (asset, pm) => {
+          const nid = nodeUid('sk');
+          const nx = Math.round(n.x + n.w + 40 + ((pm && pm.offsetX) || 0)), ny = Math.round(n.y + ((pm && pm.offsetY) || 0));
+          await runBatchAndSync(n.canvas_id, [
+            { op: 'add', id: nid, kind: 'image_ref', ref_id: asset.asset_path, title: (pm && pm.title) || 'Sketch', body: asset.asset_path, x: nx, y: ny, w: 420, h: 285 },
+            { op: 'edge_add', id: nodeUid('e'), src_id: n.id, dst_id: nid, role: 'lineage', label: '' },
+          ], { silentSkip: true });
+        },
       })).catch(e => toast(e.message || 'Could not open Sketch Studio', true));
     } });
     items.push({ label: 'Add as reference to open image panel', icon: 'plus', action: () => addRefsToImagePanel([n.id], { wire: true }) });
@@ -2235,6 +2409,13 @@ function openNodeContextMenu(x, y, n) {
       },
     });
     items.push({ label: 'Save as Style', icon: 'spark', action: () => actionSaveAsStyle(n) });
+    if (S.tab === 'design' && S.designBoardCtx) {
+      items.push({ label: 'Push to Canon Bible…', icon: 'users', subtitle: 'Character sheet / face, Location plate, Prop image', action: () => {
+        import('./views_boards.js').then(m => m.openPushToBibleModalForNode({
+          imageUrl: (takeForNode(n) && takeForNode(n).asset_path) ? mediaUrl(takeForNode(n).asset_path) : (imageUrlForNode(n) || resolveImageSrc(n) || ''), title: n.title || 'Design image', defaultKind: S.designBoardCtx && S.designBoardCtx.kind,
+        })).catch(e => toast(e.message || 'Could not open push dialog', true));
+      } });
+    }
     items.push({ divider: true });
     items.push({ label: 'Add to storyboard', icon: 'board', action: () => openAddToStoryboardModal(n) });
     items.push({ label: 'Add to Timeline', icon: 'film', action: () => addImageToTimeline(n) });
@@ -2423,10 +2604,11 @@ function openCanvasContextMenu(x, y, wpt) {
     { label: 'Section', icon: 'layers', hint: 'S', action: () => createNodeOfKind('section', wpt) },
     { divider: true },
     { label: 'Upload files…', icon: 'image', subtitle: 'Image, video or audio', action: () => triggerUploadPicker() },
-    { label: 'Generate Image', icon: 'spark', action: () => createImagePlaceholderAndOpenPanel({ world: { x: wpt.x, y: wpt.y - 120 } }) },
-    { label: 'Generate Video', icon: 'video', action: () => openVideoPromptModal({ world: { x: wpt.x, y: wpt.y } }) },
+    { label: 'Generate Image', icon: 'spark', action: () => createImagePlaceholderAndOpenPanel(S.designBoardCtx ? { world: { x: wpt.x, y: wpt.y - 120 }, canvasId: defaultCanvasId() } : { world: { x: wpt.x, y: wpt.y - 120 } }) },
+    { label: 'Generate Video', icon: 'video', action: () => openVideoPromptModal(S.designBoardCtx ? { canvasId: defaultCanvasId(), sceneId: S.designBoardCtx.sceneKey || '', world: { x: wpt.x, y: wpt.y } } : { world: { x: wpt.x, y: wpt.y } }) },
     { label: 'New 3D Stage scene', icon: 'grid', subtitle: '3D blocking, cameras & motion takes', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: S.activeSceneId, canvasId: defaultCanvasId(), name: '3D Scene', x: wpt.x, y: wpt.y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) },
   ];
+  if (S.designBoardCtx) items.splice(4, 0, { label: 'Entity card (Bible node)', icon: 'users', action: () => openDesignEntityCardModal(S.designBoardCtx.kind) });
   if (CV.clipboard && CV.clipboard.nodes.length) items.push({ label: 'Paste copied nodes', icon: 'plus', action: () => pasteClipboardNodes(wpt) });
   items.push({ divider: true });
   items.push({ label: 'Tidy layout', icon: 'grid', action: () => runTidy(getPrefs().tidyMode, [], { fit: true }) });
@@ -2905,7 +3087,8 @@ function openPlusMenu(btn) {
     { label: 'Text Note', icon: 'type', hint: 'T', action: () => createNodeOfKind('text_note', viewportCenterWorld()) },
     { label: 'Text Label', icon: 'type', hint: 'T plain', action: () => createNodeOfKind('text_label', viewportCenterWorld()) },
     { label: 'Generate Image', icon: 'image', hint: 'I', action: () => createImagePlaceholderAndOpenPanel() },
-    { label: 'Generate Video', icon: 'video', subtitle: 'Frame to Video & Omni Reference panel', action: () => openVideoPromptModal({}) },
+    ...(S.designBoardCtx ? [{ label: 'Entity card (Bible node)', icon: 'users', subtitle: 'Character, Prop or Location card wired to canon', action: () => openDesignEntityCardModal(S.designBoardCtx.kind) }] : []),
+    { label: 'Generate Video', icon: 'video', subtitle: 'Frame to Video & Omni Reference panel', action: () => openVideoPromptModal(S.designBoardCtx ? { canvasId: defaultCanvasId(), sceneId: S.designBoardCtx.sceneKey || '', world: viewportCenterWorld() } : {}) },
     { label: '3D Stage Scene', icon: 'grid', subtitle: 'Local 3D blocking, cameras & takes', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: S.activeSceneId, canvasId: defaultCanvasId(), name: '3D Scene', x: viewportCenterWorld().x, y: viewportCenterWorld().y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) },
     { label: 'Import ComfyUI workflow…', icon: 'layers', subtitle: 'Custom Pod video workflow from ComfyUI JSON', action: () => openImportWorkflowFromCanvas() },
     { label: 'Generate Emotion', icon: 'spark', subtitle: 'Performance / emotion reference video', action: () => openEmotionFromCanvas(viewportCenterWorld()) },
@@ -3002,7 +3185,10 @@ function bindFilterBarEvents(shell) {
   shell.addEventListener('click', async e => {
     const t = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!t) return;
-    if (t.id === 'cv-sc-prev') { await stepCanvasScene(-1); }
+    if (t.id === 'cv-design-add-entity') { openDesignEntityCardModal(S.designBoardCtx && S.designBoardCtx.kind); }
+    else if (t.id === 'cv-design-sketch-btn') { openDesignSketchModal(); }
+    else if (t.id === 'cv-design-sb-import-btn') { triggerDesignStoryboarderPicker(); }
+    else if (t.id === 'cv-sc-prev') { await stepCanvasScene(-1); }
     else if (t.id === 'cv-sc-next') { await stepCanvasScene(1); }
     else if (t.id === 'cv-jump-story') {
       const sid = S.activeSceneId || (sceneJumpRowsOrdered()[0] || {}).id || '';
@@ -3026,7 +3212,9 @@ function bindFilterBarEvents(shell) {
     const t = e.target;
     if (!t || !t.id) return;
     const f = cvFilters();
-    if (t.id === 'cv-scene-jump-sel') {
+    if (t.id === 'cv-design-board-sel') {
+      if (t.value) import('./views_boards.js').then(m => m.openBoardById(t.value)).catch(() => {});
+    } else if (t.id === 'cv-scene-jump-sel') {
       if (t.value) await jumpCanvasToScene(t.value);
     } else if (t.id === 'cv-f-act') {
       f.actId = t.value;
@@ -3503,7 +3691,7 @@ function onGlobalPointerMove(e) {
     return;
   }
   const d = CV.drag;
-  if (S.tab !== 'canvas') { CV.drag = null; return; }
+  if (!isCanvasSurfaceTab()) { CV.drag = null; return; }
   const cam = S.canvasCam;
 
   if (d.type === 'pan') {
@@ -3835,7 +4023,7 @@ function isTypingTarget(t) {
 }
 
 function onGlobalKeyDown(e) {
-  if (S.tab !== 'canvas') return;
+  if (!isCanvasSurfaceTab()) return;
   if (document.getElementById('flk-stage3d-overlay')) return;
   const shell = document.getElementById('canvas-shell');
   if (!shell) return;
@@ -3992,7 +4180,7 @@ function pasteClipboardNodes(dropWorld) {
 }
 
 function onGlobalPaste(e) {
-  if (S.tab !== 'canvas') return;
+  if (!isCanvasSurfaceTab()) return;
   if (document.getElementById('flk-stage3d-overlay')) return;
   if (isInputFocused() || document.querySelector('.modal-backdrop')) return;
   const shell = document.getElementById('canvas-shell');
@@ -4026,7 +4214,7 @@ async function handleLocateNodeEvent(e) {
   if (!nodeId && d.nodeIds && d.nodeIds.length) nodeId = d.nodeIds[0];
   if (!nodeId) return;
 
-  if (S.tab !== 'canvas') {
+  if (!isCanvasSurfaceTab()) {
     if (window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('canvas');
     else return;
   }
@@ -4112,6 +4300,7 @@ function bindGlobalListenersOnce() {
   CV.hooks.syncGenPanel = syncGenPanel;
   CV.hooks.drawMinimap = () => drawMinimap();
   CV.hooks.syncMinimapVisibility = () => drawMinimap();
+  CV.hooks.fitNodes = (nodesIn) => fitNodes(nodesIn);
   CV.hooks.onNoteTyped = () => { if (CV.genPanel.open) syncGenPanel(); };
   CV.hooks.syncInspector = () => renderInspector({ force: false });
 
@@ -4156,12 +4345,12 @@ function bindGlobalListenersOnce() {
 
   window.addEventListener('flick:locate-node', e => { handleLocateNodeEvent(e).catch(err => console.warn(err)); });
   window.addEventListener('flick:refresh-canvas', async () => {
-    if (S.tab !== 'canvas' || !document.getElementById('canvas-shell')) return;
+    if (!isCanvasSurfaceTab() || !document.getElementById('canvas-shell')) return;
     await loadCanvasData({ quiet: true }).catch(() => {});
     syncAll();
   });
   window.addEventListener('flick-canvas-redraw', () => {
-    if (S.tab !== 'canvas') return;
+    if (!isCanvasSurfaceTab()) return;
     if (!document.getElementById('canvas-shell')) return;
     syncNodesDom();
     syncSelectionToolbar();
@@ -4174,7 +4363,7 @@ function bindGlobalListenersOnce() {
     else if (d.nodeId) openVideoPanelForNode(d.nodeId, d).catch(err => toast(err.message || 'Could not open video panel', true));
   });
   window.addEventListener('flick:escape', () => {
-    if (S.tab !== 'canvas') return;
+    if (!isCanvasSurfaceTab()) return;
     const hadUi = !!(CV.pickRef || CV.selectedEdgeId || CV.settingsOpen || CV.genPanel.open || CV.wireDraft || CV.marquee || isImagePanelOpen() || isVideoPanelOpen());
     CV.pickRef = null; CV.wireDraft = null; CV.wireSticky = false; CV.wireHoverId = '';
     CV.selectedEdgeId = ''; CV.marquee = null; CV.drag = null;

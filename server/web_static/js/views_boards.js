@@ -170,6 +170,30 @@ async function refreshBundle() {
   try { S.bundle = await api(`/api/v1/projects/${S.projectId}`); } catch {}
 }
 
+function boardNodeMode(b) {
+  if (!b) return false;
+  try {
+    const v = localStorage.getItem('bdNodeMode_' + b.id);
+    if (v === '1') return true;
+    if (v === '0') return false;
+  } catch {}
+  return b.kind !== 'moodboard';
+}
+
+function setDesignCtxForBoard(b) {
+  if (b && boardNodeMode(b)) {
+    S.designBoardCtx = { boardId: b.id, canvasId: b.canvas_id, kind: b.kind, title: b.title, category: b.category || '' };
+    data = null;
+    document.body.classList.add('design-node-canvas');
+  } else {
+    S.designBoardCtx = null;
+    document.body.classList.remove('design-node-canvas');
+  }
+  if (document.body.classList.contains('tab-design')) {
+    document.body.classList.toggle('insp-open', !!S.designBoardCtx && !!S.inspectorOpen);
+  }
+}
+
 export async function renderBoardsView() {
   const host = document.getElementById('view');
   if (!host) return;
@@ -180,20 +204,15 @@ export async function renderBoardsView() {
   if (targetId && boards.some(b => b.id === targetId)) activeBoardId = targetId;
   else if (!activeBoardId || !boards.some(b => b.id === activeBoardId)) activeBoardId = boards.length ? boards[0].id : '';
 
+  const activeB = boards.find(b => b.id === activeBoardId) || null;
+  setDesignCtxForBoard(activeB);
+  if (!activeB) data = null;
+  if (S.designBoardCtx) { selectedIds = new Set(); selectedEdgeId = ''; tagFilter = ''; kindFilter = ''; searchQuery = ''; undoStack = []; redoStack = []; }
+
   host.innerHTML = `
     <div class="bd-shell" style="display:flex;height:100%;min-height:0;width:100%;background:#f7f6f2;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1d1d1f">
       <div id="bd-sidebar" style="width:236px;min-width:236px;background:#fff;border-right:1px solid #e4e2dd;display:flex;flex-direction:column;overflow-y:auto;padding:12px 10px"></div>
-      <div style="flex:1;min-width:0;display:flex;flex-direction:column;min-height:0">
-        <div id="bd-topbar"></div>
-        <div id="bd-filterbar"></div>
-        <div id="bd-viewport" style="flex:1;min-height:0;position:relative;overflow:hidden;background-color:#f6f4ee;background-image:radial-gradient(#d5d1c7 1px, transparent 1px);touch-action:none;user-select:none">
-          <div id="bd-world" style="position:absolute;left:0;top:0;transform-origin:0 0;width:1px;height:1px">
-            <svg id="bd-svg" style="position:absolute;left:0;top:0;width:10px;height:10px;overflow:visible"></svg>
-            <div id="bd-nodes"></div>
-          </div>
-          <div id="bd-empty-hint" style="display:none;position:absolute;left:50%;top:38%;transform:translate(-50%,-50%);text-align:center;color:#7a7870;font-size:12.5px;pointer-events:none"></div>
-        </div>
-      </div>
+      <div id="bd-main-col" style="flex:1;min-width:0;display:flex;flex-direction:column;min-height:0"></div>
     </div>`;
 
   const shellEl = host.querySelector('.bd-shell');
@@ -202,11 +221,32 @@ export async function renderBoardsView() {
     shellEl.style.height = `${Math.max(500, window.innerHeight - topY - 6)}px`;
   }
   renderSidebar();
-  renderChromeBars();
-  if (!activeBoardId) {
-    renderEmptyViewport('Create your first Character, Props, Environment board or Mood Board with + in the left sidebar.');
+
+  const mainCol = document.getElementById('bd-main-col');
+  if (!activeB || !mainCol) {
+    if (mainCol) mainCol.innerHTML = `<div style="flex:1;display:flex;align-items:center;justify-content:center;color:#7a7870;font-size:13px;padding:30px;text-align:center">Select or create a board from the left panel — Character Design, Props Design and Environment Design use the full node canvas; Mood Boards use the categorized mood canvas.</div>`;
+    return;
+  }
+
+  if (S.designBoardCtx) {
+    mainCol.innerHTML = `<div id="bd-node-cv-mount" style="flex:1 1 auto;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden"></div>`;
+    const mountEl = document.getElementById('bd-node-cv-mount');
+    const { renderSceneCanvasView } = await import('./views_canvas.js');
+    if (S.tab !== 'design' || !S.designBoardCtx || S.designBoardCtx.boardId !== activeB.id || !mountEl.isConnected) return;
+    await renderSceneCanvasView(mountEl);
   } else {
-    await loadBoard(activeBoardId);
+    mainCol.innerHTML = `
+      <div id="bd-topbar"></div>
+      <div id="bd-filterbar"></div>
+      <div id="bd-viewport" style="flex:1;min-height:0;position:relative;overflow:hidden;background-color:#f6f4ee;background-image:radial-gradient(#d5d1c7 1px, transparent 1px);touch-action:none;user-select:none">
+        <div id="bd-world" style="position:absolute;left:0;top:0;transform-origin:0 0;width:1px;height:1px">
+          <svg id="bd-svg" style="position:absolute;left:0;top:0;width:10px;height:10px;overflow:visible"></svg>
+          <div id="bd-nodes"></div>
+        </div>
+        <div id="bd-empty-hint" style="display:none;position:absolute;left:50%;top:38%;transform:translate(-50%,-50%);text-align:center;color:#7a7870;font-size:12.5px;pointer-events:none"></div>
+      </div>`;
+    renderChromeBars();
+    await loadBoard(activeB.id);
   }
 }
 
@@ -262,7 +302,7 @@ function renderSidebar() {
     html += `</div>`;
   }
   html += `<div style="margin-top:auto;padding-top:10px;border-top:1px solid #eceae5;font-size:10.5px;color:#8a887f;line-height:1.5;padding-left:4px">
-    Boards flow with bibles &amp; scenes: link cards to Characters, Props or Locations to push designs straight into canon.
+    Character, Props &amp; Environment boards use the full Scene Canvas node engine — wire entities into generators, sketch, and push designs to canon bibles. Mood Boards use the categorized mood canvas.
   </div>`;
   el.innerHTML = html;
 
@@ -311,14 +351,21 @@ function openBoardRowMenu(b, btn) {
       const name = await askTextModal('Rename board', 'Board name', b.title);
       if (!name) return;
       await apiBoard(`/api/v1/boards/${b.id}`, 'PATCH', { title: name });
+      if (S.designBoardCtx && S.designBoardCtx.boardId === b.id) S.designBoardCtx.title = name;
       await loadBoardsList(); renderSidebar(); renderChromeBars();
+      if (S.designBoardCtx && CV.hooks.syncAll) CV.hooks.syncAll();
+    } },
+    { label: boardNodeMode(b) ? 'Switch to Mood Board canvas' : 'Switch to Node canvas (Scene Canvas engine)', icon: 'grid', action: async () => {
+      const nextNode = !boardNodeMode(b);
+      try { localStorage.setItem('bdNodeMode_' + b.id, nextNode ? '1' : '0'); } catch {}
+      if (activeBoardId === b.id) await renderBoardsView();
     } },
     { label: 'Duplicate board', icon: 'plus', action: () => duplicateBoard(b) },
     { label: 'Delete board', icon: 'x', danger: true, action: async () => {
       const ok = await confirmBoxModal(`Delete board “${b.title}”?`, 'Board cards on this board are removed from the board (your bible & media library files are kept).');
       if (!ok) return;
       await apiBoard(`/api/v1/boards/${b.id}`, 'DELETE');
-      if (activeBoardId === b.id) { activeBoardId = ''; data = null; undoStack = []; redoStack = []; }
+      if (activeBoardId === b.id) { activeBoardId = ''; data = null; S.designBoardCtx = null; document.body.classList.remove('design-node-canvas'); undoStack = []; redoStack = []; }
       await loadBoardsList();
       await renderBoardsView();
       toast('Board deleted');
@@ -381,14 +428,16 @@ async function duplicateBoard(srcBoard) {
 }
 
 async function selectBoard(boardId) {
-  if (activeBoardId === boardId && data) return;
-  await flushCamSave();
+  if (activeBoardId === boardId && (data || (S.designBoardCtx && S.designBoardCtx.boardId === boardId))) return;
+  if (data && !S.designBoardCtx) await flushCamSave().catch(() => {});
   activeBoardId = boardId;
   selectedIds.clear(); selectedEdgeId = ''; tagFilter = ''; kindFilter = ''; searchQuery = '';
   undoStack = []; redoStack = [];
-  renderSidebar();
-  renderChromeBars();
-  await loadBoard(boardId);
+  if (S.designBoardCtx) {
+    import('./cv_imgpanel.js').then(m => m.closeImagePanel && m.closeImagePanel()).catch(() => {});
+    import('./cv_video_panel.js').then(m => m.closeVideoPanel && m.closeVideoPanel()).catch(() => {});
+  }
+  await renderBoardsView();
 }
 
 async function loadBoard(boardId) {
@@ -406,6 +455,11 @@ async function loadBoard(boardId) {
 
 async function reloadBoardQuiet() {
   if (!activeBoardId) return;
+  if (S.designBoardCtx && S.designBoardCtx.boardId === activeBoardId) {
+    if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true }).catch(() => {});
+    if (CV.hooks.syncAll) CV.hooks.syncAll();
+    return;
+  }
   try {
     data = await apiBoard(`/api/v1/boards/${encodeURIComponent(activeBoardId)}`);
     renderChromeBars();
@@ -1024,7 +1078,7 @@ function bindGlobalEvents() {
   // Delegate viewport binding after each render via mutation check on renderBoardsView; bind once per viewport element using flag
 
   window.addEventListener('keydown', async e => {
-    if (S.tab !== 'design' || !data) return;
+    if (S.tab !== 'design' || !data || S.designBoardCtx) return;
     if (document.getElementById('flk-sketch-overlay')) return;
     if (document.querySelector('#modal-root .modal-backdrop')) return;
     const t = e.target;
@@ -1050,7 +1104,7 @@ function bindGlobalEvents() {
   }, true);
 
   window.addEventListener('paste', async e => {
-    if (S.tab !== 'design' || !data) return;
+    if (S.tab !== 'design' || S.designBoardCtx || !data) return;
     if (document.getElementById('flk-sketch-overlay')) return;
     if (document.querySelector('#modal-root .modal-backdrop')) return;
     const t = e.target;
@@ -1074,7 +1128,7 @@ function bindGlobalEvents() {
     }
   }, true);
 
-  window.addEventListener('beforeunload', () => { if (data) flushCamSave(); });
+  window.addEventListener('beforeunload', () => { if (data && !S.designBoardCtx) flushCamSave(); });
 }
 
 async function addDirectUrlCard(url, wpt) {
@@ -1411,7 +1465,7 @@ async function createLinkedEntityCard(kind, id, name) {
   toast(`Linked ${name} card placed — click + Link on card to push designs into bible`);
 }
 
-async function pushCharacterDesign(charId, imgUrl, target) {
+export async function pushCharacterDesign(charId, imgUrl, target) {
   try {
     const ref = await api(`/api/v1/characters/${encodeURIComponent(charId)}/refs`, 'POST', {
       kind: target === 'sheet' ? 'character_sheet' : 'face_closeup', asset_path: imgUrl, label: `Design board ref`,
@@ -1422,7 +1476,7 @@ async function pushCharacterDesign(charId, imgUrl, target) {
   } catch (e) { toast(e.message || 'Could not update character reference', true, 4800); }
 }
 
-async function pushLocationPlate(locId, imgUrl, master) {
+export async function pushLocationPlate(locId, imgUrl, master) {
   try {
     await api(`/api/v1/locations/${encodeURIComponent(locId)}/plates`, 'POST', {
       asset_url: imgUrl, angle_code: master ? 'master_clean' : 'board_ref', azimuth: 0, time_of_day: 'day', label: master ? 'Master location plate (from design board)' : 'Location board reference',
@@ -1433,7 +1487,7 @@ async function pushLocationPlate(locId, imgUrl, master) {
   } catch (e) { toast(e.message || 'Could not update location plate', true, 4800); }
 }
 
-async function pushPropImage(propId, imgUrl) {
+export async function pushPropImage(propId, imgUrl) {
   try {
     await api(`/api/v1/props/${encodeURIComponent(propId)}`, 'PATCH', { asset_path: imgUrl });
     await refreshBundle();
@@ -1441,11 +1495,60 @@ async function pushPropImage(propId, imgUrl) {
   } catch (e) { toast(e.message || 'Could not update prop image', true, 4800); }
 }
 
-async function addPropStateFor(propId, imgUrl, label) {
+export async function addPropStateFor(propId, imgUrl, label) {
   try {
     await api(`/api/v1/props/${encodeURIComponent(propId)}/states`, 'POST', { name: label || 'Design board state', asset_path: imgUrl, prompt: `From ${data?.board?.title || 'design board'}` });
     toast('Prop state added to prop bible');
   } catch (e) { toast(e.message || 'Could not add prop state', true, 4800); }
+}
+
+export function openPushToBibleModalForNode(opts = {}) {
+  const imgUrl = opts.imageUrl || '';
+  if (!imgUrl) { toast('This card has no image to push — generate or add an image first', true); return; }
+  let tab = opts.defaultKind === 'props' ? 'prop' : opts.defaultKind === 'environment' ? 'location' : 'character';
+  const renderBody = () => {
+    const b = S.bundle || {};
+    const list = tab === 'character' ? (b.characters || []).map(x => x.row || x) : tab === 'location' ? (b.locations || []).map(x => x.row || x) : (b.props || []).map(x => x.row || x);
+    const el = document.getElementById('bd-push-body');
+    if (!el) return;
+    el.innerHTML = `
+      <div style="display:flex;gap:12px;margin-bottom:12px;align-items:center">
+        <img src="${esc(mediaUrl(imgUrl))}" alt="" style="width:110px;height:74px;object-fit:cover;border-radius:8px;border:1px solid #e4e2dd;background:#f4f3ef">
+        <div class="muted" style="font-size:12px">Pushes the selected image into canon bibles. Scene cards and AI reference pickers update immediately.</div>
+      </div>
+      <div style="display:flex;gap:6px;margin-bottom:10px">
+        ${[['character', 'Character'], ['location', 'Location / Env'], ['prop', 'Prop']].map(([k, l]) => `<button type="button" class="btn sm ${tab === k ? 'primary' : ''}" data-push-tab="${k}">${l}</button>`).join('')}
+      </div>
+      <div style="max-height:42vh;overflow-y:auto;display:flex;flex-direction:column;gap:5px">
+        ${list.length ? list.map(e => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border:1px solid #eceae5;border-radius:8px">
+          <span style="font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis">${esc(e.name || 'Untitled')}</span>
+          <span style="display:flex;gap:5px;flex-shrink:0">
+            ${tab === 'character' ? `<button type="button" class="btn sm primary" data-push-act="sheet" data-push-id="${esc(e.id)}">Set sheet</button><button type="button" class="btn sm" data-push-act="face" data-push-id="${esc(e.id)}">Set face</button>` : ''}
+            ${tab === 'location' ? `<button type="button" class="btn sm primary" data-push-act="master" data-push-id="${esc(e.id)}">Set master</button><button type="button" class="btn sm" data-push-act="angle" data-push-id="${esc(e.id)}">Add plate</button>` : ''}
+            ${tab === 'prop' ? `<button type="button" class="btn sm primary" data-push-act="main" data-push-id="${esc(e.id)}">Set main</button><button type="button" class="btn sm" data-push-act="state" data-push-id="${esc(e.id)}">+ State</button>` : ''}
+          </span>
+        </div>`).join('') : `<div class="muted" style="padding:12px">No ${tab} entries yet — create them in World &amp; Cast.</div>`}
+      </div>`;
+    el.querySelectorAll('[data-push-tab]').forEach(btn => { btn.onclick = () => { tab = btn.dataset.pushTab; renderBody(); }; });
+    el.querySelectorAll('[data-push-act]').forEach(btn => {
+      btn.onclick = async () => {
+        const id = btn.dataset.pushId, act = btn.dataset.pushAct;
+        closeModal();
+        if (act === 'sheet') await pushCharacterDesign(id, imgUrl, 'sheet');
+        else if (act === 'face') await pushCharacterDesign(id, imgUrl, 'face');
+        else if (act === 'master') await pushLocationPlate(id, imgUrl, true);
+        else if (act === 'angle') await pushLocationPlate(id, imgUrl, false);
+        else if (act === 'main') await pushPropImage(id, imgUrl);
+        else if (act === 'state') await addPropStateFor(id, imgUrl, opts.title || 'Design');
+        if (S.designBoardCtx) {
+          if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true }).catch(() => {});
+          if (CV.hooks.syncAll) CV.hooks.syncAll();
+        }
+      };
+    });
+  };
+  openModal('Push design image to Canon Bible', `<div id="bd-push-body"></div>`, `<button class="btn ghost" data-modal-close="1">Cancel</button>`, 'wide');
+  renderBody();
 }
 
 // ---------------- Sketch & Storyboarder hooks ----------------
@@ -1492,7 +1595,13 @@ function openSketchOverImage(imageUrl, n) {
   });
 }
 
-async function handleStoryboarderImport(files) {
+function handleStoryboarderImport(files) {
+  const cid = S.designBoardCtx ? S.designBoardCtx.canvasId : (data && data.canvas ? data.canvas.id : '');
+  return importStoryboarderFilesToCanvas(files, cid);
+}
+
+export async function importStoryboarderFilesToCanvas(files, canvasId) {
+  if (!canvasId) { toast('Select a board canvas first', true); return; }
   const jsonFile = files.find(f => f.name.endsWith('.storyboarder')) || files.find(f => f.name === 'storyboarder.json');
   if (!jsonFile) {
     toast('Select the folder containing a .storyboarder file and its images/ folder (use Import Storyboarder button)', true, 5600);
@@ -1527,8 +1636,8 @@ async function handleStoryboarderImport(files) {
 
   const ops = [];
   const metaItems = [];
-  const wpt = viewportCenterWorld();
-  const metaTagsList = [];
+  const isNodeCtx = !!(S.designBoardCtx && S.designBoardCtx.canvasId === canvasId);
+  const wpt = isNodeCtx ? { x: Math.round(S.canvasCam.x + 120), y: Math.round(S.canvasCam.y + 90) } : viewportCenterWorld();
   uploaded.forEach(({ asset, b }, i) => {
     const col = i % 4, row = Math.floor(i / 4);
     const id = `nd_sb_${uuidShort()}_${i}`;
@@ -1539,12 +1648,19 @@ async function handleStoryboarderImport(files) {
     if (b.shot !== undefined && b.shot !== '') tags.push(`shot-${String(b.shot).slice(0, 12)}`);
     metaItems.push({ node_id: id, tags_json: JSON.stringify(tags), link_kind: '', link_id: '', link_label: '' });
   });
-  await boardBatch(ops);
-  if (metaItems.length) await apiBoard(`/api/v1/boards/${data.board.id}/meta-batch`, 'POST', { items: metaItems });
-  await reloadBoardQuiet();
-  selectedIds = new Set(metaItems.map(m => m.node_id));
-  updateSelectionDomOnly();
-  fitAllCards();
+  await api(`/api/v1/canvases/${encodeURIComponent(canvasId)}/batch`, 'POST', { base_rev: -1, ops });
+  const bidForMeta = isNodeCtx ? S.designBoardCtx.boardId : (data && data.board ? data.board.id : '');
+  if (metaItems.length && bidForMeta) await apiBoard(`/api/v1/boards/${bidForMeta}/meta-batch`, 'POST', { items: metaItems });
+  if (isNodeCtx) {
+    if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true });
+    if (CV.hooks.syncAll) CV.hooks.syncAll();
+    if (CV.hooks.fitNodes) CV.hooks.fitNodes();
+  } else {
+    await reloadBoardQuiet();
+    selectedIds = new Set(metaItems.map(m => m.node_id));
+    updateSelectionDomOnly();
+    fitAllCards();
+  }
   toast(`Imported ${uploaded.length} Storyboarder panels onto this board`);
 }
 

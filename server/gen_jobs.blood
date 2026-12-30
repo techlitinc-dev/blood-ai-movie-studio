@@ -400,7 +400,7 @@ priv fn stage_place_node(canvas_id: str, scene_id: str, take_id: str, kind: str,
     let _ = q_exec(node_insert_q(node))?
 
     let refs = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${canvas_id} AND (kind = 'character_card' OR kind = 'location_card')")?
-    let scene_loc = if scene_id.is_empty() { "" } else { get_scene(scene_id)?.location_name }
+    let scene_loc = match get_scene_opt(scene_id) { .Some(sc) => sc.location_name, .None => "" }
     let lp = core.low(prompt)
     let wired_n: i64 = 0
     for r in refs {
@@ -1018,6 +1018,11 @@ fn item_views_title(label: str, model: str) -> str {
 }
 
 fn resolve_canvas_id(scene_id: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let existing = q_opt<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE scene_id = ${scene_id} OR id = ${scene_id} LIMIT 1")?
+    match existing {
+        .Some(cv0) => { return cv0.id.clone() },
+        .None => (),
+    }
     let cv = get_canvas_by_scene(scene_id)?
     cv.id.clone()
 }

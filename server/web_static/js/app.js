@@ -3,6 +3,7 @@ import { S, isInputFocused, applySettingsToState } from './state.js';
 import { renderStoryView, toggleFloatingStory, refreshFloatingStory, loadStoryData } from './views_story.js';
 import { renderStoryboardView, loadStoryboardData, openTakesModal, openPlanModal, stageItemsModal } from './views_storyboard.js';
 import { renderSceneCanvasView, updateCanvasFromServer } from './views_canvas.js';
+import { CV, isCanvasSurfaceTab } from './cv_util.js';
 import { renderBoardsView } from './views_boards.js';
 import { renderBiblesView, openImageToPromptModal } from './views_bibles.js';
 import { renderAudioView, openAudioStudio } from './views_audio.js';
@@ -30,7 +31,8 @@ const RAIL_ITEMS = [
 function setBodyClasses() {
   document.body.classList.remove(...TABS.map(([t]) => 'tab-' + t));
   document.body.classList.add('tab-' + S.tab);
-  document.body.classList.toggle('insp-open', !!(S.tab === 'canvas' && S.inspectorOpen));
+  document.body.classList.toggle('design-node-canvas', S.tab === 'design' && !!S.designBoardCtx);
+  document.body.classList.toggle('insp-open', !!(isCanvasSurfaceTab() && S.inspectorOpen));
 }
 
 export async function loadBundleAndScenes() {
@@ -80,6 +82,14 @@ export async function switchProject(pid) {
 }
 
 export async function switchTab(tab) {
+  if (tab !== 'design' && S.designBoardCtx) {
+    S.designBoardCtx = null;
+    CV.bundles = [];
+    CV.shellEl = null;
+    CV.camLoadedFor = '';
+    CV.mountedBoardKey = '';
+    if (CV.hooks.rebuildIndex) CV.hooks.rebuildIndex();
+  }
   S.tab = tab;
   S.chatCollapsed = true;
   renderChatDock();
@@ -97,7 +107,7 @@ export async function switchTab(tab) {
 }
 
 function requestCanvasLayoutSync() {
-  document.body.classList.toggle('insp-open', S.tab === 'canvas' && S.inspectorOpen);
+  document.body.classList.toggle('insp-open', isCanvasSurfaceTab() && S.inspectorOpen);
 }
 
 export async function renderCurrentView(force = false) {
@@ -322,14 +332,14 @@ async function pollNow() {
     if (ab) { const n = S.approvals.length; ab.style.display = n ? 'flex' : 'none'; ab.textContent = n; }
     const pb = document.getElementById('chat-appr-bell');
 
-    if (prevActive !== nextActive && (!isInputFocused() || S.tab === 'canvas')) {
+    if (prevActive !== nextActive && (!isInputFocused() || isCanvasSurfaceTab())) {
       S.sbLoadedOnce = false;
       if (S.tab === 'story') { loadStoryData().catch(() => {}); }
-      if (S.tab === 'canvas') await updateCanvasFromServer();
+      if (isCanvasSurfaceTab()) await updateCanvasFromServer();
       else if (S.tab === 'storyboard') { await loadStoryboardData().catch(() => {}); }
     }
     // Refresh canvas periodically while local renders progress so staged -> running -> done cards animate
-    if (S.tab === 'canvas' && S.gens.some(g => ['running', 'queued', 'submitted'].includes(g.status))) {
+    if (isCanvasSurfaceTab() && S.gens.some(g => ['running', 'queued', 'submitted'].includes(g.status))) {
       await updateCanvasFromServer();
     }
     pollChatMessages();
@@ -701,7 +711,7 @@ document.addEventListener('keydown', (e) => {
     document.getElementById('story-layout')?.classList.remove('focus-mode');
     document.body.classList.remove('story-focus');
     window.dispatchEvent(new CustomEvent('flick:escape'));
-    if (S.canvasSel.size) { S.canvasSel.clear(); if (S.tab === 'canvas') window.dispatchEvent(new CustomEvent('flick-canvas-redraw')); }
+    if (S.canvasSel.size) { S.canvasSel.clear(); if (isCanvasSurfaceTab()) window.dispatchEvent(new CustomEvent('flick-canvas-redraw')); }
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !isInputFocused() && !document.querySelector('.modal-backdrop')) {
     if (e.shiftKey) return;

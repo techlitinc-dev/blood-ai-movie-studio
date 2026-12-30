@@ -1,6 +1,6 @@
 /* FLICKLONG Canvas frontend — Flick-style light/dark canvas, sections, node cards & floating chrome */
 
-body.tab-canvas .view-host, #view { overflow: hidden; }
+:is(body.tab-canvas, body.design-node-canvas) .view-host, #view { overflow: hidden; }
 
 .canvas-shell.flick-canvas-shell.cv-shell {
   position: relative;
@@ -36,7 +36,7 @@ body.tab-canvas .view-host, #view { overflow: hidden; }
   background: #f7f6f2;
 }
 
-body.tab-canvas .canvas-shell.flick-canvas-shell.cv-shell #scene-canvas-el,
+:is(body.tab-canvas, body.design-node-canvas) .canvas-shell.flick-canvas-shell.cv-shell #scene-canvas-el,
 .flick-canvas-shell #scene-canvas-el {
   position: absolute;
   inset: 0;
@@ -83,7 +83,7 @@ body.tab-canvas .canvas-shell.flick-canvas-shell.cv-shell #scene-canvas-el,
 
 /* ---------------- Left rail ---------------- */
 
-body.tab-canvas .cv-shell .cv-flick-rail {
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-flick-rail {
   position: absolute;
   left: 0; top: 0; bottom: 0;
   width: 46px;
@@ -107,7 +107,7 @@ body.tab-canvas .cv-shell .cv-flick-rail {
   opacity: 0.7;
   user-select: none;
 }
-body.tab-canvas .cv-shell .cv-plus-btn {
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-plus-btn {
   width: 32px; height: 32px;
   background: #24201c;
   color: #ffffff;
@@ -123,15 +123,15 @@ body.tab-canvas .cv-shell .cv-plus-btn {
   padding: 0;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
 }
-body.tab-canvas .cv-shell .cv-plus-btn:hover { background: #3b342d; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-plus-btn:hover { background: #3b342d; }
 
-body.tab-canvas .cv-shell .cv-rail-sep {
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-rail-sep {
   width: 24px; height: 1px;
   background: var(--cv-rail-line);
   margin: 3px 0;
 }
 
-body.tab-canvas .cv-shell .cv-rail-tool {
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-rail-tool {
   width: 33px; height: 33px;
   border-radius: 7px;
   background: transparent;
@@ -144,9 +144,9 @@ body.tab-canvas .cv-shell .cv-rail-tool {
   padding: 0;
   transition: background 0.12s, color 0.12s;
 }
-body.tab-canvas .cv-shell .cv-rail-tool:hover { background: var(--cv-ui-hover); color: var(--cv-ui-fg); }
-body.tab-canvas .cv-shell .cv-rail-tool.active,
-body.tab-canvas .cv-shell .cv-rail-tool.cv-active { background: #24201c; color: #ffffff; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-rail-tool:hover { background: var(--cv-ui-hover); color: var(--cv-ui-fg); }
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-rail-tool.active,
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-rail-tool.cv-active { background: #24201c; color: #ffffff; }
 .cv-shell.cv-theme-dark .cv-rail-tool.active { background: #f1efe9; color: #191919 !important; }
 
 .cv-rail-spacer { flex: 1; min-height: 8px; }
@@ -157,7 +157,7 @@ body.tab-canvas .cv-shell .cv-rail-tool.cv-active { background: #24201c; color: 
   font-size: 15px; cursor: pointer; border-radius: 5px; line-height: 1;
 }
 .cv-rail-zoom:hover { background: var(--cv-ui-hover); color: var(--cv-ui-fg); }
-body.tab-canvas .cv-shell .cv-zoom-pct {
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-zoom-pct {
   background: transparent;
   border: none;
   color: var(--cv-ui-fg);
@@ -168,11 +168,11 @@ body.tab-canvas .cv-shell .cv-zoom-pct {
   min-width: 34px;
   text-align: center;
 }
-body.tab-canvas .cv-shell .cv-zoom-pct:hover { color: var(--cv-accent); }
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-zoom-pct:hover { color: var(--cv-accent); }
 
 /* ---------------- Top filter bar ---------------- */
 
-body.tab-canvas .cv-shell .cv-filter-bar.cv-top-filter-bar {
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-filter-bar.cv-top-filter-bar {
   position: absolute;
   top: 10px;
   left: 56px;
@@ -196,8 +196,8 @@ body.tab-canvas .cv-shell .cv-filter-bar.cv-top-filter-bar {
   scrollbar-width: thin;
   box-sizing: border-box;
 }
-body.tab-canvas.insp-open .cv-shell .cv-filter-bar.cv-top-filter-bar { right: 338px; }
-body.tab-canvas .cv-shell .cv-filter-bar.cv-top-filter-bar::-webkit-scrollbar { height: 3px; }
+:is(body.tab-canvas, body.design-node-canvas).insp-open .cv-shell .cv-filter-bar.cv-top-filter-bar { right: 338px; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-filter-bar.cv-top-filter-bar::-webkit-scrollbar { height: 3px; }
 
 .cv-tb-scene-lbl {
   font-size: 12px;
@@ -220,13 +220,13 @@ body.tab-canvas .cv-shell .cv-filter-bar.cv-top-filter-bar::-webkit-scrollbar { 
   white-space: nowrap;
   flex-shrink: 0;
 }
-body.tab-canvas .cv-shell .cv-filter-sep {
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-filter-sep {
   width: 1px; height: 20px;
   background: var(--cv-ui-line);
   margin: 0 2px;
   flex-shrink: 0;
 }
-body.tab-canvas .cv-shell .cv-filter-sel {
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-filter-sel {
   background: var(--cv-ui-input-bg);
   border: 1px solid var(--cv-ui-line);
   color: var(--cv-ui-fg);
@@ -239,9 +239,9 @@ body.tab-canvas .cv-shell .cv-filter-sel {
   cursor: pointer;
   flex-shrink: 0;
 }
-body.tab-canvas .cv-shell .cv-filter-sel option { background: var(--cv-ui-bg-solid); color: var(--cv-ui-fg); }
-body.tab-canvas .cv-shell #cv-f-act { max-width: 116px; }
-body.tab-canvas .cv-shell #cv-f-query.cv-filter-input {
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell .cv-filter-sel option { background: var(--cv-ui-bg-solid); color: var(--cv-ui-fg); }
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell #cv-f-act { max-width: 116px; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-shell #cv-f-query.cv-filter-input {
   width: 108px !important;
   min-width: 84px;
   background: var(--cv-ui-input-bg);
@@ -1005,7 +1005,7 @@ body.tab-canvas .cv-shell #cv-f-query.cv-filter-input {
 
 /* ---------------- Inspector (white panel) ---------------- */
 
-body.tab-canvas .flick-insp.cv-inspector {
+:is(body.tab-canvas, body.design-node-canvas) .flick-insp.cv-inspector {
   position: absolute;
   top: 0; right: 0; bottom: 0;
   width: 326px;
@@ -1029,20 +1029,20 @@ body.tab-canvas .flick-insp.cv-inspector {
 .cv-insp-head-txt { min-width: 0; flex: 1; }
 .cv-shell.cv-theme-dark .cv-insp-head { border-bottom-color: #333; }
 
-body.tab-canvas .cv-inspector .insp-tabs.cv-insp-tabs {
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .insp-tabs.cv-insp-tabs {
   display: flex; gap: 4px; padding: 0 12px; border-bottom: 1px solid rgba(0, 0, 0, 0.1);
 }
 .cv-shell.cv-theme-dark .cv-inspector .insp-tabs { border-bottom-color: #333; }
-body.tab-canvas .cv-inspector .insp-tabs .insp-tab {
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .insp-tabs .insp-tab {
   background: transparent; border: none; border-bottom: 2px solid transparent;
   color: #7c7972; font-size: 12.5px; font-weight: 600; padding: 9px 10px 8px; cursor: pointer;
 }
-body.tab-canvas .cv-inspector .insp-tabs .insp-tab.active { color: #181818; border-bottom-color: #181818; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .insp-tabs .insp-tab.active { color: #181818; border-bottom-color: #181818; }
 .cv-shell.cv-theme-dark .cv-inspector .insp-tabs .insp-tab { color: #a8a59e; }
 .cv-shell.cv-theme-dark .cv-inspector .insp-tabs .insp-tab.active { color: #fff; border-bottom-color: #fff; }
 .cv-tab-cnt { font-size: 10px; background: #f0eee9; color: #555; padding: 1px 5px; border-radius: 8px; margin-left: 2px; }
 
-body.tab-canvas .cv-inspector .insp-body.cv-insp-body {
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .insp-body.cv-insp-body {
   flex: 1 1 auto; overflow-y: auto; padding: 12px 14px 80px; min-height: 0;
   background: transparent;
 }
@@ -1068,12 +1068,12 @@ body.tab-canvas .cv-inspector .insp-body.cv-insp-body {
 .cv-insp-meta-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
 .cv-muted-txt { font-size: 11px; color: #7d7a73; }
 .cv-save-hint { font-weight: 400; font-size: 10.5px; color: #8b8882; }
-body.tab-canvas .cv-inspector .badge { background: #f2f0ec; color: #444; border-color: #e3e0da; }
-body.tab-canvas .cv-inspector .badge.green { background: #e6f6ee; color: #1d7a52; }
-body.tab-canvas .cv-inspector .badge.red { background: #fdecec; color: #c93737; }
-body.tab-canvas .cv-inspector .badge.teal { background: #e8f3f3; color: #276f70; }
-body.tab-canvas .cv-inspector .btn.primary { background: #1d1a14; color: #fff; border-color: #1d1a14; }
-body.tab-canvas .cv-inspector .btn.danger { color: #c93737; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .badge { background: #f2f0ec; color: #444; border-color: #e3e0da; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .badge.green { background: #e6f6ee; color: #1d7a52; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .badge.red { background: #fdecec; color: #c93737; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .badge.teal { background: #e8f3f3; color: #276f70; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .btn.primary { background: #1d1a14; color: #fff; border-color: #1d1a14; }
+:is(body.tab-canvas, body.design-node-canvas) .cv-inspector .btn.danger { color: #c93737; }
 
 .cv-prompt-box.cv-light-pbox {
   background: #f8f7f4; color: #2c2b28; border: 1px solid #e8e5df;
@@ -1256,8 +1256,8 @@ body.tab-canvas .cv-inspector .btn.danger { color: #c93737; }
 
 /* ---------------- Minimap (bottom-right always, unless hidden) ---------------- */
 
-body.tab-canvas .canvas-shell .minimap.flick-minimap,
-body.tab-canvas .canvas-shell .minimap.flick-minimap.cv-minimap-br,
+:is(body.tab-canvas, body.design-node-canvas) .canvas-shell .minimap.flick-minimap,
+:is(body.tab-canvas, body.design-node-canvas) .canvas-shell .minimap.flick-minimap.cv-minimap-br,
 .minimap.flick-minimap.cv-minimap-br {
   width: 200px !important;
   height: 130px !important;
@@ -1273,9 +1273,9 @@ body.tab-canvas .canvas-shell .minimap.flick-minimap.cv-minimap-br,
   overflow: hidden;
   cursor: grab;
 }
-body.tab-canvas .canvas-shell .minimap.flick-minimap:active { cursor: grabbing; }
-body.tab-canvas.insp-open .canvas-shell .minimap.flick-minimap,
-body.tab-canvas.insp-open .minimap.flick-minimap.cv-minimap-br {
+:is(body.tab-canvas, body.design-node-canvas) .canvas-shell .minimap.flick-minimap:active { cursor: grabbing; }
+:is(body.tab-canvas, body.design-node-canvas).insp-open .canvas-shell .minimap.flick-minimap,
+:is(body.tab-canvas, body.design-node-canvas).insp-open .minimap.flick-minimap.cv-minimap-br {
   left: auto !important;
   right: 340px !important;
   bottom: 14px !important;
@@ -1295,7 +1295,7 @@ body.tab-canvas.insp-open .minimap.flick-minimap.cv-minimap-br {
   border: 1px solid var(--cv-ui-line); border-radius: 7px;
   padding: 5px 8px; cursor: pointer; box-shadow: 0 3px 12px rgba(0,0,0,0.12);
 }
-body.tab-canvas.insp-open .cv-mm-show { right: 340px !important; }
+:is(body.tab-canvas, body.design-node-canvas).insp-open .cv-mm-show { right: 340px !important; }
 
 /* ---------------- Drop overlay, upload status, empty hint ---------------- */
 

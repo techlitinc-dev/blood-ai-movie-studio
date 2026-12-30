@@ -6,7 +6,7 @@ import { ensurePodTermsForModel } from './prompt_refine_ui.js';
 import { openLoraStackPicker } from './lora_picker.js';
 import {
   CV, takeForNode, genForNode, modelInfo, imageUrlForNode, resolveVideoSrc,
-  resolveAudioInfo, nodePrompt, nodeDisplayTitle, nodeDims, runBatch,
+  resolveAudioInfo, nodePrompt, nodeDisplayTitle, nodeDims, runBatch, isCanvasSurfaceTab,
 } from './cv_util.js';
 
 const LS_MODE_KEY = 'flick_video_panel_mode';
@@ -2915,8 +2915,8 @@ function placeholderBodyFromState(st, m, pos, editorEl) {
   const body = {
     kind: 'video',
     project_id: S.projectId || '',
-    scene_id: st.sceneId || S.activeSceneId || '',
-    canvas_id: st.canvasId || '',
+    scene_id: st.sceneId || (S.designBoardCtx ? ('board:' + S.designBoardCtx.boardId) : S.activeSceneId) || '',
+    canvas_id: st.canvasId || (S.designBoardCtx ? S.designBoardCtx.canvasId : '') || '',
     model: m.id,
     provider: m.provider,
     title: st.mode === 'omni' || m.id === 'h3-pod-ref-video' ? 'Omni Reference' : 'Image to Video',
@@ -3269,7 +3269,7 @@ function positionFloatingVideoPanel() {
   if (!inst || inst.destroyed) return;
   const panel = document.getElementById('cv-vidpanel');
   if (!panel) { closeVideoPanel(); return; }
-  if (!inst.ctx.fixedBody && S.tab !== 'canvas') { closeVideoPanel(); return; }
+  if (!inst.ctx.fixedBody && !isCanvasSurfaceTab()) { closeVideoPanel(); return; }
   const shell = document.getElementById('canvas-shell');
   const anchorId = inst.anchorNodeId || inst.st.anchorNodeId || inst.st.placeholderNodeId;
   const n = anchorId ? CV.nodes.get(anchorId) : null;

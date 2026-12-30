@@ -151,6 +151,7 @@ export async function createImagePlaceholderAndOpenPanel(opts = {}) {
   try {
     const out = await createImagePlaceholder({
       title: 'Image',
+      canvasId: opts.canvasId || '',
       world: opts.world || { x: viewportCenterWorld().x, y: viewportCenterWorld().y - 120 },
       aspectRatio: opts.aspectRatio || lsLastRatio() || (S.bundle && S.bundle.project && S.bundle.project.aspect_ratio) || '16:9',
     });

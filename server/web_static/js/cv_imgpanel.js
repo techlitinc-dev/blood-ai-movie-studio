@@ -4,7 +4,7 @@ import { showExtMenu } from './ui_ext.js';
 import {
   CV, modelInfo, modelsForKind, pickModel, nodePrompt, nodeDisplayTitle,
   imageUrlForNode, imageNodeGroups, loadAssetImageItems, ratioDimsForResolution,
-  genForNode, ASPECT_LIST, runBatch,
+  genForNode, ASPECT_LIST, runBatch, isCanvasSurfaceTab,
 } from './cv_util.js';
 import { scheduleNoteSave } from './cv_nodes.js';
 import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
@@ -400,7 +400,7 @@ export function positionImagePanel() {
   const panel = document.getElementById('cv-imgpanel');
   const shell = document.getElementById('canvas-shell');
   const n = P.anchorNodeId ? CV.nodes.get(P.anchorNodeId) : null;
-  if (!panel || !shell || !n || S.tab !== 'canvas') {
+  if (!panel || !shell || !n || !isCanvasSurfaceTab()) {
     if (P.open) closeImagePanel();
     return;
   }

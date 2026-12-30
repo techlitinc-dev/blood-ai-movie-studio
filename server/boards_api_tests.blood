@@ -52,3 +52,30 @@ test "design and mood boards CRUD, starter sections, item meta, batch placement 
         assert jdec<PropRow>(t_body_str(pr2))?.asset_path == "/media/prop_design_board_1.png"
     }
 }
+
+test "design boards run Scene Canvas image placeholders and staged nodes on board canvas" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Board Node Canvas Film", act_mode: "preset3" })?
+        let bp = create_board_full(p.id, BoardCreateBody { kind: "character", title: "Hero Node Design", category: "", linked_entity_id: "", template: "starter" })?
+        let cid = bp.canvas.id.clone()
+        let ph = create_placeholder_full(PlaceholderBody { project_id: p.id.clone(), canvas_id: cid.clone(), kind: "frame", model: "studio_concept", provider: "local", title: "Turnaround", prompt: "front three-quarter character turnaround", x: .Some(120.0), y: .Some(120.0) })?
+        assert ph.node_id.starts_with("nd_") || ph.node_id.starts_with("n")
+        assert ph.gen.scene_id == bp.canvas.scene_id
+        let ph_node = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${ph.node_id}")?
+        assert ph_node.canvas_id == cid
+
+        let st = stage_items_full(p.id, [StageItemIn { kind: "frame", scene_id: bp.canvas.scene_id.clone(), prompt: "expression sheet six emotions", model: "studio_concept", provider: "local", place_node: true }], "")?
+        assert st.node_ids.len() >= 1
+        for nid in st.node_ids {
+            let nd = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${nid}")?
+            assert nd.canvas_id == cid
+        }
+
+        let cvRes = http.call(.Get, "/api/v1/canvases/${cid}", "", "")
+        assert cvRes.status == 200u16
+        let cp = jdec<CanvasPayload>(t_body_str(cvRes))?
+        assert cp.canvas.id == cid && cp.shots.len() == 0
+        assert cp.nodes.len() >= 5
+    }
+}

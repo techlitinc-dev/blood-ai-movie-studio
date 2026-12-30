@@ -6,7 +6,7 @@ import {
   modelLabel, modelOptionsHtml, modelInfo, modelsForKind, pickModel, ASPECT_LIST, ASPECT_DIMS,
   getRatio, setRatioPref, costLabel, nodeDisplayTitle, entityInfo, runBatchAndSync, runBatch,
   stageItems, runGenById, retryNodeGen, extractFrameFromNode, undoCanvasLocal, toastWithUndo,
-  openColorRowAt, worldToScreen, isGeomLocked, nodeDims, getPrefs, setPref, genExactCostLabel, ratioDimsForResolution,
+  openColorRowAt, worldToScreen, isGeomLocked, nodeDims, getPrefs, setPref, genExactCostLabel, ratioDimsForResolution, isCanvasSurfaceTab,
 } from './cv_util.js';
 import { estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, videoDurationsFor, videoDurationLabel } from './cv_image_studio.js';
 import { scheduleNoteSave } from './cv_nodes.js';
@@ -35,7 +35,7 @@ function miniThumb(n) {
 
 export function syncInspectorVisibility() {
   const el = document.getElementById('cv-inspector');
-  document.body.classList.toggle('insp-open', !!(S.tab === 'canvas' && S.inspectorOpen));
+  document.body.classList.toggle('insp-open', !!(isCanvasSurfaceTab() && S.inspectorOpen));
   const tgl1 = document.getElementById('cv-insp-toggle');
   if (tgl1) tgl1.classList.toggle('cv-active', !!S.inspectorOpen);
   const tgl2 = document.getElementById('cv-rail-insp');

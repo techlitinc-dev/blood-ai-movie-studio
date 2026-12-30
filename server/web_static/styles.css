@@ -490,12 +490,12 @@ a { color: inherit; text-decoration: none; }
 .chip.red { background: var(--red-soft); color: var(--red); border-color: rgba(237,107,107,0.3); }
 .notif-badge { position: absolute; top: -4px; right: -5px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 9px; background: var(--gold); color: #151108; font-size: 9.5px; font-weight: 700; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 0 2px var(--bg-0); }
 .nav-badge { position: relative; }
-body.tab-canvas .chat-dock { right: 350px; width: 370px; }
-body.tab-canvas:not(.insp-open) .chat-dock { right: 14px; }
-body.tab-canvas .canvas-hud-bottom { left: 42%; }
-body.tab-canvas .minimap { width: 168px; height: 106px; }
-body.tab-canvas.insp-open .minimap { left: 14px; right: auto; bottom: 16px; }
-body.tab-canvas:not(.insp-open) .minimap { right: 14px; left: auto; bottom: 62px; }
+:is(body.tab-canvas, body.design-node-canvas) .chat-dock { right: 350px; width: 370px; }
+:is(body.tab-canvas, body.design-node-canvas):not(.insp-open) .chat-dock { right: 14px; }
+:is(body.tab-canvas, body.design-node-canvas) .canvas-hud-bottom { left: 42%; }
+:is(body.tab-canvas, body.design-node-canvas) .minimap { width: 168px; height: 106px; }
+:is(body.tab-canvas, body.design-node-canvas).insp-open .minimap { left: 14px; right: auto; bottom: 16px; }
+:is(body.tab-canvas, body.design-node-canvas):not(.insp-open) .minimap { right: 14px; left: auto; bottom: 62px; }
 
 .studio-home { flex: 1; overflow-y: auto; background: radial-gradient(1100px 520px at 24% -8%, rgba(226,179,94,0.13), transparent 65%), radial-gradient(900px 480px at 90% 0%, rgba(92,196,182,0.09), transparent 60%), var(--bg-0); padding: 34px 40px 130px; }
 .studio-hero { border: 1px solid rgba(226,179,94,0.24); border-radius: 20px; padding: 30px 34px; position: relative; overflow: hidden; background: linear-gradient(120deg, #fff7e6, #ffffff 55%, #eaf5f2); box-shadow: var(--shadow-md); }
@@ -571,17 +571,17 @@ body.tab-canvas:not(.insp-open) .minimap { right: 14px; left: auto; bottom: 62px
 
 .chat-head { min-height: 45px; box-sizing: border-box; flex-shrink: 0; }
 .chat-head b { white-space: nowrap; }
-body.tab-canvas .chat-dock.collapsed { width: 335px; }
-body.tab-canvas .canvas-hud-bottom { left: 37%; }
+:is(body.tab-canvas, body.design-node-canvas) .chat-dock.collapsed { width: 335px; }
+:is(body.tab-canvas, body.design-node-canvas) .canvas-hud-bottom { left: 37%; }
 
 /* FLICK REFERENCE CANVAS & DOCKED AI SIDEBAR */
-body.tab-canvas #scopebar { display: none !important; }
-body.tab-canvas.chat-side-open #view { margin-right: 0; }
-body.tab-canvas #chat-dock.flick-side { top: 54px; right: 0; bottom: 0; width: 332px; height: auto; max-height: none; border-radius: 0; border: none; border-left: 1px solid #e2e0da; background: #ffffff; box-shadow: none; z-index: 36; color: #17181a; }
-body.tab-canvas #chat-dock.flick-side .chat-body-wrap { height: auto !important; flex: 1; min-height: 0; display: flex; flex-direction: column; background: #ffffff; }
-body.tab-canvas #chat-dock.flick-side .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; }
-body.tab-canvas #chat-dock.flick-side.collapsed { top: auto; bottom: 14px; right: 14px; width: 210px; height: 38px !important; border-radius: 10px 0 0 10px; background: #ffffff; border: 1px solid #e2e0da; }
-body.tab-canvas #chat-dock.flick-side.collapsed .chat-head { height: 38px; }
+:is(body.tab-canvas, body.design-node-canvas) #scopebar { display: none !important; }
+:is(body.tab-canvas, body.design-node-canvas).chat-side-open #view { margin-right: 0; }
+:is(body.tab-canvas, body.design-node-canvas) #chat-dock.flick-side { top: 54px; right: 0; bottom: 0; width: 332px; height: auto; max-height: none; border-radius: 0; border: none; border-left: 1px solid #e2e0da; background: #ffffff; box-shadow: none; z-index: 36; color: #17181a; }
+:is(body.tab-canvas, body.design-node-canvas) #chat-dock.flick-side .chat-body-wrap { height: auto !important; flex: 1; min-height: 0; display: flex; flex-direction: column; background: #ffffff; }
+:is(body.tab-canvas, body.design-node-canvas) #chat-dock.flick-side .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; }
+:is(body.tab-canvas, body.design-node-canvas) #chat-dock.flick-side.collapsed { top: auto; bottom: 14px; right: 14px; width: 210px; height: 38px !important; border-radius: 10px 0 0 10px; background: #ffffff; border: 1px solid #e2e0da; }
+:is(body.tab-canvas, body.design-node-canvas) #chat-dock.flick-side.collapsed .chat-head { height: 38px; }
 .flick-side-head { background: #faf9f6; border-bottom: 1px solid #e5e3de; padding: 8px 10px; gap: 8px; }
 .cv-plain-btn { background: transparent; border: none; color: #6a6e77; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; position: relative; }
 .cv-plain-btn:hover { background: rgba(20,20,20,0.06); color: #17181a; }
@@ -633,11 +633,11 @@ body.tab-canvas #chat-dock.flick-side.collapsed .chat-head { height: 38px; }
 .cv-filter-sep { width: 1px; height: 18px; background: #e2e0db; margin: 0 3px; }
 .cv-filter-input { background: #f7f6f3; border: 1px solid #e2e0db; color: #1d1c1a; font-size: 11.5px; border-radius: 4px; padding: 4px 8px; outline: none; }
 .minimap.flick-minimap { width: 164px; height: 92px; right: 14px; left: auto; bottom: 14px; background: #ffffff; border: 1px solid #d8d6d1; border-radius: 2px; }
-body.tab-canvas .minimap.flick-minimap, body.tab-canvas.insp-open .minimap.flick-minimap { left: auto; right: 14px; bottom: 14px; }
+:is(body.tab-canvas, body.design-node-canvas) .minimap.flick-minimap, :is(body.tab-canvas, body.design-node-canvas).insp-open .minimap.flick-minimap { left: auto; right: 14px; bottom: 14px; }
 .flick-insp { right: 0; width: 326px; background: rgba(255,255,255,0.98); border-left: 1px solid #e5e3de; color: #1d1c1a; }
 .flick-insp-pill { position: absolute; top: 56px; right: 14px; z-index: 13; background: rgba(255,255,255,0.96); border: 1px solid #e2e0db; color: #3c3f46; }
 
-.minimap.flick-minimap, body.tab-canvas .minimap.flick-minimap, body.tab-canvas.insp-open .minimap.flick-minimap { left: 54px !important; right: auto !important; bottom: 14px !important; }
+.minimap.flick-minimap, :is(body.tab-canvas, body.design-node-canvas) .minimap.flick-minimap, :is(body.tab-canvas, body.design-node-canvas).insp-open .minimap.flick-minimap { left: 54px !important; right: auto !important; bottom: 14px !important; }
 
 #topbar .tab-btn { padding: 6px 9px; font-size: 12px; }
 #tb-settings.active, #tb-chat.active { background: var(--bg-3); }

@@ -5,6 +5,7 @@
 import { api, esc, icon, toast } from './api.js';
 import { S } from './state.js';
 import { placePayloadsOnScene } from './scene_reuse.js';
+import { CV } from './cv_util.js';
 
 const ASPECT_PRESETS = {
   '16:9': 16 / 9,
@@ -660,7 +661,12 @@ export async function openSketchStudio(opts = {}) {
       await opts.onSaveToBoard(res.asset, pm);
     } else {
       const tid = opts.sceneId || S.activeSceneId || '';
-      if (tid) await placePayloadsOnScene(tid, [{ kind: 'image_ref', ref_id: res.asset.asset_path, title: pm.title, body: res.asset.asset_path, w: 420, h: 285 }]);
+      if (S.designBoardCtx) {
+        const cid = S.designBoardCtx.canvasId;
+        await api(`/api/v1/canvases/${encodeURIComponent(cid)}/batch`, 'POST', { base_rev: -1, ops: [{ op: 'add', id: 'nd_sk_' + Math.random().toString(36).slice(2, 10), kind: 'image_ref', ref_id: res.asset.asset_path, title: pm.title, body: res.asset.asset_path, x: 120 + indexOffset * 440, y: 560, w: 420, h: 285 }] });
+        if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true }).catch(() => {});
+        if (CV.hooks.syncAll) CV.hooks.syncAll();
+      } else if (tid) await placePayloadsOnScene(tid, [{ kind: 'image_ref', ref_id: res.asset.asset_path, title: pm.title, body: res.asset.asset_path, w: 420, h: 285 }]);
     }
     return res.asset;
   }
@@ -783,12 +789,13 @@ export async function openSketchStudio(opts = {}) {
     try {
       const { asset } = await uploadCurrentSketchBlob();
       const targetSceneId = opts.sceneId || S.activeSceneId || '';
+      const boardCid = S.designBoardCtx ? S.designBoardCtx.canvasId : '';
       await closeSketchStudio();
-      if (S.tab !== 'canvas' && window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('canvas');
+      if (!boardCid && S.tab !== 'canvas' && window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('canvas');
       const { openImagePanel } = await import('./cv_imgpanel.js');
       const { CV } = await import('./cv_util.js');
       const ph = await api('/api/v1/generations/placeholder', 'POST', {
-        project_id: projectId, scene_id: targetSceneId, canvas_id: '', model: opts.model || '', provider: '',
+        project_id: projectId, scene_id: boardCid ? '' : targetSceneId, canvas_id: boardCid || '', model: opts.model || '', provider: '',
         title: 'Sketch to Image', aspect_ratio: ASPECT_PRESETS[aspect] ? aspect : '16:9', resolution: '1k', format: 'png',
       });
       if (ph && ph.node_id) {
