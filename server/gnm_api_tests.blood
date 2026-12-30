@@ -1,0 +1,57 @@
+namespace server
+
+test "GNM status, identity save and render route validation without launching jobs" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "GNM Film", act_mode: "preset3" })?
+
+        let st = http.call(.Get, "/api/v1/gnm/status", "", "")
+        assert st.status == 200u16
+        let so = jdec<GnmStatusOut>(t_body_str(st))?
+        assert so.sdk_present
+
+        let bad_pid = http.call(.Post, "/api/v1/gnm/render", "Content-Type: application/json", "{\"project_id\":\"prj_missing_xyz\",\"items\":[{\"code\":\"happy\"}]}")
+        assert bad_pid.status >= 400u16
+
+        let pid = p.id.clone()
+        let empty_items = http.call(.Post, "/api/v1/gnm/render", "Content-Type: application/json", "{\"project_id\":\"${pid}\",\"items\":[]}")
+        assert empty_items.status == 400u16
+
+        let bad_code = http.call(.Post, "/api/v1/gnm/render", "Content-Type: application/json", "{\"project_id\":\"${pid}\",\"items\":[{\"code\":\"not_real_gnm_expr\"}]}")
+        assert bad_code.status == 400u16
+
+        let bad_int = http.call(.Post, "/api/v1/gnm/render", "Content-Type: application/json", "{\"project_id\":\"${pid}\",\"items\":[{\"code\":\"happy\",\"intensity\":9.5}]}")
+        assert bad_int.status == 400u16
+
+        let bad_ang = http.call(.Post, "/api/v1/gnm/render", "Content-Type: application/json", "{\"project_id\":\"${pid}\",\"angle\":\"upside_down\",\"items\":[{\"code\":\"happy\"}]}")
+        assert bad_ang.status == 400u16
+
+        let bad_blend = http.call(.Post, "/api/v1/gnm/render", "Content-Type: application/json", "{\"project_id\":\"${pid}\",\"items\":[{\"code\":\"custom\",\"blend_json\":\"{}\"}]}")
+        assert bad_blend.status == 400u16
+
+        let ctest_id = new_id("ch")
+        q_exec(sql"INSERT INTO characters(id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev) VALUES(${ctest_id}, ${pid}, 'GNM Test Actor', 'lead', '30', '#6a7d63', '', '', '', '', '', '', '', 1)")?
+        let chars = list_characters(p.id)?
+        assert chars.len() > 0
+        let cid = chars[0].id.clone()
+        let isave = http.call(.Put, "/api/v1/gnm/identities/${cid}", "Content-Type: application/json", "{\"gender\":\"female\",\"ethnicity\":\"asian\",\"identity_seed\":42,\"skin_tone\":\"medium\",\"iris_tone\":\"dark\",\"angle\":\"three_quarter_left\"}")
+        assert isave.status == 200u16
+        let st2 = jdec<GnmStatusOut>(t_body_str(http.call(.Get, "/api/v1/gnm/status", "", "")))?
+        let found_id = st2.saved_identities.len() > 0
+        assert found_id
+
+        let bad_jid = http.call(.Get, "/api/v1/gnm/jobs/bad!id", "", "")
+        assert bad_jid.status == 400u16
+        let missing_job = http.call(.Get, "/api/v1/gnm/jobs/gnm_does_not_exist_99", "", "")
+        assert missing_job.status == 404u16
+
+        let jdir = "data/gnm_jobs/gnm_fake_test_77"
+        ensure_dir(jdir)?
+        write_file_text("${jdir}/status.json", "{\"job_id\":\"gnm_fake_test_77\",\"state\":\"done\",\"stage_text\":\"ok\",\"progress\":100,\"completed_tiles\":[{\"key\":\"k1\",\"label\":\"Happy\",\"image_url\":\"/media/gnm/gnm_fake_test_77/t1.png\"}],\"sheet_url\":\"/media/gnm/gnm_fake_test_77/sheet.png\",\"error\":\"\",\"updated_at\":12345.5}")?
+        let got = http.call(.Get, "/api/v1/gnm/jobs/gnm_fake_test_77", "", "")
+        assert got.status == 200u16
+        let gs = jdec<GnmJobStatus>(t_body_str(got))?
+        assert gs.state == "done" && gs.completed_tiles.len() == 1 && gs.completed_tiles[0].label == "Happy"
+        let _ = remove_quiet("${jdir}/status.json")
+    }
+}

@@ -1,0 +1,225 @@
+namespace server
+
+@derive(std.Json)
+pub struct GnmRenderItemBody {
+    pub key: str = "",
+    pub code: str = "neutral",
+    pub label: str = "",
+    pub intensity: f64 = 1.15,
+    pub blend_json: str = "{}",
+    pub prompt_phrase: str = "",
+}
+
+@derive(std.Json)
+pub struct GnmRenderBody {
+    pub project_id: str = "",
+    pub character_id: str = "",
+    pub character_name: str = "",
+    pub items: Vec<GnmRenderItemBody> = [],
+    pub gender: str = "female",
+    pub ethnicity: str = "white",
+    pub identity_seed: i64 = 1,
+    pub skin_tone: str = "light",
+    pub iris_tone: str = "brown",
+    pub angle: str = "front",
+    pub resolution: i64 = 512,
+    pub sheet_cols: i64 = 3,
+    pub export_obj: bool = false,
+}
+
+@derive(std.Json)
+pub struct GnmTileOut {
+    pub key: str = "",
+    pub label: str = "",
+    pub image_url: str = "",
+    pub obj_url: str = "",
+    pub prompt_phrase: str = "",
+    pub code: str = "",
+}
+
+@derive(std.Json)
+pub struct GnmJobStatus {
+    pub job_id: str = "",
+    pub state: str = "queued",
+    pub stage_text: str = "",
+    pub progress: i64 = 0,
+    pub completed_tiles: Vec<GnmTileOut> = [],
+    pub sheet_url: str = "",
+    pub error: str = "",
+}
+
+@derive(std.Json)
+pub struct GnmJobCreatedOut {
+    pub job_id: str,
+}
+
+@derive(sql.Row, std.Json)
+pub struct GnmSavedKvRow {
+    pub k: str,
+    pub v: str,
+}
+
+@derive(std.Json)
+pub struct GnmStatusOut {
+    pub sdk_present: bool = false,
+    pub model_cached: bool = false,
+    pub model_url: str = "https://huggingface.co/google/gnm-v3/resolve/main/v3_0/gnm_head.npz",
+    pub model_dir: str = "",
+    pub saved_identities: Vec<GnmSavedKvRow> = [],
+}
+
+@derive(std.Json)
+pub struct GnmIdentitySaveBody {
+    pub gender: str = "female",
+    pub ethnicity: str = "white",
+    pub identity_seed: i64 = 1,
+    pub skin_tone: str = "light",
+    pub iris_tone: str = "brown",
+    pub angle: str = "front",
+}
+
+fn gnm_model_dir() -> str {
+    "data/gnm_models"
+}
+
+fn gnm_model_file_path() -> str {
+    "${gnm_model_dir()}/v3_0/gnm_head.npz"
+}
+
+priv fn gnm_is_safe_job_id(jid: str) -> bool {
+    if jid.len() < 4 || jid.len() > 64 { return false }
+    for i in 0..jid.len() {
+        let b = jid.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn gnm_valid_expression_code(code: str) -> bool {
+    if code == "neutral" || code == "custom" { return true }
+    for c in ["surprise", "disgust", "suck", "compress_face", "stretch_face", "happy", "squint", "platysma", "blow", "funneler", "smile_wide", "corners_down", "pucker", "wink_left", "wink_right", "mouth_left", "mouth_right", "lips_roll_in", "snarl", "tongue_center"] {
+        if c == code { return true }
+    }
+    false
+}
+
+fn gnm_valid_angle(a: str) -> bool {
+    for k in ["front", "three_quarter_left", "three_quarter_right", "profile_left", "profile_right", "tilt_down", "tilt_up"] {
+        if k == a { return true }
+    }
+    false
+}
+
+pub fn gnm_status_full() -> GnmStatusOut needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let sdk = std.sys.Fs.exists("server/gnm_sdk/gnm/shape/gnm_numpy.py") ?? false
+    let mp = gnm_model_file_path()
+    let cached = std.sys.Fs.exists(mp) ?? false
+    let rows = q_all<GnmSavedKvRow>(sql"SELECT k, v FROM settings_kv WHERE k LIKE 'gnm_identity_%' ORDER BY k ASC")?
+    GnmStatusOut {
+        sdk_present: sdk,
+        model_cached: cached,
+        model_dir: gnm_model_dir(),
+        saved_identities: rows,
+    }
+}
+
+pub fn gnm_render_start_full(b: GnmRenderBody) -> GnmJobCreatedOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.project_id.trim().is_empty() { fail api_err(400, "project_required", "project_id is required") }
+    let _proj = get_project(b.project_id.clone())?
+    if !b.character_id.trim().is_empty() {
+        let ch = get_character(b.character_id.clone())?
+        if ch.project_id != b.project_id { fail api_err(400, "character_project_mismatch", "Character does not belong to this project") }
+    }
+    if b.items.is_empty() { fail api_err(400, "no_expressions", "Select at least one expression to render") }
+    if b.items.len() > 24 { fail api_err(400, "too_many_expressions", "Render up to 24 expressions per batch") }
+    if b.gender != "female" && b.gender != "male" { fail api_err(400, "bad_gender", "gender must be female or male") }
+    let eth_ok = b.ethnicity == "middle_eastern" || b.ethnicity == "asian" || b.ethnicity == "white" || b.ethnicity == "black"
+    if !eth_ok { fail api_err(400, "bad_ethnicity", "ethnicity must be middle_eastern, asian, white or black") }
+    if !gnm_valid_angle(b.angle) { fail api_err(400, "bad_angle", "Unsupported head angle preset") }
+    for it in b.items {
+        if !gnm_valid_expression_code(it.code) { fail api_err(400, "bad_expression_code", "Unknown GNM expression code: ${it.code}") }
+        if it.intensity < 0.05 || it.intensity > 3.0 { fail api_err(400, "bad_intensity", "Expression intensity must be between 0.05 and 3.0") }
+        if it.code == "custom" && (it.blend_json.trim().is_empty() || it.blend_json.trim() == "{}") {
+            fail api_err(400, "empty_custom_blend", "Custom blend expression requires blend weights")
+        }
+    }
+
+    let jid = new_id("gnm")
+    let job_dir = "data/gnm_jobs/${jid}"
+    ensure_dir(job_dir)?
+    let media_dir = "data/media/gnm/${jid}"
+    ensure_dir(media_dir)?
+
+    let spec_txt = jenc(b)
+    write_file_text("${job_dir}/spec.json", spec_txt)?
+    let init_st = GnmJobStatus { job_id: jid.clone(), state: "queued", stage_text: "Queued for 3D expression render", progress: 1 }
+    write_file_text("${job_dir}/status.json", jenc(init_st))?
+
+    let script_path = "server/gnm_worker.py"
+    let dollar = "$"
+    let launch_script = "nohup setsid python3 '${script_path}' '${job_dir}' >'${job_dir}/worker.log' 2>&1 < /dev/null & echo ${dollar}! > '${job_dir}/pid.txt'"
+    let cmd_argv: Vec<str> = Vec.new()
+    cmd_argv.push("bash")
+    cmd_argv.push("-c")
+    cmd_argv.push(launch_script)
+    let cmd = std.sys.argv_command(cmd_argv)
+    try {
+        let _ = std.sys.Process.run(cmd)?
+    } catch {
+        _ => fail api_err(500, "gnm_launch_failed", "Failed to launch GNM Python worker")
+    }
+
+    GnmJobCreatedOut { job_id: jid }
+}
+
+pub fn gnm_job_status_full(jid: str) -> GnmJobStatus needs { std.sys.Fs } fails { ApiError } {
+    if !gnm_is_safe_job_id(jid) { fail api_err(400, "bad_job_id", "Invalid GNM job id") }
+    let p = "data/gnm_jobs/${jid}/status.json"
+    let raw = try { std.sys.Fs.read_text(p)? } catch { _ => fail api_err(404, "gnm_job_not_found", "GNM render job not found") }
+    jdec<GnmJobStatus>(raw)?
+}
+
+pub fn gnm_job_cancel_full(jid: str) -> GnmJobStatus needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let st = gnm_job_status_full(jid)?
+    if st.state == "done" || st.state == "error" || st.state == "cancelled" { return st }
+    let pid_raw = try { std.sys.Fs.read_text("data/gnm_jobs/${jid}/pid.txt")? } catch { _ => "" }
+    let pid_s = pid_raw.trim().clone()
+    if !pid_s.is_empty() {
+        let pnum = std.num.parse_i64(pid_s) ?? 0
+        if pnum > 1 {
+            let cmd = std.sys.argv_command(["kill", "-9", "${pnum}"])
+            try { let _ = std.sys.Process.run(cmd)? } catch { _ => () }
+        }
+    }
+    let out = GnmJobStatus {
+        job_id: st.job_id.clone(), state: "cancelled", stage_text: "Cancelled by user",
+        progress: st.progress, completed_tiles: st.completed_tiles.clone(), sheet_url: st.sheet_url.clone(), error: "",
+    }
+    write_file_text("data/gnm_jobs/${jid}/status.json", jenc(out))?
+    out
+}
+
+pub fn gnm_save_identity_full(char_id: str, body: GnmIdentitySaveBody) -> BoolOk needs { sql.Db } fails { ApiError } {
+    if char_id.trim().is_empty() { fail api_err(400, "bad_char_id", "Invalid character id") }
+    let ch = get_character(char_id)?
+    let body_clean = GnmIdentitySaveBody {
+        gender: if body.gender == "male" { "male" } else { "female" },
+        ethnicity: if body.ethnicity == "middle_eastern" || body.ethnicity == "asian" || body.ethnicity == "black" { body.ethnicity.clone() } else { "white" },
+        identity_seed: if body.identity_seed < 0 { 0 } else { body.identity_seed },
+        skin_tone: body.skin_tone.clone(),
+        iris_tone: body.iris_tone.clone(),
+        angle: if gnm_valid_angle(body.angle) { body.angle.clone() } else { "front" },
+    }
+    put_kv("gnm_identity_${ch.id}", jenc(body_clean))?
+    BoolOk { ok: true }
+}
+
+pub fn dispatch_gnm_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if rid == 560 { return ok_json(gnm_status_full()?) }
+    if rid == 561 { return created_json(gnm_render_start_full(req_json<GnmRenderBody>(req)?)?) }
+    if rid == 562 { return ok_json(gnm_job_status_full(param_or(req, 0))?) }
+    if rid == 563 { return ok_json(gnm_job_cancel_full(param_or(req, 0))?) }
+    if rid == 564 { return ok_json(gnm_save_identity_full(param_or(req, 0), req_json<GnmIdentitySaveBody>(req)?)?) }
+    fail api_err(404, "not_found", "Unknown GNM route")
+}

@@ -859,6 +859,7 @@ function designBoardFilterBarHtml(ctx) {
     <select class="cv-filter-sel" id="cv-design-board-sel" title="Switch board" data-stop-drag="1">${designBoardOptionsHtml(ctx.boardId)}</select>
     <button type="button" class="cv-top-btn" id="cv-design-add-entity" title="Add a Character, Prop or Location bible card node">${icon('users', 13)} Entity card</button>
     <button type="button" class="cv-top-btn" id="cv-design-sketch-btn" title="Draw a sketch and place it on this board">${icon('pen', 13)} Sketch</button>
+    ${ctx.kind === 'character' ? `<button type="button" class="cv-top-btn" id="cv-design-gnm-btn" title="Open GNM 3D Expression Studio for character expression references">${icon('spark', 13)} GNM Expressions</button>` : ''}
     <button type="button" class="cv-top-btn" id="cv-design-sb-import-btn" title="Import a .storyboarder project folder onto this board">${icon('upload', 13)} Import SB</button>
     <input class="cv-filter-input" id="cv-f-query" placeholder="Search cards" title="Search cards by text or prompt" value="${esc(cvFilters().query || '')}" />
     <div class="cv-wires-split">
@@ -2409,6 +2410,9 @@ function openNodeContextMenu(x, y, n) {
       },
     });
     items.push({ label: 'Save as Style', icon: 'spark', action: () => actionSaveAsStyle(n) });
+    items.push({ label: 'GNM 3D expressions…', icon: 'users', subtitle: 'Google GNM parametric face expression sheet (local 3D)', action: () => {
+      import('./gnm_studio.js').then(m => m.openGnmStudio({ boardCanvasId: n.canvas_id || defaultCanvasId() })).catch(e => toast(e.message || 'Could not open GNM Studio', true));
+    } });
     if (S.tab === 'design' && S.designBoardCtx) {
       items.push({ label: 'Push to Canon Bible…', icon: 'users', subtitle: 'Character sheet / face, Location plate, Prop image', action: () => {
         import('./views_boards.js').then(m => m.openPushToBibleModalForNode({
@@ -2481,6 +2485,9 @@ function openNodeContextMenu(x, y, n) {
 
   if (n.kind === 'character_card') {
     items.push({ label: 'Open character details', icon: 'users', action: () => openCharacterDetailModal(n.ref_id) });
+    items.push({ label: 'GNM 3D expressions for this character…', icon: 'spark', subtitle: 'Google GNM parametric facial expression sheet', action: () => {
+      import('./gnm_studio.js').then(m => m.openGnmStudio({ characterId: n.ref_id, characterName: n.title || '', boardCanvasId: n.canvas_id })).catch(e => toast(e.message || 'Could not open GNM Studio', true));
+    } });
   } else if (n.kind === 'location_card' || n.kind === 'prop_card') {
     items.push({ label: n.kind === 'location_card' ? 'Open location in World & Cast' : 'Open prop in World & Cast', icon: 'users', action: () => openEntityForNode(n) });
   }
@@ -3185,7 +3192,11 @@ function bindFilterBarEvents(shell) {
   shell.addEventListener('click', async e => {
     const t = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!t) return;
-    if (t.id === 'cv-design-add-entity') { openDesignEntityCardModal(S.designBoardCtx && S.designBoardCtx.kind); }
+    if (t.id === 'cv-design-gnm-btn') {
+      const cc = Array.from(CV.nodes.values()).find(n => n.kind === 'character_card');
+      const bid = S.designBoardCtx && S.designBoardCtx.canvasId;
+      import('./gnm_studio.js').then(m => m.openGnmStudio({ characterId: cc ? cc.ref_id : '', boardCanvasId: bid || defaultCanvasId() })).catch(e => toast(e.message || 'Could not open GNM Studio', true));
+    } else if (t.id === 'cv-design-add-entity') { openDesignEntityCardModal(S.designBoardCtx && S.designBoardCtx.kind); }
     else if (t.id === 'cv-design-sketch-btn') { openDesignSketchModal(); }
     else if (t.id === 'cv-design-sb-import-btn') { triggerDesignStoryboarderPicker(); }
     else if (t.id === 'cv-sc-prev') { await stepCanvasScene(-1); }

@@ -131,6 +131,11 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Delete, "/api/v1/boards/{id}", 539)?
         b.add(.Put, "/api/v1/boards/{id}/items/{nodeId}/meta", 540)?
         b.add(.Post, "/api/v1/boards/{id}/meta-batch", 541)?
+        b.add(.Get, "/api/v1/gnm/status", 560)?
+        b.add(.Post, "/api/v1/gnm/render", 561)?
+        b.add(.Get, "/api/v1/gnm/jobs/{jobId}", 562)?
+        b.add(.Post, "/api/v1/gnm/jobs/{jobId}/cancel", 563)?
+        b.add(.Put, "/api/v1/gnm/identities/{charId}", 564)?
 
         b.add(.Get, "/api/v1/projects/{id}/story-doc", 370)?
         b.add(.Post, "/api/v1/projects/{id}/story-blocks", 371)?

@@ -5,7 +5,7 @@
 This release is delivered in two pushed commits on `main`:
 
 1. **`262baa028ce74925f71da67511d14c75c70f3911`** — `Add embedded 3D Stage, inline two-step prompt refine, canvas reference auto-insert and media persistence fixes`
-2. **`72ba02471eb81bd974e42417968f5ec896f8ec3a`** — `Add Design & Mood boards, Sketch Studio with Storyboarder import, cross-scene media reuse and connector styles` plus a follow-up documentation commit adding this `summary.md`.
+2. **`72ba02471eb81bd974e42417968f5ec896f8ec3a`** — `Add Design & Mood boards, Sketch Studio with Storyboarder import, cross-scene media reuse and connector styles` plus follow-up commits: `8a4e675` (`summary.md`), `8572ccc` (node-based Scene-Canvas-engine design boards), and the Google GNM 3D Expression Studio commit on `main` described below.
 
 The live server on `http://127.0.0.1:8080` runs the rebuilt binary with migrations applied through **v13** (plus a follow-up commit for node-based Design canvases on top). Refresh the browser (`Ctrl+R` / `Ctrl+F5`) to load the new ES modules.
 
@@ -110,6 +110,56 @@ The system keeps one source of truth (SQLite `canvases` / `canvas_nodes` / `take
 
 ---
 
+## GNM 3D Expressions — Google Generative aNthropometric Model integration
+
+**Upstream:** `https://github.com/google/GNM` — **Apache-2.0** (`Copyright 2026 Google LLC`). GNM (pronounced "genome") is Google's **Generative aNthropometric Model**: a statistical parametric 3D human head model (`GNM Head` v3: 17,821 vertices, 35,324 triangles, 253 identity PCA components, 383 expression components, 4-joint skinning rig for neck/head/eyes) plus pure-NumPy CVAE semantic identity and expression decoders. It is a **3D geometry engine, not a diffusion image generator** — it produces exact 3D facial geometry for a given identity and facial expression, which FLICKLONG renders locally on CPU into studio-lit reference images.
+
+### What was integrated (no TensorFlow, GPU, Mitsuba or Kaggle needed)
+- **Vendored minimal NumPy SDK (`server/gnm_sdk/`, ~3 MB):** pure-NumPy backend files, `semantic_sampler.py` with its bundled `expression_decoder_model.npz` and `identity_decoder_model.npz` CVAE weights, Apache-2.0 `LICENSE` and `NOTICE`. Heavy optional frameworks (`tensorflow`, `jax`, `torch`, `mitsuba`, `ai-edge-litert`) are deliberately excluded so installation stays light on this 8 GB RAM / CPU machine.
+- **Weights & dependency self-bootstrap (`server/gnm_worker.py`):**
+  - Downloads `gnm_head.npz` (53 MB) once from Google's public Hugging Face CDN (`https://huggingface.co/google/gnm-v3/resolve/main/v3_0/gnm_head.npz`) into gitignored `data/gnm_models/v3_0/` with atomic `.part` rename (also pre-cached on this machine — first user render works immediately offline). Subsequent renders reuse the cached file and make zero network requests.
+  - Self-bootstraps four tiny pure-Python packages (`etils`, `immutabledict`, `absl-py`, `jaxtyping`) into gitignored `data/gnm_models/pydeps/` via a local `get-pip.py` target install only if they are missing from system Python (works on minimal system Pythons that have no pip — verified on this machine's Python 3.14). System Python is never modified.
+- **Clean-room NumPy/PIL software 3D studio renderer (`server/gnm_worker.py`):**
+  - Studio three-point lighting (warm key, cool fill, rim) in linear space with subsurface-like wrap diffuse shading on skin, Blinn-Phong highlights, gamma-correct sRGB output, soft gradient light backdrop and anti-aliasing.
+  - Material-aware rendering by GNM UDIM triangle tiles: skin (`1001`), eye interiors (`1002`/`1004`) shaded per pixel from interpolated tile-local UV for dark pupil, colored iris ring, white sclera and catchlight; outer cornea shells (`1003`/`1005`) skipped so eyes are never occluded; teeth (`1006`) and tongue (`1007`) colored accurately.
+  - Exact visibility via 3D face-normal backface culling and perspective portrait projection (~27° vertical FOV).
+- **Canonical expressions + deterministic character identity:**
+  - Every expression class uses a **deterministic mean-of-8 CVAE prototype** (seeded by class code) instead of a random latent draw, so `Happy`, `Surprise`, `Angry`, `Sad` etc. are consistent and recognizable every render.
+  - Character identity comes from `IdentitySampler` with `{gender, ethnicity, identity_seed}` — **same character seed + class produces the identical 3D skull/face geometry across every expression and angle**. Identity settings auto-save per character in server `settings_kv` (`gnm_identity_<charId>`) and reload when you reopen the Studio.
+
+### GNM 3D Expression Studio UI (`server/web_static/js/gnm_studio.js`) and entry points
+Open it from any of four places:
+1. **Character Bible detail modal** → **`GNM 3D expressions`** button (next to `Expression sheet`). Closing Studio refreshes the character's reference gallery automatically.
+2. **Character Design board (node canvas)** → top-bar **`GNM Expressions`** button (uses the board's character card by default and targets that board canvas).
+3. **Character card right-click** → **`GNM 3D expressions for this character…`** (opens Studio preselected to that character).
+4. **Any image card right-click** → **`GNM 3D expressions…`** (on Scene Canvas or Design boards).
+
+Inside Studio (unified light theme, stack-safe nested overlay):
+- **25 curated presets** covering all 20 GNM expression classes plus cinematic blends (`Warm Smile`, `Angry`, `Fear / Tense`, `Suppressed Anger`, `Fierce Squint`), grouped into Core emotions, Action & subtle, Blended acting — with quick buttons `Core 9`, `Select 20 GNM classes`, `Clear`.
+- **Custom blend builder:** mix any two GNM classes with weight sliders and add the blend to your batch.
+- **Identity & look controls:** gender, identity class (Asian / White / Black / Middle Eastern), identity seed + randomizer, 5 skin tones, 5 iris colors, 7 head angles (`Front`, `3/4 Left`, `3/4 Right`, `Profile Left`, `Profile Right`, `Tilt Down`, `Tilt Up`), intensity slider (`0.3–1.9`), tile resolution (`384/512/640`), and optional **`.obj` 3D mesh export** per expression.
+- **Non-blocking background jobs with live progress and cancel:** Blood routes spawn a detached Python process (`nohup setsid python3 …`) per render job; UI polls status every 0.9s, shows download/render stage and progress bar, streams each rendered tile into the grid as soon as it finishes, and supports `Cancel`.
+
+### Outputs & smooth data flow
+- **Save to Character Refs:** saves selected clean (unlabeled) tiles into the character's existing reference gallery as `kind: 'expression'` refs labeled `GNM · <Expression>` and the composite labeled `sheet.png` as `kind: 'expression_sheet'`. Each existing gallery card already has `Set as face` / `Set as sheet` buttons. Individual tile `Save to refs` saves one tile.
+- **Place on Canvas:** places selected expressions as native `image_ref` cards on the current Design/Scene node canvas in a tidy grid, with `lineage` wires from the matching `character_card` node. Persisted in SQLite and canvas payloads, so they reload on project reopen.
+- **Use in Image Generator:** creates an image placeholder on the current canvas preselected to an available multi-ref edit model (`max_identity_refs > 0`), attaches selected GNM expression renders as `character` reference chips, wires source cards to the generator, and writes a matching `Facial expression: …` phrase into the generator's prompt textarea — ready to refine and run on RunPod / OpenAI / pod models so your character's real likeness adopts the exact 3D-blocked expression. (Without cloud API keys configured, `openImagePanel` keeps its existing offline local-model fallback.)
+- **Downloads:** `Download Sheet PNG` (labeled sheet with character name, angle and Google GNM attribution) and per-tile `.obj` 3D mesh download.
+
+### Backend routes (rids 560–564, `server/gnm_api.blood`, `dispatch_gnm_ext`)
+- `GET /api/v1/gnm/status` (560) → `{sdk_present, model_cached, model_url, model_dir, saved_identities}`
+- `POST /api/v1/gnm/render` (561) → validated job creation (`201 {job_id}`; 400 on empty items, >24 items, unknown expression codes, bad intensity/angle/blend, character-project mismatch)
+- `GET /api/v1/gnm/jobs/{jobId}` (562) → job status struct (strict job-id sanitization against path traversal; 400 bad id, 404 missing)
+- `POST /api/v1/gnm/jobs/{jobId}/cancel` (563) → kills worker PID and marks status `cancelled`
+- `PUT /api/v1/gnm/identities/{charId}` (564) → saves per-character identity preset to `settings_kv`
+
+### Honest scope & limitations
+- GNM 3D renders are **clean parametric 3D head sculptures** (skin + eyes + teeth + tongue geometry, no hair or photographic skin texture). They are designed as **3D expression/blocking references** for AI image models and layout/acting reference, not photoreal final portraits on their own.
+- Character facial identity in GNM is controlled by parametric seed + class rather than reconstructed from a character's uploaded photo: GNM's monocular photo-fitting package (`gnm.prediction`, requiring LiteRT/JAX/optimization checkpoints) is **not** bundled because of its heavy dependencies and this machine's 8 GB RAM constraint. Pair GNM expression refs with your character's identity/face references in the Image Generator to transfer the expression onto your character's likeness.
+- `ExpressionSampler` / `IdentitySampler` CVAE decoders are trained for GNM **v3** (`gnm/shape/semantic_sampler.py` `_EXPRESSION_DECODER_PATHS` keyed `V3`), which is why the integration pins **GNM Head v3** weights.
+
+---
+
 ## 2. Backend & schema reference (added in this release)
 
 - **Migrations (`server/schema.blood`):**
@@ -153,6 +203,12 @@ Browser E2E runs (headless Chromium via Playwright, isolated server on port `809
 - **Scene → Board bridge E2E: PASS**
   - `openSendToBoardModalFromSceneNodes` from Scene Canvas listed boards and placed the media card onto `Ferry Env Verify 3` (verified in `GET /api/v1/boards/{id}` nodes), without copying the media file.
 - **Earlier session E2E (`262baa0`) verified:** inline two-step prompt refine writes refined text into `#cv-imgpanel` textarea with progress bar and no modal; canvas wire/drop auto-insert into `P.refs` with role chips and model auto-switch; no duplicate placeholders on rapid clicks/key-repeat; candidate 0 bound onto original card; recover-media restores unreferenced succeeded takes; embedded 3D Stage loads `<DirectorStudio>`, saves to SQLite `stage_scenes` with rev checks, captures PNG still and records H.264 MP4 take onto canvas with `lineage` wires and 0 external network requests.
+- **GNM 3D Expressions verification:**
+  - `blood check .` passed, `blood lint .` exit 0, `blood test` **146/146 passed** (includes `gnm_api_tests.blood` covering status, identity save/load KV, all render validation errors without spawning jobs, strict job-id rejection/404, and status JSON decoding; test fake files cleaned), `blood build server.main` passed.
+  - Offline Python render verified visually (front, 3/4-left and profile-left sheets; 6- and 9-tile composites — crisp iris/pupil/catchlight eyes, teeth/tongue, distinct expressions, deterministic identity).
+  - Full browser E2E on isolated server passed (`GNM FULL E2E PASS`): Character Bible `#cd-gnm-expr` entry, cached-model badge, default 9-expression render via UI with 9 HTTP-200 images, `Save to Character Refs` (9 `expression` + 1 `expression_sheet` rows verified via API), identity seed `777` persisted in server KV and restored after close/reopen, job `Cancel` reaching `cancelled`, `.obj` mesh export valid and HTTP 200, Design board `GNM Expressions` button, `Place on Canvas` adding native `image_ref` cards to board canvas, `Use in Image Generator` opening `#cv-imgpanel` with expression refs and `Facial expression:` prompt phrase, and character-card context menu entry with preselected character — 0 page errors.
+  - Live server `http://127.0.0.1:8080` API render job tested directly: 2-tile render completed `done` 100% in ~5s via detached worker and both tile PNGs + composite `sheet.png` returned HTTP 200 on `/media/gnm/…` (test job files then removed without touching character refs).
+
 - **JS module graph check:** `vm.SourceTextModule` + `link()` from `js/app.js` links **41 ES modules** cleanly with all named imports/exports resolved.
 
 ---
