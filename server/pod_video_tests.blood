@@ -1,0 +1,177 @@
+namespace server
+
+priv fn pvt_count(s: str, needle: str) -> i64 {
+    if needle.is_empty() { return 0 }
+    s.split(needle).len().to_i64() - 1
+}
+
+priv fn pvt_node(g: str, id: str) -> str {
+    let key = "\"${id}\":{"
+    let start = g.find(key) ?? std.u64.MAX
+    if start == std.u64.MAX { return "" }
+    let stop = g.find_from("}}", start) ?? std.u64.MAX
+    if stop == std.u64.MAX || stop <= start { return "" }
+    g[start..(stop + 2)].clone()
+}
+
+test "PodVideo H3 fl2va opts graph steps scale fit and seed sanitization" {
+    let loras: Vec<PodGraphLora> = Vec.new()
+    let evil = "Motion \"fast\" \n line two **bold** \\ {brace} 😈"
+    let g = build_h3_pod_video_graph_opts(evil, 864, 480, 124, 4_000_000_000_000_000_000, "flicklong/in s.png", "flicklong/end.png", loras.view_of(), 4)
+    assert std.json.format_pretty(g)?.len() > 0
+    assert pvt_node(g, "sched").contains("\"steps\":4")
+    assert pvt_node(g, "sched").contains("\"model\":[\"lora\",0]")
+    assert pvt_node(g, "cond").contains("\"width\":864,\"height\":480,\"length\":124")
+    assert pvt_node(g, "cond").contains("\"first_frame\":[\"start_scale\",0]")
+    assert pvt_node(g, "cond").contains("\"last_frame\":[\"end_scale\",0]")
+    assert pvt_node(g, "start_scale").contains("\"class_type\":\"ImageScale\"")
+    assert pvt_node(g, "start_scale").contains("\"image\":[\"start_load\",0],\"upscale_method\":\"lanczos\",\"width\":864,\"height\":480,\"crop\":\"center\"")
+    assert pvt_node(g, "end_scale").contains("\"width\":864,\"height\":480,\"crop\":\"center\"")
+    assert pvt_node(g, "start_load").contains("\"image\":\"flicklong/in s.png\"")
+    assert pvt_node(g, "cond").contains("\"prompt\":${std.json.encode(evil)}")
+    assert !pvt_node(g, "cond").contains("\"negative\"")
+    assert pvt_node(g, "noise").contains("\"noise_seed\":9007199254740991")
+
+    let neg_seed = build_h3_pod_video_graph_opts("p", 864, 480, 107, -9, "", "", loras.view_of(), 0)
+    assert pvt_node(neg_seed, "noise").contains("\"noise_seed\":0")
+    assert pvt_node(neg_seed, "sched").contains("\"steps\":8")
+    assert !neg_seed.contains("\"first_frame\"")
+    assert !neg_seed.contains("\"last_frame\"")
+
+    let wrapper = build_h3_pod_video_graph("p", 864, 480, 107, 5, "", "", loras.view_of())
+    assert pvt_node(wrapper, "sched").contains("\"steps\":8")
+    assert h3_frames_for_seconds(15) == 362
+}
+
+test "PodVideo H3 ref2va graph exact autogrow keys links and audio pairing" {
+    let loras: Vec<PodGraphLora> = Vec.new()
+    let imgs = ["flicklong/r0.png", "flicklong/r1.png"].to_vec()
+    let vids = ["flicklong/v0.mp4", "flicklong/v1.mp4"].to_vec()
+    let flags = [true, false].to_vec()
+    let auds = ["flicklong/a0.wav", "flicklong/a1.wav"].to_vec()
+    let g = build_h3_ref_video_graph("Use refs", 864, 480, 124, 77, imgs.view_of(), vids.view_of(), flags.view_of(), auds.view_of(), loras.view_of(), 8, "match")
+    assert std.json.format_pretty(g)?.len() > 0
+    let cond = pvt_node(g, "cond")
+    assert cond.contains("\"class_type\":\"MiniMaxH3ReferenceToVideo\"")
+    assert cond.contains("\"ref_images.ref_image_0\":[\"rimg0\",0]")
+    assert cond.contains("\"ref_images.ref_image_1\":[\"rimg1\",0]")
+    assert !cond.contains("ref_images.ref_image_2")
+    assert cond.contains("\"ref_videos.ref_video_0\":[\"rgvc0\",0]")
+    assert cond.contains("\"ref_videos.ref_video_1\":[\"rgvc1\",0]")
+    assert !cond.contains("ref_videos.ref_video_2")
+    assert cond.contains("\"ref_video_audios.ref_video_audio_0\":[\"rgvc0\",1]")
+    assert !cond.contains("ref_video_audios.ref_video_audio_1")
+    assert !cond.contains("ref_video_audios.ref_video_audio_2")
+    assert cond.contains("\"ref_audios.ref_audio_0\":[\"raud0\",0]")
+    assert cond.contains("\"ref_audios.ref_audio_1\":[\"raud1\",0]")
+    assert !cond.contains("ref_audios.ref_audio_2")
+    assert cond.contains("\"ref_image_size\":\"match\"")
+    assert cond.contains("\"vae\":[\"vae\",0]") && cond.contains("\"audio_vae\":[\"avae\",0]")
+    assert !cond.contains("\"negative\"")
+
+    assert pvt_node(g, "rimg0").contains("\"class_type\":\"LoadImage\"")
+    assert pvt_node(g, "rvid0").contains("\"class_type\":\"LoadVideo\"")
+    assert pvt_node(g, "rvid0").contains("\"file\":\"flicklong/v0.mp4\"")
+    assert pvt_node(g, "rgvc0").contains("\"class_type\":\"GetVideoComponents\"")
+    assert pvt_node(g, "rgvc0").contains("\"video\":[\"rvid0\",0]")
+    assert pvt_node(g, "raud1").contains("\"class_type\":\"LoadAudio\"")
+    assert pvt_node(g, "raud1").contains("\"audio\":\"flicklong/a1.wav\"")
+    assert pvt_node(g, "rlora").contains("minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors")
+    assert pvt_node(g, "unet").contains("Minimax H3/minimax_h3_ref2va_pruned_int8_convrot.safetensors")
+    assert pvt_node(g, "sampler").contains("res_multistep")
+    assert pvt_node(g, "sched").contains("\"scheduler\":\"simple\",\"steps\":8")
+    assert pvt_node(g, "samp").contains("\"latent_image\":[\"cond\",1]")
+    assert pvt_node(g, "adecode").contains("\"vae\":[\"avae\",0]")
+    assert pvt_node(g, "save").contains("\"filename_prefix\":\"flicklong/podrefvid\"")
+
+    let gmax = build_h3_ref_video_graph("m", 864, 480, 107, 1, imgs.view_of(), vids.view_of(), flags.view_of(), auds.view_of(), loras.view_of(), 6, "max")
+    assert pvt_node(gmax, "cond").contains("\"ref_image_size\":\"max\"")
+    assert pvt_node(gmax, "sched").contains("\"steps\":6")
+    assert pvt_count(gmax, "\"class_type\":\"LoadImage\"") == 2
+    assert pvt_count(gmax, "\"class_type\":\"LoadVideo\"") == 2
+    assert pvt_count(gmax, "\"class_type\":\"LoadAudio\"") == 2
+
+    let many_imgs = ["a","b","c","d","e","f","g","h","i","j","k","l"].to_vec()
+    let gm = build_h3_ref_video_graph("cap", 864, 480, 124, 1, many_imgs.view_of(), vids.view_of(), flags.view_of(), auds.view_of(), loras.view_of(), 8, "match")
+    assert std.json.format_pretty(gm)?.len() > 0
+    assert pvt_count(gm, "\"class_type\":\"LoadImage\"") == 9
+    assert pvt_node(gm, "cond").contains("\"ref_images.ref_image_8\"")
+    assert !pvt_node(gm, "cond").contains("ref_image_9")
+}
+
+test "PodVideo ref legend and mention mapping ordinals" {
+    let flags = [true, false].to_vec()
+    let leg = h3_ref_prompt_legend("Base prompt", 2, flags.view_of(), 1)
+    assert leg.starts_with("Base prompt\nReferences: ")
+    assert leg.contains("<Picture 1> = image ref 1")
+    assert leg.contains("<Picture 2> = image ref 2")
+    assert leg.contains("<Audio 1> = soundtrack of <Video 1>")
+    assert leg.contains("<Video 1> = video ref 1")
+    assert leg.contains("<Video 2> = video ref 2")
+    assert leg.contains("<Audio 2> = audio ref 1")
+    assert !leg.contains("<Audio 3>")
+
+    let mm = r#"[{"token":"@Audio1","kind":"audio","index":0},{"token":"@Pic","kind":"image","index":0},{"token":"@V","kind":"video","index":1}]"#
+    let mapped = map_mentions_to_h3_refs("Look at @Pic and @V then @Audio1 (not @Picture)", mm, 2)
+    assert mapped.contains("Look at <Picture 1> and <Video 2> then <Audio 3> (not @Picture)")
+    assert !mapped.contains("@Pic ") && !mapped.contains("@Audio1")
+    assert mapped.contains("<Picture 1> = image ref 1")
+    assert mapped.contains("<Audio 3>")
+
+    let prefix_mm = r#"[{"token":"@A","kind":"image","index":0},{"token":"@AB","kind":"image","index":1}]"#
+    let mapped2 = map_mentions_to_h3_refs("@AB and @A", prefix_mm, 0)
+    assert mapped2.starts_with("<Picture 2> and <Picture 1>")
+
+    let empty_mm = map_mentions_to_h3_refs("plain \"quoted\" prompt", "", 0)
+    assert empty_mm == "plain \"quoted\" prompt"
+}
+
+test "PodVideo LTX opts silent mux omits audio link and keeps seed deterministic" {
+    let loras: Vec<PodGraphLora> = Vec.new()
+    let silent = build_ltx25_video_graph_opts("Silent shot", "bad, blur", 672, 384, 121, 100, "", "", loras.view_of(), false, false)
+    assert std.json.format_pretty(silent)?.len() > 0
+    let sv = pvt_node(silent, "save")
+    assert sv.contains("\"class_type\":\"VHS_VideoCombine\"")
+    assert sv.contains("\"images\":[\"save_dec\",0]")
+    assert !sv.contains("\"audio\":")
+    assert !silent.contains("LTXVAudioVAEDecode")
+    assert silent.contains("\"class_type\":\"LTXVEmptyLatentAudio\"")
+    assert pvt_node(silent, "t1_noise").contains("\"noise_seed\":100")
+
+    let loud = build_ltx25_video_graph_opts("Loud shot", "", 672, 384, 121, 100, "flicklong/s.png", "", loras.view_of(), false, true)
+    assert pvt_node(loud, "save").contains("\"audio\":[\"save_snd\",0]")
+    assert loud.contains("LTXVAudioVAEDecode")
+
+    let fin = build_ltx25_video_graph_opts("Two pass", "", 672, 384, 121, 100, "flicklong/s.png", "flicklong/e.png", loras.view_of(), true, false)
+    assert std.json.format_pretty(fin)?.len() > 0
+    assert pvt_node(fin, "t1_noise").contains("\"noise_seed\":100")
+    assert pvt_node(fin, "f_noise").contains("\"noise_seed\":101")
+    assert !pvt_node(fin, "save").contains("\"audio\":")
+    assert pvt_node(fin, "f_g0").contains("\"strength\":1.0")
+    let fin_one = build_ltx25_video_graph_opts("Two pass one", "", 672, 384, 121, 100, "flicklong/s.png", "", loras.view_of(), true, false)
+    assert pvt_node(fin_one, "f_i2v").contains("\"strength\":1.0")
+}
+
+test "PodVideo pod manifests and pure cost estimates cover new video models" {
+    let rf = pod_model_required_files("h3-pod-ref-video")
+    assert rf.len() == 5
+    assert rf.contains("diffusion_models/Minimax H3/minimax_h3_ref2va_pruned_int8_convrot.safetensors")
+    assert rf.contains("loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors")
+    assert rf.contains("vae/minimax_h3_audio_vae_fp32.safetensors")
+    let ids = pod_model_fetch_ids("h3-pod-ref-video")
+    assert ids.len() == 5
+    assert ids.contains("ref2va") && ids.contains("ref_turbo8") && ids.contains("text_encoder")
+    assert std.text.join(pod_model_required_files("h3-pod-video-fast"), "|") == std.text.join(pod_model_required_files("h3-pod-video"), "|")
+    assert std.text.join(pod_model_fetch_ids("h3-pod-video-fast"), "|") == std.text.join(pod_model_fetch_ids("h3-pod-video"), "|")
+    assert pod_model_required_files("podwf_custom1").len() == 0
+
+    let img_c = pod_est_cost_micros("h3-pod-image", 1024, 1024, 0)
+    assert img_c == pod_est_cost_micros("h3-pod-still", 1024, 1024, 0) && img_c > 0
+    let v5 = pod_est_cost_micros("h3-pod-video", 864, 480, 5000)
+    let vf5 = pod_est_cost_micros("h3-pod-video-fast", 864, 480, 5000)
+    let vr5 = pod_est_cost_micros("h3-pod-ref-video", 864, 480, 5000)
+    assert v5 > 0 && vf5 < v5 && vr5 > v5
+    let v_std = pod_est_cost_micros("h3-pod-video", 1056, 608, 5000)
+    assert v_std >= v5
+    assert pod_est_cost_micros("ltx-pod-video", 672, 384, 5000) > 0
+}

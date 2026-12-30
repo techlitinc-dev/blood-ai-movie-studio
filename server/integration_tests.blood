@@ -281,8 +281,9 @@ test "timeline auto-edit and export worker render real H.264 MP4 with EDL and CS
         std.sys.arg(mut pcmd, disk_mp4.clone())
         let probe = std.sys.Process.run(pcmd)?
         assert probe.stdout.contains("h264")
-        assert probe.stdout.contains("1280")
-        assert probe.stdout.contains("536")
+        let exp_dims = export_dims_for("1080p", p.aspect_ratio)
+        assert probe.stdout.contains("${exp_dims.0}")
+        assert probe.stdout.contains("${exp_dims.1}")
 
         // Cleanup exported artifacts and work directory
         rm_file_quiet(disk_mp4)

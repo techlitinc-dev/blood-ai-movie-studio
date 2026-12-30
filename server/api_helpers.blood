@@ -129,6 +129,7 @@ pub struct PatchProjectBody {
     pub world_summary: Option<str> = .None,
     pub genre: Option<str> = .None,
     pub lens_kit: Option<str> = .None,
+    pub video_model: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -312,7 +313,8 @@ pub fn patch_project_full(id: str, body: PatchProjectBody) -> ProjectRow needs {
     let world_summary = body.world_summary.clone() ?? cur.world_summary
     let genre = body.genre.clone() ?? cur.genre
     let lens_kit = body.lens_kit.clone() ?? cur.lens_kit
-    let _ = q_exec(sql"UPDATE projects SET name = ${name}, logline = ${logline}, style_name = ${style_name}, style_prompt = ${style_prompt}, memory_text = ${memory_text}, approval_mode = ${approval_mode}, provider = ${provider}, daily_cap_cents = ${daily_cap}, active_act_id = ${active_act}, active_scene_id = ${active_scene}, world_summary = ${world_summary}, genre = ${genre}, lens_kit = ${lens_kit}, rev = rev + 1 WHERE id = ${id}")?
+    let video_model = body.video_model.clone() ?? cur.video_model
+    let _ = q_exec(sql"UPDATE projects SET name = ${name}, logline = ${logline}, style_name = ${style_name}, style_prompt = ${style_prompt}, memory_text = ${memory_text}, approval_mode = ${approval_mode}, provider = ${provider}, daily_cap_cents = ${daily_cap}, active_act_id = ${active_act}, active_scene_id = ${active_scene}, world_summary = ${world_summary}, genre = ${genre}, lens_kit = ${lens_kit}, video_model = ${video_model}, rev = rev + 1 WHERE id = ${id}")?
     get_project(id)?
 }
 

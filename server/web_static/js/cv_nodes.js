@@ -5,9 +5,11 @@ import {
   CV, extraFor, nodeColor, isSectionCollapsed, isDarkHex, tintHex, takeForNode, genForNode,
   entityInfo, nodeDims, isDraftTake, nodePrompt, nodeDisplayTitle, shotForNode, sizeLabel,
   visibleNodesForRender, isGeomLocked, resolveImageSrc, resolveVideoSrc, resolveAudioInfo,
-  modelLabel, costLabel, genExactCostLabel, runBatchAndSync, runBatch, toastWithUndo, getPrefs, undoCanvasLocal,
+  modelLabel, modelInfo, costLabel, genExactCostLabel, runBatchAndSync, runBatch, toastWithUndo, getPrefs, undoCanvasLocal,
   openColorRowAt, svgIconRaw, isMediaUrl,
 } from './cv_util.js';
+import { formatMoneyMicros } from './cv_image_studio.js';
+import { podProgressInfo, podSigTag, findAbcVariantGroup } from './cv_video_panel.js';
 
 const COPY_IC = svgIconRaw('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>', 12);
 const HEART_IC = svgIconRaw('<path d="M12 20s-7-4.3-7-9.5A3.5 3.5 0 0 1 12 8a3.5 3.5 0 0 1 7 2.5C19 15.7 12 20 12 20z"/>', 14);
@@ -16,6 +18,23 @@ const EXPAND_IC = svgIconRaw('<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>
 const DOWN_IC = svgIconRaw('<path d="M12 4v12M7 11l5 5 5-5M5 20h14"/>', 14);
 const CIRCLE_CHECK = svgIconRaw('<circle cx="12" cy="12" r="8"/><path d="M9 12l2 2 4-4"/>', 20);
 const PENCIL_IC = svgIconRaw('<path d="M4 20l4-1L19 8l-3-3L5 16z"/>', 12);
+const LOOP_IC = svgIconRaw('<path d="M17 2l4 4-4 4"/><path d="M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4"/><path d="M21 13v2a3 3 0 0 1-3 3H3"/>', 12);
+const STEP_PREV_IC = svgIconRaw('<path d="M6 5v14M19 6l-9 6 9 6z"/>', 12);
+const STEP_NEXT_IC = svgIconRaw('<path d="M18 5v14M5 6l9 6-9 6z"/>', 12);
+const FULLSCREEN_IC = svgIconRaw('<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>', 11);
+
+function isVideoUrlStr(s) {
+  return /\.(mp4|webm|mov|mkv)(\?|$)/i.test(String(s || ''));
+}
+
+function placeholderCostLabel(g) {
+  const m = g && modelInfo(g.model);
+  if ((g && g.provider === 'local') || (m && m.provider === 'local') || (g && g.model === 'studio_animatic')) return 'Free · local';
+  const cents = (g && Number(g.est_cost_cents)) || 0;
+  if (cents > 0) return formatMoneyMicros(cents * 10000) + ' est.';
+  if (m && Number(m.cost_usd_micros) > 0) return formatMoneyMicros(Number(m.cost_usd_micros)) + ' est.';
+  return 'Est. n/a';
+}
 
 function escAttr(v) { return esc(v); }
 
@@ -111,6 +130,8 @@ function hoverActionsHtml(n) {
   btns.push(`<button type="button" class="cv-ha-btn" data-act="wire-ref" title="Use as reference — drag or click to wire">${icon('link', 13)}<span>Use ref</span></button>`);
   btns.push(`<button type="button" class="cv-ha-btn" data-act="download" title="Download">${icon('download', 13)}</button>`);
   if (isVid) btns.push(`<button type="button" class="cv-ha-btn" data-act="extract-menu" title="Extract frame">${icon('frame', 13)}<span>Frame</span></button>`);
+  if (isVid && findAbcVariantGroup(n).some(it => it.url)) btns.push(`<button type="button" class="cv-ha-btn" data-act="compare-takes" title="Compare A/B/C variant takes"><span>A/B/C</span></button>`);
+  if (isVid) btns.push(`<button type="button" class="cv-ha-btn" data-act="open-video-panel" title="Video settings">${icon('settings', 13)}<span>Video</span></button>`);
   btns.push(`<button type="button" class="cv-ha-btn" data-act="retry" title="Re-run / Regenerate">${icon('undo', 13)}</button>`);
   return `<div class="cv-hover-actions" data-stop-drag="1">${btns.join('')}</div>`;
 }
@@ -119,7 +140,8 @@ function mediaCardHtml(n) {
   const st = genStateForCard(n);
   const { t, g } = st;
   const isVid = isVideoNodeKind(n);
-  const srcImg = isVid ? ((t && t.thumb_path) ? mediaUrl(t.thumb_path) : (resolveImageSrc(n) || '')) : resolveImageSrc(n);
+  let srcImg = isVid ? ((t && t.thumb_path) ? mediaUrl(t.thumb_path) : (resolveImageSrc(n) || '')) : resolveImageSrc(n);
+  if (srcImg && isVideoUrlStr(srcImg)) srcImg = '';
   const titleText = nodeDisplayTitle(n);
   const promptText = nodePrompt(n);
   const draft = isDraftTake(n, t, g) || (g && modelLabel(g.model).toLowerCase().includes('draft'));
@@ -134,47 +156,85 @@ function mediaCardHtml(n) {
   if (busy) {
     boxInner += `<div class="cv-state-overlay cv-busy-ov"><div class="cv-spinner"></div><b>${esc(busy)}</b></div>`;
   } else if (st.active) {
-    const lbl = g.status === 'queued' || g.status === 'submitted' || t && t.status === 'queued' ? 'Queued…' : 'Rendering…';
+    const isPodGen = !!(g && (g.provider === 'runpod_pod' || g.provider_job_id === 'pod_wait'));
+    const podInfo = isPodGen ? podProgressInfo(g) : null;
+    let lbl = ((g && (g.status === 'queued' || g.status === 'submitted')) || (t && t.status === 'queued')) && (!g || g.provider_job_id !== 'pod_wait') ? 'Queued…' : 'Rendering…';
+    if (podInfo) lbl = podInfo.label;
     const p = g && g.progress ? (g.progress > 1 ? g.progress : g.progress * 100) : 0;
     boxInner += `<div class="cv-state-overlay cv-running-ov">
       <div class="cv-run-state-card">
         <div class="cv-spinner"></div><b>${esc(lbl)}</b>
+        ${podInfo && podInfo.sub ? `<div class="vp-pod-sub">${esc(podInfo.sub)}</div>` : ''}
         ${p > 0 ? `<div class="cv-prog-track"><div class="cv-prog-fill" style="width:${Math.min(100, Math.max(2, p))}%"></div></div><span class="cv-prog-pct">${Math.round(p)}%</span>` : '<div class="cv-shimmer-bar"></div>'}
         ${g ? `<button type="button" class="cv-cancel-link" data-act="cancel-gen" data-gid="${esc(g.id)}">Cancel</button>` : ''}
       </div>
     </div>`;
-  } else if (st.failed && !srcImg) {
+  } else if (st.failed && (!srcImg || (isVid && !(t && t.status === 'succeeded' && t.asset_path)))) {
     const err = (g && g.error) || (t && t.error) || 'Generation failed';
+    const errStr = String(err);
+    const mdl = modelInfo((g && g.model) || (t && t.model) || '');
+    const amode = (mdl && mdl.video_audio_mode) || '';
+    const modLike = /flag|blocked|safety|moderation|audio/i.test(errStr);
+    const noAudioBtn = modLike && amode.startsWith('toggle_')
+      ? `<button type="button" class="cv-run-pill small vp-noaudio-btn" data-act="retry-no-audio" title="Retry with generate_audio=false">Turn sound off &amp; retry</button>` : '';
+    const alwaysHint = modLike && amode === 'always'
+      ? `<div class="vp-fail-hint">H3 sound cannot be turned off — strip sound after render once picture succeeds or try different prompt.</div>` : '';
+    const toggleHint = noAudioBtn ? `<div class="vp-fail-hint">Audio/moderation flag — retry with sound off to isolate picture.</div>` : '';
     boxInner += `<div class="cv-state-overlay cv-fail-ov">
-      <div class="cv-fail-card"><div class="cv-fail-title">Generation failed</div><div class="cv-fail-msg">${esc(String(err).slice(0, 180))}</div>
-      <div class="cv-fail-btns"><button type="button" class="cv-run-pill small" data-act="retry">Retry</button></div></div>
+      <div class="cv-fail-card"><div class="cv-fail-title">Generation failed</div><div class="cv-fail-msg vp-fail-msg" title="${escAttr(errStr)}">${esc(errStr.slice(0, isVid ? 420 : 180))}</div>
+      ${toggleHint}${alwaysHint}
+      <div class="cv-fail-btns vp-fail-btns"><button type="button" class="cv-run-pill small" data-act="retry">Retry</button>${noAudioBtn}</div></div>
     </div>`;
   } else if (st.staged || (!st.hasImg && isImageNodeKind(n) && !t && !srcImg)) {
-    const kindTitle = isVid ? 'Video' : (n.title || 'Image');
-    const subTitle = isVid ? 'Ready to generate video' : (n.title && n.title.includes('Camera') ? 'Ready to change camera angle' : 'Ready to generate image');
-    const cost = g ? (isVid ? costLabel(g.est_cost_cents, g.provider) : genExactCostLabel(g)) : 'Free';
-    const canImgPanel = isImageNodeKind(n) && (!t || t.kind !== 'video');
-    boxInner += `<div class="cv-staged-box ${srcImg ? 'over-img' : ''}">
-      <div class="cv-staged-center">
-        <div class="cv-staged-ic">${icon(isVid ? 'video' : 'image', 24)}</div>
-        <b>${esc(kindTitle)}</b>
-        <span>${esc(subTitle)}</span>
-        <div class="cv-staged-run-row">
-          <button type="button" class="cv-run-pill" data-act="run-gen" data-gid="${esc(g ? g.id : '')}" data-stop-drag="1">${icon('play', 11)} <span>Run</span><em>${esc(cost)}</em></button>
-          ${canImgPanel ? `<button type="button" class="cv-staged-set-btn" data-act="open-img-panel" title="Image generation settings" data-stop-drag="1">${icon('settings', 14)}</button>` : ''}
+    const cost = g ? (isVid ? placeholderCostLabel(g) : genExactCostLabel(g)) : 'Free';
+    const canImgPanel = !isVid && isImageNodeKind(n) && (!t || t.kind !== 'video');
+    if (isVid) {
+      const vpTitle = (n.title || '').trim() || ((g && g.model === 'h3-pod-ref-video') ? 'Omni Reference' : 'Image to Video');
+      const vpSub = (n.body && n.body.trim()) || 'Ready to generate video';
+      const ml = modelLabel((g && g.model) || (t && t.model) || '') || 'Video model';
+      const d = nodeDims(n, t, g);
+      const durMs = (g && g.duration_ms) || (t && t.duration_ms) || 5000;
+      const durTxt = `${(durMs / 1000).toFixed(2).replace(/\.00$/, '')}s`;
+      const summary = `${ml} · ${durTxt}${d.w && d.h ? ` · ${d.w}×${d.h}` : ''}`;
+      boxInner += `<div class="cv-staged-box vp-staged-box">
+        <div class="vp-placeholder-card">
+          <div class="vp-ph-icon">${CIRCLE_CHECK}</div>
+          <div class="vp-ph-title">${esc(vpTitle)}</div>
+          <div class="vp-ph-sub">${esc(vpSub)}</div>
+          <div class="vp-ph-meta" title="${escAttr(summary)}">${esc(summary)}</div>
+          ${promptText ? `<div class="vp-ph-prompt" title="${escAttr(promptText)}">${esc(promptText)}</div>` : ''}
+          <div class="vp-ph-actions" data-stop-drag="1">
+            <button type="button" class="vp-ph-run" data-act="run-gen" data-gid="${esc(g ? g.id : '')}" data-stop-drag="1" title="Run staged video generation">${icon('play', 11)} <span>Run</span><em>${esc(cost)}</em></button>
+            <button type="button" class="vp-ph-gear" data-act="open-video-panel" title="Video settings — Frame to Video / Omni Reference" data-stop-drag="1">${icon('settings', 15)}</button>
+          </div>
+          <button type="button" class="vp-ph-settings-link" data-act="open-video-panel" data-stop-drag="1">Frame / Omni settings</button>
         </div>
-      </div>
-    </div>`;
+      </div>`;
+    } else {
+      const kindTitle = n.title || 'Image';
+      const subTitle = n.title && n.title.includes('Camera') ? 'Ready to change camera angle' : 'Ready to generate image';
+      boxInner += `<div class="cv-staged-box ${srcImg ? 'over-img' : ''}">
+        <div class="cv-staged-center">
+          <div class="cv-staged-ic">${icon('image', 24)}</div>
+          <b>${esc(kindTitle)}</b>
+          <span>${esc(subTitle)}</span>
+          <div class="cv-staged-run-row">
+            <button type="button" class="cv-run-pill" data-act="run-gen" data-gid="${esc(g ? g.id : '')}" data-stop-drag="1">${icon('play', 11)} <span>Run</span><em>${esc(cost)}</em></button>
+            ${canImgPanel ? `<button type="button" class="cv-staged-set-btn" data-act="open-img-panel" title="Image generation settings" data-stop-drag="1">${icon('settings', 14)}</button>` : ''}
+          </div>
+        </div>
+      </div>`;
+    }
   } else if (!srcImg && isImageNodeKind(n) && (t && t.status === 'succeeded')) {
     boxInner += `<div class="cv-state-overlay"><div class="muted">Image unavailable</div><button type="button" class="btn sm" data-act="retry">Retry</button></div>`;
   }
 
-  if (!st.staged && !st.active && !busy && srcImg) boxInner += hoverActionsHtml(n);
+  if (!st.staged && !st.active && !busy && (srcImg || (isVid && resolveVideoSrc(n)))) boxInner += hoverActionsHtml(n);
 
   const footMeta = isImageNodeKind(n) && !promptText
     ? `<div class="cv-img-foot-title" title="${escAttr(titleText)}">${esc(titleText)}</div><div class="cv-meta-line">${metaLine(n)}</div>`
     : `<div class="cv-meta-line">${metaLine(n)}</div>`;
-  const foot = `<div class="cv-media-footer">${footMeta}${promptBlockHtml(n, promptText)}</div>`;
+  const foot = isVid && st.staged ? '' : `<div class="cv-media-footer">${footMeta}${promptBlockHtml(n, promptText)}</div>`;
   const linkedBadge = n.kind === 'gen_frame' || n.kind === 'gen_video'
     ? (CV.edges.some(e => e.dst_id === n.id && e.role === 'prompt') ? `<div class="cv-linked-pill" title="Prompt linked from text note">${icon('link', 11)} Linked</div>` : '') : '';
 
@@ -314,7 +374,8 @@ function shortDur(ms) {
 }
 
 function fallbackCardHtml(n) {
-  const img = resolveImageSrc(n);
+  const rawImg = resolveImageSrc(n);
+  const img = rawImg && !isVideoUrlStr(rawImg) ? rawImg : '';
   const bodyTxt = n.body && !isMediaUrl(n.body) ? n.body : '';
   return `${nodeTopToolbarHtml(n, n.title || n.kind)}
     <div class="cv-media-card cv-fallback-card">
@@ -357,7 +418,8 @@ function nodeSig(n) {
     nodeColor(n.id), isSectionCollapsed(n.id), Number(extraFor(n.id).favorite || 0),
     t ? [t.id, t.status, t.asset_path, t.thumb_path, t.prompt, t.model, t.error, t.duration_ms, t.label, t.in_use] : '',
     te ? [te.width, te.height, te.is_draft] : '',
-    g ? [g.id, g.status, g.progress, g.error, g.model, g.prompt, g.est_cost_cents, g.params_json || ''] : '',
+    g ? [g.id, g.status, g.progress, g.error, g.model, g.prompt, g.est_cost_cents, g.params_json || '', g.provider_job_id || '', podSigTag(g)] : '',
+    n.body || '', isVideoNodeKind(n) ? findAbcVariantGroup(n).filter(x => x.url).length : 0,
     resolveImageSrc(n), isVideoNodeKind(n) ? resolveVideoSrc(n) : '',
     a ? [a.src, a.durationMs, a.asset ? a.asset.peaks_json : ''] : '',
     ent ? [ent.title, ent.img, ent.sub] : '',
@@ -579,8 +641,18 @@ function buildVideoEntry(n, src) {
     <video class="cv-pooled-video" muted loop playsinline preload="metadata"></video>
     ${isDraftBadgeSlot(n) ? `<span class="cv-draft-badge cv-vslot-draft">Draft</span>` : ''}
     <button type="button" class="cv-vid-center-play" title="Play / pause">${icon('play', 22)}</button>
+    <div class="cv-vid-extra-bar">
+      <div class="cv-vx-group">
+        <input type="range" class="cv-vx-vol" min="0" max="1" step="0.05" value="0" title="Volume (slide above 0 to unmute)" />
+        <button type="button" class="cv-vx-btn on" data-vx="loop" title="Loop playback (on)">${LOOP_IC}</button>
+        <button type="button" class="cv-vx-btn" data-vx="prev" title="Previous frame (-1/24s)">${STEP_PREV_IC}</button>
+        <button type="button" class="cv-vx-btn" data-vx="next" title="Next frame (+1/24s)">${STEP_NEXT_IC}</button>
+        <select class="cv-vx-rate" title="Playback speed"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="1.5">1.5x</option><option value="2">2x</option></select>
+        <button type="button" class="cv-vx-btn" data-vx="fs" title="Fullscreen video">${FULLSCREEN_IC}</button>
+      </div>
+    </div>
     <div class="cv-vid-controls">
-      <button type="button" class="cv-vc-play" title="Play / pause">${icon('pause', 11)}</button>
+      <button type="button" class="cv-vc-play" title="Play / pause">${icon('play', 11)}</button>
       <input type="range" class="cv-vc-scrub" min="0" max="1000" step="1" value="0" />
       <span class="cv-vc-time">0:00</span>
       <button type="button" class="cv-vc-mute" title="Mute / unmute">${icon('audio', 12)}</button>
@@ -593,14 +665,22 @@ function buildVideoEntry(n, src) {
   const muteBtn = slot.querySelector('.cv-vc-mute');
   const timeEl = slot.querySelector('.cv-vc-time');
   const errEl = slot.querySelector('.cv-vid-err');
+  const volInput = slot.querySelector('.cv-vx-vol');
+  const loopBtn = slot.querySelector('[data-vx="loop"]');
+  const rateSel = slot.querySelector('.cv-vx-rate');
 
-  const entry = { slot, video, src, autoPlaying: false, userPaused: false, scrubbing: false, nodeId: n.id };
+  const entry = { slot, video, src, autoPlaying: false, userPaused: false, scrubbing: false, nodeId: n.id, loop: true };
 
   const refreshChrome = () => {
     const playing = !video.paused && !video.ended;
     centerBtn.style.display = playing ? 'none' : 'flex';
     playBtn.innerHTML = icon(playing ? 'pause' : 'play', 11);
     muteBtn.style.opacity = video.muted ? '0.55' : '1';
+    if (volInput && document.activeElement !== volInput) volInput.value = String(video.muted ? 0 : video.volume);
+    if (loopBtn) {
+      loopBtn.classList.toggle('on', !!video.loop);
+      loopBtn.title = video.loop ? 'Loop playback (on)' : 'Loop playback (off)';
+    }
     if (!entry.scrubbing && video.duration && isFinite(video.duration)) {
       scrub.value = String(Math.round((video.currentTime / video.duration) * 1000));
     }
@@ -625,8 +705,55 @@ function buildVideoEntry(n, src) {
   muteBtn.addEventListener('click', e => {
     e.stopPropagation();
     video.muted = !video.muted;
-    muteBtn.style.opacity = video.muted ? '0.55' : '1';
+    if (!video.muted && video.volume === 0) video.volume = 0.5;
+    refreshChrome();
   });
+  if (volInput) {
+    volInput.addEventListener('input', e => {
+      e.stopPropagation();
+      const v = Math.max(0, Math.min(1, Number(volInput.value) || 0));
+      video.volume = v;
+      video.muted = v <= 0;
+      muteBtn.style.opacity = video.muted ? '0.55' : '1';
+    });
+    volInput.addEventListener('click', e => e.stopPropagation());
+  }
+  if (loopBtn) loopBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    entry.loop = !video.loop;
+    video.loop = entry.loop;
+    refreshChrome();
+  });
+  const stepFrame = dir => {
+    const doStep = () => {
+      entry.userPaused = true;
+      entry.autoPlaying = false;
+      video.pause();
+      const maxT = video.duration && isFinite(video.duration) ? Math.max(0, video.duration - 0.001) : 3600;
+      const cur = Number(video.currentTime) || 0;
+      video.currentTime = Math.max(0, Math.min(maxT, cur + dir / 24));
+      refreshChrome();
+    };
+    if (video.readyState >= 1) doStep();
+    else { video.load(); video.addEventListener('loadedmetadata', doStep, { once: true }); }
+  };
+  const prevBtn = slot.querySelector('[data-vx="prev"]');
+  const nextBtn = slot.querySelector('[data-vx="next"]');
+  const fsBtn = slot.querySelector('[data-vx="fs"]');
+  if (prevBtn) prevBtn.addEventListener('click', e => { e.stopPropagation(); stepFrame(-1); });
+  if (nextBtn) nextBtn.addEventListener('click', e => { e.stopPropagation(); stepFrame(1); });
+  if (rateSel) rateSel.addEventListener('change', e => {
+    e.stopPropagation();
+    video.playbackRate = Number(rateSel.value) || 1;
+  });
+  if (fsBtn) fsBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    try {
+      const p = video.requestFullscreen ? video.requestFullscreen() : (slot.requestFullscreen ? slot.requestFullscreen() : null);
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {}
+  });
+  video.addEventListener('volumechange', refreshChrome);
   video.addEventListener('click', e => { e.stopPropagation(); togglePlay(); });
   scrub.addEventListener('input', () => {
     entry.scrubbing = true;
@@ -656,6 +783,8 @@ function buildVideoEntry(n, src) {
 
   video.src = src;
   video.muted = true;
+  video.loop = true;
+  refreshChrome();
   return entry;
 }
 

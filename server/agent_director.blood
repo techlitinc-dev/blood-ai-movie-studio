@@ -236,25 +236,61 @@ fn run_director_intent(project_id: str, persona: str, text: str, ctx: ChatUserCt
         }
         return TurnOut { text: msg_txt, meta: mut_m }
     }
-    if contains_any_str(t, ["animate", "make video", "video for", "shoot video", "motion for"]) {
+    let is_animate_intent = contains_any_str(t, ["animate", "make video", "make a video", "generate video", "video for", "shoot video", "motion for"]) || (t.contains("animatic") && contains_any_str(t, ["make", "render", "motion"]))
+    if is_animate_intent {
         let sc_id = scene_id
-        let shots = list_scene_shots(sc_id)?
-        let batch: Vec<StageItemIn> = Vec.new()
-        for s in shots {
-            if t.contains("only selected") && ctx.node_ids.len() == 0 { continue }
-            batch.push(StageItemIn { kind: "video", shot_id: s.id.clone(), scene_id: sc_id.clone(), prompt: shot_motion_text(s), model: "", provider: "", })
+        let explicit_selected = t.contains("selected")
+        let wants_all_shots = contains_any_str(t, ["all shots", "every shot", "whole scene", "entire scene"])
+        if explicit_selected && ctx.node_ids.len() == 0 {
+            let em = meta.clone()
+            em.links = craft_link_single("canvas", sc_id.clone(), "Open Scene Canvas")
+            return TurnOut { text: "No canvas nodes are selected right now, so I did not stage the whole scene. Select one or more shot or frame nodes on Scene Canvas, then ask me to animate only selected — or say 'animate all shots' to animate every shot in the scene.", meta: em }
         }
-        if batch.len() == 0 { return TurnOut { text: "There are no shots in this scene yet. Ask me to plan shots first, then animate them.", meta } }
-        let r2 = stage_items_full(project_id, batch, "")?
+        let model_pair = resolve_director_video_model(project_id, t)?
+        let vmodel = model_pair.0.clone()
+        let vprov = model_pair.1.clone()
+        let batch: Vec<StageItemIn> = Vec.new()
+        if ctx.node_ids.len() > 0 && !wants_all_shots {
+            for nid in ctx.node_ids {
+                let anchor = resolve_video_node_anchor(nid)?
+                if anchor.shot_id.is_empty() && !anchor.has_image_source { continue }
+                let item_sc = if !anchor.scene_id.is_empty() { anchor.scene_id.clone() } else { sc_id.clone() }
+                let mtxt = if !anchor.shot_id.is_empty() {
+                    shot_motion_text(get_shot(anchor.shot_id)?)
+                } else {
+                    "The subject moves gently and naturally, static camera"
+                }
+                batch.push(StageItemIn { kind: "video", shot_id: anchor.shot_id.clone(), scene_id: item_sc, prompt: mtxt.clone(), motion_prompt: mtxt, model: vmodel.clone(), provider: vprov.clone(), source_take_id: anchor.source_take_id.clone(), source_node_id: nid.clone() })
+            }
+        } else {
+            let shots = list_scene_shots(sc_id)?
+            for s in shots {
+                batch.push(StageItemIn { kind: "video", shot_id: s.id.clone(), scene_id: sc_id.clone(), prompt: shot_motion_text(s), model: vmodel.clone(), provider: vprov.clone() })
+            }
+        }
+        if batch.len() == 0 {
+            let em = meta.clone()
+            em.links = craft_link_single("canvas", sc_id.clone(), "Open Scene Canvas")
+            let empty_txt = if ctx.node_ids.len() > 0 { "None of the selected canvas nodes map to a shot or an animatable start-frame image, so nothing was staged (I did not fall back to the whole scene)." } else { "There are no shots in this scene yet. Ask me to plan shots first, then animate them." }
+            return TurnOut { text: empty_txt, meta: em }
+        }
+        let stage_res = try { (true, stage_items_full(project_id, batch, "")?, "") } catch { err => (false, StageBatchResult { staged: 0, enqueued: 0 }, err.detail) }
+        if !stage_res.0 {
+            let em = meta.clone()
+            em.links = craft_link_single("canvas", sc_id.clone(), "Open Scene Canvas")
+            return TurnOut { text: "I could not stage that video with ${vmodel}: ${stage_res.2}", meta: em }
+        }
+        let r2 = stage_res.1
         let mut_m = meta.clone()
         mut_m.approval_id = r2.approval_id.clone()
         mut_m.gen_ids = r2.gen_ids.clone()
         mut_m.node_ids = r2.node_ids.clone()
         mut_m.links = craft_link_single("canvas", sc_id, "Open Scene Canvas")
+        mut_m.actions.push("Staged ${r2.staged} video generation(s) with ${vmodel}")
         let mtxt = if !r2.approval_id.is_empty() {
-            "I prepared ${batch.len()} video motion prompts — each naming one camera move and its speed at the start. Review cost in the approval card below before running."
+            "I staged ${r2.staged} video generation(s) with ${vmodel} — each naming one camera move and its speed at the start. Review cost in the approval card below before running."
         } else {
-            "Started ${r2.enqueued} motion jobs. Video takes will appear in each shot's Takes and on Scene Canvas as they finish."
+            "Started ${r2.enqueued} video motion jobs with ${vmodel}. Video takes will appear in each shot's Takes and on Scene Canvas as they finish."
         }
         return TurnOut { text: mtxt, meta: mut_m }
     }
@@ -384,4 +420,36 @@ pub fn craft_link_single(k: str, id: str, label: str) -> Vec<LinkChip> {
     let v: Vec<LinkChip> = Vec.new()
     v.push(LinkChip { kind: k.clone(), id: id.clone(), label: label.clone() })
     v
+}
+
+
+pub fn resolve_director_video_model(project_id: str, text: str) -> (str, str) needs { sql.Db } fails { ApiError } {
+    let low_t = core.low(text)
+    let padded = " ${low_t} "
+    if low_t.contains("local") || low_t.contains("motion preview") || low_t.contains("animatic") {
+        return ("studio_animatic", "local")
+    }
+    if low_t.contains("ltx") {
+        return ("ltx-pod-video", "runpod_pod")
+    }
+    if padded.contains(" wan ") || padded.contains(" wan,") || padded.contains(" wan.") || low_t.contains("wan22") || low_t.contains("wan 2") {
+        return ("wan22-i2v", "runpod")
+    }
+    if low_t.contains("minimax") || padded.contains(" h3 ") {
+        return ("h3-pod-video", "runpod_pod")
+    }
+    let proj = get_project(project_id)?
+    if !proj.video_model.is_empty() {
+        let catalog = models_catalog()?
+        for m in catalog {
+            if m.id == proj.video_model && m.kind == "video" {
+                return (m.id.clone(), m.provider.clone())
+            }
+        }
+    }
+    let keys = load_gen_keys()?
+    if !keys.runpod_key.is_empty() {
+        return ("h3-pod-video", "runpod_pod")
+    }
+    ("studio_animatic", "local")
 }

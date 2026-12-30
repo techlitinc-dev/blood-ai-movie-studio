@@ -28,7 +28,7 @@ test "RunPod cloud image catalog has public endpoints plus MiniMax H3 Image with
         for m in cat {
             if m.kind == "frame" {
                 mut_frame_cnt += 1
-                assert m.provider == "local" || m.provider == "runpod"
+                assert m.provider == "local" || m.provider == "runpod" || m.provider == "openai" || m.provider == "runpod_pod"
                 if m.provider == "runpod" {
                     assert is_public_image_slug(m.id) || m.id == "minimax-h3-image"
                     assert !m.available
@@ -40,7 +40,7 @@ test "RunPod cloud image catalog has public endpoints plus MiniMax H3 Image with
                 }
             }
         }
-        assert mut_frame_cnt == 16
+        assert mut_frame_cnt == 20
 
         let mut_nbp = 0
         for m2 in cat {

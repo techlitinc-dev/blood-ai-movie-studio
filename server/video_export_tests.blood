@@ -1,0 +1,202 @@
+namespace server
+
+priv fn ve_t_ffmpeg_ok() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-version")
+    let r = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    r.stdout.contains("ffmpeg")
+}
+
+priv fn ve_t_make_tone_mp4(path: str, freq: str, dur_s: str) -> () needs { std.sys.Process } fails { ApiError } {
+    let args: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i"] { args.push(a.clone()) }
+    args.push("color=c=navy:s=640x360:r=24")
+    for a in ["-f", "lavfi", "-i"] { args.push(a.clone()) }
+    args.push("sine=frequency=${freq}:sample_rate=48000")
+    for a in ["-t", dur_s.clone(), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", path.clone()] { args.push(a.clone()) }
+    run_cmd_args(args)?
+}
+
+priv fn ve_t_make_silent_mp4(path: str, dur_s: str) -> () needs { std.sys.Process } fails { ApiError } {
+    let args: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=320x180:r=24", "-t", dur_s.clone(), "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", path.clone()] { args.push(a.clone()) }
+    run_cmd_args(args)?
+}
+
+test "CSV escaping, EDL timecode at custom fps and export aspect dimensions" {
+    assert csv_escape("plain") == "plain"
+    assert csv_escape("with,comma") == "\"with,comma\""
+    assert csv_escape("say \"hi\"") == "\"say \"\"hi\"\"\""
+    assert csv_escape("line1\nline2") == "\"line1\nline2\""
+    assert tc_from_ms_fps(1000, 30) == "00:00:01:00"
+    assert tc_from_ms_fps(1800, 30) == "00:00:01:24"
+    assert tc_from_ms_fps(1000, 24) == "00:00:01:00"
+
+    let d16 = export_dims_for("1080p", "16:9")
+    assert d16.0 == 1920 && d16.1 == 1080
+    let ds = export_dims_for("1080p", "2.39:1")
+    assert ds.1 == 1080 && ds.0 % 2 == 0 && ds.0 > ds.1 * 2
+    let dex = export_dims_for("1280x720", "2.39:1")
+    assert dex.0 == 1280 && dex.1 == 720
+    let d720 = export_dims_for("720p", "16:9")
+    assert d720.0 == 1280 && d720.1 == 720
+
+    assert mime_for_path("a.MP4") == "video/mp4"
+    assert mime_for_path("a.webm") == "video/webm"
+    assert mime_for_path("a.gif") == "image/gif"
+    assert mime_for_path("a.m4a") == "audio/mp4"
+    assert mime_for_path("a.mov") == "video/quicktime"
+}
+
+test "timeline audio-op detach/restore, track mute and add-to-timeline use real media" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        assert ve_t_ffmpeg_ok()
+            run_migrations()?
+            let p = create_project_with_structure(CreateProjectBody { name: "VE Audio Test", logline: "audio", genre: "Noir", aspect_ratio: "16:9", fps: 24, style_name: "Test", style_prompt: "", act_mode: "preset3" })?
+            let tid = new_id("vet")
+            let tmp_dir = "/tmp/flick_ve_audio_${tid}"
+            ensure_dir(tmp_dir)?
+            let src_mp4 = "${tmp_dir}/with_audio.mp4"
+            let silent_mp4 = "${tmp_dir}/silent.mp4"
+            ve_t_make_tone_mp4(src_mp4, "440", "2.0")?
+            ve_t_make_silent_mp4(silent_mp4, "1.0")?
+
+            let tkey = "scene:ve_audio_${tid}"
+            let main_id = new_id("cl")
+            let main_clip = TimelineClipRow {
+                id: main_id.clone(), timeline_key: tkey.clone(), track: "main", ord: 0,
+                start_ms: 500, duration_ms: 1500, source_in_ms: 250, volume: 0.8,
+                title: "Main audio clip", asset_path: src_mp4.clone(), kind: "video", shot_id: "", scale_from: 1.0, scale_to: 1.0,
+            }
+            let _ = q_exec(tl_clip_insert_q(main_clip))?
+
+            let det_tl = timeline_audio_op_full(VideoAudioOpBody { action: "detach_audio", clip_id: main_id.clone() })?
+            assert det_tl.detached_clip_ids.contains(main_id)
+            let det_rows = q_all<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE timeline_key = ${tkey} AND track = 'dialogue'")?
+            assert det_rows.len() == 1
+            let ac = det_rows[0].clone()
+            assert ac.start_ms == 500 && ac.duration_ms == 1500 && ac.source_in_ms == 0 && ac.kind == "audio"
+            assert ac.asset_path.starts_with("/media/audio/detach_")
+            assert (std.sys.Fs.exists(local_path_from_url(ac.asset_path)) ?? false)
+            let main_after = ve_t_clip_by_id(main_id)?
+            assert main_after.volume == 0.0
+
+            let det_tl2 = timeline_audio_op_full(VideoAudioOpBody { action: "detach_audio", clip_id: main_id.clone() })?
+            assert det_tl2.clips.len() == det_tl.clips.len()
+
+            let m_tl = timeline_audio_op_full(VideoAudioOpBody { action: "mute_track", timeline_key: tkey.clone(), track: "music", muted: true })?
+            assert m_tl.muted_tracks.contains("music")
+            let um_tl = timeline_audio_op_full(VideoAudioOpBody { action: "unmute_track", timeline_key: tkey.clone(), track: "music", muted: false })?
+            assert !um_tl.muted_tracks.contains("music")
+
+            let silent_id = new_id("cl")
+            let _ = q_exec(tl_clip_insert_q(TimelineClipRow {
+                id: silent_id.clone(), timeline_key: tkey.clone(), track: "main", ord: 1,
+                start_ms: 3000, duration_ms: 1000, source_in_ms: 0, volume: 1.0,
+                title: "Silent", asset_path: silent_mp4.clone(), kind: "video", shot_id: "", scale_from: 1.0, scale_to: 1.0,
+            }))?
+            let rejected = try {
+                let _ = timeline_audio_op_full(VideoAudioOpBody { action: "detach_audio", clip_id: silent_id.clone() })?
+                false
+            } catch {
+                e => e.code == "no_audio_stream"
+            }
+            assert rejected
+
+            let take_id = new_id("tk")
+            let _ = q_exec(take_insert_q(TakeRow {
+                id: take_id.clone(), project_id: p.id.clone(), shot_id: "", kind: "video", status: "succeeded",
+                label: "Uploaded MP4", asset_path: src_mp4.clone(), thumb_path: "", prompt: "", negative_prompt: "",
+                seed: -1, model: "uploaded", provider: "local", cost_cents: 0, duration_ms: 2000, in_use: 0, error: "", created_ns: now_ns(),
+            }))?
+            let added = add_media_to_timeline_full(AddToTimelineBody { project_id: p.id.clone(), timeline_key: tkey.clone(), take_id: take_id.clone(), kind: "video", track: "main", start_ms: -1 })?
+            assert added.asset_path == src_mp4
+            assert added.duration_ms == 2000 && added.kind == "video"
+            assert added.start_ms == 4000
+            let added_aud = add_media_to_timeline_full(AddToTimelineBody { project_id: p.id.clone(), timeline_key: tkey.clone(), asset_path: ac.asset_path.clone(), kind: "audio", track: "main", start_ms: 1000 })?
+            assert added_aud.track == "music"
+
+            let res_tl = timeline_audio_op_full(VideoAudioOpBody { action: "restore_audio", clip_id: main_id.clone() })?
+            assert !res_tl.detached_clip_ids.contains(main_id)
+            let main_rest = ve_t_clip_by_id(main_id)?
+            assert main_rest.volume == 0.8
+            let rest_tl2 = timeline_audio_op_full(VideoAudioOpBody { action: "restore_audio", clip_id: main_id.clone() })?
+            assert rest_tl2.clips.len() == res_tl.clips.len()
+
+            let _ = remove_quiet(local_path_from_url(ac.asset_path))
+            let _ = remove_tree_quiet(tmp_dir)
+        }
+}
+
+priv fn ve_t_clip_by_id(id: str) -> TimelineClipRow needs { sql.Db } fails { ApiError } {
+    q_one<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE id = ${id}")?
+}
+
+test "export worker honors resolution, gaps, main audio mix, mutes, EDL and CSV positions" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        assert ve_t_ffmpeg_ok()
+            run_migrations()?
+            let p = create_project_with_structure(CreateProjectBody { name: "VE Export Test", logline: "exp", genre: "Noir", aspect_ratio: "16:9", fps: 30, style_name: "Test", style_prompt: "", act_mode: "preset3" })?
+            let eid = new_id("vex")
+            let tmp_dir = "/tmp/flick_ve_exp_${eid}"
+            ensure_dir(tmp_dir)?
+            let mp4_1 = "${tmp_dir}/c1.mp4"
+            let mp4_2 = "${tmp_dir}/c2.mp4"
+            ve_t_make_tone_mp4(mp4_1, "330", "1.3")?
+            ve_t_make_tone_mp4(mp4_2, "660", "1.3")?
+
+            let tkey = "scene:ve_export_${eid}"
+            let c1 = TimelineClipRow {
+                id: new_id("cl"), timeline_key: tkey.clone(), track: "main", ord: 0,
+                start_ms: 0, duration_ms: 1200, source_in_ms: 0, volume: 1.0,
+                title: "Shot, one", asset_path: mp4_1.clone(), kind: "video", shot_id: "", scale_from: 1.0, scale_to: 1.05,
+            }
+            let c2 = TimelineClipRow {
+                id: new_id("cl"), timeline_key: tkey.clone(), track: "main", ord: 1,
+                start_ms: 1800, duration_ms: 1200, source_in_ms: 0, volume: 1.0,
+                title: "Shot two", asset_path: mp4_2.clone(), kind: "video", shot_id: "", scale_from: 1.0, scale_to: 1.0,
+            }
+            let title_c = TimelineClipRow {
+                id: new_id("cl"), timeline_key: tkey.clone(), track: "title", ord: 0,
+                start_ms: 100, duration_ms: 2000, source_in_ms: 0, volume: 1.0,
+                title: "Bridge Cut", asset_path: "", kind: "title", shot_id: "", scale_from: 1.0, scale_to: 1.0,
+            }
+            let _ = q_exec(tl_clip_insert_q(c1))?
+            let _ = q_exec(tl_clip_insert_q(c2))?
+            let _ = q_exec(tl_clip_insert_q(title_c))?
+
+            let ex = start_export_full(p.id, StartExportBody { timeline_key: tkey.clone(), resolution: "1280x720", label: "VE Master" })?
+            for k in 0..30 {
+                let _ = advance_exports(p.id)?
+                let cur = get_export(ex.id)?
+                if cur.status == "succeeded" || cur.status == "failed" { break }
+            }
+            let fin = get_export(ex.id)?
+            assert fin.error.is_empty()
+            assert fin.status == "succeeded"
+
+            let disk_mp4 = local_path_from_url(fin.video_path)
+            assert (std.sys.Fs.exists(disk_mp4) ?? false)
+            let pr = probe_media_info(disk_mp4)
+            assert pr.0 == 1280 && pr.1 == 720
+            assert pr.2 >= 2850 && pr.2 <= 3300
+            assert media_has_audio(disk_mp4)
+
+            let csv_disk = "data/media/exports/export_${ex.id}_shots.csv"
+            let edl_disk = "data/media/exports/export_${ex.id}.edl"
+            assert (std.sys.Fs.exists(csv_disk) ?? false) && (std.sys.Fs.exists(edl_disk) ?? false)
+            let csv_txt = read_file_text(csv_disk)?
+            let edl_txt = read_file_text(edl_disk)?
+            assert csv_txt.contains("\"Shot, one\"")
+            assert csv_txt.contains(",1800,1200,")
+            assert edl_txt.contains("001  AX") && edl_txt.contains("002  AX")
+            assert edl_txt.contains("00:00:01:24")
+
+            let _ = remove_quiet(disk_mp4)
+            let _ = remove_quiet(csv_disk)
+            let _ = remove_quiet(edl_disk)
+            let _ = remove_quiet("data/media/exports/base_${ex.id}.mp4")
+            let _ = remove_tree_quiet("data/media/exports/work_${ex.id}")
+            let _ = remove_tree_quiet(tmp_dir)
+        }
+}

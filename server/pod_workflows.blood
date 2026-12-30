@@ -1,0 +1,1202 @@
+namespace server
+
+@derive(std.Json)
+pub struct PodWfCaps {
+    pub max_images: i64 = 0,
+    pub max_videos: i64 = 0,
+    pub max_audios: i64 = 0,
+    pub needs_image: bool = false,
+    pub needs_video: bool = false,
+    pub needs_audio: bool = false,
+    pub audio_mode: str = "none",
+    pub ref_token_style: str = "at_typed",
+}
+
+@derive(sql.Row, std.Json)
+pub struct PodWorkflowRow {
+    pub id: str,
+    pub name: str,
+    pub project_id: str,
+    pub kind: str,
+    pub capability: str,
+    pub graph_template: str,
+    pub bindings_json: str,
+    pub extra_params_json: str,
+    pub models_json: str,
+    pub filename_aliases_json: str,
+    pub node_packs_json: str,
+    pub static_images_json: str,
+    pub max_refs: i64,
+    pub frame_mode: str,
+    pub enabled: i64,
+    pub created_ns: i64,
+    pub updated_ns: i64,
+}
+
+@derive(std.Json)
+pub struct PodWorkflowListOut {
+    pub items: Vec<PodWorkflowRow> = [],
+}
+
+@derive(std.Json)
+pub struct WfPreflightOut {
+    pub state: str = "idle",
+    pub percent: i64 = 0,
+    pub detail: str = "",
+    pub unresolved_models: Vec<str> = [],
+    pub ready: bool = false,
+}
+
+@derive(std.Json)
+priv struct PwfSlotInfo {
+    pub token: str = "",
+    pub default_value: str = "",
+    pub required: bool = false,
+}
+
+@derive(std.Json)
+priv struct PwfExtraParam {
+    pub token: str = "",
+    pub label: str = "",
+    pub kind: str = "str",
+    pub default_raw_json: str = "",
+    pub node_id: str = "",
+    pub input_key: str = "",
+}
+
+@derive(std.Json)
+priv struct PwfModelEntry {
+    @std.Json(rename: "match")
+    pub match_name: str = "",
+    pub name: str = "",
+    pub folder: str = "",
+    pub category: str = "",
+    pub url: str = "",
+    pub size: Option<i64> = .None,
+    pub sha256: str = "",
+    pub auto_download: bool = true,
+    pub registry_id: str = "",
+    pub node_id: str = "",
+    pub input_key: str = "",
+}
+
+@derive(std.Json)
+priv struct PwfPrepareModel {
+    pub folder: str = "",
+    @std.Json(rename: "match")
+    pub match_name: str = "",
+    pub url: str = "",
+    pub size: i64 = 0,
+    pub sha256: str = "",
+}
+
+@derive(std.Json)
+priv struct PwfToolErr {
+    pub error: str = "",
+    pub detail: str = "",
+}
+
+@derive(std.Json)
+priv struct PwfAnalyzeBody {
+    pub graph_json: str = "",
+}
+
+@derive(std.Json)
+priv struct PwfToolAnalyzeIn {
+    pub graph_json: str = "",
+}
+
+@derive(std.Json)
+pub struct PwfSaveBody {
+    pub name: str = "",
+    pub project_id: str = "",
+    pub kind: str = "",
+    pub capability: str = "general",
+    pub graph_json: str = "",
+    pub template: str = "",
+    pub bindings_json: str = "",
+    pub extra_params_json: str = "[]",
+    pub models_json: str = "[]",
+    pub filename_aliases_json: str = "{}",
+    pub node_packs_json: str = "[]",
+    pub static_images_json: str = "[]",
+    pub ref_token_style: str = "at_typed",
+    pub max_refs: i64 = 0,
+    pub frame_mode: str = "",
+}
+
+@derive(std.Json)
+priv struct PwfPatchBody {
+    pub name: Option<str> = .None,
+    pub enabled: Option<bool> = .None,
+    pub capability: Option<str> = .None,
+    pub filename_aliases_json: Option<str> = .None,
+    pub extra_params_json: Option<str> = .None,
+    pub models_json: Option<str> = .None,
+    pub node_packs_json: Option<str> = .None,
+    pub static_images_json: Option<str> = .None,
+    pub bindings_json: Option<str> = .None,
+    pub graph_json: Option<str> = .None,
+    pub template: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct PwfResolveBody {
+    pub filename: str = "",
+    pub mode: str = "",
+    pub target: str = "",
+    pub url: str = "",
+    pub folder: str = "",
+    pub sha256: str = "",
+    pub size: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct PwfDeleteOut {
+    pub ok: bool = true,
+    pub weights_kept: bool = true,
+}
+
+@derive(std.Json)
+priv struct PwfTemplateRes {
+    pub template: str = "",
+    pub bindings_json: str = "{}",
+    pub models_json: str = "[]",
+    pub node_packs_json: str = "[]",
+    pub static_images_json: str = "[]",
+    pub max_refs: i64 = 0,
+    pub frame_mode: str = "literal",
+}
+
+priv fn pwf_str_or(c: std.json.Cursor, key: str, def: str) -> str {
+    c.str_or(key, def) catch { _ => def.clone() }
+}
+
+priv fn pwf_bool_or(c: std.json.Cursor, key: str, def: bool) -> bool {
+    c.bool_or(key, def) catch { _ => def }
+}
+
+priv fn pwf_i64_or(c: std.json.Cursor, key: str, def: i64) -> i64 {
+    c.i64_or(key, def) catch { _ => def }
+}
+
+priv fn pwf_cursor_raw(c: std.json.Cursor) -> str {
+    std.text.from_utf8_slice(c.raw() ?? []) ?? ""
+}
+
+priv fn pwf_cursor_val_str(c: std.json.Cursor) -> str {
+    let k = c.kind() catch { _ => .Null }
+    match k {
+        .Str => (c.as_str() catch { _ => "" }),
+        _ => pwf_cursor_raw(c),
+    }
+}
+
+priv fn pwf_cursor_raw_field(root: std.json.Cursor, key: str) -> str {
+    match (root.get_field(key) catch { _ => .None }) {
+        .Some(c) => pwf_cursor_raw(c),
+        .None => "",
+    }
+}
+
+priv fn pwf_json_raw_field(json: str, key: str) -> str {
+    let buf = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(buf.view_of())
+    pwf_cursor_raw_field(root, key)
+}
+
+priv fn pwf_body_or_str(raw_body: str, obj_key: str, str_val: str, default_val: str) -> str {
+    if !str_val.trim().is_empty() && str_val.trim() != default_val.trim() { return str_val.trim() }
+    let raw_obj = pwf_json_raw_field(raw_body, obj_key)
+    if !raw_obj.is_empty() { return raw_obj }
+    default_val.clone()
+}
+
+priv fn pwf_snip(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    s[0..s.floor_char_boundary(max_len)].clone()
+}
+
+priv fn pwf_validate_json_shape(text: str, first_char: u8, code: str, label: str) -> str fails { ApiError } {
+    let t = text.trim()
+    if t.is_empty() || t.byte(0) != first_char {
+        fail api_err(400, code, "${label} must be valid JSON with the expected container type")
+    }
+    let _ = try { std.json.format_pretty(t)? } catch {
+        _ => fail api_err(400, code, "${label} is not valid JSON")
+    }
+    t.clone()
+}
+
+priv fn pwf_aliases_map(aliases_json: str) -> Map<str, str> {
+    try { std.json.decode<Map<str, str>>(aliases_json)? } catch { _ => Map.new<str, str>() }
+}
+
+priv fn pwf_alias_for(m: Map<str, str>, name: str) -> str {
+    let mapped = m.lookup(name.clone()) ?? ""
+    if !mapped.is_empty() { return mapped }
+    name.clone()
+}
+
+priv fn pwf_bound_slots(bindings_json: str, array_key: str, default_prefix: str) -> Vec<PwfSlotInfo> {
+    let out: Vec<PwfSlotInfo> = Vec.new()
+    let buf = std.bytes.of_str(bindings_json)
+    let root = std.json.Cursor.new(buf.view_of())
+    let arr_opt = root.get_field(array_key) catch { _ => .None }
+    match arr_opt {
+        .Some(a0) => {
+            let arr = a0
+            while true {
+                let nxt = arr.next_elem() catch { _ => .None }
+                let .Some(sc) = nxt else { break }
+                if pwf_bool_or(sc, "bound", false) {
+                    let tok0 = pwf_str_or(sc, "token", "")
+                    let idx = out.len()
+                    let tok = if tok0.is_empty() { "${default_prefix}${idx}" } else { tok0 }
+                    let dv = match (sc.get_field("default_value") catch { _ => .None }) {
+                        .Some(dc) => pwf_cursor_val_str(dc),
+                        .None => "",
+                    }
+                    let req = pwf_bool_or(sc, "required", false)
+                    out.push(PwfSlotInfo { token: tok, default_value: dv, required: req })
+                }
+            }
+        }
+        .None => (),
+    }
+    out
+}
+
+priv fn pwf_bound_count(bindings_json: str, array_key: str, default_prefix: str) -> i64 {
+    pwf_bound_slots(bindings_json, array_key, default_prefix).len().to_i64()
+}
+
+priv fn pwf_required_count(bindings_json: str, array_key: str, needs_key: str, default_prefix: str) -> i64 {
+    let slots = pwf_bound_slots(bindings_json, array_key, default_prefix)
+    let n: i64 = 0
+    for s in slots {
+        if s.required { n += 1 }
+    }
+    let buf = std.bytes.of_str(bindings_json)
+    let root = std.json.Cursor.new(buf.view_of())
+    let flag = pwf_bool_or(root, needs_key, false)
+    if n == 0 && flag { return 1 }
+    n
+}
+
+priv fn pwf_has_slot_array(bindings_json: str, array_key: str) -> bool {
+    let buf = std.bytes.of_str(bindings_json)
+    let root = std.json.Cursor.new(buf.view_of())
+    (root.get_field(array_key) catch { _ => .None }).is_some()
+}
+
+priv fn pwf_is_clean_number(v: str) -> bool {
+    let s = v.trim()
+    if s.is_empty() { return false }
+    let n = s.len()
+    let i: u64 = 0
+    if s.byte(0) == 45u8 {
+        i = 1
+        if i >= n { return false }
+    }
+    let int_digits: i64 = 0
+    while i < n && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        int_digits += 1
+        i += 1
+    }
+    if int_digits == 0 { return false }
+    if i < n && s.byte(i) == 46u8 {
+        i += 1
+        let frac_digits: i64 = 0
+        while i < n && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+            frac_digits += 1
+            i += 1
+        }
+        if frac_digits == 0 { return false }
+    }
+    i == n
+}
+
+priv fn pwf_unquote_if_str(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("\"") {
+        return (std.json.decode<str>(t) catch { _ => t.clone() })
+    }
+    t.clone()
+}
+
+priv fn pwf_picture_mentions(prompt: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(prompt.len())
+    let i: u64 = 0
+    while i < prompt.len() {
+        if prompt.byte(i) == 64u8 && i + 7 <= prompt.len() {
+            let b1 = prompt.byte(i + 1)
+            let b2 = prompt.byte(i + 2)
+            let b3 = prompt.byte(i + 3)
+            let b4 = prompt.byte(i + 4)
+            let b5 = prompt.byte(i + 5)
+            let ok = (b1 == 105u8 || b1 == 73u8) && (b2 == 109u8 || b2 == 77u8) && (b3 == 97u8 || b3 == 65u8) && (b4 == 103u8 || b4 == 71u8) && (b5 == 101u8 || b5 == 69u8)
+            if ok {
+                let j: u64 = i + 6
+                let end_i = j
+                while end_i < prompt.len() && prompt.byte(end_i) >= 48u8 && prompt.byte(end_i) <= 57u8 {
+                    end_i += 1
+                }
+                if end_i > j {
+                    out.push_str("<Picture ")
+                    for k in j..end_i { out.push_byte(prompt.byte(k)) }
+                    out.push_str(">")
+                    i = end_i
+                    continue
+                }
+            }
+        }
+        out.push_byte(prompt.byte(i))
+        i += 1
+    }
+    out.to_str() ?? prompt.clone()
+}
+
+pub fn list_pod_workflows() -> Vec<PodWorkflowRow> needs { sql.Db } fails { ApiError } {
+    q_all<PodWorkflowRow>(sql"SELECT id, name, project_id, kind, capability, graph_template, bindings_json, extra_params_json, models_json, filename_aliases_json, node_packs_json, static_images_json, max_refs, frame_mode, enabled, created_ns, updated_ns FROM pod_workflows ORDER BY name ASC, created_ns ASC")?
+}
+
+pub fn list_enabled_pod_workflows() -> Vec<PodWorkflowRow> needs { sql.Db } fails { ApiError } {
+    q_all<PodWorkflowRow>(sql"SELECT id, name, project_id, kind, capability, graph_template, bindings_json, extra_params_json, models_json, filename_aliases_json, node_packs_json, static_images_json, max_refs, frame_mode, enabled, created_ns, updated_ns FROM pod_workflows WHERE enabled = 1 ORDER BY name ASC, created_ns ASC")?
+}
+
+pub fn get_pod_workflow(id: str) -> Option<PodWorkflowRow> needs { sql.Db } fails { ApiError } {
+    q_opt<PodWorkflowRow>(sql"SELECT id, name, project_id, kind, capability, graph_template, bindings_json, extra_params_json, models_json, filename_aliases_json, node_packs_json, static_images_json, max_refs, frame_mode, enabled, created_ns, updated_ns FROM pod_workflows WHERE id = ${id}")?
+}
+
+pub fn get_pod_workflow_by_model_id(model_id: str) -> Option<PodWorkflowRow> needs { sql.Db } fails { ApiError } {
+    let row_id = if model_id.starts_with("podwf_") { model_id[6..].clone() } else { model_id.clone() }
+    if row_id.is_empty() { return .None }
+    q_opt<PodWorkflowRow>(sql"SELECT id, name, project_id, kind, capability, graph_template, bindings_json, extra_params_json, models_json, filename_aliases_json, node_packs_json, static_images_json, max_refs, frame_mode, enabled, created_ns, updated_ns FROM pod_workflows WHERE id = ${row_id}")?
+}
+
+pub fn insert_pod_workflow_row(row: PodWorkflowRow) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"INSERT INTO pod_workflows(id, name, project_id, kind, capability, graph_template, bindings_json, extra_params_json, models_json, filename_aliases_json, node_packs_json, static_images_json, max_refs, frame_mode, enabled, created_ns, updated_ns) VALUES(${row.id}, ${row.name}, ${row.project_id}, ${row.kind}, ${row.capability}, ${row.graph_template}, ${row.bindings_json}, ${row.extra_params_json}, ${row.models_json}, ${row.filename_aliases_json}, ${row.node_packs_json}, ${row.static_images_json}, ${row.max_refs}, ${row.frame_mode}, ${row.enabled}, ${row.created_ns}, ${row.updated_ns})")?
+}
+
+pub fn update_pod_workflow_row(row: PodWorkflowRow) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"UPDATE pod_workflows SET name = ${row.name}, project_id = ${row.project_id}, kind = ${row.kind}, capability = ${row.capability}, graph_template = ${row.graph_template}, bindings_json = ${row.bindings_json}, extra_params_json = ${row.extra_params_json}, models_json = ${row.models_json}, filename_aliases_json = ${row.filename_aliases_json}, node_packs_json = ${row.node_packs_json}, static_images_json = ${row.static_images_json}, max_refs = ${row.max_refs}, frame_mode = ${row.frame_mode}, enabled = ${row.enabled}, updated_ns = ${row.updated_ns} WHERE id = ${row.id}")?
+}
+
+pub fn pod_workflow_caps(w: PodWorkflowRow) -> PodWfCaps {
+    let img_bound = pwf_has_slot_array(w.bindings_json, "image_slots")
+    let max_images = if img_bound { pwf_bound_count(w.bindings_json, "image_slots", "img_") } else { w.max_refs }
+    let max_videos = pwf_bound_count(w.bindings_json, "video_slots", "vid_")
+    let max_audios = pwf_bound_count(w.bindings_json, "audio_slots", "aud_")
+    let needs_image = pwf_required_count(w.bindings_json, "image_slots", "needs_image", "img_") > 0
+    let needs_video = pwf_required_count(w.bindings_json, "video_slots", "needs_video", "vid_") > 0
+    let needs_audio = pwf_required_count(w.bindings_json, "audio_slots", "needs_audio", "aud_") > 0
+    let buf = std.bytes.of_str(w.bindings_json)
+    let root = std.json.Cursor.new(buf.view_of())
+    let mux = pwf_bool_or(root, "audio_mux", false)
+    let audio_mode = if mux { "always" } else { "none" }
+    let ref_style = pwf_str_or(root, "ref_token_style", "at_typed")
+    PodWfCaps {
+        max_images,
+        max_videos,
+        max_audios,
+        needs_image,
+        needs_video,
+        needs_audio,
+        audio_mode,
+        ref_token_style: ref_style,
+    }
+}
+
+pub fn validate_pod_workflow_inputs(w: PodWorkflowRow, img_count: i64, vid_count: i64, aud_count: i64) -> () fails { ApiError } {
+    let caps = pod_workflow_caps(w)
+    let req_img = pwf_required_count(w.bindings_json, "image_slots", "needs_image", "img_")
+    let req_vid = pwf_required_count(w.bindings_json, "video_slots", "needs_video", "vid_")
+    let req_aud = pwf_required_count(w.bindings_json, "audio_slots", "needs_audio", "aud_")
+    if img_count < req_img {
+        fail api_err(400, "workflow_input_missing", "Workflow '${w.name}' requires at least ${req_img} reference image(s), got ${img_count}")
+    }
+    if vid_count < req_vid {
+        fail api_err(400, "workflow_input_missing", "Workflow '${w.name}' requires at least ${req_vid} reference video(s), got ${vid_count}")
+    }
+    if aud_count < req_aud {
+        fail api_err(400, "workflow_input_missing", "Workflow '${w.name}' requires at least ${req_aud} reference audio(s), got ${aud_count}")
+    }
+    if caps.max_images > 0 && img_count > caps.max_images {
+        fail api_err(400, "workflow_refs_too_many", "Workflow '${w.name}' accepts at most ${caps.max_images} reference image(s), got ${img_count}")
+    }
+    if caps.max_videos > 0 && vid_count > caps.max_videos {
+        fail api_err(400, "workflow_refs_too_many", "Workflow '${w.name}' accepts at most ${caps.max_videos} reference video(s), got ${vid_count}")
+    }
+    if caps.max_audios > 0 && aud_count > caps.max_audios {
+        fail api_err(400, "workflow_refs_too_many", "Workflow '${w.name}' accepts at most ${caps.max_audios} reference audio(s), got ${aud_count}")
+    }
+}
+
+pub fn render_pod_workflow_template(template: str, str_keys: [str], str_vals: [str], num_keys: [str], num_vals: [str]) -> str fails { ApiError } {
+    let out = template.clone()
+    let n_str = if str_keys.len() < str_vals.len() { str_keys.len() } else { str_vals.len() }
+    for i in 0..n_str {
+        let key = str_keys[i]
+        let needle = "\"__FLK_STR_${key}__\""
+        let encoded = std.json.encode(str_vals[i])
+        out = out.replace(needle, encoded)
+    }
+    let n_num = if num_keys.len() < num_vals.len() { num_keys.len() } else { num_vals.len() }
+    for i in 0..n_num {
+        let key = num_keys[i]
+        let val = num_vals[i]
+        if !pwf_is_clean_number(val) {
+            fail api_err(400, "bad_workflow_number", "Numeric workflow token '${key}' must be a plain JSON number literal")
+        }
+        let needle = "\"__FLK_NUM_${key}__\""
+        out = out.replace(needle, val)
+    }
+    if out.contains("__FLK_") {
+        fail api_err(500, "workflow_token_unresolved", "Custom workflow graph has unbound template tokens")
+    }
+    let _ = try { std.json.format_pretty(out)? } catch {
+        _ => fail api_err(500, "workflow_graph_invalid_json", "Rendered custom workflow graph is invalid JSON")
+    }
+    out
+}
+
+pub fn build_pod_workflow_graph(w: PodWorkflowRow, prompt: str, negative: str, seed: i64, width: i64, height: i64, length: i64, img_names: [str], vid_names: [str], aud_names: [str], param_overrides_json: str, generate_audio: bool) -> str fails { ApiError } {
+    let _ = generate_audio
+    let caps = pod_workflow_caps(w)
+    let aliases = pwf_aliases_map(w.filename_aliases_json)
+    let tpl = w.graph_template.clone()
+    let akeys = aliases.keys_view()
+    for k in akeys {
+        let old_name = k.clone()
+        let new_name = aliases.lookup(old_name.clone()) ?? ""
+        if !new_name.is_empty() && new_name != old_name {
+            let old_lit = std.json.encode(old_name)
+            let new_lit = std.json.encode(new_name)
+            tpl = tpl.replace(old_lit, new_lit)
+        }
+    }
+
+    let prompt_out = if caps.ref_token_style == "picture_n" { pwf_picture_mentions(prompt) } else { prompt.clone() }
+    let str_keys: Vec<str> = Vec.new()
+    let str_vals: Vec<str> = Vec.new()
+    let num_keys: Vec<str> = Vec.new()
+    let num_vals: Vec<str> = Vec.new()
+
+    str_keys.push("prompt")
+    str_vals.push(prompt_out)
+    str_keys.push("negative")
+    str_vals.push(negative.clone())
+
+    let img_slots = pwf_bound_slots(w.bindings_json, "image_slots", "img_")
+    for i in 0..img_slots.len() {
+        let s = img_slots[i]
+        let raw_name = if i < img_names.len() { img_names[i].clone() } else { s.default_value.clone() }
+        str_keys.push(s.token.clone())
+        str_vals.push(pwf_alias_for(aliases, raw_name))
+    }
+    let vid_slots = pwf_bound_slots(w.bindings_json, "video_slots", "vid_")
+    for i in 0..vid_slots.len() {
+        let s = vid_slots[i]
+        let raw_name = if i < vid_names.len() { vid_names[i].clone() } else { s.default_value.clone() }
+        str_keys.push(s.token.clone())
+        str_vals.push(pwf_alias_for(aliases, raw_name))
+    }
+    let aud_slots = pwf_bound_slots(w.bindings_json, "audio_slots", "aud_")
+    for i in 0..aud_slots.len() {
+        let s = aud_slots[i]
+        let raw_name = if i < aud_names.len() { aud_names[i].clone() } else { s.default_value.clone() }
+        str_keys.push(s.token.clone())
+        str_vals.push(pwf_alias_for(aliases, raw_name))
+    }
+
+    let seed_clean = core.clamp_i64(seed, 0, 9007199254740991)
+    num_keys.push("seed")
+    num_vals.push("${seed_clean}")
+    num_keys.push("width")
+    num_vals.push("${width}")
+    num_keys.push("height")
+    num_vals.push("${height}")
+    num_keys.push("length")
+    num_vals.push("${length}")
+
+    let ov_text = param_overrides_json.trim()
+    if !ov_text.is_empty() {
+        let _ = try { std.json.format_pretty(ov_text)? } catch {
+            _ => fail api_err(400, "bad_param_overrides", "param_overrides_json must be a valid JSON object")
+        }
+        if !ov_text.starts_with("{") {
+            fail api_err(400, "bad_param_overrides", "param_overrides_json must be a JSON object")
+        }
+    }
+    let ov_buf = std.bytes.of_str(ov_text)
+    let extras: Vec<PwfExtraParam> = try { std.json.decode<Vec<PwfExtraParam>>(w.extra_params_json)? } catch { _ => Vec.new() }
+    for ep in extras {
+        if ep.token.is_empty() { continue }
+        let ov_root = std.json.Cursor.new(ov_buf.view_of())
+        let f_opt = ov_root.get_field(ep.token) catch { _ => .None }
+        if ep.kind == "num" {
+            let num_s = match f_opt {
+                .Some(fc) => {
+                    let k = fc.kind() catch { _ => .Null }
+                    if k == .Str { fc.as_str() catch { _ => "" } } else { pwf_cursor_raw(fc) }
+                }
+                .None => pwf_unquote_if_str(ep.default_raw_json),
+            }
+            let clean_num = num_s.trim()
+            let f_ok = try {
+                let _ = std.num.parse_f64(clean_num)?
+                true
+            } catch {
+                _ => false
+            }
+            let valid_num = pwf_is_clean_number(clean_num) && f_ok
+            if !valid_num {
+                fail api_err(400, "bad_param_override", "Override for workflow parameter '${ep.token}' must be a finite JSON number")
+            }
+            num_keys.push(ep.token.clone())
+            num_vals.push(clean_num.clone())
+        } else {
+            let str_s = match f_opt {
+                .Some(fc) => pwf_cursor_val_str(fc),
+                .None => pwf_unquote_if_str(ep.default_raw_json),
+            }
+            str_keys.push(ep.token.clone())
+            str_vals.push(str_s)
+        }
+    }
+
+    render_pod_workflow_template(tpl, str_keys.view_of(), str_vals.view_of(), num_keys.view_of(), num_vals.view_of())?
+}
+
+priv fn pwf_tool_path() -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("server/pod_cloud/pod_graph_tool.py") catch { _ => false }) {
+        return "server/pod_cloud/pod_graph_tool.py"
+    }
+    if (std.sys.Fs.exists("pod_cloud/pod_graph_tool.py") catch { _ => false }) {
+        return "pod_cloud/pod_graph_tool.py"
+    }
+    "server/pod_cloud/pod_graph_tool.py"
+}
+
+priv fn pwf_run_tool(subcmd: str, payload_json: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/tmp")?
+    let uniq = new_id("pwt")
+    let tmp = "data/tmp/podwf_tool_${uniq}.json"
+    write_file_text(tmp, payload_json)?
+    let tool_path = pwf_tool_path()
+    let cmd = std.sys.command("python3")
+    for a in [tool_path, subcmd.clone(), tmp.clone()] {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.timeout(mut cmd, 120_000_000_000)
+    let out = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.Nonzero { output } => {
+            let _ = remove_quiet(tmp)
+            let einfo = try { std.json.decode<PwfToolErr>(output.stdout)? } catch { _ => PwfToolErr {} }
+            let code = if !einfo.error.is_empty() { einfo.error.clone() } else { "podwf_tool_failed" }
+            let raw_detail = if !einfo.detail.is_empty() { einfo.detail.clone() } else if !output.stderr.trim().is_empty() { output.stderr.trim() } else if !output.stdout.trim().is_empty() { output.stdout.trim() } else { "pod_graph_tool.py failed" }
+            let detail = pwf_snip(raw_detail, 1200)
+            fail api_err(400, code, detail)
+        }
+        std.sys.IoError { .. } => {
+            let _ = remove_quiet(tmp)
+            fail api_err(500, "podwf_tool_io", "Could not start python3 to run pod_graph_tool.py")
+        }
+    }
+    let _ = remove_quiet(tmp)
+    let t = out.stdout.trim()
+    if t.is_empty() || !t.starts_with("{") {
+        fail api_err(500, "podwf_tool_bad_output", "pod_graph_tool.py ${subcmd} returned non-object stdout")
+    }
+    let _ = try { std.json.format_pretty(t)? } catch {
+        _ => fail api_err(500, "podwf_tool_bad_output", "pod_graph_tool.py ${subcmd} returned invalid JSON")
+    }
+    let einfo = try { std.json.decode<PwfToolErr>(t)? } catch { _ => PwfToolErr {} }
+    if !einfo.error.is_empty() {
+        let detail = if einfo.detail.is_empty() { "Workflow tool reported an error" } else { einfo.detail.clone() }
+        fail api_err(400, einfo.error.clone(), detail)
+    }
+    t.clone()
+}
+
+priv fn pwf_template_input_json(graph_str: str, bindings_json: str, extra_params_json: str) -> str fails { ApiError } {
+    let b_raw = if bindings_json.trim().is_empty() { "{}" } else { pwf_validate_json_shape(bindings_json, 123u8, "bad_bindings_json", "bindings_json")? }
+    let e_raw = if extra_params_json.trim().is_empty() { "[]" } else { pwf_validate_json_shape(extra_params_json, 91u8, "bad_extra_params_json", "extra_params_json")? }
+    "{\"graph_json\":${std.json.encode(graph_str)},\"bindings\":${b_raw},\"extra_params\":${e_raw}}"
+}
+
+priv fn pwf_run_template(graph_str: str, bindings_json: str, extra_params_json: str, models_fallback: str, packs_fallback: str, static_fallback: str, max_refs_fallback: i64, frame_mode_fallback: str) -> PwfTemplateRes needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let payload = pwf_template_input_json(graph_str, bindings_json, extra_params_json)?
+    let stdout = pwf_run_tool("template", payload)?
+    let buf = std.bytes.of_str(stdout)
+    let root = std.json.Cursor.new(buf.view_of())
+    let tpl = pwf_str_or(root, "template", "")
+    if tpl.trim().is_empty() || !tpl.trim().starts_with("{") {
+        fail api_err(502, "podwf_template_failed", "pod_graph_tool.py template did not return a graph template object")
+    }
+    let _ = try { std.json.format_pretty(tpl)? } catch {
+        _ => fail api_err(502, "podwf_template_failed", "pod_graph_tool.py returned invalid template JSON")
+    }
+    let b_out = pwf_cursor_raw_field(root, "bindings")
+    let m_out = pwf_cursor_raw_field(root, "models_json")
+    let pk_out = pwf_cursor_raw_field(root, "node_packs_json")
+    let st_out = pwf_cursor_raw_field(root, "static_images_json")
+    let bindings_out = if b_out.starts_with("{") { b_out } else { if bindings_json.trim().is_empty() { "{}" } else { bindings_json.trim() } }
+    let models_out = if m_out.starts_with("[") { m_out } else { models_fallback }
+    let packs_out = if pk_out.starts_with("[") { pk_out } else { packs_fallback }
+    let static_out = if st_out.starts_with("[") { st_out } else { static_fallback }
+    let max_refs_out = pwf_i64_or(root, "max_refs", max_refs_fallback)
+    let fm0 = pwf_str_or(root, "frame_mode", frame_mode_fallback)
+    let frame_mode_out = if fm0 == "fps_grid" { "fps_grid" } else { "literal" }
+    PwfTemplateRes {
+        template: tpl,
+        bindings_json: bindings_out,
+        models_json: models_out,
+        node_packs_json: packs_out,
+        static_images_json: static_out,
+        max_refs: max_refs_out,
+        frame_mode: frame_mode_out,
+    }
+}
+
+priv fn pwf_bindings_with_style(bindings_json: str, style: str) -> str {
+    let clean = pwf_validate_json_shape(bindings_json, 123u8, "bad_bindings_json", "bindings_json") catch { _ => bindings_json.trim() }
+    if clean.is_empty() || !clean.starts_with("{") { return bindings_json.clone() }
+    if !style.is_empty() && style != "at_typed" {
+        let existing = pwf_json_raw_field(clean, "ref_token_style")
+        if existing.is_empty() {
+            let inner = clean[1..clean.len() - 1].clone()
+            if inner.trim().is_empty() {
+                return "{\"ref_token_style\":${std.json.encode(style)}}"
+            }
+            return "{\"ref_token_style\":${std.json.encode(style)},${inner}}"
+        }
+    }
+    clean
+}
+
+priv fn pwf_json_array_nonempty(s: str) -> bool {
+    let t = s.trim()
+    if !t.starts_with("[") { return false }
+    let buf = std.bytes.of_str(t)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let first = cur.next_elem() catch { _ => .None }
+    first.is_some()
+}
+
+priv fn pwf_prefer_body_array(body_json: str, tool_json: str, default_json: str) -> str {
+    if pwf_json_array_nonempty(body_json) { return body_json.trim() }
+    if tool_json.trim().starts_with("[") { return tool_json.trim() }
+    default_json.clone()
+}
+
+priv fn pwf_models_list(models_json: str) -> Vec<PwfModelEntry> {
+    try { std.json.decode<Vec<PwfModelEntry>>(models_json)? } catch { _ => Vec.new() }
+}
+
+priv fn pwf_get_row_or_404(id: str) -> PodWorkflowRow needs { sql.Db } fails { ApiError } {
+    match get_pod_workflow(id)? {
+        .Some(r) => r,
+        .None => fail api_err(404, "workflow_not_found", "Custom workflow '${id}' was not found"),
+    }
+}
+
+priv fn pwf_safe_filename(filename: str, allow_subdirs: bool) -> () fails { ApiError } {
+    if filename.trim().is_empty() || filename.contains("..") || filename.contains("\\") || filename.starts_with("/") {
+        fail api_err(400, "bad_model_path", "Model filename must be non-empty and must not contain '..' or leading slashes")
+    }
+    if !allow_subdirs && filename.contains("/") {
+        fail api_err(400, "bad_model_path", "Model filename must not contain '/'")
+    }
+}
+
+priv fn pwf_files_object_json(txt: str) -> str {
+    let inner = pwf_json_raw_field(txt, "files")
+    if inner.starts_with("{") { return inner }
+    let t = txt.trim()
+    if t.starts_with("{") { return t.clone() }
+    "{}"
+}
+
+priv fn pwf_volume_has_file(files_obj_json: str, folder: str, name: str) -> bool {
+    let files_map: Map<str, i64> = std.json.decode<Map<str, i64>>(files_obj_json) catch { _ => Map.new<str, i64>() }
+    let rel = if folder.is_empty() { name.clone() } else { "${folder}/${name}" }
+    if files_map.contains(rel) { return true }
+    if files_map.contains(name.clone()) { return true }
+    let suffix = "/${name}"
+    for k in files_map.keys_view() {
+        if k.ends_with(suffix) { return true }
+    }
+    false
+}
+
+priv fn pwf_checksum(s: str) -> u64 {
+    let sum: u64 = 0
+    let raw = std.bytes.of_str(s)
+    for b in raw {
+        sum += b.to_u64()
+    }
+    sum
+}
+
+priv fn pwf_resolve_model(w: PodWorkflowRow, b: PwfResolveBody) -> PodWorkflowRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    pwf_safe_filename(b.filename, b.mode != "url")?
+    let row = w.clone()
+    if b.mode == "alias" {
+        if b.target.trim().is_empty() {
+            fail api_err(400, "bad_alias_target", "Alias resolution requires a non-empty 'target' filename")
+        }
+        if b.target.contains("..") || b.target.starts_with("/") {
+            fail api_err(400, "bad_model_path", "Alias target must be a safe loader filename without '..'")
+        }
+        let m = pwf_aliases_map(row.filename_aliases_json)
+        m.insert(b.filename.clone(), b.target.clone())
+        row.filename_aliases_json = jenc(m)
+    } else if b.mode == "url" {
+        let u = b.url.trim()
+        let ok_scheme = u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")
+        if !ok_scheme {
+            fail api_err(400, "bad_model_url", "Model URL must use https:// (http://127.0.0.1 or localhost allowed for tests)")
+        }
+        let models = pwf_models_list(row.models_json)
+        let folder = if !b.folder.trim().is_empty() {
+            b.folder.trim()
+        } else {
+            let inferred = ""
+            for m in models {
+                if (m.match_name == b.filename || m.name == b.filename) && !m.folder.is_empty() {
+                    inferred = m.folder.clone()
+                    break
+                }
+            }
+            if inferred.is_empty() { "diffusion_models" } else { inferred }
+        }
+        if folder.contains("..") || folder.starts_with("/") || folder.contains("\\") {
+            fail api_err(400, "bad_model_path", "Model folder must be a relative folder under models/")
+        }
+        let entry = PwfModelEntry {
+            match_name: b.filename.clone(),
+            name: b.filename.clone(),
+            folder: folder.clone(),
+            category: "",
+            url: u.clone(),
+            size: .Some(b.size),
+            sha256: b.sha256.clone(),
+            auto_download: true,
+            registry_id: "",
+            node_id: "",
+            input_key: "",
+        }
+        let next_models: Vec<PwfModelEntry> = Vec.new()
+        let replaced = false
+        for m in models {
+            if m.match_name == b.filename || m.name == b.filename {
+                if !replaced {
+                    next_models.push(entry.clone())
+                    replaced = true
+                }
+            } else {
+                next_models.push(m.clone())
+            }
+        }
+        if !replaced { next_models.push(entry) }
+        row.models_json = jenc(next_models)
+    } else {
+        fail api_err(400, "bad_resolve_mode", "mode must be 'alias' or 'url'")
+    }
+    row.updated_ns = now_ns()
+    update_pod_workflow_row(row)?
+    pwf_get_row_or_404(row.id)?
+}
+
+priv fn pwf_preflight(w: PodWorkflowRow) -> WfPreflightOut needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    let pc = get_pod_cloud_row()?
+    if pc.status != "ready" || pc.gate_url.is_empty() {
+        return WfPreflightOut {
+            state: "pod_not_ready",
+            percent: 0,
+            detail: "Start the GPU pod first so preflight can verify workflow weights and node packs",
+            unresolved_models: [],
+            ready: false,
+        }
+    }
+
+    let (fst, ftxt) = pc_gate_json(.Get, pc.gate_url, "/flk/files", pc.pod_token, "", true, 15_000) catch { _ => (0u16, "") }
+    let files_obj = if fst >= 200u16 && fst < 300u16 { pwf_files_object_json(ftxt) } else { "{}" }
+
+    let models = pwf_models_list(w.models_json)
+    let aliases = pwf_aliases_map(w.filename_aliases_json)
+    let unresolved: Vec<str> = Vec.new()
+    let prep_models: Vec<PwfPrepareModel> = Vec.new()
+    for m in models {
+        let fname = if !m.match_name.is_empty() { m.match_name.clone() } else { m.name.clone() }
+        if fname.is_empty() { continue }
+        let has_alias = !((aliases.lookup(fname.clone()) ?? "").is_empty())
+        if has_alias { continue }
+        if m.auto_download && !m.url.is_empty() {
+            let folder_eff = if m.folder.is_empty() { "diffusion_models" } else { m.folder.clone() }
+            prep_models.push(PwfPrepareModel {
+                folder: folder_eff.clone(),
+                match_name: fname.clone(),
+                url: m.url.clone(),
+                size: m.size ?? 0,
+                sha256: m.sha256.clone(),
+            })
+        } else {
+            if !pwf_volume_has_file(files_obj, m.folder, fname) {
+                if !unresolved.contains(fname.clone()) { unresolved.push(fname.clone()) }
+            }
+        }
+    }
+    if !unresolved.is_empty() {
+        let list = std.text.join(unresolved, ", ")
+        return WfPreflightOut {
+            state: "unresolved",
+            percent: 0,
+            detail: "Unresolved model weights (${list}). Use Resolve model in Workflow library to alias an existing file or add a download URL.",
+            unresolved_models: unresolved,
+            ready: false,
+        }
+    }
+
+    let packs_json = if w.node_packs_json.trim().starts_with("[") { w.node_packs_json.trim() } else { "[]" }
+    let has_packs = pwf_json_array_nonempty(packs_json)
+    let marker_key = "wf_prep_state_${w.id}"
+    let body_json = "{\"packs\":${packs_json},\"models\":${jenc(prep_models)}}"
+    let fp = "${body_json.len()}_${pwf_checksum(body_json)}"
+    let prev_marker = get_kv(marker_key)?
+    let fp_matches = prev_marker.starts_with("${fp}|")
+
+    if !has_packs && prep_models.is_empty() {
+        return WfPreflightOut {
+            state: "ready",
+            percent: 100,
+            detail: "All workflow model weights and node packs are resolved",
+            unresolved_models: [],
+            ready: true,
+        }
+    }
+
+    let (gst, gtxt) = pc_gate_json(.Get, pc.gate_url, "/flk/prepare", pc.pod_token, "", true, 15_000) catch { _ => (0u16, "") }
+    if gst >= 200u16 && gst < 300u16 {
+        let gbuf = std.bytes.of_str(gtxt)
+        let groot = std.json.Cursor.new(gbuf.view_of())
+        let gstate = pwf_str_or(groot, "state", "idle")
+        let gpct = core.clamp_i64(pwf_i64_or(groot, "percent", 0), 0, 100)
+        let gstage = pwf_str_or(groot, "stage", "")
+        let gdetail = pwf_str_or(groot, "detail", "")
+        let gerr = pwf_str_or(groot, "error", "")
+        if gstate == "running" {
+            if !fp_matches { put_kv(marker_key, "${fp}|running")? }
+            let detail = if !gdetail.is_empty() { gdetail } else if !gstage.is_empty() { gstage } else { "Preparing workflow node packs and model weights" }
+            return WfPreflightOut { state: "preparing", percent: gpct, detail, unresolved_models: [], ready: false }
+        }
+        if gstate == "done" && fp_matches {
+            put_kv(marker_key, "${fp}|done")?
+            return WfPreflightOut { state: "ready", percent: 100, detail: "Workflow models and node packs are ready", unresolved_models: [], ready: true }
+        }
+        if gstate == "error" && fp_matches {
+            let msg = if !gerr.is_empty() { gerr } else if !gdetail.is_empty() { gdetail } else { "Pod workflow preparation failed" }
+            return WfPreflightOut { state: "error", percent: gpct, detail: msg, unresolved_models: [], ready: false }
+        }
+    }
+
+    let (pst, ptxt) = pc_gate_json(.Post, pc.gate_url, "/flk/prepare", pc.pod_token, body_json, false, 30_000)?
+    if pst == 200u16 || pst == 202u16 || pst == 409u16 {
+        put_kv(marker_key, "${fp}|running")?
+        let pbuf = std.bytes.of_str(ptxt)
+        let proot = std.json.Cursor.new(pbuf.view_of())
+        let pstate = pwf_str_or(proot, "state", "running")
+        let ppct = core.clamp_i64(pwf_i64_or(proot, "percent", 0), 0, 100)
+        let pdetail = pwf_str_or(proot, "detail", "")
+        if pstate == "error" {
+            let msg = pwf_str_or(proot, "error", pdetail)
+            return WfPreflightOut { state: "error", percent: ppct, detail: msg, unresolved_models: [], ready: false }
+        }
+        if pstate == "done" {
+            put_kv(marker_key, "${fp}|done")?
+            return WfPreflightOut { state: "ready", percent: 100, detail: "Workflow models and node packs are ready", unresolved_models: [], ready: true }
+        }
+        let detail = if !pdetail.is_empty() { pdetail } else { "Preparing workflow node packs and model weights on pod" }
+        return WfPreflightOut { state: "preparing", percent: ppct, detail, unresolved_models: [], ready: false }
+    }
+    WfPreflightOut {
+        state: "error",
+        percent: 0,
+        detail: "Pod /flk/prepare returned HTTP ${pst}: ${pwf_snip(ptxt, 300)}",
+        unresolved_models: [],
+        ready: false,
+    }
+}
+
+pub fn pod_workflows_api(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 510 {
+        let items = list_pod_workflows()?
+        return ok_json(PodWorkflowListOut { items })
+    }
+    if rid == 511 {
+        let raw_body = body_text(req)
+        let b = jdec<PwfAnalyzeBody>(raw_body)?
+        if b.graph_json.trim().is_empty() {
+            fail api_err(400, "bad_workflow_graph", "graph_json is required (ComfyUI API format JSON string)")
+        }
+        if b.graph_json.len() > 8 * 1024 * 1024 {
+            fail api_err(400, "workflow_too_large", "Workflow JSON exceeds the 8 MB import limit")
+        }
+        let _ = pwf_validate_json_shape(b.graph_json, 123u8, "bad_workflow_graph", "graph_json")?
+        let payload = jenc(PwfToolAnalyzeIn { graph_json: b.graph_json.clone() })
+        let out = pwf_run_tool("analyze", payload)?
+        return json_text_response(200u16, out)
+    }
+    if rid == 512 {
+        let raw_body = body_text(req)
+        let b = jdec<PwfSaveBody>(raw_body)?
+        let name = b.name.trim()
+        if name.is_empty() || name.len() > 120 {
+            fail api_err(400, "bad_workflow_name", "Provide a non-empty workflow name up to 120 characters")
+        }
+        if b.graph_json.len() > 8 * 1024 * 1024 {
+            fail api_err(400, "workflow_too_large", "Workflow JSON exceeds the 8 MB import limit")
+        }
+        let bindings_raw = pwf_body_or_str(raw_body, "bindings", b.bindings_json, "{}")
+        let extra_raw = pwf_body_or_str(raw_body, "extra_params", b.extra_params_json, "[]")
+        let models_raw = pwf_body_or_str(raw_body, "models", b.models_json, "[]")
+        let packs_raw = pwf_body_or_str(raw_body, "node_packs", b.node_packs_json, "[]")
+        let static_raw = pwf_body_or_str(raw_body, "static_images", b.static_images_json, "[]")
+        let aliases_raw = pwf_body_or_str(raw_body, "filename_aliases", b.filename_aliases_json, "{}")
+
+        let _ = pwf_validate_json_shape(extra_raw, 91u8, "bad_extra_params_json", "extra_params_json")?
+        let _ = pwf_validate_json_shape(models_raw, 91u8, "bad_models_json", "models_json")?
+        let _ = pwf_validate_json_shape(packs_raw, 91u8, "bad_node_packs_json", "node_packs_json")?
+        let _ = pwf_validate_json_shape(static_raw, 91u8, "bad_static_images_json", "static_images_json")?
+        let _ = pwf_validate_json_shape(aliases_raw, 123u8, "bad_filename_aliases_json", "filename_aliases_json")?
+        let bindings_clean = pwf_bindings_with_style(bindings_raw, b.ref_token_style)
+        let _ = pwf_validate_json_shape(bindings_clean, 123u8, "bad_bindings_json", "bindings_json")?
+
+        let cap_tag = if b.capability.trim().is_empty() { "general" } else { b.capability.trim() }
+        let kind_in = b.kind.trim()
+        if !kind_in.is_empty() && kind_in != "frame" && kind_in != "video" {
+            fail api_err(400, "bad_workflow_kind", "kind must be 'frame', 'video', or empty for auto-detect")
+        }
+        let fm_in = if b.frame_mode == "fps_grid" { "fps_grid" } else { "literal" }
+
+        let row_id = new_id("pw")
+        let now = now_ns()
+        let row = if !b.graph_json.trim().is_empty() {
+            let _ = pwf_validate_json_shape(b.graph_json, 123u8, "bad_workflow_graph", "graph_json")?
+            let kind_tag = if !kind_in.is_empty() {
+                kind_in.clone()
+            } else {
+                let ap = jenc(PwfToolAnalyzeIn { graph_json: b.graph_json.clone() })
+                let aout = pwf_run_tool("analyze", ap)?
+                let abuf = std.bytes.of_str(aout)
+                let aroot = std.json.Cursor.new(abuf.view_of())
+                let ak = pwf_str_or(aroot, "kind", "frame")
+                if ak == "video" { "video" } else { "frame" }
+            }
+            let tr = pwf_run_template(b.graph_json, bindings_clean, extra_raw, models_raw, packs_raw, static_raw, b.max_refs, fm_in)?
+            PodWorkflowRow {
+                id: row_id.clone(),
+                name: name.clone(),
+                project_id: b.project_id.clone(),
+                kind: kind_tag,
+                capability: cap_tag.clone(),
+                graph_template: tr.template,
+                bindings_json: tr.bindings_json,
+                extra_params_json: extra_raw.trim(),
+                models_json: pwf_prefer_body_array(models_raw, tr.models_json, "[]"),
+                filename_aliases_json: aliases_raw.trim(),
+                node_packs_json: pwf_prefer_body_array(packs_raw, tr.node_packs_json, "[]"),
+                static_images_json: tr.static_images_json,
+                max_refs: tr.max_refs,
+                frame_mode: if b.frame_mode.is_empty() { tr.frame_mode } else { fm_in },
+                enabled: 1,
+                created_ns: now,
+                updated_ns: now,
+            }
+        } else if !b.template.trim().is_empty() {
+            let tpl_clean = pwf_validate_json_shape(b.template, 123u8, "bad_workflow_graph", "template")?
+            let kind_tag = if kind_in.is_empty() { "frame" } else { kind_in }
+            let max_refs_eff = if b.max_refs > 0 { b.max_refs } else { pwf_bound_count(bindings_clean, "image_slots", "img_") }
+            PodWorkflowRow {
+                id: row_id.clone(),
+                name: name.clone(),
+                project_id: b.project_id.clone(),
+                kind: kind_tag,
+                capability: cap_tag.clone(),
+                graph_template: tpl_clean,
+                bindings_json: bindings_clean,
+                extra_params_json: extra_raw.trim(),
+                models_json: models_raw.trim(),
+                filename_aliases_json: aliases_raw.trim(),
+                node_packs_json: packs_raw.trim(),
+                static_images_json: static_raw.trim(),
+                max_refs: max_refs_eff,
+                frame_mode: fm_in,
+                enabled: 1,
+                created_ns: now,
+                updated_ns: now,
+            }
+        } else {
+            fail api_err(400, "bad_workflow_graph", "Provide graph_json (original ComfyUI API graph) or template")
+        }
+        if row.max_refs <= 0 {
+            let mr_cap = pod_workflow_caps(row).max_images
+            row.max_refs = mr_cap
+        }
+        insert_pod_workflow_row(row)?
+        return created_json(row)
+    }
+    if rid == 513 {
+        let id = param_or(req, 0)
+        let w = pwf_get_row_or_404(id)?
+        let raw_body = body_text(req)
+        let b = jdec<PwfPatchBody>(raw_body)?
+
+        let patch_bindings: Option<str> = match b.bindings_json.clone() {
+            .Some(v) => .Some(v),
+            .None => {
+                let raw_obj = pwf_body_or_str(raw_body, "bindings", "", "")
+                if raw_obj.is_empty() { .None } else { .Some(raw_obj) }
+            }
+        }
+        let patch_extra: Option<str> = match b.extra_params_json.clone() {
+            .Some(v) => .Some(v),
+            .None => {
+                let raw_obj = pwf_body_or_str(raw_body, "extra_params", "", "")
+                if raw_obj.is_empty() { .None } else { .Some(raw_obj) }
+            }
+        }
+        let patch_models: Option<str> = match b.models_json.clone() {
+            .Some(v) => .Some(v),
+            .None => {
+                let raw_obj = pwf_body_or_str(raw_body, "models", "", "")
+                if raw_obj.is_empty() { .None } else { .Some(raw_obj) }
+            }
+        }
+        let patch_packs: Option<str> = match b.node_packs_json.clone() {
+            .Some(v) => .Some(v),
+            .None => {
+                let raw_obj = pwf_body_or_str(raw_body, "node_packs", "", "")
+                if raw_obj.is_empty() { .None } else { .Some(raw_obj) }
+            }
+        }
+        let patch_aliases: Option<str> = match b.filename_aliases_json.clone() {
+            .Some(v) => .Some(v),
+            .None => {
+                let raw_obj = pwf_body_or_str(raw_body, "filename_aliases", "", "")
+                if raw_obj.is_empty() { .None } else { .Some(raw_obj) }
+            }
+        }
+
+        let has_bindings_patch = patch_bindings.is_some()
+        let has_extra_patch = patch_extra.is_some()
+        let has_models_patch = patch_models.is_some()
+        let has_packs_patch = patch_packs.is_some()
+        let has_aliases_patch = patch_aliases.is_some()
+        let graph_changed = match b.graph_json.clone() { .Some(g) => !g.trim().is_empty(), .None => false }
+
+        match b.name.clone() {
+            .Some(n) => {
+                let nt = n.trim()
+                if nt.is_empty() || nt.len() > 120 {
+                    fail api_err(400, "bad_workflow_name", "Provide a non-empty workflow name up to 120 characters")
+                }
+                w.name = nt.clone()
+            }
+            .None => (),
+        }
+        match b.enabled {
+            .Some(v) => { w.enabled = if v { 1 } else { 0 } }
+            .None => (),
+        }
+        match b.capability.clone() {
+            .Some(c) => {
+                if !c.trim().is_empty() { w.capability = c.trim() }
+            }
+            .None => (),
+        }
+        if has_aliases_patch {
+            let a_val = match patch_aliases { .Some(v) => v, .None => w.filename_aliases_json.clone() }
+            w.filename_aliases_json = pwf_validate_json_shape(a_val, 123u8, "bad_filename_aliases_json", "filename_aliases_json")?
+        }
+        if has_models_patch {
+            let m_val = match patch_models { .Some(v) => v, .None => w.models_json.clone() }
+            w.models_json = pwf_validate_json_shape(m_val, 91u8, "bad_models_json", "models_json")?
+        }
+        if has_packs_patch {
+            let p_val = match patch_packs { .Some(v) => v, .None => w.node_packs_json.clone() }
+            w.node_packs_json = pwf_validate_json_shape(p_val, 91u8, "bad_node_packs_json", "node_packs_json")?
+        }
+        match b.static_images_json.clone() {
+            .Some(sj) => { w.static_images_json = pwf_validate_json_shape(sj, 91u8, "bad_static_images_json", "static_images_json")? }
+            .None => (),
+        }
+
+        let next_bindings = if has_bindings_patch { patch_bindings.clone() ?? w.bindings_json.clone() } else { w.bindings_json.clone() }
+        let next_extra = if has_extra_patch { patch_extra.clone() ?? w.extra_params_json.clone() } else { w.extra_params_json.clone() }
+        if has_bindings_patch || has_extra_patch || graph_changed {
+            let _ = pwf_validate_json_shape(next_bindings, 123u8, "bad_bindings_json", "bindings_json")?
+            let _ = pwf_validate_json_shape(next_extra, 91u8, "bad_extra_params_json", "extra_params_json")?
+            let gsrc = match b.graph_json.clone() {
+                .Some(g) => {
+                    if !g.trim().is_empty() {
+                        pwf_validate_json_shape(g, 123u8, "bad_workflow_graph", "graph_json")?
+                    } else {
+                        w.graph_template.clone()
+                    }
+                }
+                .None => w.graph_template.clone(),
+            }
+            let tr = pwf_run_template(gsrc, next_bindings, next_extra, w.models_json, w.node_packs_json, w.static_images_json, w.max_refs, w.frame_mode)?
+            w.graph_template = tr.template
+            w.bindings_json = tr.bindings_json
+            w.extra_params_json = next_extra.trim()
+            if tr.max_refs >= 0 { w.max_refs = tr.max_refs }
+            w.frame_mode = tr.frame_mode
+            if !has_models_patch {
+                w.models_json = pwf_prefer_body_array("[]", tr.models_json, w.models_json)
+            }
+            if !has_packs_patch {
+                w.node_packs_json = pwf_prefer_body_array("[]", tr.node_packs_json, w.node_packs_json)
+            }
+        }
+        match b.template.clone() {
+            .Some(tpl) => {
+                if !tpl.trim().is_empty() {
+                    w.graph_template = pwf_validate_json_shape(tpl, 123u8, "bad_workflow_graph", "template")?
+                }
+            }
+            .None => (),
+        }
+
+        w.updated_ns = now_ns()
+        update_pod_workflow_row(w)?
+        let updated = pwf_get_row_or_404(id)?
+        return ok_json(updated)
+    }
+    if rid == 514 {
+        let id = param_or(req, 0)
+        let _ = pwf_get_row_or_404(id)?
+        let _ = q_exec(sql"DELETE FROM pod_workflows WHERE id = ${id}")?
+        put_kv("wf_prep_state_${id}", "")?
+        return ok_json(PwfDeleteOut { ok: true, weights_kept: true })
+    }
+    if rid == 515 {
+        let id = param_or(req, 0)
+        let w = pwf_get_row_or_404(id)?
+        let b = req_json<PwfResolveBody>(req)?
+        let updated = pwf_resolve_model(w, b)?
+        return ok_json(updated)
+    }
+    if rid == 516 {
+        let id = param_or(req, 0)
+        let w = pwf_get_row_or_404(id)?
+        let out = pwf_preflight(w)?
+        return ok_json(out)
+    }
+    fail api_err(404, "route_not_found", "Unknown pod workflows route ${rid}")
+}

@@ -114,6 +114,23 @@ pub struct ArgsStageTool {
     pub kind: str = "frame",
     pub target_id: str = "",
     pub character_id: str = "",
+    pub provider: str = "",
+    pub motion_prompt: str = "",
+    pub source_take_id: str = "",
+    pub source_node_id: str = "",
+    pub duration_s: i64 = 0,
+    pub aspect_ratio: str = "",
+}
+
+@derive(std.Json)
+pub struct StageVideoToolResult {
+    pub staged: i64 = 0,
+    pub enqueued: i64 = 0,
+    pub approval_id: str = "",
+    pub gen_ids: Vec<str> = [],
+    pub total_cost_cents: i64 = 0,
+    pub node_ids: Vec<str> = [],
+    pub warnings: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -228,10 +245,10 @@ pub fn exec_agent_tool(tool_name: str, args_json: str, project_id: str, scene_id
                 err => json_tool_err(err.detail)
             }
             (res_str, m, uids)
-        } else if tool_name == "stage_images" || tool_name == "stage_videos" {
+        } else if tool_name == "stage_images" {
             let a = jdec<ArgsStageTool>(aj)?
             let sid = resolve_tool_scene(a.scene_id, scene_id)
-            let kind_s = if tool_name == "stage_videos" { "video" } else if a.kind == "character_sheet" || a.kind == "face_closeup" || a.kind == "expression_sheet" || a.kind == "prop_sheet" { a.kind } else { "frame" }
+            let kind_s = if a.kind == "character_sheet" || a.kind == "face_closeup" || a.kind == "expression_sheet" || a.kind == "prop_sheet" { a.kind } else { "frame" }
             let att_refs: Vec<StageRefIn> = Vec.new()
             for cnid in ctx_node_ids {
                 if att_refs.len() < 8 { att_refs.push(StageRefIn { node_id: cnid.clone(), role: "reference" }) }
@@ -255,6 +272,76 @@ pub fn exec_agent_tool(tool_name: str, args_json: str, project_id: str, scene_id
             m.actions.push("Staged ${r.staged} ${kind_s} generation(s)")
             m.links.push(LinkChip { kind: "canvas", id: sid.clone(), label: "Open Scene Canvas" })
             (jenc(r), m, uids)
+        } else if tool_name == "stage_videos" {
+            let a = jdec<ArgsStageTool>(aj)?
+            let sid0 = resolve_tool_scene(a.scene_id, scene_id)
+            let sid = if !sid0.is_empty() { sid0 } else { get_project(project_id)?.active_scene_id }
+            let keys = load_gen_keys()?
+            let vmodel: str = if !a.model.is_empty() {
+                a.model.clone()
+            } else if !a.provider.is_empty() {
+                if a.provider == "local" { "studio_animatic" } else if a.provider == "runpod" { "wan22-i2v" } else if a.provider == "runpod_pod" { "h3-pod-video" } else { "" }
+            } else if !keys.runpod_key.is_empty() {
+                "h3-pod-video"
+            } else {
+                "studio_animatic"
+            }
+            let vprov: str = if !a.model.is_empty() {
+                a.provider.clone()
+            } else if !a.provider.is_empty() {
+                a.provider.clone()
+            } else if vmodel == "studio_animatic" {
+                "local"
+            } else if !keys.runpod_key.is_empty() {
+                "runpod_pod"
+            } else {
+                "local"
+            }
+            let mp = if !a.motion_prompt.is_empty() { a.motion_prompt.clone() } else { a.prompt.clone() }
+            let items: Vec<StageItemIn> = Vec.new()
+            let empty_refs: Vec<StageRefIn> = Vec.new()
+            if a.shot_ids.len() > 0 {
+                for idx in 0..a.shot_ids.len() {
+                    let sh_id = a.shot_ids[idx].clone()
+                    let sh = get_shot(sh_id)?
+                    if sh.project_id != project_id { fail api_err(400, "shot_project_mismatch", "Shot ${sh_id} does not belong to this project") }
+                    let src_node = if !a.source_node_id.is_empty() { a.source_node_id.clone() } else if a.source_take_id.is_empty() && ctx_node_ids.len() > 0 { ctx_node_ids[0].clone() } else { "" }
+                    let src_take = if !a.source_take_id.is_empty() { a.source_take_id.clone() } else if !src_node.is_empty() { resolve_video_node_anchor(src_node)?.source_take_id } else { "" }
+                    items.push(StageItemIn { kind: "video", shot_id: sh.id.clone(), scene_id: if !sh.scene_id.is_empty() { sh.scene_id.clone() } else { sid.clone() }, prompt: a.prompt.clone(), motion_prompt: mp.clone(), model: vmodel.clone(), provider: vprov.clone(), source_take_id: src_take, source_node_id: src_node, duration_s: a.duration_s, aspect_ratio: a.aspect_ratio.clone(), refs: empty_refs.clone() })
+                }
+            } else if ctx_node_ids.len() > 0 && a.source_take_id.is_empty() && a.source_node_id.is_empty() {
+                for cnid in ctx_node_ids {
+                    let anchor = resolve_video_node_anchor(cnid)?
+                    if anchor.shot_id.is_empty() && !anchor.has_image_source { continue }
+                    let item_sc = if !anchor.scene_id.is_empty() { anchor.scene_id.clone() } else { sid.clone() }
+                    items.push(StageItemIn { kind: "video", shot_id: anchor.shot_id.clone(), scene_id: item_sc, prompt: a.prompt.clone(), motion_prompt: mp.clone(), model: vmodel.clone(), provider: vprov.clone(), source_take_id: anchor.source_take_id.clone(), source_node_id: cnid.clone(), duration_s: a.duration_s, aspect_ratio: a.aspect_ratio.clone(), refs: empty_refs.clone() })
+                }
+                if items.is_empty() { fail api_err(400, "no_animatable_node", "Selected canvas nodes have no shot or start-frame image to animate") }
+            } else {
+                items.push(StageItemIn { kind: "video", shot_id: "", scene_id: sid.clone(), prompt: a.prompt.clone(), motion_prompt: mp.clone(), model: vmodel.clone(), provider: vprov.clone(), source_take_id: a.source_take_id.clone(), source_node_id: a.source_node_id.clone(), duration_s: a.duration_s, aspect_ratio: a.aspect_ratio.clone(), refs: empty_refs.clone() })
+            }
+            for it in items {
+                if it.shot_id.is_empty() && it.motion_prompt.trim().is_empty() && it.prompt.trim().is_empty() {
+                    fail api_err(400, "video_prompt_required", "Provide prompt or motion_prompt for a shotless video generation (or pass shot_ids)")
+                }
+                if it.shot_id.is_empty() && vmodel == "wan22-i2v" && it.source_take_id.is_empty() && it.source_node_id.is_empty() {
+                    fail api_err(400, "no_start_frame", "wan22-i2v requires a start frame image — pass source_take_id, source_node_id, select a canvas image node, or provide shot_ids with frame takes")
+                }
+            }
+            let res_str: str = try {
+                let r = stage_items_full(project_id, items.view_of(), "")?
+                if !r.approval_id.is_empty() { m.approval_id = r.approval_id.clone() }
+                for gid2 in r.gen_ids { m.gen_ids.push(gid2.clone()) }
+                for nid2 in r.node_ids { m.node_ids.push(nid2.clone()) }
+                m.actions.push("Staged ${r.staged} video generation(s) with ${vmodel}")
+                m.links.push(LinkChip { kind: "canvas", id: sid.clone(), label: "Open Scene Canvas" })
+                let lint_src = if !a.motion_prompt.is_empty() { a.motion_prompt.clone() } else { a.prompt.clone() }
+                let warns = lint_video_motion_prompt(lint_src, a.duration_s)
+                jenc(StageVideoToolResult { staged: r.staged, enqueued: r.enqueued, approval_id: r.approval_id.clone(), gen_ids: r.gen_ids.clone(), total_cost_cents: r.total_cost_cents, node_ids: r.node_ids.clone(), warnings: warns })
+            } catch {
+                err => json_tool_err("Could not stage video: ${err.detail}")
+            }
+            (res_str, m, uids)
         } else if tool_name == "create_section" {
             let a = jdec<ArgsSectionTool>(aj)?
             let sid = resolve_tool_scene(a.scene_id, scene_id)
@@ -299,7 +386,7 @@ fn find_char_id_by_name(project_id: str, name_or_full: str) -> str needs { sql.D
 }
 
 fn llm_tools_catalog_json() -> str {
-    r#"[{"type":"function","function":{"name":"read_scene_script","description":"Read screenplay lines for a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"read_story_blocks","description":"Read Story document blocks, script docs and line mappings","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"list_characters","description":"List project cast characters with IDs and canon blocks","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"insert_story_blocks","description":"Insert Story document blocks (headings, paragraphs, lists, table blocks with table_json) into Story","parameters":{"type":"object","properties":{"blocks":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"level":{"type":"integer"},"table_json":{"type":"string"}},"required":["kind","text"]}}},"required":["blocks"]}}},{"type":"function","function":{"name":"append_script_lines","description":"Append screenplay lines (character/dialogue/action/scene) into a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"after_line_id":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"speaker":{"type":"string"}},"required":["kind","text"]}}},"required":["lines"]}}},{"type":"function","function":{"name":"rename_character","description":"Rename a character everywhere (name, script cues, shot text) undoably","parameters":{"type":"object","properties":{"character_id":{"type":"string"},"new_name":{"type":"string"}},"required":["new_name"]}}},{"type":"function","function":{"name":"plan_shots","description":"Break a scene script into storyboard shots on Storyboard and Scene Canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"density":{"type":"string"}}}}},{"type":"function","function":{"name":"tighten_dialogue","description":"Tighten dialogue lines in a scene with inline diffs and undo","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"update_lighting","description":"Update Kelvin color temperature, key direction and contrast on scene shots","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"kelvin":{"type":"integer"},"key_dir":{"type":"string"},"contrast":{"type":"string"}},"required":["kelvin"]}}},{"type":"function","function":{"name":"stage_images","description":"Generate new images via RunPod Public Endpoints (model optional: e.g. black-forest-labs-flux-1-schnell $0.0025/MP, seedream-v4-t2i $0.027, or character_sheet/expression_sheet kind)","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"prompt":{"type":"string"},"shot_ids":{"type":"array","items":{"type":"string"}},"model":{"type":"string"},"kind":{"type":"string"},"target_id":{"type":"string"},"character_id":{"type":"string"}}}}},{"type":"function","function":{"name":"edit_image","description":"Edit an existing image on canvas (prompt change keeping rest) via RunPod Public Endpoints into a new connected image node","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"source_node_id":{"type":"string"},"model":{"type":"string"}},"required":["prompt"]}}},{"type":"function","function":{"name":"stage_videos","description":"Stage video motion generations for shots (respects approval policy and budget)","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"prompt":{"type":"string"},"shot_ids":{"type":"array","items":{"type":"string"}}}}}},{"type":"function","function":{"name":"create_section","description":"Create a named section frame on a scene canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"name":{"type":"string"}},"required":["name"]}}},{"type":"function","function":{"name":"tidy_canvas","description":"Tidy nodes on a scene canvas into a clean grid","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}}]"#
+    r#"[{"type":"function","function":{"name":"read_scene_script","description":"Read screenplay lines for a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"read_story_blocks","description":"Read Story document blocks, script docs and line mappings","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"list_characters","description":"List project cast characters with IDs and canon blocks","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"insert_story_blocks","description":"Insert Story document blocks (headings, paragraphs, lists, table blocks with table_json) into Story","parameters":{"type":"object","properties":{"blocks":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"level":{"type":"integer"},"table_json":{"type":"string"}},"required":["kind","text"]}}},"required":["blocks"]}}},{"type":"function","function":{"name":"append_script_lines","description":"Append screenplay lines (character/dialogue/action/scene) into a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"after_line_id":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"speaker":{"type":"string"}},"required":["kind","text"]}}},"required":["lines"]}}},{"type":"function","function":{"name":"rename_character","description":"Rename a character everywhere (name, script cues, shot text) undoably","parameters":{"type":"object","properties":{"character_id":{"type":"string"},"new_name":{"type":"string"}},"required":["new_name"]}}},{"type":"function","function":{"name":"plan_shots","description":"Break a scene script into storyboard shots on Storyboard and Scene Canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"density":{"type":"string"}}}}},{"type":"function","function":{"name":"tighten_dialogue","description":"Tighten dialogue lines in a scene with inline diffs and undo","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"update_lighting","description":"Update Kelvin color temperature, key direction and contrast on scene shots","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"kelvin":{"type":"integer"},"key_dir":{"type":"string"},"contrast":{"type":"string"}},"required":["kelvin"]}}},{"type":"function","function":{"name":"stage_images","description":"Generate new images via RunPod Public Endpoints (model optional: e.g. black-forest-labs-flux-1-schnell $0.0025/MP, seedream-v4-t2i $0.027, or character_sheet/expression_sheet kind)","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"prompt":{"type":"string"},"shot_ids":{"type":"array","items":{"type":"string"}},"model":{"type":"string"},"kind":{"type":"string"},"target_id":{"type":"string"},"character_id":{"type":"string"}}}}},{"type":"function","function":{"name":"edit_image","description":"Edit an existing image on canvas (prompt change keeping rest) via RunPod Public Endpoints into a new connected image node","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"source_node_id":{"type":"string"},"model":{"type":"string"}},"required":["prompt"]}}},{"type":"function","function":{"name":"stage_videos","description":"Stage video motion generations for shots, selected start-frame nodes, or prompt-only text-to-video (respects approval policy and budget)","parameters":{"type":"object","properties":{"scene_id":{"type":"string","description":"Scene ID used for canvas placement when staging without shot_ids"},"prompt":{"type":"string","description":"Motion/action prompt; used as motion_prompt when motion_prompt is omitted"},"motion_prompt":{"type":"string","description":"Explicit motion prompt override describing subject movement, camera and what to keep"},"shot_ids":{"type":"array","items":{"type":"string"},"description":"Optional shot IDs to animate"},"model":{"type":"string","description":"Video model ID; overrides the default video model when set. Options: h3-pod-video (MiniMax H3 Pod I2V/T2V with sound), h3-pod-video-fast (faster MiniMax H3 pod video variant), h3-pod-ref-video (Omni reference H3 video), ltx-pod-video (LTX 2.5 pod video), wan22-i2v (Wan serverless I2V; start frame required), studio_animatic (local free silent motion preview)."},"provider":{"type":"string","description":"Optional provider (runpod_pod, runpod, local). Leave empty when passing model so the catalog provider for that model is used."},"source_take_id":{"type":"string","description":"Optional still frame take ID that supplies the start image. Either source_take_id or a canvas start_frame edge (or selected image node) supplies the start image for I2V."},"source_node_id":{"type":"string","description":"Optional canvas image/frame node ID supplying the start frame image and placement anchor"},"duration_s":{"type":"integer","description":"Requested duration in seconds (0 uses shot/model default)"},"aspect_ratio":{"type":"string","description":"Optional aspect ratio such as 16:9 or 2.39:1"}}}}},{"type":"function","function":{"name":"create_section","description":"Create a named section frame on a scene canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"name":{"type":"string"}},"required":["name"]}}},{"type":"function","function":{"name":"tidy_canvas","description":"Tidy nodes on a scene canvas into a clean grid","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}}]"#
 }
 
 @derive(std.Json)

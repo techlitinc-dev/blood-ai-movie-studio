@@ -1,0 +1,671 @@
+namespace server
+
+@derive(std.Json)
+pub struct S3Entry {
+    pub name: str = "",
+    pub rel_path: str = "",
+    pub is_dir: bool = false,
+    pub size_bytes: i64 = 0,
+    pub modified_iso: str = "",
+}
+
+@derive(std.Json)
+pub struct S3ListResult {
+    pub entries: Vec<S3Entry> = [],
+    pub next_token: str = "",
+    pub is_truncated: bool = false,
+}
+
+@derive(std.Json)
+pub struct S3CompletedPart {
+    pub part_number: i64 = 1,
+    pub etag: str = "",
+}
+
+pub fn s3_is_supported_dc(data_center: str) -> bool {
+    for dc in ["EU-CZ-1", "EU-RO-1", "EUR-IS-1", "EUR-NO-1", "US-CA-2", "US-GA-2", "US-IL-1", "US-KS-2", "US-MD-1", "US-MO-1", "US-MO-2", "US-NC-1", "US-NC-2", "US-NE-1", "US-WA-1"] {
+        if data_center == dc { return true }
+    }
+    false
+}
+
+pub fn s3_endpoint_for_dc(data_center: str) -> str {
+    "https://s3api-${std.text.ascii_lower_str(data_center)}.runpod.io"
+}
+
+pub fn validate_volume_rel_path(path: str, is_dir: bool) -> str fails { ApiError } {
+    if path.is_empty() || path.len() > 512 { fail api_err(400, "invalid_volume_path", "Path must be 1..512 characters") }
+    if path.starts_with("/") { fail api_err(400, "invalid_volume_path", "Path must be relative (no leading /)") }
+    if !is_dir && path.ends_with("/") { fail api_err(400, "invalid_volume_path", "File path must not end with /") }
+    let i: u64 = 0
+    while i < path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 || b == 92 { fail api_err(400, "invalid_volume_path", "Path contains control characters or backslash") }
+        i += 1
+    }
+    let segs = path.split("/")
+    if segs.len() < 2 { fail api_err(400, "invalid_volume_path", "Path must be under models/<category>/") }
+    if segs[0] != "models" { fail api_err(400, "invalid_volume_path", "First segment must be models") }
+    if !(segs[1] == "loras" || segs[1] == "diffusion_models" || segs[1] == "unet" || segs[1] == "checkpoints" || segs[1] == "text_encoders" || segs[1] == "clip" || segs[1] == "vae" || segs[1] == "latent_upscale_models" || segs[1] == "upscale_models" || segs[1] == "controlnet" || segs[1] == "clip_vision") {
+        fail api_err(400, "invalid_volume_path", "Second segment must be an allowed model category")
+    }
+    for seg in segs {
+        if seg.is_empty() || seg == "." || seg == ".." { fail api_err(400, "invalid_volume_path", "Path has empty, . or .. segment") }
+        if seg.len() > 180 { fail api_err(400, "invalid_volume_path", "Path segment exceeds 180 characters") }
+        if seg == ".s3compat_uploads" || seg == ".locks" || seg == ".upload_staging" || seg == ".trash" {
+            fail api_err(400, "invalid_volume_path", "System folder is not accessible")
+        }
+    }
+    path.clone()
+}
+
+@derive(std.Json)
+pub struct S3Param {
+    pub k: str = "",
+    pub v: str = "",
+}
+
+@derive(std.Json)
+pub struct S3SignedAuth {
+    pub authorization: str = "",
+    pub amz_date: str = "",
+    pub payload_hash: str = "",
+    pub signed_headers: str = "",
+    pub canonical_request: str = "",
+    pub string_to_sign: str = "",
+}
+
+pub fn s3_hex_lower(b: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for byte in b {
+        let hi = (byte >> 4).to_u64()
+        let lo = (byte & 15u8).to_u64()
+        out.push_byte(hex.byte(hi))
+        out.push_byte(hex.byte(lo))
+    }
+    out.into_str_lossy()
+}
+
+pub fn s3_percent_encode(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn s3_encode_key_path(key: str) -> str {
+    if key.is_empty() { return "" }
+    let segs = key.split("/")
+    let enc: Vec<str> = Vec.new()
+    for seg in segs {
+        enc.push(s3_percent_encode(seg))
+    }
+    std.text.join(enc, "/")
+}
+
+struct S3EncPair {
+    k: str,
+    v: str,
+}
+
+pub fn s3_canonical_query(params: [S3Param]) -> str {
+    let pairs: Vec<S3EncPair> = Vec.new()
+    for p in params {
+        pairs.push(S3EncPair { k: s3_percent_encode(p.k), v: s3_percent_encode(p.v) })
+    }
+    pairs.sort_by { a, b => if a.k != b.k { a.k.cmp(b.k) } else { a.v.cmp(b.v) } }
+    let parts: Vec<str> = Vec.new()
+    for pr in pairs {
+        parts.push("${pr.k}=${pr.v}")
+    }
+    std.text.join(parts, "&")
+}
+
+pub fn s3_sign_request(method: str, host: str, canonical_uri: str, params: [S3Param], payload_bytes: [u8], r#region: str, access_key: str, secret_key: str, amz_date: str) -> S3SignedAuth {
+    let payload_hash = s3_hex_lower(std.crypto.sha256(payload_bytes))
+    let canonical_query = s3_canonical_query(params)
+    let canonical_headers = "host:${host}\nx-amz-content-sha256:${payload_hash}\nx-amz-date:${amz_date}\n"
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    let canonical_request = "${method}\n${canonical_uri}\n${canonical_query}\n${canonical_headers}\n${signed_headers}\n${payload_hash}"
+    let date8 = if amz_date.len() >= 8 { amz_date[0..8].clone() } else { amz_date.clone() }
+    let scope = "${date8}/${r#region}/s3/aws4_request"
+    let cr_hash = s3_hex_lower(std.crypto.sha256(std.bytes.of_str(canonical_request)))
+    let string_to_sign = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${cr_hash}"
+    let k_date = std.crypto.hmac_sha256(std.bytes.of_str("AWS4${secret_key}"), std.bytes.of_str(date8))
+    let k_region = std.crypto.hmac_sha256(k_date, std.bytes.of_str(r#region))
+    let k_service = std.crypto.hmac_sha256(k_region, std.bytes.of_str("s3"))
+    let k_signing = std.crypto.hmac_sha256(k_service, std.bytes.of_str("aws4_request"))
+    let signature = s3_hex_lower(std.crypto.hmac_sha256(k_signing, std.bytes.of_str(string_to_sign)))
+    let authorization = "AWS4-HMAC-SHA256 Credential=${access_key}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
+    S3SignedAuth {
+        authorization,
+        amz_date: amz_date.clone(),
+        payload_hash,
+        signed_headers,
+        canonical_request,
+        string_to_sign,
+    }
+}
+
+fn s3_pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+fn s3_pad4(n: i64) -> str {
+    if n < 10 { "000${n}" } else if n < 100 { "00${n}" } else if n < 1000 { "0${n}" } else { "${n}" }
+}
+
+pub fn s3_amz_date_from_epoch_secs(secs: i64) -> str {
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    let rem = secs - days * 86400
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 }
+    let era_q = era / 146097
+    let doe = z - era_q * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era_q * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+    "${s3_pad4(year)}${s3_pad2(m)}${s3_pad2(d)}T${s3_pad2(hh)}${s3_pad2(mm)}${s3_pad2(ss)}Z"
+}
+
+struct S3XmlMatch {
+    inner_start: u64,
+    inner_end: u64,
+    after_end: u64,
+}
+
+fn s3_tag_local_name(raw: str) -> str {
+    let i: u64 = 0
+    while i < raw.len() && raw.byte(i) > 32 {
+        i += 1
+    }
+    let tok = raw[0..i].clone()
+    let colon = tok.find(":") ?? std.u64.MAX
+    if colon != std.u64.MAX && colon + 1 < tok.len() {
+        tok[colon + 1..].clone()
+    } else {
+        tok
+    }
+}
+
+fn s3_tag_full_name(raw: str) -> str {
+    let i: u64 = 0
+    while i < raw.len() && raw.byte(i) > 32 {
+        i += 1
+    }
+    raw[0..i].clone()
+}
+
+fn s3_xml_find(xml: str, tag: str, from_pos: u64) -> Option<S3XmlMatch> {
+    let cursor: u64 = from_pos
+    while cursor < xml.len() {
+        let lt = xml.find_from("<", cursor) ?? std.u64.MAX
+        if lt == std.u64.MAX || lt + 1 >= xml.len() { return .None }
+        let gt = xml.find_from(">", lt) ?? std.u64.MAX
+        if gt == std.u64.MAX { return .None }
+        let raw = xml[lt + 1..gt].trim().clone()
+        if raw.is_empty() || raw.starts_with("/") || raw.starts_with("!") || raw.starts_with("?") {
+            cursor = gt + 1
+            continue
+        }
+        let self_close = raw.ends_with("/")
+        let local = s3_tag_local_name(raw)
+        if local != tag {
+            cursor = gt + 1
+            continue
+        }
+        if self_close {
+            return .Some(S3XmlMatch { inner_start: gt + 1, inner_end: gt + 1, after_end: gt + 1 })
+        }
+        let full_name = s3_tag_full_name(raw)
+        let open_end = gt + 1
+        let var_scan_pos: u64 = open_end
+        while var_scan_pos < xml.len() {
+            let clt = xml.find_from("</", var_scan_pos) ?? std.u64.MAX
+            if clt == std.u64.MAX { return .None }
+            let cgt = xml.find_from(">", clt) ?? std.u64.MAX
+            if cgt == std.u64.MAX { return .None }
+            let craw = xml[clt + 2..cgt].trim().clone()
+            if s3_tag_full_name(craw) == full_name {
+                return .Some(S3XmlMatch { inner_start: open_end, inner_end: clt, after_end: cgt + 1 })
+            }
+            var_scan_pos = cgt + 1
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn s3_xml_unescape(s: str) -> str {
+    let s1 = s.replace("&lt;", "<")
+    let s2 = s1.replace("&gt;", ">")
+    let s3 = s2.replace("&quot;", "\"")
+    let s4 = s3.replace("&apos;", "'").replace("&#39;", "'")
+    s4.replace("&amp;", "&")
+}
+
+pub fn s3_xml_escape(s: str) -> str {
+    let s1 = s.replace("&", "&amp;")
+    let s2 = s1.replace("<", "&lt;")
+    s2.replace(">", "&gt;")
+}
+
+pub fn s3_xml_tag_text(xml: str, tag: str) -> str {
+    match s3_xml_find(xml, tag, 0) {
+        .Some(m) => s3_xml_unescape(xml[m.inner_start..m.inner_end].trim()),
+        .None => "",
+    }
+}
+
+pub fn s3_xml_has_tag(xml: str, tag: str) -> bool {
+    s3_xml_find(xml, tag, 0).is_some()
+}
+
+fn s3_xml_raw_blocks(xml: str, tag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos < xml.len() {
+        match s3_xml_find(xml, tag, pos) {
+            .Some(m) => {
+                out.push(xml[m.inner_start..m.inner_end].clone())
+                pos = m.after_end
+            }
+            .None => { break }
+        }
+    }
+    out
+}
+
+fn s3_last_segment(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 { return path.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn s3_parse_list(xml: str) -> S3ListResult {
+    let entries: Vec<S3Entry> = Vec.new()
+    for block in s3_xml_raw_blocks(xml, "Contents") {
+        let key = s3_xml_tag_text(block, "Key")
+        if key.is_empty() { continue }
+        let size_s = s3_xml_tag_text(block, "Size")
+        let size: i64 = try { std.num.parse_i64(size_s)? } catch { _ => 0 }
+        let modified = s3_xml_tag_text(block, "LastModified")
+        entries.push(S3Entry { name: s3_last_segment(key), rel_path: key, is_dir: false, size_bytes: size, modified_iso: modified })
+    }
+    for block in s3_xml_raw_blocks(xml, "CommonPrefixes") {
+        let prefix = s3_xml_tag_text(block, "Prefix")
+        let clean = if prefix.ends_with("/") && !prefix.is_empty() { prefix[0..prefix.len() - 1].clone() } else { prefix }
+        if clean.is_empty() { continue }
+        entries.push(S3Entry { name: s3_last_segment(clean), rel_path: clean, is_dir: true, size_bytes: 0, modified_iso: "" })
+    }
+    let is_truncated = s3_xml_tag_text(xml, "IsTruncated") == "true"
+    let next_token = s3_xml_tag_text(xml, "NextContinuationToken")
+    S3ListResult { entries, next_token, is_truncated }
+}
+
+pub fn s3_parse_error_xml(xml: str) -> (str, str) {
+    (s3_xml_tag_text(xml, "Code"), s3_xml_tag_text(xml, "Message"))
+}
+
+fn s3_dc_charset_ok(data_center: str) -> bool {
+    if data_center.is_empty() || data_center.len() > 40 { return false }
+    let i: u64 = 0
+    while i < data_center.len() {
+        let b = data_center.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+fn s3_validate_bucket(volume_id: str) -> () fails { ApiError } {
+    if volume_id.is_empty() || volume_id.len() > 128 {
+        fail api_err(400, "invalid_volume_id", "Volume ID must be 1..128 characters")
+    }
+    let i: u64 = 0
+    while i < volume_id.len() {
+        let b = volume_id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok { fail api_err(400, "invalid_volume_id", "Volume ID may only contain letters, digits, - and _") }
+        i += 1
+    }
+}
+
+pub fn s3_canonical_uri(bucket: str, key: str) -> str {
+    if key.is_empty() { "/${bucket}" } else { "/${bucket}/${s3_encode_key_path(key)}" }
+}
+
+fn s3_load_creds() -> (str, str) needs { sql.Db } fails { ApiError } {
+    let k = load_gen_keys()?
+    if k.runpod_s3_access_key.is_empty() || k.runpod_s3_secret_key.is_empty() {
+        fail api_err(400, "s3_key_missing", "RunPod S3 API keys are not configured — add the S3 Access Key (user_...) and Secret (rps_...) in Settings. S3 keys are separate from your RunPod API key: https://console.runpod.io/user/credentials")
+    }
+    (k.runpod_s3_access_key.clone(), k.runpod_s3_secret_key.clone())
+}
+
+fn s3_now_epoch_secs() -> i64 needs { sql.Db } fails { ApiError } {
+    let row = q_opt<KvRow>(sql"SELECT CAST(strftime('%s', 'now') AS TEXT) AS v")?
+    match row {
+        .Some(r) => (try { std.num.parse_i64(r.v)? } catch { _ => 1704067200 }),
+        .None => 1704067200,
+    }
+}
+
+fn s3_now_amz_date() -> str needs { sql.Db } fails { ApiError } {
+    s3_amz_date_from_epoch_secs(s3_now_epoch_secs()?)
+}
+
+fn s3_error_api(status: u16, body: str) -> ApiError {
+    let pair = s3_parse_error_xml(body)
+    let code = pair.0
+    let msg = pair.1
+    let detail_base = if !code.is_empty() {
+        if msg.is_empty() { "S3 ${code}" } else { "S3 ${code}: ${msg}" }
+    } else {
+        "RunPod S3 request failed with HTTP ${status}"
+    }
+    if status == 401 || status == 403 {
+        return api_err(status, "runpod_s3_error", "${detail_base} — RunPod S3 API keys are separate from your RunPod API key. Check S3 Access Key (user_...) and Secret (rps_...) under S3 API keys at https://console.runpod.io/user/credentials")
+    }
+    let mapped: u16 = if status >= 400 && status <= 599 { status } else { 502u16 }
+    api_err(mapped, "runpod_s3_error", detail_base)
+}
+
+fn s3_exec(
+    method: http.Method,
+    method_name: str,
+    volume_id: str,
+    data_center: str,
+    key: str,
+    params: [S3Param],
+    move body: Vec<u8>,
+    extra_headers: [S3Param],
+    content_type: str,
+    timeout: http.ClientTimeout,
+    max_resp_bytes: u64,
+) -> http.ClientResponse needs { sql.Db, http.Client } fails { ApiError } {
+    if !s3_dc_charset_ok(data_center) {
+        fail api_err(400, "invalid_dc", "Invalid data center for RunPod S3 endpoint")
+    }
+    if !s3_is_supported_dc(data_center) {
+        fail api_err(400, "s3_unsupported_dc", "S3 API is not available for data center ${data_center} — use pod gate mode with a running pod")
+    }
+    s3_validate_bucket(volume_id)?
+    let creds = s3_load_creds()?
+    let endpoint = s3_endpoint_for_dc(data_center)
+    let host = "s3api-${std.text.ascii_lower_str(data_center)}.runpod.io"
+    let canonical_uri = s3_canonical_uri(volume_id, key)
+    let canonical_q = s3_canonical_query(params)
+    let url = if canonical_q.is_empty() { "${endpoint}${canonical_uri}" } else { "${endpoint}${canonical_uri}?${canonical_q}" }
+    let amz_date = s3_now_amz_date()?
+    let auth = s3_sign_request(method_name, host, canonical_uri, params, body.view_of(), data_center, creds.0, creds.1, amz_date)
+    let base_req = http.ClientRequest.new(method, url).with_bytes_body(move body).with_timeout(timeout).with_max_response_bytes(max_resp_bytes)
+    let req0 = try {
+        base_req.with_header("x-amz-date", auth.amz_date)?.with_header("x-amz-content-sha256", auth.payload_hash)?.with_header("Authorization", auth.authorization)?
+    } catch { _ => fail api_err(400, "s3_header", "Could not set S3 authentication headers") }
+    let req1 = if content_type.is_empty() {
+        req0
+    } else {
+        try { req0.with_header("Content-Type", content_type)? } catch { _ => fail api_err(400, "s3_header", "Could not set Content-Type header") }
+    }
+    let req = if extra_headers.len() > 0 {
+        let h0 = extra_headers[0]
+        try { req1.with_header(h0.k, h0.v)? } catch { _ => fail api_err(400, "s3_header", "Invalid custom S3 header value") }
+    } else {
+        req1
+    }
+    try { http.Client.execute(req)? } catch { _ => fail api_err(502, "s3_http", "Could not reach RunPod S3 endpoint ${host} — check network and data center") }
+}
+
+fn s3_timeout_short() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 10_000, headers_ms: 30_000, total_ms: 30_000, idle_ms: 30_000 }
+}
+
+fn s3_timeout_medium() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 60_000, idle_ms: 60_000 }
+}
+
+fn s3_timeout_part() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 120_000, idle_ms: 60_000 }
+}
+
+pub fn s3_test_connection(volume_id: str, data_center: str) -> () needs { sql.Db, http.Client } fails { ApiError } {
+    let params: Vec<S3Param> = [
+        S3Param { k: "list-type", v: "2" },
+        S3Param { k: "delimiter", v: "/" },
+        S3Param { k: "max-keys", v: "1" },
+    ]
+    let empty_body: Vec<u8> = Vec.new()
+    let no_extra: Vec<S3Param> = Vec.new()
+    let resp = s3_exec(.Get, "GET", volume_id, data_center, "", params, move empty_body, no_extra, "", s3_timeout_short(), 2 * 1024 * 1024)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail s3_error_api(resp.status, resp.text() ?? "")
+    }
+}
+
+pub fn s3_list_dir(volume_id: str, data_center: str, prefix_rel: str) -> S3ListResult needs { sql.Db, http.Client } fails { ApiError } {
+    let trimmed = if prefix_rel.ends_with("/") && !prefix_rel.is_empty() { prefix_rel[0..prefix_rel.len() - 1].clone() } else { prefix_rel.clone() }
+    if !trimmed.is_empty() { let _ = validate_volume_rel_path(trimmed, true)? }
+    let query_prefix = if trimmed.is_empty() { "" } else { "${trimmed}/" }
+    let all_entries: Vec<S3Entry> = Vec.new()
+    let seen_tokens = std.Set<str>.new()
+    let token: str = ""
+    let is_truncated: bool = false
+    let next_token: str = ""
+    let page: u64 = 0
+    while page < 10 {
+        let params: Vec<S3Param> = Vec.new()
+        if !token.is_empty() {
+            params.push(S3Param { k: "continuation-token", v: token.clone() })
+        }
+        params.push(S3Param { k: "list-type", v: "2" })
+        params.push(S3Param { k: "delimiter", v: "/" })
+        params.push(S3Param { k: "max-keys", v: "1000" })
+        if !query_prefix.is_empty() {
+            params.push(S3Param { k: "prefix", v: query_prefix.clone() })
+        }
+        let empty_body: Vec<u8> = Vec.new()
+        let no_extra: Vec<S3Param> = Vec.new()
+        let resp = s3_exec(.Get, "GET", volume_id, data_center, "", params, move empty_body, no_extra, "", s3_timeout_short(), 8 * 1024 * 1024)?
+        let txt = try { resp.text()? } catch { _ => "" }
+        if resp.status < 200 || resp.status >= 300 {
+            fail s3_error_api(resp.status, txt)
+        }
+        let parsed = s3_parse_list(txt)
+        for e in parsed.entries {
+            if !query_prefix.is_empty() && e.rel_path == query_prefix { continue }
+            if e.rel_path.contains(".s3compat_uploads") { continue }
+            if e.rel_path.starts_with("models/") {
+                all_entries.push(e.clone())
+            }
+        }
+        if !parsed.is_truncated || parsed.next_token.is_empty() {
+            is_truncated = false
+            next_token = ""
+            break
+        }
+        if seen_tokens.contains(parsed.next_token) {
+            is_truncated = false
+            next_token = ""
+            break
+        }
+        let _ = seen_tokens.insert(parsed.next_token.clone())
+        token = parsed.next_token.clone()
+        page += 1
+        if page >= 10 {
+            is_truncated = parsed.is_truncated
+            next_token = parsed.next_token.clone()
+        }
+    }
+    S3ListResult { entries: all_entries, next_token, is_truncated }
+}
+
+pub fn s3_create_multipart(volume_id: str, data_center: str, key_rel: str) -> str needs { sql.Db, http.Client } fails { ApiError } {
+    let _ = validate_volume_rel_path(key_rel, false)?
+    let params: Vec<S3Param> = [S3Param { k: "uploads", v: "" }]
+    let empty_body: Vec<u8> = Vec.new()
+    let no_extra: Vec<S3Param> = Vec.new()
+    let resp = s3_exec(.Post, "POST", volume_id, data_center, key_rel, params, move empty_body, no_extra, "", s3_timeout_medium(), 4 * 1024 * 1024)?
+    let txt = try { resp.text()? } catch { _ => "" }
+    if resp.status < 200 || resp.status >= 300 {
+        fail s3_error_api(resp.status, txt)
+    }
+    let upload_id = s3_xml_tag_text(txt, "UploadId")
+    if upload_id.is_empty() {
+        fail api_err(502, "runpod_s3_bad_xml", "RunPod S3 CreateMultipartUpload returned no UploadId")
+    }
+    upload_id
+}
+
+pub fn s3_upload_part(volume_id: str, data_center: str, key_rel: str, s3_upload_id: str, part_number: i64, chunk_bytes: Vec<u8>) -> str needs { sql.Db, http.Client } fails { ApiError } {
+    let _ = validate_volume_rel_path(key_rel, false)?
+    if s3_upload_id.is_empty() || part_number < 1 {
+        fail api_err(400, "invalid_part", "part_number must be >= 1 and s3_upload_id must be non-empty")
+    }
+    let params: Vec<S3Param> = [
+        S3Param { k: "partNumber", v: "${part_number}" },
+        S3Param { k: "uploadId", v: s3_upload_id.clone() },
+    ]
+    let no_extra: Vec<S3Param> = Vec.new()
+    let resp = s3_exec(.Put, "PUT", volume_id, data_center, key_rel, params, chunk_bytes.clone(), no_extra, "application/octet-stream", s3_timeout_part(), 4 * 1024 * 1024)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail s3_error_api(resp.status, resp.text() ?? "")
+    }
+    let hdr_etag = resp.header("ETag") ?? ""
+    if !hdr_etag.is_empty() { return hdr_etag }
+    let txt = resp.text() ?? ""
+    s3_xml_tag_text(txt, "ETag")
+}
+
+pub fn s3_complete_xml(parts: [S3CompletedPart]) -> str {
+    let sorted: Vec<S3CompletedPart> = Vec.new()
+    for p in parts { sorted.push(p.clone()) }
+    sorted.sort_by { a, b => a.part_number.cmp(b.part_number) }
+    let b = std.bytes.Bytes.new()
+    b.push_str("<CompleteMultipartUpload>")
+    for p in sorted {
+        let raw_etag = p.etag.clone()
+        let wrapped = if raw_etag.starts_with("\"") && raw_etag.ends_with("\"") && raw_etag.len() >= 2 {
+            raw_etag
+        } else {
+            "\"${raw_etag}\""
+        }
+        let esc = s3_xml_escape(wrapped)
+        b.push_str("<Part><PartNumber>${p.part_number}</PartNumber><ETag>${esc}</ETag></Part>")
+    }
+    b.push_str("</CompleteMultipartUpload>")
+    b.into_str_lossy()
+}
+
+pub fn s3_complete_multipart(volume_id: str, data_center: str, key_rel: str, s3_upload_id: str, parts: [S3CompletedPart]) -> () needs { sql.Db, http.Client } fails { ApiError } {
+    let _ = validate_volume_rel_path(key_rel, false)?
+    if s3_upload_id.is_empty() || parts.len() == 0 {
+        fail api_err(400, "invalid_multipart_complete", "s3_upload_id must be non-empty and at least one part is required")
+    }
+    let params: Vec<S3Param> = [S3Param { k: "uploadId", v: s3_upload_id.clone() }]
+    let xml = s3_complete_xml(parts)
+    let xml_bytes = std.bytes.of_str(xml)
+    let no_extra: Vec<S3Param> = Vec.new()
+    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, total_ms: 300_000, idle_ms: 120_000 }
+    let resp = s3_exec(.Post, "POST", volume_id, data_center, key_rel, params, move xml_bytes, no_extra, "application/xml", timeout, 8 * 1024 * 1024)?
+    let txt = try { resp.text()? } catch { _ => "" }
+    if s3_xml_has_tag(txt, "Error") {
+        let pair = s3_parse_error_xml(txt)
+        let detail = if pair.0.is_empty() { "RunPod S3 CompleteMultipartUpload failed" } else { "S3 ${pair.0}: ${pair.1}" }
+        fail api_err(502, "runpod_s3_error", detail)
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail s3_error_api(resp.status, txt)
+    }
+}
+
+pub fn s3_abort_multipart(volume_id: str, data_center: str, key_rel: str, s3_upload_id: str) -> () needs { sql.Db, http.Client } fails { ApiError } {
+    let _ = validate_volume_rel_path(key_rel, false)?
+    if s3_upload_id.is_empty() {
+        fail api_err(400, "invalid_upload_id", "s3_upload_id must be non-empty")
+    }
+    let params: Vec<S3Param> = [S3Param { k: "uploadId", v: s3_upload_id.clone() }]
+    let empty_body: Vec<u8> = Vec.new()
+    let no_extra: Vec<S3Param> = Vec.new()
+    let resp = s3_exec(.Delete, "DELETE", volume_id, data_center, key_rel, params, move empty_body, no_extra, "", s3_timeout_medium(), 2 * 1024 * 1024)?
+    if resp.status >= 200 && resp.status < 300 { return }
+    let txt = try { resp.text()? } catch { _ => "" }
+    let pair = s3_parse_error_xml(txt)
+    if resp.status == 404 || pair.0 == "NoSuchUpload" { return }
+    fail s3_error_api(resp.status, txt)
+}
+
+pub fn s3_delete_file(volume_id: str, data_center: str, key_rel: str) -> () needs { sql.Db, http.Client } fails { ApiError } {
+    let _ = validate_volume_rel_path(key_rel, false)?
+    let no_params: Vec<S3Param> = Vec.new()
+    let empty_body: Vec<u8> = Vec.new()
+    let no_extra: Vec<S3Param> = Vec.new()
+    let resp = s3_exec(.Delete, "DELETE", volume_id, data_center, key_rel, no_params, move empty_body, no_extra, "", s3_timeout_medium(), 2 * 1024 * 1024)?
+    if (resp.status >= 200 && resp.status < 300) || resp.status == 404 { return }
+    fail s3_error_api(resp.status, resp.text() ?? "")
+}
+
+pub fn s3_head_size(volume_id: str, data_center: str, key_rel: str) -> i64 needs { sql.Db, http.Client } fails { ApiError } {
+    let _ = validate_volume_rel_path(key_rel, false)?
+    let no_params: Vec<S3Param> = Vec.new()
+    let empty_body: Vec<u8> = Vec.new()
+    let no_extra: Vec<S3Param> = Vec.new()
+    let resp = s3_exec(.Head, "HEAD", volume_id, data_center, key_rel, no_params, move empty_body, no_extra, "", s3_timeout_short(), 1024 * 1024)?
+    if resp.status == 404 { return -1 }
+    if resp.status < 200 || resp.status >= 300 {
+        fail s3_error_api(resp.status, resp.text() ?? "")
+    }
+    let cl = resp.header("Content-Length") ?? ""
+    try { std.num.parse_i64(cl)? } catch { _ => 0 }
+}
+
+pub fn s3_get_range(volume_id: str, data_center: str, key_rel: str, start_byte: i64, end_inclusive: i64) -> Vec<u8> needs { sql.Db, http.Client } fails { ApiError } {
+    let _ = validate_volume_rel_path(key_rel, false)?
+    if start_byte < 0 || end_inclusive < start_byte {
+        fail api_err(400, "invalid_range", "Range requires 0 <= start_byte <= end_inclusive")
+    }
+    let no_params: Vec<S3Param> = Vec.new()
+    let extra: Vec<S3Param> = [S3Param { k: "Range", v: "bytes=${start_byte}-${end_inclusive}" }]
+    let empty_body: Vec<u8> = Vec.new()
+    let resp = s3_exec(.Get, "GET", volume_id, data_center, key_rel, no_params, move empty_body, extra, "", s3_timeout_part(), 64 * 1024 * 1024)?
+    if resp.status == 200 || resp.status == 206 {
+        let slice = resp.bytes()
+        let out: Vec<u8> = Vec.new()
+        for b in slice { out.push(b) }
+        return out
+    }
+    fail s3_error_api(resp.status, resp.text() ?? "")
+}
+
+pub fn s3_mkdir_marker(volume_id: str, data_center: str, dir_rel: str) -> () needs { sql.Db, http.Client } fails { ApiError } {
+    let trimmed = if dir_rel.ends_with("/") && !dir_rel.is_empty() { dir_rel[0..dir_rel.len() - 1].clone() } else { dir_rel.clone() }
+    let clean = validate_volume_rel_path(trimmed, true)?
+    let marker_key = "${clean}/"
+    let no_params: Vec<S3Param> = Vec.new()
+    let empty_body: Vec<u8> = Vec.new()
+    let no_extra: Vec<S3Param> = Vec.new()
+    let resp = s3_exec(.Put, "PUT", volume_id, data_center, marker_key, no_params, move empty_body, no_extra, "application/octet-stream", s3_timeout_medium(), 2 * 1024 * 1024)?
+    if resp.status >= 200 && resp.status < 300 { return }
+    fail s3_error_api(resp.status, resp.text() ?? "")
+}

@@ -1,7 +1,8 @@
 import { api, esc, toast, STATUS_META } from './api.js';
 import { S } from './state.js';
 import { openSceneInStory, openSceneInStoryboard, openSceneInCanvas } from './scene_links.js';
-import { ensureH3ImageTermsAccepted } from './prompt_refine_ui.js';
+import { ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { formatMoneyMicros, modelCostRangeLabel } from './cv_image_studio.js';
 
 // Dedicated body-level fixed light overlays — never openModal / #modal-root, so Story, Storyboard,
 // Canvas, Large Shot and any parent modal stay intact underneath.
@@ -144,9 +145,12 @@ function fmtEstDur(ms) {
 }
 
 function fmtModelCostHint(m) {
-  if (m && m.cost_usd_micros) return `$${(Number(m.cost_usd_micros) / 1e6).toFixed(3)}`;
-  if (m && Number(m.est_cost_cents) > 0) return `$${(Number(m.est_cost_cents) / 100).toFixed(2)}`;
-  return 'Free';
+  if (!m) return 'Est. n/a';
+  if (m.provider === 'local') return 'Free';
+  if (m.pricing_mode === 'hourly_pod' || m.pricing_mode === 'token_image') return modelCostRangeLabel(m);
+  if (m.cost_usd_micros) return formatMoneyMicros(m.cost_usd_micros);
+  if (Number(m.est_cost_cents) > 0) return formatMoneyMicros(Number(m.est_cost_cents) * 10000);
+  return 'Est. n/a';
 }
 
 /* ============================ Scene Manager ============================ */
@@ -462,6 +466,7 @@ export async function openSceneManagerModal(opts = {}) {
       const ok = await ensureH3ImageTermsAccepted();
       if (!ok) return;
     }
+    if (!(await ensurePodTermsForModel(model))) return;
     btn.disabled = true;
     btn.textContent = 'Staging…';
     let staged = 0, skipped = 0, totalCostCents = 0, approvalId = '';
@@ -488,7 +493,7 @@ export async function openSceneManagerModal(opts = {}) {
       markBoardDirty();
       safeRefreshBundle();
       if (window.__appActions && window.__appActions.triggerPoll) { try { window.__appActions.triggerPoll(); } catch {} }
-      const costTxt = `$${(totalCostCents / 100).toFixed(2)}`;
+      const costTxt = formatMoneyMicros(totalCostCents * 10000);
       const summary = `Staged ${staged} frame job(s) across ${batchesDone}/${batches} batch(es) · skipped ${skipped} · est. ${costTxt}${approvalId ? ` · Approval required (id: ${approvalId})` : ''}`;
       showSmResult(summary);
       toast(staged > 0 ? `Staged ${staged} missing frame job(s)${approvalId ? ' — approval requested' : ''} · est. ${costTxt}` : 'All selected scenes already have frames staged or completed');

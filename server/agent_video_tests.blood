@@ -1,0 +1,254 @@
+namespace server
+
+@derive(std.Json)
+priv struct AvtMcpText {
+    pub text: str = "",
+}
+
+@derive(std.Json)
+priv struct AvtMcpResult {
+    pub content: Vec<AvtMcpText> = [],
+    @std.Json(rename: "isError")
+    pub is_error: bool = false,
+}
+
+@derive(std.Json)
+priv struct AvtMcpEnvelope {
+    pub result: AvtMcpResult = AvtMcpResult {},
+}
+
+priv struct AvtFixture {
+    pub pid: str,
+    pub act_id: str,
+    pub scene_id: str,
+    pub shot1_id: str,
+    pub shot2_id: str,
+    pub node1_id: str,
+    pub node2_id: str,
+    pub frame_take1_id: str,
+}
+
+priv fn avt_insert_shot(pid: str, act_id: str, sc_id: str, shot_num: i64, film_ord: i64, ftid: str, action: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let sid = new_id("sh")
+    let row = ShotRow {
+        id: sid.clone(), project_id: pid.clone(), act_id: act_id.clone(), scene_id: sc_id.clone(),
+        film_ord: film_ord, shot_number: shot_num, description: action.clone(), purpose: "", status: "todo",
+        size: "medium", angle: "eye_level", focal_mm: 50, aperture_tenths: 28, move_kind: "static", move_speed: "slow",
+        duration_ms: 5000, key_dir: "soft left key", kelvin: 3200, light_mood: "neutral", light_quality: "soft",
+        composition: "centered", mood: "quiet", dialogue: "", line_ids_json: "[]", sound: "", prompt_override: "",
+        frame_take_id: ftid.clone(), video_take_id: "", sketch_take_id: "", lock_sketch: 0, lock_frame: 0, lock_video: 0,
+        subject: "Ada", action: action.clone(), axis_side: "", rev: 1,
+    }
+    let _ = q_exec(insert_shot_row_q(row))?
+    sid
+}
+
+priv fn avt_insert_take(tid: str, pid: str, shot_id: str, kind: str, status: str, asset: str, dur_ms: i64) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = now_ns()
+    let row = TakeRow {
+        id: tid.clone(), project_id: pid.clone(), shot_id: shot_id.clone(), kind: kind.clone(), status: status.clone(),
+        label: "Test take ${tid}", asset_path: asset.clone(), thumb_path: "", prompt: "test motion prompt", negative_prompt: "",
+        seed: 11, model: if kind == "video" { "studio_animatic" } else { "studio_concept" }, provider: "local",
+        cost_cents: 0, duration_ms: dur_ms, in_use: 0, error: "", created_ns: now,
+    }
+    let _ = q_exec(take_insert_q(row))?
+}
+
+priv fn avt_seed_fixture() -> AvtFixture needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    run_migrations()?
+    let p = create_project_with_structure(CreateProjectBody { name: "Agent Video Test Film", act_mode: "count", act_count: 1 })?
+    let acts = list_acts(p.id)?
+    let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. TEST CABIN - NIGHT" }, Vec.new())?
+    let act0_id = acts[0].id.clone()
+    let _ = q_exec(sql"UPDATE projects SET active_scene_id = ${sc.id}, active_act_id = ${act0_id}, approval_mode = 'manual', video_model = 'studio_animatic' WHERE id = ${p.id}")?
+    let ft1 = new_id("tk")
+    let ft2 = new_id("tk")
+    let s1 = avt_insert_shot(p.id, acts[0].id, sc.id, 1, 1000, ft1, "Ada slowly turns toward the window.")?
+    let s2 = avt_insert_shot(p.id, acts[0].id, sc.id, 2, 2000, ft2, "Bo gently raises his head.")?
+    avt_insert_take(ft1, p.id, s1, "frame", "succeeded", "/media/avt_test_frame1.jpg", 5000)?
+    avt_insert_take(ft2, p.id, s2, "frame", "succeeded", "/media/avt_test_frame2.jpg", 5000)?
+    let cv = get_canvas_by_scene(sc.id)?
+    let n1 = new_id("nd")
+    let n2 = new_id("nd")
+    let _ = q_exec(sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES(${n1}, ${cv.id}, ${sc.id}, 'gen_frame', ${ft1}, '', 0.0, 0.0, 320.0, 240.0, 0, 'Frame node 1', '', 1)")?
+    let _ = q_exec(sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES(${n2}, ${cv.id}, ${sc.id}, 'shot_card', ${s2}, '', 400.0, 0.0, 320.0, 240.0, 0, 'Shot card 2', '', 1)")?
+    AvtFixture { pid: p.id.clone(), act_id: acts[0].id.clone(), scene_id: sc.id.clone(), shot1_id: s1, shot2_id: s2, node1_id: n1, node2_id: n2, frame_take1_id: ft1 }
+}
+
+test "compose_structured_motion produces clean three-sentence prompts without double dots" {
+    let s = compose_structured_motion("The ferryman walks to the bow.", "", "")
+    assert s == "The ferryman walks to the bow. Static camera, locked framing. The room, the lighting, and the framing stay the same."
+    assert !s.contains("..")
+    let s2 = compose_structured_motion("She smiles!", "Slow push in?", "Keep the lamps lit")
+    assert s2 == "She smiles! Slow push in? Keep the lamps lit."
+    assert !s2.contains("..")
+}
+
+test "compose_action_stages orders stages and skips empty clauses cleanly" {
+    let full = compose_action_stages("plants her left foot", "drives a punch", "the fist meets his ribs", "he doubles over", "she resets her guard", "", "", "")
+    let expected_stages = "First, plants her left foot. Then, drives a punch. At contact, the fist meets his ribs. Only after the impact, he doubles over. During recovery, she resets her guard."
+    assert full.starts_with(expected_stages)
+    assert full.contains("Real-time speed. Locked medium-wide shot, continuous single shot. Keep character positions and lighting consistent.")
+    let partial = compose_action_stages("", "swings the pipe", "", "the man stumbles back", "", "Slow orbit right", "Fast", "")
+    assert partial.contains("First, swings the pipe.")
+    assert partial.contains("Only after that, the man stumbles back.")
+    assert !partial.contains("Then,")
+    assert !partial.contains(", .")
+    assert !partial.contains(". .")
+    assert partial.contains("Fast. Slow orbit right.")
+}
+
+test "compose_voice_direction quotes line and includes only supplied dimensions" {
+    let v = compose_voice_direction("Don't go. Not yet.", "whisper", "slowly", "", "shaky breath", "Not", "barely controlled")
+    assert v.contains("The character says, \"Don't go. Not yet.\"")
+    assert v.contains("volume whisper")
+    assert v.contains("pace slowly")
+    assert !v.contains("pauses ")
+    assert v.contains("breath shaky breath")
+    assert v.contains("emphasis on Not")
+    assert v.contains("delivery barely controlled")
+    assert compose_voice_direction("Hello.", "", "", "", "", "", "") == "The character says, \"Hello.\""
+}
+
+test "lint_video_motion_prompt flags contradictions, mood-only and long stacks without blocking clean prompts" {
+    let clean = lint_video_motion_prompt("A woman slowly turns her head toward the rain-streaked window", 5)
+    assert clean.len() == 0
+    let messy = std.text.join(lint_video_motion_prompt("A cinematic, static locked shot with handheld push in and orbit, she moves slowly", 12), "\n")
+    assert messy.contains("Multiple camera moves detected")
+    assert messy.contains("Static camera contradicts a moving camera instruction")
+    assert messy.contains("Clips over 10s often drift")
+    let moody = std.text.join(lint_video_motion_prompt("An epic cinematic vista of mountains", 5), "\n")
+    assert moody.contains("name a concrete action verb")
+    assert moody.contains("Add a pace word")
+    let stacked = std.text.join(lint_video_motion_prompt("He slowly walks, then sits, then opens the door and stands", 5), "\n")
+    assert stacked.contains("Several distinct actions stacked")
+}
+
+test "resolve_video_node_anchor maps take nodes and shot cards to shot and start take" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let f = avt_seed_fixture()?
+        let a1 = resolve_video_node_anchor(f.node1_id)?
+        assert a1.shot_id == f.shot1_id
+        assert a1.source_take_id == f.frame_take1_id
+        assert a1.has_image_source
+        let a2 = resolve_video_node_anchor(f.node2_id)?
+        assert a2.shot_id == f.shot2_id
+        let m1 = resolve_director_video_model(f.pid, "animate as local motion preview")?
+        assert m1.0 == "studio_animatic" && m1.1 == "local"
+        let m2 = resolve_director_video_model(f.pid, "animate with LTX")?
+        assert m2.0 == "ltx-pod-video" && m2.1 == "runpod_pod"
+        let m3 = resolve_director_video_model(f.pid, "animate using Wan")?
+        assert m3.0 == "wan22-i2v" && m3.1 == "runpod"
+        let m4 = resolve_director_video_model(f.pid, "I want natural motion")?
+        assert m4.0 != "wan22-i2v"
+    }
+}
+
+test "local Director animate only selected stages only mapped selected nodes" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let f = avt_seed_fixture()?
+        let ctx = ChatUserCtx { scene_id: f.scene_id.clone(), node_ids: [f.node1_id.clone()], context_label: "" }
+        let out = run_director_intent(f.pid, "director", "animate only selected", ctx)? 
+        assert out.meta.gen_ids.len() == 1
+        let g = get_gen(out.meta.gen_ids[0])?
+        assert g.shot_id == f.shot1_id
+        assert g.kind == "video" && g.model == "studio_animatic" && g.provider == "local"
+        let gp = jdec<StageItemIn>(g.params_json)?
+        assert gp.source_take_id == f.frame_take1_id
+        assert gp.source_node_id == f.node1_id
+        assert gp.refs.is_empty()
+
+        let empty_sel = run_director_intent(f.pid, "director", "animate only selected", ChatUserCtx { scene_id: f.scene_id.clone(), node_ids: [] })?
+        assert empty_sel.meta.gen_ids.is_empty()
+        assert empty_sel.text.contains("No canvas nodes are selected")
+
+        let n2_ctx = ChatUserCtx { scene_id: f.scene_id.clone(), node_ids: [f.node2_id.clone()] }
+        let out2 = run_director_intent(f.pid, "director", "animate selected as a local motion preview", n2_ctx)?
+        assert out2.meta.gen_ids.len() == 1
+        assert get_gen(out2.meta.gen_ids[0])?.shot_id == f.shot2_id
+    }
+}
+
+test "LLM stage_videos uses start frame fields, catalog provider and non-blocking warnings" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let f = avt_seed_fixture()?
+        let args = "{\"model\":\"studio_animatic\",\"motion_prompt\":\"She slowly turns toward the door\",\"duration_s\":5}"
+        let res = exec_agent_tool("stage_videos", args, f.pid, f.scene_id, AgentMeta {}, [], [f.node1_id.clone()])?
+        assert !res.0.contains("\"ok\":false")
+        let parsed = jdec<StageVideoToolResult>(res.0)?
+        assert parsed.gen_ids.len() == 1
+        assert parsed.warnings.len() == 0
+        let g = get_gen(parsed.gen_ids[0])?
+        assert g.shot_id == f.shot1_id && g.model == "studio_animatic" && g.provider == "local"
+        let gp = jdec<StageItemIn>(g.params_json)?
+        assert gp.source_node_id == f.node1_id
+        assert gp.refs.is_empty()
+        assert gp.duration_s == 5
+
+        let warn_args = "{\"model\":\"studio_animatic\",\"source_take_id\":\"${f.frame_take1_id}\",\"prompt\":\"cinematic mood only\"}"
+        let res_w = exec_agent_tool("stage_videos", warn_args, f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert !res_w.0.contains("\"ok\":false")
+        let parsed_w = jdec<StageVideoToolResult>(res_w.0)?
+        assert parsed_w.gen_ids.len() == 1
+        assert parsed_w.warnings.len() >= 1
+
+        let bad_wan = exec_agent_tool("stage_videos", "{\"model\":\"wan22-i2v\",\"prompt\":\"she slowly walks\"}", f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert bad_wan.0.contains("\"ok\":false")
+        assert bad_wan.0.contains("start frame")
+
+        let cat_ok = llm_tools_catalog_json().contains("\"name\":\"stage_videos\"") && llm_tools_catalog_json().contains("h3-pod-ref-video")
+        assert cat_ok
+    }
+}
+
+test "MCP video tools list, stage and add to timeline with SQL-only needs and tool-level errors" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        let f = avt_seed_fixture()?
+        let unknown = handle_mcp_video_call("not_a_video_tool", "{}")?
+        assert unknown.is_none()
+
+        let list_rpc = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+        let list_resp = handle_mcp_body(list_rpc)?
+        assert list_resp.contains("\"generate_video\"")
+        assert list_resp.contains("\"list_video_takes\"")
+        assert list_resp.contains("\"add_video_to_timeline\"")
+
+        let gen_args = "{\"project_id\":\"${f.pid}\",\"model\":\"studio_animatic\",\"prompt\":\"She slowly turns toward the lamp\",\"shot_id\":\"${f.shot1_id}\",\"duration_s\":5,\"count\":2}"
+        let gen_direct = handle_mcp_video_call("generate_video", gen_args)?
+        assert gen_direct.is_some()
+        let gen_out = jdec<McpGenVideoOut>(gen_direct ?? "")?
+        assert gen_out.gen_ids.len() == 2
+        assert gen_out.model == "studio_animatic" && gen_out.provider == "local"
+        assert gen_out.note.contains("get_generation_status")
+
+        let bad_rpc = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"generate_video\",\"arguments\":{\"project_id\":\"\",\"prompt\":\"x\"}}}"
+        let bad_resp = handle_mcp_body(bad_rpc)?
+        let bad_env = std.json.decode<AvtMcpEnvelope>(bad_resp)?
+        assert bad_env.result.is_error
+        assert bad_env.result.content[0].text.contains("project_id")
+
+        let done_tid = new_id("tk")
+        avt_insert_take(done_tid, f.pid, f.shot1_id, "video", "succeeded", "/media/avt_done.mp4", 4200)?
+        let list_js = handle_mcp_video_call("list_video_takes", "{\"project_id\":\"${f.pid}\",\"limit\":50}")? ?? ""
+        let items = jdec<Vec<McpVideoTakeItem>>(list_js)?
+        assert items.len() >= 1
+        let found_done = false
+        let done_asset = ""
+        for it in items {
+            if it.id == done_tid {
+                found_done = true
+                done_asset = it.asset_path.clone()
+            }
+        }
+        assert found_done && done_asset == "/media/avt_done.mp4"
+
+        let add_args = "{\"take_id\":\"${done_tid}\",\"project_id\":\"${f.pid}\"}"
+        let add1 = jdec<McpAddVideoTimelineOut>(handle_mcp_video_call("add_video_to_timeline", add_args)? ?? "")?
+        assert add1.ok && add1.duration_ms == 4200
+        let add2 = jdec<McpAddVideoTimelineOut>(handle_mcp_video_call("add_video_to_timeline", add_args)? ?? "")?
+        assert add2.start_ms == add1.start_ms + add1.duration_ms
+        let clips = list_timeline_clips(add1.timeline_key)?
+        assert clips.len() == 2
+        assert clips[0].asset_path == "/media/avt_done.mp4" && clips[0].kind == "video"
+    }
+}

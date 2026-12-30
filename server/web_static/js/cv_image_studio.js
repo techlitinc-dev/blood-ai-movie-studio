@@ -1,4 +1,5 @@
 import { api, esc, toast, mediaUrl, readFileAsB64 } from './api.js';
+import { S } from './state.js';
 import { CURATED_STYLES } from './curated_styles.js';
 
 // Self-contained Image Studio UI module. Injects its own stylesheet link once so callers
@@ -31,11 +32,181 @@ const ICON_PALETTE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
 // Cost helpers
 // ────────────────────────────────────────────────────────────────────────────
 
-export function estimateModelCostMicros(model, opts = {}) {
+const OPENAI_SIZE_TABLE = {
+  '1:1':    { '1k': [1024, 1024], '2k': [1536, 1536], '4k': [2880, 2880] },
+  '16:9':   { '1k': [1360, 768],  '2k': [2064, 1152], '4k': [3840, 2160] },
+  '9:16':   { '1k': [768, 1360],  '2k': [1152, 2064], '4k': [2160, 3840] },
+  '4:3':    { '1k': [1168, 880],  '2k': [1776, 1328], '4k': [3312, 2480] },
+  '3:4':    { '1k': [880, 1168],  '2k': [1328, 1776], '4k': [2480, 3312] },
+  '21:9':   { '1k': [1552, 656],  '2k': [2352, 1008], '4k': [3840, 1648] },
+  '2.39:1': { '1k': [1584, 656],  '2k': [2384, 992],  '4k': [3840, 1600] },
+};
+const OPENAI_TOK_SQ = { low: 824, medium: 1449, high: 1756, xhigh: 3122, max: 7024 };
+const OPENAI_TOK_WIDE = { low: 664, medium: 1132, high: 1372, xhigh: 2459, max: 5488 };
+
+export function openaiSizeDimsJs(aspectRatio, resolution) {
+  const ar = String(aspectRatio || '16:9');
+  const res = String(resolution || '1k').toLowerCase();
+  const rKey = ['1k', '2k', '4k'].includes(res) ? res : '1k';
+  if (OPENAI_SIZE_TABLE[ar]) return OPENAI_SIZE_TABLE[ar][rKey].slice();
+  const parts = ar.split(':').map(Number);
+  const ratio = parts.length === 2 && parts[1] > 0 ? parts[0] / parts[1] : 16 / 9;
+  let bestKey = '16:9';
+  let bestDist = Infinity;
+  for (const k of Object.keys(OPENAI_SIZE_TABLE)) {
+    const [kw, kh] = k.split(':').map(Number);
+    const d = Math.abs(Math.log(ratio / (kw / kh)));
+    if (d < bestDist) { bestDist = d; bestKey = k; }
+  }
+  return OPENAI_SIZE_TABLE[bestKey][rKey].slice();
+}
+
+export function openaiSizeJs(aspectRatio, resolution) {
+  const [w, h] = openaiSizeDimsJs(aspectRatio, resolution);
+  return `${w}x${h}`;
+}
+
+function podHourlyRateMicros(opts = {}) {
+  if (Number(opts.hourlyRateMicros) > 0) return Number(opts.hourlyRateMicros);
+  if (Number(S.podHourlyRateMicros) > 0) return Number(S.podHourlyRateMicros);
+  const lane = S.podOverview && S.podOverview.pod_cloud;
+  if (lane && Number(lane.gpu_per_hour_micros) > 0) return Number(lane.gpu_per_hour_micros);
+  return 1090000;
+}
+
+export function videoDurationsFor(model, fallback = [2, 3, 4, 5, 8, 10]) {
+  if (!model) return fallback.slice();
+  const raw = model.video_durations_s;
+  if (Array.isArray(raw)) {
+    const nums = raw.map(Number).filter(n => Number.isFinite(n) && n > 0);
+    if (nums.length) return nums;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        const nums = arr.map(Number).filter(n => Number.isFinite(n) && n > 0);
+        if (nums.length) return nums;
+      }
+    } catch {}
+    const nums = raw.split(',').map(s => Number(s.trim())).filter(n => Number.isFinite(n) && n > 0);
+    if (nums.length) return nums;
+  }
+  return fallback.slice();
+}
+
+export function videoDurationLabel(durMs) {
+  const s = Math.max(0, Number(durMs) || 0) / 1000;
+  return (Number(s.toFixed(1))).toString() + 's';
+}
+
+export function wanFramesForDurationMs(durMs) {
+  const d = Number(durMs) < 1000 ? 3000 : Number(durMs);
+  const raw = Math.floor(d * 16 / 1000);
+  const snapped = Math.floor(raw / 4) * 4 + 1;
+  if (snapped < 17) return 17;
+  if (snapped > 81) return 81;
+  return snapped;
+}
+
+export function wanQuoteMicros(durMs = 5000) {
+  const frames = wanFramesForDurationMs(durMs);
+  const c = Math.max(10, Math.min(45, Math.floor((45 * frames + 80) / 81)));
+  return c * 10000;
+}
+
+function clampInt(n, lo, hi) {
+  return Math.max(lo, Math.min(hi, Math.trunc(n)));
+}
+
+export function podJobEstMicros(model, durMs = 5000, w = 0, h = 0) {
+  const id = typeof model === 'string' ? model : (model && model.id) || '';
+  const width = Number(w) || 0, height = Number(h) || 0;
+  const ms = Number(durMs) || 0;
+  let baseSec = 100;
+  if (id === 'h3-pod-image' || id === 'h3-pod-still') {
+    baseSec = 60;
+  } else if (id === 'h3-pod-video' || id === 'h3-pod-video-fast' || id === 'h3-pod-ref-video') {
+    const durS = clampInt(ms > 0 ? ms / 1000 : 5, 4, 15);
+    const b0 = clampInt(durS * 18, 45, 300);
+    const px = width > 0 && height > 0 ? width * height : 864 * 480;
+    const scalePct = px >= 600000 ? 140 : (px >= 500000 ? 120 : 100);
+    const h3s = clampInt(Math.trunc(b0 * scalePct / 100), 45, 360);
+    if (id === 'h3-pod-video-fast') baseSec = clampInt(Math.trunc(h3s * 55 / 100), 30, 300);
+    else if (id === 'h3-pod-ref-video') baseSec = clampInt(Math.trunc(h3s * 170 / 100), 90, 600);
+    else baseSec = h3s;
+  } else if (ms > 0) {
+    baseSec = clampInt(Math.trunc(ms / 1000) * 20, 45, 400);
+  }
+  const hourly = (model && Number(model.pod_hourly_rate_micros) > 0) ? Number(model.pod_hourly_rate_micros) : 1090000;
+  return Math.trunc(hourly * baseSec / 3600);
+}
+
+export function videoUnavailableReason(m) {
+  if (!m) return 'Model unavailable';
+  if (m.available || m.provider === 'local') return '';
+  const st = S.settings || {};
+  const hasKey = !!(st.has_runpod || st.has_runpod_key);
+  const hasVidEp = !!(st.runpod_vid_ep || st.has_runpod_vid_ep);
+  const hasHf = !!st.has_hf_token;
+  if (m.provider === 'runpod') {
+    if (!hasKey) return 'Set RunPod API key in Settings';
+    if (m.id === 'wan22-i2v') return hasVidEp ? 'RunPod video endpoint unavailable — check Settings' : 'Set RunPod video endpoint (runpod_vid_ep) in Settings';
+    return hasVidEp ? 'RunPod endpoint unavailable — check Settings' : 'Set RunPod video endpoint (runpod_vid_ep) in Settings';
+  }
+  if (m.provider === 'runpod_pod') {
+    if (!hasKey) return 'Set RunPod API key in Settings';
+    if (st.runpod_pod_enabled === false) return 'Pod generation disabled in Settings';
+    if (m.id === 'ltx-pod-video' || m.id === 'ltx-pod-image') {
+      if (!hasHf) return 'Needs Hugging Face token & LTX license in Settings';
+      return 'Needs Hugging Face token & LTX license in Settings';
+    }
+    return 'Pod generation disabled in Settings';
+  }
+  if (m.provider === 'openai') return 'Set OpenAI API key in Settings';
+  return 'Model unavailable';
+}
+
+export function estimateModelCostMicros(model, opts = {}, durMs = 0) {
   if (!model) return 0;
+  if (typeof opts === 'number') opts = { durationMs: opts };
+  opts = opts || {};
+  if (model.provider === 'local') return 0;
+  if (model.kind === 'video') {
+    const dMs = Number(opts.durationMs || opts.durMs || durMs) > 0 ? Number(opts.durationMs || opts.durMs || durMs) : 5000;
+    if (model.id === 'wan22-i2v' || model.provider === 'runpod') return wanQuoteMicros(dMs);
+    if (model.pricing_mode === 'hourly_pod' || model.provider === 'runpod_pod') {
+      const est = podJobEstMicros(model, dMs, opts.width, opts.height);
+      const mult = Number(model.video_audio_cost_mult_permille) || 1000;
+      return opts.generateAudio === false || mult === 1000 || mult <= 0 ? est : Math.trunc(est * mult / 1000);
+    }
+    const baseV = Number(model.cost_usd_micros) || 0;
+    const centV = Number(model.est_cost_cents) || 0;
+    return baseV > 0 ? baseV : centV * 10000;
+  }
   const base = Number(model.cost_usd_micros) || 0;
   const mp = Number(model.price_per_mp_micros) || 0;
-  if (model.provider === 'local' || (base === 0 && mp === 0)) return 0;
+  if (model.pricing_mode === 'hourly_pod') {
+    const hourly = podHourlyRateMicros(opts);
+    const sec = Number(model.est_job_gpu_seconds) > 0 ? Number(model.est_job_gpu_seconds) : (Number(opts.estSeconds) > 0 ? Number(opts.estSeconds) : 60);
+    return Math.max(1, Math.round((sec / 3600) * hourly));
+  }
+  if (model.pricing_mode === 'token_image') {
+    let w = Number(opts.width) > 0 ? Math.round(Number(opts.width)) : 0;
+    let h = Number(opts.height) > 0 ? Math.round(Number(opts.height)) : 0;
+    if (!w || !h) [w, h] = openaiSizeDimsJs(opts.aspect_ratio || opts.aspectRatio || '16:9', opts.resolution || '1k');
+    const q = OPENAI_TOK_SQ[opts.quality] !== undefined ? opts.quality : 'medium';
+    const logR = Math.log(w / h);
+    const useSq = Math.abs(logR) <= Math.abs(logR - Math.log(1.5));
+    const table = useSq ? OPENAI_TOK_SQ : OPENAI_TOK_WIDE;
+    const refPixels = useSq ? (1024 * 1024) : (1536 * 1024);
+    const outTokens = Math.round(table[q] * (w * h) / refPixels);
+    const plRaw = opts.promptLength !== undefined ? Number(opts.promptLength) : (opts.prompt_len !== undefined ? Number(opts.prompt_len) : 200);
+    const textTokens = Math.max(10, Math.floor((Number.isFinite(plRaw) ? plRaw : 200) / 4));
+    const refCount = Math.max(0, Number(opts.refCount) || 0);
+    return outTokens * 30 + textTokens * 5 + refCount * 1200 * 8;
+  }
+  if (base === 0 && mp === 0) return 0;
   if (mp > 0) {
     const w = Number(opts.width) > 0 ? Number(opts.width) : 1024;
     const h = Number(opts.height) > 0 ? Number(opts.height) : 1024;
@@ -47,9 +218,18 @@ export function estimateModelCostMicros(model, opts = {}) {
   return base;
 }
 
-export function formatUsdMicros(micros, provider = '') {
+function groupIndianDigits(digits) {
+  const s = String(digits || '0');
+  if (s.length <= 3) return s;
+  const last3 = s.slice(-3);
+  const rest = s.slice(0, -3);
+  const pairs = rest.match(/.{1,2}/g) || [];
+  return pairs.join(',') + ',' + last3;
+}
+
+export function formatUsdOnlyMicros(micros) {
   const m = Number(micros);
-  if (provider === 'local' || !(m > 0)) return 'Free';
+  if (!(m > 0)) return '$0.00';
   if (m % 10000 === 0) {
     const totalCents = Math.round(m / 10000);
     const dollars = Math.floor(totalCents / 100);
@@ -62,18 +242,77 @@ export function formatUsdMicros(micros, provider = '') {
   return frac ? '$' + whole + '.' + frac : '$' + whole;
 }
 
-function formatUsdTrimmed(micros, provider) {
-  const m = Number(micros);
-  if (provider === 'local' || !(m > 0)) return 'Free';
-  const units = Math.round(m / 100);
-  const whole = Math.floor(units / 10000);
-  const frac = String(units % 10000).padStart(4, '0').replace(/0+$/, '');
-  return frac ? '$' + whole + '.' + frac : '$' + whole;
+export function formatMoneyMicros(usdMicros, opts = {}) {
+  const currency = opts.currency || (S.currencyDisplay || 'INR');
+  const m = Number(usdMicros) || 0;
+  if (opts.provider === 'local') return 'Free';
+  if (currency === 'USD') return formatUsdOnlyMicros(m);
+  if (m <= 0) return '₹0.00';
+  const rateMilli = Number(opts.usdInrMilli) > 0 ? Number(opts.usdInrMilli) : (Number(S.usdInrMilli) > 0 ? Number(S.usdInrMilli) : 93631);
+  const paise = Math.round(m * rateMilli / 1e7);
+  if (paise < 1) return '<₹0.01';
+  const rupees = Math.floor(paise / 100);
+  const frac = String(paise % 100).padStart(2, '0');
+  return '₹' + groupIndianDigits(String(rupees)) + '.' + frac;
 }
 
-export function modelCostRangeLabel(model) {
-  if (!model) return 'Free';
+export function formatUsdMicros(micros, provider = '') {
+  const m = Number(micros);
+  if (provider === 'local') return 'Free';
+  if (!(m > 0)) return 'Est. n/a';
+  return formatMoneyMicros(m, { provider });
+}
+
+function formatUsdTrimmed(micros, provider) {
+  const m = Number(micros);
+  if (provider === 'local') return 'Free';
+  if (!(m > 0)) return 'Est. n/a';
+  if ((S.currencyDisplay || 'INR') !== 'USD') return formatMoneyMicros(m);
+  return formatUsdOnlyMicros(m);
+}
+
+export function modelUnavailableHint(m) {
+  if (!m) return '';
+  if (m.kind === 'video') return videoUnavailableReason(m);
+  if (m.provider === 'openai') return 'needs OpenAI key';
+  if (m.provider === 'runpod_pod') return m.id === 'ltx-pod-video' ? 'needs RunPod key + HF token' : 'needs RunPod key / pod enabled';
+  return 'needs RunPod key';
+}
+
+export function modelCostRangeLabel(model, opts = {}) {
+  if (!model) return 'Est. n/a';
+  if (typeof opts === 'number') opts = { durationMs: opts };
+  opts = opts || {};
+  if (model.kind === 'video') {
+    if (model.provider === 'local') return opts.compact ? 'Free' : 'Free · local';
+    if (model.pricing_mode === 'hourly_pod' || model.provider === 'runpod_pod') {
+      const unitEst = estimateModelCostMicros(model, { ...opts, durationMs: Number(opts.durationMs) > 0 ? Number(opts.durationMs) : 5000 });
+      if (opts.withHourly) {
+        const hr = Number(model.pod_hourly_rate_micros) > 0 ? Number(model.pod_hourly_rate_micros) : podHourlyRateMicros(opts);
+        return `~${formatMoneyMicros(unitEst)}/job est. · ${formatMoneyMicros(hr)}/hr pod`;
+      }
+      return unitEst > 0 ? `${formatMoneyMicros(unitEst)}/job est.` : 'Quote unavailable';
+    }
+    if (model.id === 'wan22-i2v' || model.provider === 'runpod') {
+      const dMs = Number(opts.durationMs) > 0 ? Number(opts.durationMs) : 5000;
+      return '~' + formatMoneyMicros(wanQuoteMicros(dMs));
+    }
+    const vEst = estimateModelCostMicros(model, opts);
+    return vEst > 0 ? '~' + formatMoneyMicros(vEst) : 'Quote unavailable';
+  }
   if (model.provider === 'local') return 'Free';
+  if (model.pricing_mode === 'hourly_pod') {
+    const hourly = podHourlyRateMicros(opts);
+    const est = estimateModelCostMicros(model, { ...opts, hourlyRateMicros: hourly });
+    return formatMoneyMicros(hourly) + '/hr pod · ~' + formatMoneyMicros(est) + ' est';
+  }
+  if (model.pricing_mode === 'token_image') {
+    if (opts.quality) {
+      const est = estimateModelCostMicros(model, opts);
+      return '~' + formatMoneyMicros(est) + ' est' + (Number(opts.refCount) > 0 ? ' + ref tokens' : '');
+    }
+    return '~' + formatMoneyMicros(19920) + '–' + formatMoneyMicros(210720) + ' est';
+  }
   const mp = Number(model.price_per_mp_micros) || 0;
   const base = Number(model.cost_usd_micros) || 0;
   if (mp > 0) {
@@ -89,7 +328,11 @@ export function modelCostRangeLabel(model) {
       return formatUsdTrimmed(min, model.provider) + '–' + formatUsdTrimmed(max, model.provider) + '/img';
     }
   }
-  if (base === 0) return 'Free';
+  const centBase = (Number(model.est_cost_cents) || 0) * 10000;
+  if (base === 0) {
+    if (centBase > 0) return '~' + formatMoneyMicros(centBase);
+    return 'Est. n/a';
+  }
   return formatUsdMicros(base, model.provider) + '/img';
 }
 
@@ -105,10 +348,10 @@ export function modelOptionsHtmlRich(models, selectedId, opts = {}) {
     return true;
   });
   const html = list.map(m => {
-    const label = String(m.label || m.id) + ' — ' + modelCostRangeLabel(m) + (!m.available ? ' (needs RunPod key)' : '');
+    const label = String(m.label || m.id) + ' — ' + modelCostRangeLabel(m) + (!m.available ? ' (' + modelUnavailableHint(m) + ')' : '');
     const sel = m.id === selectedId ? ' selected' : '';
     const dis = m.available ? '' : ' disabled';
-    const micros = estimateModelCostMicros(m, { resolution: '1k' });
+    const micros = estimateModelCostMicros(m, { resolution: '1k', quality: opts.quality || 'medium', aspect_ratio: opts.aspect_ratio });
     return `<option value="${esc(m.id)}" data-micros="${micros}"${sel}${dis}>${esc(label)}</option>`;
   });
   if (selectedId && !list.some(m => m.id === selectedId)) {

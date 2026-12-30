@@ -2,7 +2,7 @@ import { api, esc, icon, toast, openModal, closeModal, mediaUrl, readFileAsB64 }
 import { S } from './state.js';
 import { showExtMenu } from './ui_ext.js';
 import { openGlobalMemoryModal } from './share_shell.js';
-import { modelCostRangeLabel, formatUsdMicros, openExploreStylesModal } from './cv_image_studio.js';
+import { modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, modelUnavailableHint, openExploreStylesModal } from './cv_image_studio.js';
 import { CURATED_STYLES } from './curated_styles.js';
 import { CV, imageUrlForNode } from './cv_util.js';
 
@@ -1031,7 +1031,7 @@ function drawInlineApproval(el, av) {
   }
   const items = av.items || [];
   el.innerHTML = `
-    <div class="approval-head"><span>Staged generation (${items.length})</span><span class="mono" style="font-size:11px">$${((av.row.est_cost_cents || items.reduce((s, i) => s + i.est_cost_cents, 0)) / 100).toFixed(2)}</span></div>
+    <div class="approval-head"><span>Staged generation (${items.length})</span><span class="mono" style="font-size:11px">${esc(formatMoneyMicros(Number(av.row.est_cost_cents || items.reduce((s, i) => s + i.est_cost_cents, 0)) * 10000))}</span></div>
     ${items.slice(0, 7).map(it => `<label class="appr-item"><input type="checkbox" data-ia-chk="${esc(it.gen_id)}" ${it.checked ? 'checked' : ''}><span style="flex:1">${esc(it.label || it.kind)}</span><span class="muted mono" style="font-size:10px">${esc(it.model)}</span></label>`).join('')}
     ${items.length > 7 ? `<div class="muted" style="font-size:10.5px;padding-top:4px">+${items.length - 7} more in full review</div>` : ''}
     <div style="display:flex;gap:6px;margin-top:9px;justify-content:flex-end">
@@ -1073,9 +1073,13 @@ function modelOptionsHtml(it, selected) {
     const dis = !m.available ? 'disabled' : '';
     const sel = m.id === selected ? 'selected' : '';
     const note = m.note || '';
-    const naTxt = m.available ? '' : (m.provider === 'runpod' ? ' (needs RunPod key)' : ' (key missing)');
-    const costTxt = m.kind === 'frame' ? modelCostRangeLabel(m) : (m.est_cost_cents ? `~$${(m.est_cost_cents / 100).toFixed(2)}` : 'Free');
-    const micros = m.provider === 'local' ? 0 : (m.cost_usd_micros || (m.est_cost_cents || 0) * 10000);
+    const naTxt = m.available || m.provider === 'local' ? '' : ` (${modelUnavailableHint(m)})`;
+    const durMs = Number(it.duration_ms || 0) > 0 ? Number(it.duration_ms) : (Number(it.duration_s) > 0 ? Number(it.duration_s) * 1000 : 5000);
+    const isVid = m.kind === 'video';
+    const costTxt = isVid
+      ? (m.provider === 'local' ? 'Free · local' : (() => { const vm = estimateModelCostMicros(m, durMs); return vm > 0 ? `${m.pricing_mode === 'hourly_pod' ? '' : '~'}${formatMoneyMicros(vm)}${m.pricing_mode === 'hourly_pod' ? '/job est.' : ''}` : 'Quote unavailable'; })())
+      : (m.pricing_mode === 'hourly_pod' ? modelCostRangeLabel(m) : (m.est_cost_cents ? `~${formatMoneyMicros((m.est_cost_cents || 0) * 10000)}` : (m.provider === 'local' ? 'Free' : 'Est. n/a')));
+    const micros = m.provider === 'local' ? 0 : (isVid ? estimateModelCostMicros(m, durMs) : (m.cost_usd_micros || (m.est_cost_cents || 0) * 10000));
     return `<option value="${esc(m.id)}" data-cost="${m.est_cost_cents || 0}" data-micros="${micros}" data-provider="${esc(m.provider)}" data-avail="${m.available ? 1 : 0}" ${dis} ${sel} title="${esc(note)}">${esc(m.label)}${esc(naTxt)} — ${esc(costTxt)}</option>`;
   }).join('');
   if (!pool.some(m => m.id === selected) && selected) {
@@ -1148,7 +1152,7 @@ function renderApprovalModalBatch() {
       const micros = opt ? Number(opt.dataset.micros || 0) : 0;
       const prov = opt ? opt.dataset.provider || '' : '';
       const cents = opt ? Number(opt.dataset.cost || 0) : 0;
-      const costTxt = prov === 'local' || (micros <= 0 && cents <= 0) ? 'Free' : (micros > 0 ? formatUsdMicros(micros, prov) : `$${(cents / 100).toFixed(2)}`);
+      const costTxt = prov === 'local' ? 'Free' : (micros > 0 ? formatMoneyMicros(micros, { provider: prov }) : (cents > 0 ? formatMoneyMicros(cents * 10000) : 'Est. n/a'));
       el.querySelector('.appr-cost').textContent = costTxt;
       if (chk.checked) {
         tot += micros > 0 ? micros : cents * 10000; n++;
@@ -1156,7 +1160,7 @@ function renderApprovalModalBatch() {
       }
     });
     const t = document.getElementById('appr-total');
-    if (t) t.textContent = `${n} selected · est. total ${tot > 0 ? formatUsdMicros(tot, 'runpod') : '$0 (local)'}${anyBad ? ' · model unavailable' : ''}`;
+    if (t) t.textContent = `${n} selected · est. total ${tot > 0 ? formatMoneyMicros(tot) : (S.currencyDisplay === 'USD' ? '$0 (local)' : '₹0 (local)')}${anyBad ? ' · model unavailable' : ''}`;
     const runBtn = document.getElementById('appr-run-sel');
     if (runBtn) runBtn.disabled = approvalModalBusy || n === 0 || anyBad;
   };

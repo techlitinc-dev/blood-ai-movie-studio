@@ -1,0 +1,888 @@
+namespace server
+
+@derive(std.Json)
+pub struct VideoTrimBody {
+    pub project_id: str = "",
+    pub take_id: str = "",
+    pub asset_path: str = "",
+    pub trim_in_ms: i64 = 0,
+    pub trim_out_ms: i64 = 0,
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+    pub near_node_id: str = "",
+    pub base_label: str = "",
+    pub kind: str = "video",
+}
+
+@derive(std.Json)
+pub struct MediaJobsOut {
+    pub items: Vec<MediaJobRow> = [],
+}
+
+@derive(std.Json)
+pub struct VideoStripSoundBody {
+    pub project_id: str = "",
+    pub take_id: str = "",
+    pub asset_path: str = "",
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+    pub near_node_id: str = "",
+}
+
+@derive(std.Json)
+pub struct VideoUpscaleBody {
+    pub project_id: str = "",
+    pub take_id: str = "",
+    pub asset_path: str = "",
+    pub target_height: i64 = 1080,
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+    pub near_node_id: str = "",
+}
+
+@derive(std.Json)
+pub struct VideoToGifBody {
+    pub project_id: str = "",
+    pub take_id: str = "",
+    pub asset_path: str = "",
+    pub fps: i64 = 12,
+    pub width_px: i64 = 640,
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+    pub near_node_id: str = "",
+}
+
+@derive(std.Json)
+pub struct ExtendBridgeBody {
+    pub project_id: str = "",
+    pub source_take_id: str = "",
+    pub source_asset_path: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+    pub extend_by_s: i64 = 5,
+    pub extend_direction: str = "after",
+    pub prompt: str = "",
+    pub resolution: str = "preview",
+    pub generate_audio: bool = true,
+    pub improve_prompt: bool = true,
+    pub aspect_ratio: str = "",
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+    pub near_node_id: str = "",
+    pub quality: str = "",
+}
+
+@derive(std.Json)
+pub struct ExtendBridgeOut {
+    pub staged: i64 = 0,
+    pub enqueued: i64 = 0,
+    pub approval_id: str = "",
+    pub gen_ids: Vec<str> = [],
+    pub total_cost_cents: i64 = 0,
+    pub node_ids: Vec<str> = [],
+    pub improve_prompt_mode: str = "deterministic",
+    pub extend_by_s: i64 = 0,
+    pub model: str = "",
+    pub note: str = "",
+}
+
+@derive(std.Json)
+pub struct AbcBody {
+    pub item: StageItemIn = StageItemIn {},
+    pub camera_text: str = "",
+    pub subject_text: str = "",
+    pub project_id: str = "",
+}
+
+@derive(std.Json)
+pub struct VideoAudioOpBody {
+    pub action: str,
+    pub clip_id: str = "",
+    pub timeline_key: str = "",
+    pub track: str = "",
+    pub muted: bool = false,
+}
+
+@derive(std.Json)
+pub struct AddToTimelineBody {
+    pub project_id: str = "",
+    pub timeline_key: str = "",
+    pub take_id: str = "",
+    pub asset_path: str = "",
+    pub kind: str = "video",
+    pub track: str = "main",
+    pub start_ms: i64 = -1,
+    pub duration_ms: i64 = 0,
+    pub title: str = "",
+}
+
+@derive(std.Json)
+pub struct ElevenTtsBody {
+    pub text: str = "",
+    pub voice_id: str = "",
+    pub project_id: str = "",
+    pub model_id: str = "eleven_multilingual_v2",
+    pub stability: f64 = 0.5,
+}
+
+@derive(std.Json)
+pub struct ElevenTtsOut {
+    pub asset_path: str,
+    pub url: str,
+    pub duration_ms: i64,
+    pub id: str,
+}
+
+@derive(std.Json)
+pub struct EmotionImportBody {
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub canvas_id: str = "",
+    pub base_name: str = "Emotion",
+    pub take_idx: i64 = 1,
+    pub webm_base64: str = "",
+    pub duration_ms: i64 = 0,
+    pub near_node_id: str = "",
+}
+
+@derive(std.Json)
+pub struct VideoAddToShotBody {
+    pub shot_id: str = "",
+    pub take_id: str = "",
+    pub asset_path: str = "",
+    pub asset_id: str = "",
+    pub title: str = "",
+    pub select_in_use: bool = true,
+}
+
+@derive(std.Json)
+pub struct VideoMixSoundBody {
+    pub project_id: str = "",
+    pub take_id: str = "",
+    pub asset_path: str = "",
+    pub video_asset_path: str = "",
+    pub audio_path: str = "",
+    pub audio_take_id: str = "",
+    pub audio_asset_id: str = "",
+    pub keep_dialogue: bool = true,
+    pub volume_pct: i64 = 100,
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+    pub near_node_id: str = "",
+    pub title: str = "",
+}
+
+@derive(sql.Row)
+priv struct VeSceneOnlyRow {
+    pub scene_id: str,
+}
+
+@derive(sql.Row)
+priv struct VePidOnlyRow {
+    pub project_id: str,
+}
+
+@derive(sql.Row)
+priv struct VeNumOnlyRow {
+    pub n: i64,
+}
+
+@derive(sql.Row)
+priv struct VeClipAudioLink {
+    pub clip_id: str,
+    pub audio_clip_id: str,
+    pub orig_volume: f64,
+}
+
+@derive(std.Json)
+priv struct VeTtsVoiceSettings {
+    pub stability: f64 = 0.5,
+    pub similarity_boost: f64 = 0.75,
+}
+
+@derive(std.Json)
+priv struct VeTtsReqBody {
+    pub text: str,
+    pub model_id: str,
+    pub voice_settings: VeTtsVoiceSettings,
+}
+
+fn ve_ext_lower(path: str) -> str {
+    let clean = path.split("?")[0].clone()
+    let parts = clean.split(".")
+    if parts.len() < 2 { return "" }
+    core.low(parts[parts.len() - 1])
+}
+
+fn ve_valid_track(track: str) -> bool {
+    track == "main" || track == "title" || track == "dialogue" || track == "music" || track == "sfx"
+}
+
+fn ve_fallback_project_id(pid: str) -> str needs { sql.Db } fails { ApiError } {
+    if !pid.is_empty() { return pid.clone() }
+    let ps = list_projects()?
+    if ps.len() > 0 { ps[0].id.clone() } else { "" }
+}
+
+fn ve_scene_from_shot(shot_id: str) -> str needs { sql.Db } fails { ApiError } {
+    if shot_id.is_empty() { return "" }
+    let r = q_opt<VeSceneOnlyRow>(sql"SELECT scene_id FROM shots WHERE id = ${shot_id}")?
+    match r {
+        .Some(x) => x.scene_id,
+        .None => "",
+    }
+}
+
+fn ve_scene_from_node(nid: str) -> str needs { sql.Db } fails { ApiError } {
+    if nid.is_empty() { return "" }
+    let r = q_opt<VeSceneOnlyRow>(sql"SELECT scene_id FROM canvas_nodes WHERE id = ${nid}")?
+    match r {
+        .Some(x) => x.scene_id,
+        .None => "",
+    }
+}
+
+fn ve_pid_from_scene(sid: str) -> str needs { sql.Db } fails { ApiError } {
+    if sid.is_empty() { return "" }
+    let r = q_opt<VePidOnlyRow>(sql"SELECT project_id FROM scenes WHERE id = ${sid}")?
+    match r {
+        .Some(x) => x.project_id,
+        .None => "",
+    }
+}
+
+fn ve_resolve_scene(scene_in: str, shot_id: str, near_node_id: str) -> str needs { sql.Db } fails { ApiError } {
+    if !scene_in.is_empty() { return scene_in.clone() }
+    let s1 = ve_scene_from_shot(shot_id)?
+    if !s1.is_empty() { return s1 }
+    ve_scene_from_node(near_node_id)?
+}
+
+pub fn trim_media_full(b: VideoTrimBody) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.take_id.is_empty() && b.asset_path.is_empty() { fail api_err(400, "trim_source_required", "Provide take_id or asset_path to trim") }
+    if b.trim_in_ms < 0 || b.trim_out_ms <= b.trim_in_ms { fail api_err(400, "bad_trim_range", "Trim range must satisfy 0 <= trim_in_ms < trim_out_ms") }
+    let pid = ve_fallback_project_id(if b.project_id.is_empty() {
+        if !b.take_id.is_empty() { get_take_by_id(b.take_id)?.project_id } else { "" }
+    } else { b.project_id })?
+    let src_raw = if !b.asset_path.is_empty() { b.asset_path.clone() } else { get_take_by_id(b.take_id)?.asset_path }
+    let src_disk = local_path_from_url(src_raw)
+    if !(std.sys.Fs.exists(src_disk) ?? false) { fail api_err(404, "source_file_missing", "Source media file not found on disk") }
+    let sid = ve_resolve_scene(b.scene_id, if !b.take_id.is_empty() { get_take_by_id(b.take_id)?.shot_id } else { "" }, b.near_node_id)?
+    start_trim_job(pid, b.take_id, src_disk, b.base_label, b.trim_in_ms, b.trim_out_ms, b.canvas_id, sid, b.near_node_id, b.kind)?
+}
+
+pub fn strip_sound_media_full(b: VideoStripSoundBody) -> StripSoundOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.take_id.is_empty() && b.asset_path.is_empty() { fail api_err(400, "strip_source_required", "Provide take_id or asset_path") }
+    let t_opt: Option<TakeRow> = if !b.take_id.is_empty() { .Some(get_take_by_id(b.take_id)?) } else { .None }
+    let src_raw = if !b.asset_path.is_empty() { b.asset_path.clone() } else { match t_opt { .Some(t) => t.asset_path.clone(), .None => "" } }
+    let src_disk = local_path_from_url(src_raw)
+    if !(std.sys.Fs.exists(src_disk) ?? false) { fail api_err(404, "source_file_missing", "Source video file not found on disk") }
+    let pid0 = if !b.project_id.is_empty() { b.project_id } else { match t_opt { .Some(t) => t.project_id.clone(), .None => "" } }
+    let pid = ve_fallback_project_id(pid0)?
+    let shot_id = match t_opt { .Some(t) => t.shot_id.clone(), .None => "" }
+    let sid = ve_resolve_scene(b.scene_id, shot_id, b.near_node_id)?
+    run_strip_sound_now(pid, b.take_id, src_disk, b.canvas_id, sid, b.near_node_id)?
+}
+
+pub fn upscale_video_media_full(b: VideoUpscaleBody) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.take_id.is_empty() && b.asset_path.is_empty() { fail api_err(400, "upscale_source_required", "Provide take_id or asset_path") }
+    let t_opt: Option<TakeRow> = if !b.take_id.is_empty() { .Some(get_take_by_id(b.take_id)?) } else { .None }
+    let src_raw = if !b.asset_path.is_empty() { b.asset_path.clone() } else { match t_opt { .Some(t) => t.asset_path.clone(), .None => "" } }
+    let src_disk = local_path_from_url(src_raw)
+    if !(std.sys.Fs.exists(src_disk) ?? false) { fail api_err(404, "source_file_missing", "Source video file not found on disk") }
+    let pid0 = if !b.project_id.is_empty() { b.project_id } else { match t_opt { .Some(t) => t.project_id.clone(), .None => "" } }
+    let pid = ve_fallback_project_id(pid0)?
+    let shot_id = match t_opt { .Some(t) => t.shot_id.clone(), .None => "" }
+    let sid = ve_resolve_scene(b.scene_id, shot_id, b.near_node_id)?
+    start_upscale_video_job(pid, b.take_id, src_disk, b.target_height, b.canvas_id, sid, b.near_node_id)?
+}
+
+pub fn to_gif_video_media_full(b: VideoToGifBody) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.take_id.is_empty() && b.asset_path.is_empty() { fail api_err(400, "gif_source_required", "Provide take_id or asset_path") }
+    let t_opt: Option<TakeRow> = if !b.take_id.is_empty() { .Some(get_take_by_id(b.take_id)?) } else { .None }
+    let src_raw = if !b.asset_path.is_empty() { b.asset_path.clone() } else { match t_opt { .Some(t) => t.asset_path.clone(), .None => "" } }
+    let src_disk = local_path_from_url(src_raw)
+    if !(std.sys.Fs.exists(src_disk) ?? false) { fail api_err(404, "source_file_missing", "Source video file not found on disk") }
+    let pid0 = if !b.project_id.is_empty() { b.project_id } else { match t_opt { .Some(t) => t.project_id.clone(), .None => "" } }
+    let pid = ve_fallback_project_id(pid0)?
+    let shot_id = match t_opt { .Some(t) => t.shot_id.clone(), .None => "" }
+    let sid = ve_resolve_scene(b.scene_id, shot_id, b.near_node_id)?
+    start_to_gif_job(pid, b.take_id, src_disk, b.fps, b.width_px, b.canvas_id, sid, b.near_node_id)?
+}
+
+pub fn mix_sound_video_full(b: VideoMixSoundBody) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let src_in = if !b.video_asset_path.is_empty() { b.video_asset_path.clone() } else { b.asset_path.clone() }
+    let src_raw = if !src_in.is_empty() { src_in } else if !b.take_id.is_empty() { get_take_by_id(b.take_id)?.asset_path } else { "" }
+    if src_raw.is_empty() { fail api_err(400, "mix_source_required", "Provide take_id or asset_path for the source video") }
+    let src_disk = local_path_from_url(src_raw)
+    if !(std.sys.Fs.exists(src_disk) ?? false) { fail api_err(404, "mix_source_missing", "Source video file not found on disk") }
+
+    let aud_raw = if !b.audio_path.is_empty() { b.audio_path.clone() } else if !b.audio_asset_id.is_empty() {
+        asset_select_by_id(b.audio_asset_id)?.asset_path
+    } else if !b.audio_take_id.is_empty() {
+        get_take_by_id(b.audio_take_id)?.asset_path
+    } else { "" }
+    if aud_raw.is_empty() { fail api_err(400, "mix_audio_required", "Provide audio_path, audio_asset_id or audio_take_id to mix in") }
+    let aud_disk = local_path_from_url(aud_raw)
+    if !(std.sys.Fs.exists(aud_disk) ?? false) { fail api_err(404, "mix_audio_missing", "Audio file not found on disk") }
+
+    let pid0 = if !b.project_id.is_empty() { b.project_id } else if !b.take_id.is_empty() { get_take_by_id(b.take_id)?.project_id } else { "" }
+    let pid = ve_fallback_project_id(pid0)?
+    let shot_id = if !b.take_id.is_empty() { get_take_by_id(b.take_id)?.shot_id } else { "" }
+    let sid = ve_resolve_scene(b.scene_id, shot_id, b.near_node_id)?
+    start_mix_sound_job(pid, src_disk, aud_disk, b.keep_dialogue, b.volume_pct, b.canvas_id, sid, b.near_node_id, b.title)?
+}
+
+fn ve_clean_llm_sentence(raw: str) -> str {
+    let c0 = raw.replace("\r", " ").replace("\n", " ").trim()
+    if c0.len() >= 2 && c0.starts_with("\"") && c0.ends_with("\"") {
+        let c1 = c0[1..c0.len() - 1].trim()
+        if !c1.is_empty() { return c1 }
+    }
+    c0
+}
+
+fn ve_try_llm_extend_rewrite(raw_prompt: str, direction: str, keys: GenKeys) -> str needs { http.Client } {
+    if keys.llm_key.is_empty() || keys.llm_mode == "local_only" { return "" }
+    let sys_prompt = "Rewrite the user's action description to describe ONLY what happens in the NEW footage continuing after the clip. Do not describe the setting, lighting, or background. Return one concise sentence with pace and camera only if given, no negative prohibitions."
+    let user_prompt = "Direction: ${direction}\nAction description: ${raw_prompt}"
+    let msgs: Vec<LlmMsg> = Vec.new()
+    msgs.push(LlmMsg { role: "system", content: sys_prompt })
+    msgs.push(LlmMsg { role: "user", content: user_prompt })
+    let req_body = LlmChatReq { model: keys.llm_model.clone(), messages: msgs }
+    let full_url = keys.llm_base.trim()
+    let url2 = full_url.replace("/chat/completions", "")
+    let base_clean = if url2.ends_with("/") { url2[..url2.len() - 1].clone() } else { url2 }
+    let final_url = "${base_clean}/chat/completions"
+    let req0 = http.ClientRequest.post(final_url).with_json_body(jenc(req_body)).with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 20_000, total_ms: 20_000, idle_ms: 20_000 })
+    let req1 = try { req0.clone().with_bearer(keys.llm_key)? } catch { _ => return "" }
+    let resp = try { http.Client.execute(req1)? } catch { _ => return "" }
+    if resp.status < 200 || resp.status >= 300 { return "" }
+    let parsed = try { resp.json<LlmChatResp>()? } catch { _ => return "" }
+    if parsed.choices.len() == 0 { return "" }
+    let cleaned = ve_clean_llm_sentence(parsed.choices[0].message.content)
+    if cleaned.len() > 600 { return "" }
+    cleaned
+}
+
+pub fn extend_bridge_full(b: ExtendBridgeBody) -> ExtendBridgeOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let t_opt: Option<TakeRow> = if !b.source_take_id.is_empty() { .Some(get_take_by_id(b.source_take_id)?) } else { .None }
+    let src_raw = if !b.source_asset_path.is_empty() { b.source_asset_path.clone() } else { match t_opt { .Some(t) => t.asset_path.clone(), .None => "" } }
+    if src_raw.is_empty() { fail api_err(400, "extend_source_required", "Provide source_take_id or source_asset_path to extend") }
+    let src_disk = local_path_from_url(src_raw)
+    if !(std.sys.Fs.exists(src_disk) ?? false) { fail api_err(400, "extend_source_missing", "Source video file was not found on disk") }
+    let ext = ve_ext_lower(src_disk)
+    if ext != "mp4" && ext != "mov" && ext != "webm" {
+        fail api_err(400, "extend_unsupported_format", "Extend Bridge accepts MP4, MOV or WebM source clips (got .${ext})")
+    }
+    let file_sz = try { std.sys.Fs.stat(src_disk)?.len } catch { _ => 0u64 }
+    if file_sz > 200u64 * 1024u64 * 1024u64 { fail api_err(400, "extend_source_too_large", "Source clip exceeds the 200 MB Extend Bridge limit") }
+
+    let keys = load_gen_keys()?
+    let catalog = models_catalog()?
+    let prov_in = core.low(b.provider.trim())
+    let model_in = core.low(b.model.trim())
+    let model = if !model_in.is_empty() {
+        model_in.clone()
+    } else if prov_in == "local" {
+        "studio_animatic"
+    } else {
+        let mut_ltx_avail = false
+        for m in catalog { if m.id == "ltx-pod-video" && m.available { mut_ltx_avail = true } }
+        if mut_ltx_avail { "ltx-pod-video" } else { "h3-pod-video" }
+    }
+
+    let is_h3 = model == "h3-pod-video"
+    let is_ltx = model == "ltx-pod-video"
+    let provider = if is_h3 || is_ltx || model == "h3-pod-video-fast" { "runpod_pod" } else if model == "studio_animatic" || prov_in == "local" { "local" } else { "" }
+    if provider.is_empty() {
+        fail api_err(400, "extend_model_invalid", "Extend Bridge supports h3-pod-video, ltx-pod-video (RunPod Pod) or studio_animatic (local preview) — got model '${model}'")
+    }
+    if provider == "runpod_pod" && model != "h3-pod-video" && model != "ltx-pod-video" {
+        fail api_err(400, "extend_model_invalid", "Model ${model} is not supported by the pod Extend runner — choose h3-pod-video or ltx-pod-video")
+    }
+
+    let ext_c = if b.extend_by_s < 2 { 2 } else if b.extend_by_s > 30 { 30 } else { b.extend_by_s }
+    let min_d: i64 = if is_h3 { 4 } else { 2 }
+    let max_d: i64 = if is_h3 { 15 } else if is_ltx { 20 } else { 15 }
+    if ext_c < min_d || ext_c > max_d {
+        let range_msg = if is_h3 { "MiniMax H3 bridge generates 4–15s of new footage per pass" } else if is_ltx { "LTX 2.5 bridge generates 2–20s of new footage per pass" } else { "Local preview bridge supports 2–15s of new footage" }
+        fail api_err(400, "extend_duration_invalid", "${range_msg} (requested ${ext_c}s). New footage is joined to the source clip locally.")
+    }
+
+    let dir = b.extend_direction.trim()
+    if dir != "after" && dir != "before" { fail api_err(400, "extend_direction_invalid", "extend_direction must be \"after\" or \"before\"") }
+
+    let probe = probe_media_info(src_disk)
+    let dur_ms = probe.2
+    if dur_ms <= 0 { fail api_err(400, "extend_probe_failed", "Could not read source video duration with ffprobe") }
+    if dur_ms > 60_000 { fail api_err(400, "extend_bridge_source_too_long", "Source clip is ${dur_ms}ms long — bridge continuation requires a source up to 60s (trim it first)") }
+    if dur_ms + ext_c * 1000 > 45_000 {
+        fail api_err(400, "extend_total_too_long", "Bridge output joins source + new footage locally and is capped at 45s total (source ${dur_ms}ms + extension ${ext_c * 1000}ms exceeds 45s)")
+    }
+
+    let shot_id_src = match t_opt { .Some(t) => t.shot_id.clone(), .None => "" }
+    if provider == "local" && shot_id_src.is_empty() { fail api_err(400, "extend_local_needs_shot", "Local preview continuation needs a source take linked to a shot — use h3-pod-video or ltx-pod-video for unlinked clips") }
+    let sid0 = ve_resolve_scene(b.scene_id, shot_id_src, b.near_node_id)?
+    let pid0 = if !b.project_id.is_empty() { b.project_id } else { match t_opt { .Some(t) => t.project_id.clone(), .None => "" } }
+    let pid1 = if !pid0.is_empty() { pid0 } else { ve_pid_from_scene(sid0)? }
+    let pid = ve_fallback_project_id(pid1)?
+    if pid.is_empty() { fail api_err(400, "project_required", "Could not resolve a project for this bridge extension") }
+    let proj = get_project(pid)?
+    let scene_id = if !sid0.is_empty() { sid0 } else { proj.active_scene_id }
+
+    let raw_prompt = if b.prompt.trim().is_empty() { "the action continues smoothly" } else { b.prompt.trim() }
+    let llm_txt: str = if b.improve_prompt { ve_try_llm_extend_rewrite(raw_prompt, dir, keys) } else { "" }
+    let improve_mode = if !llm_txt.is_empty() { "llm" } else { "deterministic" }
+    let final_prompt = if !llm_txt.is_empty() { llm_txt } else { "${raw_prompt}, the motion continues naturally from the last frame" }
+
+    ensure_dir("data/media/extend")?
+    let bridge_id = new_id("br")
+    let still_disk = "data/media/extend/bridge_start_${bridge_id}.jpg"
+    let frame_pos = if dir == "before" { "first" } else { "last" }
+    let mut_ok_frame = extract_video_frame_jpg(src_disk, still_disk, frame_pos, 0)
+    if !mut_ok_frame { mut_ok_frame = extract_video_frame_jpg(src_disk, still_disk, "first", 0) }
+    if !mut_ok_frame || !(std.sys.Fs.exists(still_disk) ?? false) { fail api_err(400, "extend_frame_extract_failed", "Could not extract the bridge anchor frame from the source video") }
+    let still_url = "/media/extend/bridge_start_${bridge_id}.jpg"
+    let still_dims = probe_media_info(still_disk)
+    let anchor_take_id = new_id("tk")
+    let anchor_take = TakeRow {
+        id: anchor_take_id.clone(), project_id: pid.clone(), shot_id: "", kind: "frame", status: "succeeded",
+        label: "Bridge anchor frame (${frame_pos})", asset_path: still_url.clone(), thumb_path: still_url.clone(),
+        prompt: final_prompt.clone(), negative_prompt: "", seed: -1, model: "bridge_anchor_frame", provider: "local",
+        cost_cents: 0, duration_ms: 0, in_use: 0, error: "", created_ns: now_ns(),
+    }
+    let _ = q_exec(take_insert_q(anchor_take))?
+    upsert_take_extra(TakeExtraRow { take_id: anchor_take_id.clone(), width: still_dims.0, height: still_dims.1, references_json: "[]", is_draft: 0, script_line_id: "", cost_micros: 0 })?
+
+    let aspect = if !b.aspect_ratio.is_empty() { b.aspect_ratio.clone() } else { proj.aspect_ratio.clone() }
+    let mut_it = StageItemIn {
+        kind: "video", prompt: final_prompt.clone(), motion_prompt: final_prompt, model: model.clone(), provider: provider.clone(),
+        source_take_id: anchor_take_id.clone(), place_node: true, place_anchor_id: b.near_node_id.clone(),
+        seed: -1, aspect_ratio: aspect, resolution: b.resolution.clone(), scene_id: scene_id.clone(),
+        duration_s: ext_c, generate_audio: b.generate_audio, video_action: "extend",
+        extend_source_take_id: b.source_take_id.clone(), extend_source_path: src_disk.clone(),
+        extend_by_s: ext_c, extend_direction: dir.clone(), improve_prompt: b.improve_prompt,
+    }
+    if provider == "runpod_pod" && b.quality.is_empty() { mut_it.quality = "medium" } else if !b.quality.is_empty() { mut_it.quality = b.quality.clone() }
+    if provider == "local" { mut_it.shot_id = shot_id_src }
+
+    let items: Vec<StageItemIn> = Vec.new()
+    items.push(mut_it)
+    let res = stage_items_full(pid, items.view_of(), "")?
+
+    let ext_ms = ext_c * 1000
+    for gid in res.gen_ids {
+        let _ = q_exec(sql"UPDATE generations SET duration_ms = ${ext_ms} WHERE id = ${gid}")?
+        let _ = q_exec(sql"UPDATE takes SET duration_ms = ${ext_ms} WHERE id IN (SELECT take_id FROM generations WHERE id = ${gid})")?
+    }
+
+    let bridge_note = if provider == "local" {
+        "Local preview continuation (Studio Motion Clip) uses the source shot's motion settings and shot duration, then joins the result to the source locally. Choose h3-pod-video or ltx-pod-video for exact new-footage duration."
+    } else {
+        "Frame-chain bridge continuation (not a native seamless extend): generates ${ext_c}s of new footage from the ${frame_pos} frame and joins it to the source locally with a short crossfade. Combined bridge output is capped at 45s."
+    }
+    ExtendBridgeOut {
+        staged: res.staged, enqueued: res.enqueued, approval_id: res.approval_id.clone(),
+        gen_ids: res.gen_ids.clone(), total_cost_cents: res.total_cost_cents, node_ids: res.node_ids.clone(),
+        improve_prompt_mode: improve_mode, extend_by_s: ext_c, model: model.clone(),
+        note: bridge_note,
+    }
+}
+
+pub fn abc_variants_full(b: AbcBody) -> StageBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let item = b.item.clone()
+    let subj0 = b.subject_text.trim()
+    let subj1 = if !subj0.is_empty() { subj0.clone() } else if !item.motion_prompt.trim().is_empty() { item.motion_prompt.trim() } else { item.prompt.trim() }
+    let subj = if subj1.is_empty() { "the subject moves naturally" } else { subj1 }
+    let cam = if b.camera_text.trim().is_empty() { "slow push in toward the subject" } else { b.camera_text.trim() }
+
+    let pa = "${subj}, static camera, locked framing. The background and lighting stay unchanged."
+    let pb = "The subject holds still in the same pose. ${cam}. Nothing else changes in the room or lighting."
+    let pc = "${subj}. ${cam}. The lighting and scene stay consistent."
+
+    let mut_a = item.clone()
+    mut_a.count = 1
+    mut_a.variant_role = "Take A · Subject"
+    mut_a.motion_prompt = pa.clone()
+    mut_a.prompt = pa
+    let mut_b = item.clone()
+    mut_b.count = 1
+    mut_b.variant_role = "Take B · Camera"
+    mut_b.motion_prompt = pb.clone()
+    mut_b.prompt = pb
+    let mut_c = item.clone()
+    mut_c.count = 1
+    mut_c.variant_role = "Take C · Both"
+    mut_c.motion_prompt = pc.clone()
+    mut_c.prompt = pc
+
+    if item.seed >= 0 {
+        mut_a.seed = item.seed
+        mut_b.seed = item.seed + 1
+        mut_c.seed = item.seed + 2
+    } else {
+        mut_a.seed = -1
+        mut_b.seed = -1
+        mut_c.seed = -1
+    }
+
+    let mut_pid = b.project_id.clone()
+    if mut_pid.is_empty() && !item.shot_id.is_empty() { mut_pid = get_shot(item.shot_id)?.project_id }
+    if mut_pid.is_empty() && !item.scene_id.is_empty() { mut_pid = ve_pid_from_scene(item.scene_id)? }
+    if mut_pid.is_empty() { fail api_err(400, "project_required", "Provide project_id (or an item with shot_id/scene_id) for A/B/C variants") }
+
+    let arr: Vec<StageItemIn> = Vec.new()
+    arr.push(mut_a)
+    arr.push(mut_b)
+    arr.push(mut_c)
+    stage_items_full(mut_pid, arr.view_of(), "")?
+}
+
+fn ve_timeline_clip_or_404(clip_id: str) -> TimelineClipRow needs { sql.Db } fails { ApiError } {
+    q_one<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE id = ${clip_id}")?
+}
+
+fn ve_timeline_clip_opt(clip_id: str) -> Option<TimelineClipRow> needs { sql.Db } fails { ApiError } {
+    q_opt<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE id = ${clip_id}")?
+}
+
+pub fn timeline_audio_op_full(b: VideoAudioOpBody) -> TimelinePayload needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.action == "mute_track" || b.action == "unmute_track" {
+        let tr = b.track.trim()
+        if !ve_valid_track(tr) { fail api_err(400, "track_invalid", "track must be one of main, title, dialogue, music, sfx") }
+        let mut_key = b.timeline_key.trim()
+        if mut_key.is_empty() && !b.clip_id.is_empty() {
+            let c = ve_timeline_clip_or_404(b.clip_id)?
+            mut_key = c.timeline_key
+        }
+        if mut_key.is_empty() { fail api_err(400, "timeline_key_required", "timeline_key is required to mute a track") }
+        let val = if b.action == "mute_track" { "1" } else { "0" }
+        put_kv("tl_mute_${mut_key}_${tr}", val)?
+        return get_timeline_payload(mut_key)?
+    }
+
+    if b.action == "detach_audio" {
+        let c = ve_timeline_clip_or_404(b.clip_id)?
+        let existing = q_opt<VeClipAudioLink>(sql"SELECT clip_id, audio_clip_id, orig_volume FROM timeline_clip_audio WHERE clip_id = ${c.id}")?
+        if existing.is_some() { return get_timeline_payload(c.timeline_key)? }
+        if c.asset_path.is_empty() { fail api_err(400, "no_audio_stream", "This clip has no media file attached") }
+        let src = local_path_from_url(c.asset_path)
+        if !(std.sys.Fs.exists(src) ?? false) { fail api_err(404, "source_file_missing", "Clip media file was not found on disk") }
+        if !media_has_audio(src) { fail api_err(400, "no_audio_stream", "This clip has no audio stream to detach") }
+
+        ensure_dir("data/media/audio")?
+        let out_disk = "data/media/audio/detach_${c.id}.m4a"
+        let out_url = "/media/audio/detach_${c.id}.m4a"
+        let args: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-ss", ms_to_secs_str(c.source_in_ms), "-i", src, "-t", ms_to_secs_str(c.duration_ms), "-vn", "-ac", "2", "-ar", "48000", "-c:a", "aac", "-b:a", "192k"] { args.push(a.clone()) }
+        args.push(out_disk.clone())
+        try {
+            run_cmd_args(args)?
+        } catch {
+            _ => fail api_err(500, "audio_extract_failed", "ffmpeg could not extract audio from this clip")
+        }
+        if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "audio_extract_failed", "Detached audio file was not created") }
+
+        let aid = new_id("cl")
+        let ord_rows = q_one<VeNumOnlyRow>(sql"SELECT COALESCE(MAX(ord), 0) + 1 AS n FROM timeline_clips WHERE timeline_key = ${c.timeline_key} AND track = 'dialogue'")?
+        let arow = TimelineClipRow {
+            id: aid.clone(), timeline_key: c.timeline_key.clone(), track: "dialogue", ord: ord_rows.n,
+            start_ms: c.start_ms, duration_ms: c.duration_ms, source_in_ms: 0, volume: 1.0,
+            title: "${c.title} audio", asset_path: out_url, kind: "audio", shot_id: c.shot_id.clone(), scale_from: 1.0, scale_to: 1.0,
+        }
+        let qs: Vec<sql.Query> = Vec.new()
+        qs.push(tl_clip_insert_q(arow))
+        qs.push(sql"INSERT OR REPLACE INTO timeline_clip_audio(clip_id, audio_clip_id, orig_volume) VALUES(${c.id}, ${aid}, ${c.volume})")
+        qs.push(sql"UPDATE timeline_clips SET volume = 0 WHERE id = ${c.id}")
+        run_queries_tx(qs)?
+        return get_timeline_payload(c.timeline_key)?
+    }
+
+    if b.action == "restore_audio" {
+        let link_opt = q_opt<VeClipAudioLink>(sql"SELECT clip_id, audio_clip_id, orig_volume FROM timeline_clip_audio WHERE clip_id = ${b.clip_id} OR audio_clip_id = ${b.clip_id} LIMIT 1")?
+        match link_opt {
+            .None => {
+                let c_opt = ve_timeline_clip_opt(b.clip_id)?
+                let key = if !b.timeline_key.is_empty() { b.timeline_key } else { match c_opt { .Some(c) => c.timeline_key.clone(), .None => "" } }
+                return get_timeline_payload(key)?
+            },
+            .Some(link) => {
+                let c_opt = ve_timeline_clip_opt(link.clip_id)?
+                let lid = link.audio_clip_id.clone()
+                let cid = link.clip_id.clone()
+                let ov = link.orig_volume
+                let qs: Vec<sql.Query> = Vec.new()
+                qs.push(sql"DELETE FROM timeline_clips WHERE id = ${lid}")
+                qs.push(sql"DELETE FROM timeline_clip_audio WHERE clip_id = ${cid}")
+                qs.push(sql"UPDATE timeline_clips SET volume = ${ov} WHERE id = ${cid}")
+                run_queries_tx(qs)?
+                let key = if !b.timeline_key.is_empty() { b.timeline_key } else { match c_opt { .Some(c) => c.timeline_key.clone(), .None => "" } }
+                return get_timeline_payload(key)?
+            },
+        }
+    }
+
+    fail api_err(400, "audio_op_unknown", "Unknown audio-op action '${b.action}' — use detach_audio, restore_audio, mute_track or unmute_track")
+}
+
+pub fn add_media_to_timeline_full(b: AddToTimelineBody) -> TimelineClipRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let t_opt: Option<TakeRow> = if !b.take_id.is_empty() { .Some(get_take_by_id(b.take_id)?) } else { .None }
+    let raw_path = if !b.take_id.is_empty() {
+        match t_opt { .Some(t) => t.asset_path.clone(), .None => "" }
+    } else { b.asset_path.clone() }
+    if raw_path.is_empty() { fail api_err(400, "asset_required", "Provide take_id or asset_path") }
+    let src_disk = local_path_from_url(raw_path)
+    if !(std.sys.Fs.exists(src_disk) ?? false) { fail api_err(404, "asset_file_missing", "Media file not found on disk: ${raw_path}") }
+
+    let mut_kind = b.kind.trim()
+    if mut_kind != "video" && mut_kind != "audio" && mut_kind != "image" {
+        mut_kind = kind_for_asset_file(raw_path, "")
+    }
+    if mut_kind != "video" && mut_kind != "audio" && mut_kind != "image" { fail api_err(400, "kind_invalid", "kind must be video, audio or image") }
+
+    let mut_track = b.track.trim()
+    if mut_kind == "audio" && (mut_track.is_empty() || mut_track == "main") { mut_track = "music" }
+    if mut_track.is_empty() { mut_track = "main" }
+    if !ve_valid_track(mut_track) { fail api_err(400, "track_invalid", "track must be one of main, title, dialogue, music, sfx") }
+
+    let take_pid = match t_opt { .Some(t) => t.project_id.clone(), .None => "" }
+    let mut_pid = if !b.project_id.is_empty() { b.project_id } else { take_pid }
+    let shot_id = match t_opt { .Some(t) => t.shot_id.clone(), .None => "" }
+    let scene_id = ve_scene_from_shot(shot_id)?
+
+    let key = if !b.timeline_key.is_empty() { b.timeline_key.clone() } else if !scene_id.is_empty() {
+        timeline_key_str("scene", scene_id)
+    } else {
+        mut_pid = ve_fallback_project_id(mut_pid)?
+        if mut_pid.is_empty() { fail api_err(400, "timeline_key_required", "Provide timeline_key or project_id") }
+        let ap = get_project(mut_pid)?.active_scene_id
+        if ap.is_empty() { timeline_key_str("project", mut_pid) } else { timeline_key_str("scene", ap) }
+    }
+
+    let take_dur = match t_opt { .Some(t) => t.duration_ms, .None => 0 }
+    let mut_dur = if b.duration_ms > 0 { b.duration_ms } else if take_dur > 0 { take_dur } else { probe_media_info(src_disk).2 }
+    if mut_dur <= 0 { mut_dur = 3000 }
+
+    let start_ms = if b.start_ms >= 0 {
+        b.start_ms
+    } else {
+        q_one<VeNumOnlyRow>(sql"SELECT COALESCE(MAX(start_ms + duration_ms), 0) AS n FROM timeline_clips WHERE timeline_key = ${key} AND track = ${mut_track}")?.n
+    }
+    let ord_row = q_one<VeNumOnlyRow>(sql"SELECT COALESCE(MAX(ord), 0) + 1 AS n FROM timeline_clips WHERE timeline_key = ${key} AND track = ${mut_track}")?
+    let take_lbl = match t_opt { .Some(t) => t.label.clone(), .None => "" }
+    let title = if !b.title.trim().is_empty() { b.title } else if !take_lbl.is_empty() { take_lbl } else { "Clip ${ord_row.n}" }
+    let store_path = if raw_path.starts_with("data/media/") { disk_path_to_media_url(raw_path) } else { raw_path }
+
+    let row = TimelineClipRow {
+        id: new_id("cl"), timeline_key: key, track: mut_track, ord: ord_row.n,
+        start_ms, duration_ms: mut_dur, source_in_ms: 0, volume: 1.0, title,
+        asset_path: store_path, kind: mut_kind, shot_id, scale_from: 1.0, scale_to: 1.0,
+    }
+    let _ = q_exec(tl_clip_insert_q(row.clone()))?
+    q_one<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE id = ${row.id}")?
+}
+
+fn ve_json_field_str(txt: str, field: str) -> str {
+    let needle = "\"${field}\""
+    let pos = txt.find(needle) ?? std.u64.MAX
+    if pos == std.u64.MAX { return "" }
+    let rest = txt[pos + needle.len()..].trim_start()
+    if !rest.starts_with(":") { return "" }
+    let after = rest[1..].trim_start()
+    if !after.starts_with("\"") { return "" }
+    let content = after[1..]
+    let endq = content.find("\"") ?? std.u64.MAX
+    if endq == std.u64.MAX { return "" }
+    content[0..endq].clone()
+}
+
+fn ve_eleven_error_detail(raw: str, status: u16, api_key: str) -> str {
+    let redacted = raw.replace(api_key, "REDACTED")
+    let msg = ve_json_field_str(redacted, "message")
+    let chosen = if !msg.is_empty() { msg } else if redacted.trim().is_empty() { "ElevenLabs returned HTTP ${status}" } else { redacted.trim() }
+    let cap = if chosen.len() > 300 { chosen.floor_char_boundary(300) } else { chosen.len() }
+    chosen[0..cap].clone()
+}
+
+pub fn eleven_tts_full(b: ElevenTtsBody) -> ElevenTtsOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let keys = load_gen_keys()?
+    if keys.eleven_key.trim().is_empty() { fail api_err(400, "eleven_key_missing", "Save your ElevenLabs API key in Settings to generate speech") }
+    let text = b.text.trim()
+    if text.is_empty() || text.len() > 5000 { fail api_err(400, "eleven_text_invalid", "text must be 1–5000 characters") }
+    let voice = if !b.voice_id.trim().is_empty() { b.voice_id.trim() } else if !keys.eleven_voice.trim().is_empty() { keys.eleven_voice.trim() } else { "21m00Tcm4TlvDq8ikWAM" }
+    if voice.is_empty() || voice.len() > 64 { fail api_err(400, "eleven_voice_invalid", "voice_id must be 1–64 alphanumeric characters") }
+    for i in 0..voice.len() {
+        let ch = voice.byte(i)
+        let ok_ch = (ch >= 48u8 && ch <= 57u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 97u8 && ch <= 122u8)
+        if !ok_ch { fail api_err(400, "eleven_voice_invalid", "voice_id must contain only ASCII letters and digits") }
+    }
+    let model_id: str = if b.model_id == "eleven_multilingual_v2" || b.model_id == "eleven_turbo_v2_5" || b.model_id == "eleven_flash_v2_5" { b.model_id.clone() } else { "eleven_multilingual_v2" }
+    let stab = clampf(b.stability, 0.0, 1.0)
+
+    let payload = VeTtsReqBody { text: text.clone(), model_id: model_id, voice_settings: VeTtsVoiceSettings { stability: stab, similarity_boost: 0.75 } }
+    let url = "https://api.elevenlabs.io/v1/text-to-speech/${voice}"
+    let r0 = http.ClientRequest.post(url).with_json_body(jenc(payload)).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 120_000, total_ms: 120_000, idle_ms: 60_000 }).with_max_response_bytes(32 * 1024 * 1024)
+    let r1 = try { r0.clone().with_header("xi-api-key", keys.eleven_key)? } catch { _ => fail api_err(400, "header", "Invalid ElevenLabs API key header") }
+    let resp = try { http.Client.execute(r1)? } catch { _ => fail api_err(502, "eleven_tts_failed", "Could not reach the ElevenLabs text-to-speech API") }
+    if resp.status != 200u16 {
+        let raw_txt = std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+        fail api_err(502, "eleven_tts_failed", ve_eleven_error_detail(raw_txt, resp.status, keys.eleven_key))
+    }
+    if resp.body.len() == 0 { fail api_err(502, "eleven_tts_failed", "ElevenLabs returned an empty audio response") }
+
+    ensure_dir("data/media/audio")?
+    let file_id = new_id("tts")
+    let disk_path = "data/media/audio/tts_${file_id}.mp3"
+    let url_path = "/media/audio/tts_${file_id}.mp3"
+    let size_b = resp.body.len().to_i64()
+    write_file_bytes(disk_path, resp.body)?
+    let dur = probe_media_info(disk_path).2
+
+    let asset_id = new_id("as")
+    let pid = ve_fallback_project_id(b.project_id)?
+    let cut = if text.len() > 48 { text.floor_char_boundary(48) } else { text.len() }
+    let label = "TTS: ${text[0..cut].clone()}"
+    let arow = AssetRow {
+        id: asset_id.clone(), project_id: pid, kind: "audio", name: label,
+        asset_path: url_path.clone(), thumb_path: "", mime: "audio/mpeg",
+        width: 0, height: 0, duration_ms: dur, size_bytes: size_b, sha256: "", folder_id: "",
+        favorite: 0, archived: 0, saved: 0, peaks_json: "[]", created_ns: now_ns(),
+    }
+    insert_asset_row(arow)?
+    ElevenTtsOut { asset_path: url_path.clone(), url: url_path, duration_ms: dur, id: asset_id }
+}
+
+pub fn emotion_import_media_full(b: EmotionImportBody) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.webm_base64.trim().is_empty() { fail api_err(400, "emotion_payload_empty", "webm_base64 recording payload is required") }
+    let clean = strip_b64_prefix(b.webm_base64)
+    if clean.len() > 90_000_000 { fail api_err(400, "emotion_too_large", "Recording exceeds the 64 MB emotion upload limit") }
+    let bytes = b64_decode(clean)?
+    if bytes.len() == 0 || bytes.len() > 64u64 * 1024u64 * 1024u64 { fail api_err(400, "emotion_too_large", "Recording must be 1 byte to 64 MB") }
+    let is_ebml = bytes.len() >= 4 && bytes[0] == 26u8 && bytes[1] == 69u8 && bytes[2] == 223u8 && bytes[3] == 163u8
+    let is_mp4 = bytes.len() >= 8 && bytes[4] == 102u8 && bytes[5] == 116u8 && bytes[6] == 121u8 && bytes[7] == 112u8
+    if !is_ebml && !is_mp4 { fail api_err(400, "emotion_bad_video_container", "Recording must be a WebM (EBML) or MP4 video container") }
+
+    let take_idx = if b.take_idx < 1 { 1 } else { b.take_idx }
+    let base_name = if b.base_name.trim().is_empty() { "Emotion" } else { b.base_name.trim() }
+    start_emotion_import_job(b.project_id, b.scene_id, b.canvas_id, base_name, take_idx, bytes.view_of(), b.duration_ms, b.near_node_id)?
+}
+
+pub fn video_add_to_shot_full(b: VideoAddToShotBody) -> TakeRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.shot_id.is_empty() { fail api_err(400, "shot_required", "shot_id is required") }
+    let s = get_shot(b.shot_id)?
+    let src_raw = if !b.take_id.is_empty() {
+        let t = get_take_by_id(b.take_id)?
+        if !t.asset_path.is_empty() { t.asset_path } else { b.asset_path }
+    } else if !b.asset_path.is_empty() {
+        b.asset_path
+    } else if !b.asset_id.is_empty() {
+        asset_select_by_id(b.asset_id)?.asset_path
+    } else { "" }
+    if src_raw.is_empty() { fail api_err(400, "source_video_required", "Provide take_id, asset_path or asset_id for the video") }
+
+    let ext = ve_ext_lower(src_raw)
+    if ext != "mp4" && ext != "mov" && ext != "webm" && ext != "mkv" {
+        fail api_err(400, "video_format_invalid", "Source video must be MP4, MOV, WebM or MKV (got .${ext})")
+    }
+    let mut_src_disk = local_path_from_url(src_raw)
+    if !(std.sys.Fs.exists(mut_src_disk) ?? false) { fail api_err(404, "source_video_missing", "Video file not found on disk") }
+
+    let tid = new_id("tk")
+    let mut_store_url = if src_raw.starts_with("/media/") { src_raw.clone() } else { disk_path_to_media_url(mut_src_disk) }
+    if mut_store_url.is_empty() {
+        ensure_dir("data/media/assets")?
+        let dst_disk = "data/media/assets/vadd_${tid}.${ext}"
+        run_cmd_args(["cp", mut_src_disk.clone(), dst_disk.clone()].to_vec())?
+        mut_src_disk = dst_disk
+        mut_store_url = "/media/assets/vadd_${tid}.${ext}"
+    }
+
+    let pr = probe_media_info(mut_src_disk)
+    if pr.0 <= 0 { fail api_err(400, "source_video_invalid", "ffprobe could not read video dimensions from this file") }
+    let t_hint = if !b.take_id.is_empty() { get_take_by_id(b.take_id)? } else {
+        TakeRow { id: "", project_id: "", shot_id: "", kind: "", status: "", label: "", asset_path: "", thumb_path: "", prompt: "", negative_prompt: "", seed: 0, model: "", provider: "", cost_cents: 0, duration_ms: 0, in_use: 0, error: "", created_ns: 0 }
+    }
+    let dur_ms = if pr.2 > 0 { pr.2 } else if t_hint.duration_ms > 0 { t_hint.duration_ms } else { 5000 }
+
+    ensure_dir("data/media/assets")?
+    let thumb_disk = "data/media/assets/vthumb_${tid}.jpg"
+    let ok_thumb = extract_video_frame_jpg(mut_src_disk, thumb_disk, "first", 0)
+    let thumb_url = if ok_thumb { "/media/assets/vthumb_${tid}.jpg" } else { t_hint.thumb_path }
+    let sc = get_scene(s.scene_id)?
+    let lbl = if !b.title.trim().is_empty() { b.title.trim() } else if !t_hint.label.is_empty() { t_hint.label } else { "Uploaded video · S${sc.scene_num}.${s.shot_number}" }
+    let model_lbl = if !t_hint.model.is_empty() && t_hint.model != "uploaded" { t_hint.model } else { "uploaded" }
+
+    let t = TakeRow {
+        id: tid.clone(), project_id: s.project_id.clone(), shot_id: s.id.clone(), kind: "video", status: "succeeded",
+        label: lbl.clone(), asset_path: mut_store_url, thumb_path: thumb_url, prompt: lbl, negative_prompt: "",
+        seed: -1, model: model_lbl, provider: "local", cost_cents: 0, duration_ms: dur_ms, in_use: 0, error: "", created_ns: now_ns(),
+    }
+    let _ = q_exec(take_insert_q(t))?
+    upsert_take_extra(TakeExtraRow { take_id: tid.clone(), width: pr.0, height: pr.1, references_json: "[]", is_draft: 0, script_line_id: "", cost_micros: 0 })?
+    if b.select_in_use {
+        let _ = select_take_for_shot(s.id, "video", tid)?
+    }
+    get_take_by_id(tid)?
+}
+
+@derive(sql.Row)
+priv struct TakeMetaRowSql {
+    pub id: str,
+    pub meta_json: str,
+}
+
+@derive(std.Json)
+pub struct TakeMetaItemOut {
+    pub take_id: str = "",
+    pub meta_json: str = "",
+}
+
+@derive(std.Json)
+pub struct TakeMetaListOut {
+    pub items: Vec<TakeMetaItemOut> = [],
+}
+
+pub fn dispatch_video_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 423 {
+        let tids = query_param(req, "take_ids")
+        let pid = query_param(req, "project_id")
+        let rows: Vec<TakeMetaRowSql> = if !tids.trim().is_empty() {
+            let acc: Vec<TakeMetaRowSql> = Vec.new()
+            let id_list = tids.split(",")
+            for raw_id in id_list {
+                let tid = raw_id.trim()
+                if tid.is_empty() { continue }
+                for r in q_all<TakeMetaRowSql>(sql"SELECT id, meta_json FROM takes WHERE id = ${tid} LIMIT 1")? {
+                    acc.push(r.clone())
+                }
+                if acc.len() >= 100 { break }
+            }
+            acc
+        } else if !pid.is_empty() {
+            q_all<TakeMetaRowSql>(sql"SELECT id, meta_json FROM takes WHERE project_id = ${pid} ORDER BY created_ns DESC LIMIT 400")?
+        } else {
+            Vec.new()
+        }
+        let items: Vec<TakeMetaItemOut> = Vec.new()
+        for r in rows {
+            items.push(TakeMetaItemOut { take_id: r.id.clone(), meta_json: r.meta_json.clone() })
+        }
+        return ok_json(TakeMetaListOut { items })
+    }
+
+    if rid == 410 { return ok_json(trim_media_full(req_json<VideoTrimBody>(req)?)?) }
+    if rid == 411 { return ok_json(MediaJobsOut { items: list_media_jobs(query_param(req, "project_id"), query_param(req, "job_id"))? }) }
+    if rid == 412 { return ok_json(strip_sound_media_full(req_json<VideoStripSoundBody>(req)?)?) }
+    if rid == 413 { return ok_json(upscale_video_media_full(req_json<VideoUpscaleBody>(req)?)?) }
+    if rid == 414 { return ok_json(to_gif_video_media_full(req_json<VideoToGifBody>(req)?)?) }
+    if rid == 415 { return ok_json(extend_bridge_full(req_json<ExtendBridgeBody>(req)?)?) }
+    if rid == 416 { return ok_json(abc_variants_full(req_json<AbcBody>(req)?)?) }
+    if rid == 417 { return ok_json(timeline_audio_op_full(req_json<VideoAudioOpBody>(req)?)?) }
+    if rid == 418 { return ok_json(add_media_to_timeline_full(req_json<AddToTimelineBody>(req)?)?) }
+    if rid == 419 { return ok_json(eleven_tts_full(req_json<ElevenTtsBody>(req)?)?) }
+    if rid == 420 { return ok_json(emotion_import_media_full(req_json<EmotionImportBody>(req)?)?) }
+    if rid == 421 { return created_json(video_add_to_shot_full(req_json<VideoAddToShotBody>(req)?)?) }
+    if rid == 422 { return ok_json(mix_sound_video_full(req_json<VideoMixSoundBody>(req)?)?) }
+    http.Response.text(404, "unknown route in video group")
+}

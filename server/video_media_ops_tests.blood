@@ -1,0 +1,229 @@
+namespace server
+
+@derive(std.Json)
+priv struct VmotProbeStream {
+    pub codec_type: str = "",
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct VmotProbeJson {
+    pub streams: Vec<VmotProbeStream> = [],
+}
+
+@derive(std.Json)
+priv struct VmotStripMetaCheck {
+    pub sound_stripped: bool = false,
+}
+
+@derive(std.Json)
+priv struct VmotMetaMergeCheck {
+    pub keep: i64 = 0,
+    pub sound_stripped: bool = false,
+}
+
+@derive(sql.Row)
+priv struct VmotCountRow {
+    pub n: i64,
+}
+
+@derive(sql.Row)
+priv struct VmotDimsRow {
+    pub width: i64,
+    pub height: i64,
+}
+
+@derive(sql.Row)
+priv struct VmotMetaOnly {
+    pub meta_json: str,
+}
+
+priv fn vmot_has_tool(prog: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    std.sys.arg(mut cmd, "-version")
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn vmot_probe_json(path: str) -> VmotProbeJson needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    for pa in ["-v", "error", "-show_entries", "stream=codec_type,width,height", "-of", "json", path.clone()] {
+        std.sys.arg(mut cmd, pa.clone())
+    }
+    let res = try { std.sys.Process.run(cmd)? } catch { _ => return VmotProbeJson {} }
+    std.json.decode<VmotProbeJson>(res.stdout) ?? VmotProbeJson {}
+}
+
+priv fn vmot_count_codec(pj: VmotProbeJson, kind: str) -> i64 {
+    let n: i64 = 0
+    for s in pj.streams {
+        if s.codec_type == kind { n += 1 }
+    }
+    n
+}
+
+priv fn vmot_rm(path: str) needs { std.sys.Fs } {
+    let _ = remove_quiet(path)
+}
+
+test "video media helpers format seconds and merge meta json" {
+    assert vmo_ms_sec_2dec(0) == "0.00"
+    assert vmo_ms_sec_2dec(40) == "0.04"
+    assert vmo_ms_sec_2dec(1250) == "1.25"
+    assert vmo_ms_sec_2dec(999) == "0.99"
+    assert vmo_ms_sec_2dec(10000) == "10.00"
+    assert vmo_trim_label("Dance", 40, 1250) == "Dance (Trimmed 0.04-1.25)"
+    assert vmo_pct_ratio_str(50) == "0.50"
+    assert vmo_pct_ratio_str(125) == "1.25"
+    assert vmo_ext_of("data/media/Clip.MP4?download=1") == "mp4"
+    assert vmo_stem_of("data/media/Dance Take.mp4") == "Dance Take"
+    assert vmo_is_video_ext("mp4") && vmo_is_video_ext("webm")
+    assert vmo_is_audio_ext("wav") && vmo_is_audio_ext("m4a")
+    assert !vmo_is_audio_ext("txt")
+
+    let merged = vmo_merge_meta("{\"keep\":42}", "{\"sound_stripped\":true}")
+    let chk = jdec<VmotMetaMergeCheck>(merged)?
+    assert chk.keep == 42 && chk.sound_stripped
+    assert vmo_merge_meta("not json", "{\"keep\":1}") == "{\"keep\":1}"
+}
+
+test "trim validation, media job list and worker failure handling" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Media Ops Validation", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. STUDIO - DAY" }, Vec.new())?
+        let cv = ensure_canvas_for_scene(sc.id, p.id)?
+
+        let neg_err: bool = try {
+            let _ = start_trim_job(p.id, "", "", "Dance", -5, 500, "", "", "", "video")?
+            false
+        } catch {
+            e => e.code == "bad_trim_range" && e.status == 400u16
+        }
+        let inv_err: bool = try {
+            let _ = start_trim_job(p.id, "", "", "Dance", 900, 400, "", "", "", "video")?
+            false
+        } catch {
+            e => e.code == "bad_trim_range" && e.status == 400u16
+        }
+        let eq_err: bool = try {
+            let _ = start_trim_job(p.id, "", "", "Dance", 500, 500, "", "", "", "")?
+            false
+        } catch {
+            e => e.code == "bad_trim_range"
+        }
+        assert neg_err && inv_err && eq_err
+
+        let bad_ext_path = "data/media/vmot_bad_${new_id("t")}.txt"
+        write_file_text(bad_ext_path, "not media")?
+        let ext_err: bool = try {
+            let _ = start_trim_job(p.id, "", bad_ext_path, "Doc", 0, 500, "", "", "", "video")?
+            false
+        } catch {
+            e => e.code == "trim_unsupported_format" && e.status == 400u16
+        }
+        vmot_rm(bad_ext_path)
+        assert ext_err
+
+        let now = now_ns()
+        let row = MediaJobRow {
+            id: new_id("mj"), project_id: p.id.clone(), kind: "trim", src_path: "data/media/nonexistent_vmot_input.mp4",
+            src_take_id: "", asset_kind: "video", params_json: "{\"base_label\":\"Broken\",\"trim_in_ms\":0,\"trim_out_ms\":500}", status: "queued",
+            out_asset_path: "", out_thumb_path: "", out_take_id: "", node_id: "", canvas_id: cv.id.clone(),
+            error: "", created_ns: now, updated_ns: now,
+        }
+        let ph = vmo_make_node(cv.id, sc.id, "gen_video", "", "Broken", "Queued", "", 390.0, 275.0)?
+        let mut_row = row
+        mut_row.node_id = ph.id.clone()
+        vmo_insert_job(mut_row)?
+
+        assert list_media_jobs(p.id, "")?.len() == 1
+        let by_id = list_media_jobs(p.id, mut_row.id)?
+        assert by_id.len() == 1 && by_id[0].id == mut_row.id
+        assert list_media_jobs(p.id, "missing_job_id")?.len() == 0
+        assert list_media_jobs("other_project", "")?.len() == 0
+
+        advance_media_jobs()?
+        let after = list_media_jobs(p.id, mut_row.id)?
+        assert after.len() == 1 && after[0].status == "failed"
+        assert !after[0].error.is_empty()
+        let nd = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${ph.id}")?
+        assert nd.title.contains("(Failed)") && nd.body.starts_with("Failed:")
+        advance_media_jobs()?
+    }
+}
+
+test "strip sound produces silent MP4 take and queued trim produces verified video take" {
+    provide { std.sys.Host } {
+        assert vmot_has_tool("ffmpeg") && vmot_has_tool("ffprobe")
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            run_migrations()?
+            let p = create_project_with_structure(CreateProjectBody { name: "Media Ops Real Media", act_mode: "preset3" })?
+            let acts = list_acts(p.id)?
+            let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. DECK - DAY" }, Vec.new())?
+            let cv = ensure_canvas_for_scene(sc.id, p.id)?
+            let near = vmo_make_node(cv.id, sc.id, "gen_video", "", "Source card", "", "", 390.0, 275.0)?
+
+            let tmp_dir = "data/media/test_tmp/vmot_${new_id("t")}"
+            ensure_dir(tmp_dir)?
+            let src_disk = "${tmp_dir}/source.mp4"
+            let gen_args: Vec<str> = Vec.new()
+            for a in ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "1.6", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", src_disk.clone()] { gen_args.push(a.clone()) }
+            run_cmd_args(gen_args)?
+
+            let src_probe = vmot_probe_json(src_disk)
+            assert vmot_count_codec(src_probe, "video") == 1 && vmot_count_codec(src_probe, "audio") >= 1
+
+            let st = run_strip_sound_now(p.id, "", src_disk, cv.id, sc.id, near.id)?
+            let silent_disk = local_path_from_url(st.asset_path)
+            let silent_probe = vmot_probe_json(silent_disk)
+            let st_take = get_take_by_id(st.take_id)?
+            let st_node = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${st.node_id}")?
+            let st_meta_row = q_one<VmotMetaOnly>(sql"SELECT meta_json FROM takes WHERE id = ${st.take_id}")?
+            let strip_meta = jdec<VmotStripMetaCheck>(st_meta_row.meta_json)?
+
+            assert st.label.ends_with(" (Silent)")
+            assert st.take_id != "" && st_node.kind == "gen_video" && st_node.ref_id == st.take_id
+            assert st_take.kind == "video" && st_take.status == "succeeded" && st_take.cost_cents == 0
+            assert !st_take.thumb_path.is_empty() && st_take.duration_ms > 1000 && st_take.duration_ms < 2200
+            assert strip_meta.sound_stripped
+            assert vmot_count_codec(silent_probe, "video") == 1 && vmot_count_codec(silent_probe, "audio") == 0
+
+            let tr = start_trim_job(p.id, st.take_id, "", "Dance", 40, 1250, cv.id, sc.id, near.id, "video")?
+            assert tr.label == "Dance (Trimmed 0.04-1.25)"
+            assert tr.status == "queued" && tr.node_id != ""
+            advance_media_jobs()?
+
+            let jobs = list_media_jobs(p.id, tr.job_id)?
+            assert jobs.len() == 1
+            let jr = jobs[0]
+            assert jr.status == "done" && jr.error.is_empty() && jr.out_take_id != ""
+            let trim_take = get_take_by_id(jr.out_take_id)?
+            let trim_disk = local_path_from_url(trim_take.asset_path)
+            let trim_probe = vmot_probe_json(trim_disk)
+            let dims = q_one<VmotDimsRow>(sql"SELECT width, height FROM take_extras WHERE take_id = ${trim_take.id}")?
+            let tr_node = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${tr.node_id}")?
+            let lineage_cnt = q_one<VmotCountRow>(sql"SELECT COUNT(*) AS n FROM canvas_edges WHERE dst_id = ${tr.node_id} AND role = 'lineage'")?
+            let dur_diff = if trim_take.duration_ms > 1210 { trim_take.duration_ms - 1210 } else { 1210 - trim_take.duration_ms }
+
+            assert trim_take.label == "Dance (Trimmed 0.04-1.25)" && trim_take.status == "succeeded"
+            assert !trim_take.thumb_path.is_empty() && dur_diff <= 300
+            assert dims.width == 320 && dims.height == 180
+            assert vmot_count_codec(trim_probe, "video") == 1
+            assert tr_node.ref_id == trim_take.id && tr_node.kind == "gen_video" && tr_node.title == tr.label
+            assert lineage_cnt.n == 0
+
+            vmot_rm(silent_disk)
+            vmot_rm(local_path_from_url(st_take.thumb_path))
+            vmot_rm(trim_disk)
+            vmot_rm(local_path_from_url(trim_take.thumb_path))
+            try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+        }
+    }
+}

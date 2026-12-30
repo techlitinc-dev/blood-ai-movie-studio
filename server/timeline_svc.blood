@@ -4,6 +4,14 @@ namespace server
 pub struct TimelinePayload {
     pub timeline_key: str,
     pub clips: Vec<TimelineClipRow> = [],
+    pub muted_tracks: Vec<str> = [],
+    pub detached_clip_ids: Vec<str> = [],
+    pub tracks: Vec<str> = [],
+}
+
+@derive(sql.Row)
+struct TimelineDetachedClipRow {
+    pub clip_id: str,
 }
 
 @derive(std.Json)
@@ -47,7 +55,7 @@ pub fn timeline_key_str(scope: str, scope_id: str) -> str {
     "${scope}:${scope_id}"
 }
 
-fn tl_clip_insert_q(c: TimelineClipRow) -> sql.Query {
+pub fn tl_clip_insert_q(c: TimelineClipRow) -> sql.Query {
     sql"INSERT INTO timeline_clips(id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to) VALUES(${c.id}, ${c.timeline_key}, ${c.track}, ${c.ord}, ${c.start_ms}, ${c.duration_ms}, ${c.source_in_ms}, ${c.volume}, ${c.title}, ${c.asset_path}, ${c.kind}, ${c.shot_id}, ${c.scale_from}, ${c.scale_to})"
 }
 
@@ -55,8 +63,35 @@ pub fn list_timeline_clips(timeline_key: str) -> Vec<TimelineClipRow> needs { sq
     q_all<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE timeline_key = ${timeline_key} ORDER BY CASE WHEN track = 'main' THEN 0 WHEN track = 'title' THEN 1 ELSE 2 END, start_ms ASC, ord ASC")?
 }
 
+pub fn timeline_muted_tracks(timeline_key: str) -> Vec<str> needs { sql.Db } fails { ApiError } {
+    let out: Vec<str> = Vec.new()
+    for tr in ["main", "title", "dialogue", "music", "sfx"] {
+        let v = get_kv("tl_mute_${timeline_key}_${tr}")?
+        if v == "1" { out.push(tr.clone()) }
+    }
+    out
+}
+
+pub fn media_has_audio(path: str) -> bool needs { std.sys.Process } {
+    if path.is_empty() { return false }
+    let cmd = std.sys.command("ffprobe")
+    for pa in ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index", "-of", "csv=p=0", path.clone()] {
+        std.sys.arg(mut cmd, pa.clone())
+    }
+    let res = try { std.sys.Process.run(cmd)? } catch { _ => return false }
+    !res.stdout.trim().is_empty()
+}
+
 pub fn get_timeline_payload(timeline_key: str) -> TimelinePayload needs { sql.Db } fails { ApiError } {
-    TimelinePayload { timeline_key: timeline_key.clone(), clips: list_timeline_clips(timeline_key)? }
+    let drows = q_all<TimelineDetachedClipRow>(sql"SELECT ta.clip_id AS clip_id FROM timeline_clip_audio ta INNER JOIN timeline_clips tc ON tc.id = ta.clip_id WHERE tc.timeline_key = ${timeline_key} ORDER BY ta.clip_id ASC")?
+    let detached: Vec<str> = Vec.new()
+    for d in drows { detached.push(d.clip_id.clone()) }
+    let tracks: Vec<str> = Vec.new()
+    for tr in ["main", "title", "dialogue", "music", "sfx"] { tracks.push(tr.clone()) }
+    TimelinePayload {
+        timeline_key: timeline_key.clone(), clips: list_timeline_clips(timeline_key)?,
+        muted_tracks: timeline_muted_tracks(timeline_key)?, detached_clip_ids: detached, tracks,
+    }
 }
 
 priv fn shots_in_scope(scope: str, scope_id: str) -> Vec<ShotRow> needs { sql.Db } fails { ApiError } {
@@ -85,6 +120,7 @@ pub fn auto_edit_timeline_full(timeline_key: str, body: AutoEditBody, project_id
     } else { scope_id }
     let key = if body.scope == "project" { timeline_key } else { timeline_key_str(body.scope, sid_eff) }
     let shots = shots_in_scope(body.scope, sid_eff)?
+    let _ = q_exec(sql"DELETE FROM timeline_clip_audio WHERE clip_id IN (SELECT id FROM timeline_clips WHERE timeline_key = ${key})")?
     let _ = q_exec(sql"DELETE FROM timeline_clips WHERE timeline_key = ${key}")?
 
     let qs: Vec<sql.Query> = Vec.new()
@@ -92,10 +128,11 @@ pub fn auto_edit_timeline_full(timeline_key: str, body: AutoEditBody, project_id
     let cursor_ms: i64 = 0
     for i in 0..shots.len() {
         let s = shots[i]
-        let asset = pick_clip_asset(s, body.use_sketches)?
-        let kind = if asset.ends_with(".mp4") { "video" } else { "image" }
-        let dur = if kind == "video" { video_duration_for_clip(s)? } else { s.duration_ms }
-        let sc_from: f64 = if kind == "image" { 1.0 } else { 1.0 }
+        let picked = pick_main_clip(s, body.use_sketches)?
+        let asset = picked.0
+        let kind = picked.1
+        let dur = picked.2
+        let sc_from: f64 = 1.0
         let sc_to: f64 = if kind == "image" { 1.08 } else { 1.0 }
         let title = "SH${s.shot_number} · ${s.size}"
         let row = TimelineClipRow {
@@ -145,20 +182,26 @@ fn video_duration_for_clip(s: ShotRow) -> i64 needs { sql.Db } fails { ApiError 
     s.duration_ms
 }
 
-priv fn pick_clip_asset(s: ShotRow, use_sketches: bool) -> str needs { sql.Db } fails { ApiError } {
+priv fn pick_main_clip(s: ShotRow, use_sketches: bool) -> (str, str, i64) needs { sql.Db } fails { ApiError } {
     if !s.video_take_id.is_empty() {
         let t = get_take_by_id(s.video_take_id)?
-        if !t.asset_path.is_empty() { return t.asset_path.clone() }
+        if !t.asset_path.is_empty() && t.kind == "video" {
+            let dur = video_duration_for_clip(s)?
+            return (t.asset_path.clone(), "video", dur)
+        }
     }
     if !s.frame_take_id.is_empty() {
         let t = get_take_by_id(s.frame_take_id)?
-        if !t.asset_path.is_empty() { return t.asset_path.clone() }
+        if !t.asset_path.is_empty() {
+            let is_vid = t.kind == "video" || t.asset_path.ends_with(".mp4")
+            return (t.asset_path.clone(), if is_vid { "video" } else { "image" }, if is_vid && t.duration_ms > 0 { t.duration_ms } else { s.duration_ms })
+        }
     }
     if use_sketches && !s.sketch_take_id.is_empty() {
         let t = get_take_by_id(s.sketch_take_id)?
-        if !t.asset_path.is_empty() { return t.asset_path.clone() }
+        if !t.asset_path.is_empty() { return (t.asset_path.clone(), "image", s.duration_ms) }
     }
-    ""
+    ("", "image", s.duration_ms)
 }
 
 pub fn apply_timeline_ops(timeline_key: str, body: TimelineOpsBody) -> TimelinePayload needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -173,6 +216,7 @@ pub fn apply_timeline_ops(timeline_key: str, body: TimelineOpsBody) -> TimelineP
         } else if op.op == "update" {
             let _ = q_exec(sql"UPDATE timeline_clips SET start_ms = ${op.start_ms}, duration_ms = ${op.duration_ms}, source_in_ms = ${op.source_in_ms}, volume = ${op.volume}, title = ${op.title}, asset_path = ${op.asset_path}, scale_from = ${op.scale_from}, scale_to = ${op.scale_to} WHERE id = ${op.id} AND timeline_key = ${timeline_key}")?
         } else if op.op == "delete" {
+            let _ = q_exec(sql"DELETE FROM timeline_clip_audio WHERE clip_id = ${op.id} OR audio_clip_id = ${op.id}")?
             let _ = q_exec(sql"DELETE FROM timeline_clips WHERE id = ${op.id} AND timeline_key = ${timeline_key}")?
         } else if op.op == "split" {
             let rows = q_all<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE id = ${op.id} AND timeline_key = ${timeline_key}")?
@@ -189,6 +233,7 @@ pub fn apply_timeline_ops(timeline_key: str, body: TimelineOpsBody) -> TimelineP
                 }
             }
         } else if op.op == "clear_track" {
+            let _ = q_exec(sql"DELETE FROM timeline_clip_audio WHERE clip_id IN (SELECT id FROM timeline_clips WHERE timeline_key = ${timeline_key} AND track = ${op.track}) OR audio_clip_id IN (SELECT id FROM timeline_clips WHERE timeline_key = ${timeline_key} AND track = ${op.track})")?
             let _ = q_exec(sql"DELETE FROM timeline_clips WHERE timeline_key = ${timeline_key} AND track = ${op.track}")?
         }
     }
@@ -208,6 +253,6 @@ pub fn list_exports(project_id: str) -> Vec<ExportRow> needs { sql.Db } fails { 
     q_all<ExportRow>(sql"SELECT id, project_id, timeline_key, label, status, progress, video_path, resolution, error, created_ns FROM exports WHERE project_id = ${project_id} ORDER BY created_ns DESC LIMIT 20")?
 }
 
-pub fn get_export(id: str) -> ExportRow needs { sql.Db } fails { ApiError } {
+priv fn get_export(id: str) -> ExportRow needs { sql.Db } fails { ApiError } {
     q_one<ExportRow>(sql"SELECT id, project_id, timeline_key, label, status, progress, video_path, resolution, error, created_ns FROM exports WHERE id = ${id}")?
 }

@@ -1,0 +1,74 @@
+namespace server
+
+priv fn fxt_stub_json(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(.Get, .Url { url: "https://open.er-api.com/v6/latest/USD" }, status, body)
+}
+
+test "FX refresh updates cache source time and GenKeys when auto update enabled" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        fxt_stub_json(200, "{\"result\":\"success\",\"time_last_update_utc\":\"Wed, 30 Dec 2026 00:02:32 +0000\",\"rates\":{\"USD\":1,\"INR\":94.25}}")
+        let r = refresh_fx_rate()?
+        assert r.ok && r.inr_milli == 94250
+        assert get_fx_inr_milli()? == 94250
+        assert fx_source_time()? == "Wed, 30 Dec 2026 00:02:32 +0000"
+        assert load_gen_keys()?.usd_inr_milli == 94250
+        assert get_kv("fx_rate_error")? == ""
+        assert get_kv("fx_cached_at_ns")?.is_empty() == false
+
+        http.ClientStubCtrl.clear_routes()
+        fxt_stub_json(200, "{\"result\":\"success\",\"rates\":{\"INR\":95.501}}")
+        let r2 = refresh_fx_rate()?
+        assert r2.ok && r2.inr_milli == 95501
+        assert fx_source_time()? == "Wed, 30 Dec 2026 00:02:32 +0000" || !fx_source_time()?.is_empty()
+    }
+}
+
+test "FX refresh on HTTP 503 transport failure and bad rate keeps cached rate without throwing" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        fxt_stub_json(200, "{\"result\":\"success\",\"time_last_update_utc\":\"Tue, 29 Dec 2026 00:02:00 +0000\",\"rates\":{\"INR\":93.63}}")
+        let r0 = refresh_fx_rate()?
+        assert r0.ok && r0.inr_milli == 93630
+
+        http.ClientStubCtrl.clear_routes()
+        fxt_stub_json(503, "Service Unavailable")
+        let r1 = refresh_fx_rate()?
+        assert !r1.ok
+        assert get_fx_inr_milli()? == 93630
+        assert r1.inr_milli == 93630 && !r1.message.is_empty()
+
+        http.ClientStubCtrl.clear_routes()
+        let r2 = refresh_fx_rate()?
+        assert !r2.ok && get_fx_inr_milli()? == 93630
+        assert r2.message.contains("Could not reach")
+
+        http.ClientStubCtrl.clear_routes()
+        fxt_stub_json(200, "{\"result\":\"success\",\"rates\":{\"INR\":500000}}")
+        let r3 = refresh_fx_rate()?
+        assert !r3.ok && get_fx_inr_milli()? == 93630
+
+        http.ClientStubCtrl.clear_routes()
+        fxt_stub_json(200, "not json at all")
+        let r4 = refresh_fx_rate()?
+        assert !r4.ok && get_fx_inr_milli()? == 93630
+        assert fx_source_time()? == "Tue, 29 Dec 2026 00:02:00 +0000"
+    }
+}
+
+test "FX refresh with fx_auto_update false leaves manual GenKeys rate untouched" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { usd_inr_milli: 88000 })?
+        let before = load_gen_keys()?
+        assert before.usd_inr_milli == 88000 && !before.fx_auto_update
+
+        fxt_stub_json(200, "{\"result\":\"success\",\"time_last_update_utc\":\"Wed, 30 Dec 2026 00:02:32 +0000\",\"rates\":{\"INR\":96.75}}")
+        let r = refresh_fx_rate()?
+        assert r.ok
+        assert !r.source_time.is_empty()
+        let after = load_gen_keys()?
+        assert after.usd_inr_milli == 88000 && !after.fx_auto_update
+        assert r.inr_milli == get_fx_inr_milli()?
+    }
+}

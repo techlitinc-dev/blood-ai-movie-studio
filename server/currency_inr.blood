@@ -1,0 +1,171 @@
+namespace server
+
+@derive(std.Json)
+pub struct FxRefreshResult {
+    pub ok: bool = false,
+    pub inr_milli: i64 = 0,
+    pub source_time: str = "",
+    pub message: str = "",
+}
+
+pub fn usd_micros_to_inr_paise(usd_micros: i64, inr_milli: i64) -> i64 {
+    if usd_micros <= 0 || inr_milli <= 0 { return 0 }
+    (usd_micros * inr_milli + 5_000_000) / 10_000_000
+}
+
+pub fn format_inr_paise(paise: i64) -> str {
+    if paise <= 0 { return "₹0.00" }
+    let rupees = paise / 100
+    let frac = paise % 100
+    let r_str = "${rupees}"
+    let n = r_str.len()
+    let parts: Vec<str> = Vec.new()
+    if n <= 3 {
+        parts.push(r_str.clone())
+    } else {
+        let head = r_str[0..n - 3].clone()
+        let tail = r_str[n - 3..].clone()
+        let hlen = head.len()
+        let head_parts: Vec<str> = Vec.new()
+        let first_len: u64 = if hlen % 2 == 1 { 1 } else { 2 }
+        head_parts.push(head[0..first_len].clone())
+        let j: u64 = first_len
+        while j < hlen {
+            head_parts.push(head[j..j + 2].clone())
+            j += 2
+        }
+        parts.push(std.text.join(head_parts, ","))
+        parts.push(tail)
+    }
+    let grouped = std.text.join(parts, ",")
+    let frac_s = if frac < 10 { "0${frac}" } else { "${frac}" }
+    "₹${grouped}.${frac_s}"
+}
+
+pub fn format_money_micros(micros: i64, currency: str, inr_milli: i64) -> str {
+    if currency == "USD" {
+        if micros <= 0 { return "$0.00" }
+        let total_cents = (micros + 5000) / 10000
+        let d = total_cents / 100
+        let c = total_cents % 100
+        let cs = if c < 10 { "0${c}" } else { "${c}" }
+        let dollar = "$"
+        return "${dollar}${d}.${cs}"
+    }
+    format_inr_paise(usd_micros_to_inr_paise(micros, inr_milli))
+}
+
+pub fn get_fx_inr_milli() -> i64 needs { sql.Db } fails { ApiError } {
+    let k = load_gen_keys()?
+    if !k.fx_auto_update { return k.usd_inr_milli }
+    let raw = get_kv("fx_cached_inr_milli")?
+    let cached: i64 = try { std.num.parse_i64(raw)? } catch { _ => 0 }
+    if cached > 0 { return cached }
+    if k.usd_inr_milli > 0 { return k.usd_inr_milli }
+    93631
+}
+
+pub fn format_money_for_server(usd_micros: i64) -> str needs { sql.Db } fails { ApiError } {
+    let k = load_gen_keys()?
+    let rate = get_fx_inr_milli()?
+    format_money_micros(usd_micros, k.currency_display, rate)
+}
+
+pub fn fx_source_time() -> str needs { sql.Db } fails { ApiError } {
+    get_kv("fx_cached_source_time")?
+}
+
+@derive(std.Json)
+priv struct FxErRates {
+    @std.Json(rename: "INR")
+    pub inr: f64 = 0.0,
+}
+
+@derive(std.Json)
+priv struct FxErResp {
+    pub result: str = "",
+    pub time_last_update_utc: str = "",
+    pub rates: FxErRates = FxErRates {},
+}
+
+fn fx_sql_now_iso() -> str needs { sql.Db } fails { ApiError } {
+    let row = q_opt<KvRow>(sql"SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now') AS v")?
+    match row {
+        .Some(r) => r.v.clone(),
+        .None => "",
+    }
+}
+
+fn fx_sql_now_ns() -> i64 needs { sql.Db } fails { ApiError } {
+    let row = q_opt<KvRow>(sql"SELECT CAST(strftime('%s', 'now') AS TEXT) AS v")?
+    match row {
+        .Some(r) => (try { std.num.parse_i64(r.v)? } catch { _ => 0 }) * 1_000_000_000,
+        .None => 0,
+    }
+}
+
+pub fn refresh_fx_rate() -> FxRefreshResult needs { sql.Db, http.Client } fails { ApiError } {
+    let url = "https://open.er-api.com/v6/latest/USD"
+    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 })
+    let exec_res = try http.Client.execute(req)
+    let bad_msg = "Unexpected FX service response — keeping cached rate"
+    match exec_res {
+        .Err(_) => {
+            put_kv("fx_rate_error", "fetch_failed")?
+            return FxRefreshResult {
+                ok: false,
+                inr_milli: get_fx_inr_milli()?,
+                source_time: fx_source_time()?,
+                message: "Could not reach FX rate service — using last saved rate",
+            }
+        }
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 {
+                put_kv("fx_rate_error", "http_status")?
+                return FxRefreshResult {
+                    ok: false,
+                    inr_milli: get_fx_inr_milli()?,
+                    source_time: fx_source_time()?,
+                    message: bad_msg,
+                }
+            }
+            let txt = try { resp.text()? } catch { _ => "" }
+            let decoded = try std.json.decode<FxErResp>(txt)
+            match decoded {
+                .Err(_) => {
+                    put_kv("fx_rate_error", "bad_json")?
+                    FxRefreshResult {
+                        ok: false,
+                        inr_milli: get_fx_inr_milli()?,
+                        source_time: fx_source_time()?,
+                        message: bad_msg,
+                    }
+                }
+                .Ok(d) => {
+                    if d.result != "success" || d.rates.inr < 10.0 || d.rates.inr > 10000.0 {
+                        put_kv("fx_rate_error", "bad_payload")?
+                        return FxRefreshResult {
+                            ok: false,
+                            inr_milli: get_fx_inr_milli()?,
+                            source_time: fx_source_time()?,
+                            message: bad_msg,
+                        }
+                    }
+                    let inr_milli = ((d.rates.inr * 1000.0) + 0.5).to_i64()
+                    let source_str = if d.time_last_update_utc.is_empty() { fx_sql_now_iso()? } else { d.time_last_update_utc.clone() }
+                    put_kv("fx_cached_inr_milli", "${inr_milli}")?
+                    put_kv("fx_cached_source_time", source_str)?
+                    put_kv("fx_cached_at_ns", "${fx_sql_now_ns()?}")?
+                    put_kv("fx_rate_error", "")?
+                    let cur_k = load_gen_keys()?
+                    if cur_k.fx_auto_update {
+                        cur_k.usd_inr_milli = inr_milli
+                        put_kv("gen_keys", jenc(cur_k))?
+                    }
+                    let effective = get_fx_inr_milli()?
+                    FxRefreshResult { ok: true, inr_milli: effective, source_time: source_str, message: "Updated" }
+                }
+            }
+        }
+    }
+}

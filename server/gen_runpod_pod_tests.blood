@@ -1,0 +1,361 @@
+namespace server
+
+@derive(sql.Row)
+priv struct PcTestMetaRow {
+    pub meta_json: str,
+}
+
+@derive(sql.Row)
+priv struct PcTestCostRow {
+    pub cost_micros: i64,
+}
+
+priv fn pc_t_resp_txt(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn pc_t_mk_req(method: http.Method, body: str) -> http.Request {
+    let b = std.bytes.Bytes.new()
+    b.push_str(body)
+    let b_len: u32 = body.len().to_u32()
+    let head = http.RequestHead {
+        method, target: std.bytes.Span { off: 0, len: 0 }, path_len: 0,
+        minor: 1, headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0,
+        content_length: body.len(), chunked: false, keep_alive: false,
+    }
+    let wire = http.WireRequest {
+        head,
+        body: std.bytes.Span { off: 0, len: b_len },
+        trailers: std.bytes.Span { off: 0, len: 0 },
+    }
+    http.Request.from_wire(wire, move b)
+}
+
+priv fn pc_t_req_body(rq: http.ClientRequest) -> str {
+    match rq.body.clone() {
+        http.ClientBody.Json { data } => data,
+        http.ClientBody.Text { data } => data,
+        _ => "",
+    }
+}
+
+priv fn pc_t_zero_throttles() -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"UPDATE pod_cloud SET next_poll_ns = 0, next_hb_ns = 0, next_lease_extend_ns = 0, next_reconcile_ns = 0 WHERE id = 'default'")?
+}
+
+priv fn pc_t_pod_json(pod_id: str, status: str) -> str {
+    "{\"id\":\"${pod_id}\",\"name\":\"flick-mm-unittest\",\"status\":\"${status}\",\"cloud\":\"SECURE\",\"cost\":1.09,\"gpu\":{\"id\":\"NVIDIA L40S\",\"count\":1},\"ports\":[\"8189/http\"],\"actions\":[\"stop\"],\"stopAt\":null,\"dataCenterId\":\"US-TX-3\"}"
+}
+
+priv fn pc_t_stub_common(gate: str) -> () needs { http.ClientStubCtrl } {
+    let nv_json = r#"{"id":"vol_test_1","name":"flick-models","size":150,"dataCenter":"US-TX-3","type":"STANDARD"}"#
+    http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/network-volumes" }, 200, r#"{"networkVolumes":[],"pagination":{"nextCursor":null,"hasNextPage":false}}"#)
+    http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.io/v2/network-volumes" }, 201, nv_json)
+    http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/catalog/datacenters?include=GPU_AVAILABILITY" }, 200, r#"{"dataCenters":[{"id":"US-TX-3","networkVolumeTypes":["STANDARD"],"networkVolumePrice":{"standardPerGbMonth":0.09,"highPerformancePerGbMonth":0.18},"gpuAvailability":[{"id":"NVIDIA L40S","availability":"HIGH"},{"id":"NVIDIA GeForce RTX 4090","availability":"MEDIUM"}]}]}"#)
+    http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/catalog/gpus?include=AVAILABILITY&product=POD&cloud=SECURE" }, 200, r#"{"gpus":[{"id":"NVIDIA L40S","name":"L40S","memory":48,"price":{"secure":1.09,"community":0.5},"availability":"HIGH"}]}"#)
+    http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/pods" }, 200, r#"{"pods":[],"pagination":{"nextCursor":null,"hasNextPage":false}}"#)
+    http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.io/v2/pods" }, 201, pc_t_pod_json("podabc123", "PROVISIONING"))
+    http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/pods/podabc123" }, 200, pc_t_pod_json("podabc123", "RUNNING"))
+    http.ClientStubCtrl.on(.Patch, .Url { url: "https://api.runpod.io/v2/pods/podabc123" }, 200, pc_t_pod_json("podabc123", "RUNNING"))
+
+    http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/health" }, 200, r#"{"gate":"ok","stage":"ready","detail":"Ready","percent":100,"pod_id":"podabc123"}"#)
+    http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/heartbeat" }, 200, r#"{"ok":true}"#)
+    http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/status" }, 200, r#"{"gate":"ok","stage":"ready","queue_busy":false,"uploads_active":0,"fetch":{"state":"idle"},"lora_fetch":{"state":"idle"}}"#)
+    for cls in ["MiniMaxH3ImageConditioning", "MiniMaxH3ImageToVideo", "LTXVSeparateAVLatent", "VHS_VideoCombine"] {
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/object_info/${cls}" }, 200, "{\"${cls}\":{}}")
+    }
+}
+
+priv fn pc_t_setup_ready_lane() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, http.ClientStubCtrl } fails { ApiError } {
+    run_migrations()?
+    http.ClientStubCtrl.clear_routes()
+    let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_test_pod_key" })?
+    put_kv("h3_video_terms_version", "2026-11-10")?
+    let now_wall = std.time.wall_ns()
+    let pw = now_wall + 900_000_000_000
+    let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'auto', status = 'idle', prewarm_until_ns = ${pw}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
+    pc_t_stub_common("https://podabc123-8189.proxy.runpod.net")
+
+    let done = false
+    for _i in 0..25 {
+        if done { break }
+        pc_t_zero_throttles()?
+        advance_runpod_pod()?
+        let row = get_pod_cloud_row()?
+        if row.status == "ready" { done = true }
+    }
+}
+
+test "PodCore pure rfc3339 and pod create JSON body contract" {
+    assert pc_rfc3339_utc(1704067200) == "2024-01-01T00:00:00Z"
+    assert pc_rfc3339_utc(1709164800) == "2024-02-29T00:00:00Z"
+    assert pc_rfc3339_utc(1798588800) == "2026-12-30T00:00:00Z"
+    assert pc_url_encode("a b/c?d") == "a%20b%2Fc%3Fd"
+    assert pc_url_encode("out_1.png") == "out_1.png"
+
+    let body = build_pod_create_body_json("NVIDIA L40S", "US-TX-3", "vol123", "/workspace", "flick-mm-test01", "tok_secret_1234567890abcdef", 1200, 1200, "video", "QUJD", pc_rfc3339_utc(1704069000))
+    let pretty = std.json.format_pretty(body) catch { _ => fail api_err(500, "test", "create body is not valid JSON") }
+    assert !pretty.is_empty()
+    assert !body.contains("RUNPOD_API_KEY") && !body.contains("templateId") && !body.contains("HF_TOKEN") && !body.contains("\"persistent\"")
+
+    let buf = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(buf.view_of())
+    let stop_at = (root.opt_str("stopAt")? ?? "")
+    assert !stop_at.is_empty() && stop_at.ends_with("Z")
+    let img = (root.opt_str("image")? ?? "")
+    assert !img.is_empty()
+    let cloud = (root.opt_str("cloud")? ?? "")
+    assert cloud == "SECURE"
+    let gpu = root.field("gpu")?
+    assert gpu.str_or("id", "")? == "NVIDIA L40S" && gpu.str_or("minCudaVersion", "")? == "12.8"
+    let restarts = root.field("restarts")?
+    assert restarts.str_or("policy", "")? == "NEVER" && restarts.bool_or("terminateOnExit", false)?
+    let ports_c = root.field("ports")?
+    let pbuf = std.text.from_utf8_slice(ports_c.raw()?) ?? ""
+    assert pbuf.contains("8189/http")
+    let env = root.field("env")?
+    assert !env.str_or("FLK_TOKEN", "")?.is_empty()
+    assert env.str_or("FLK_SETUP_PROFILE", "")? == "video"
+    assert !env.str_or("FLK_BUNDLE", "")?.is_empty()
+    assert env.str_or("FLK_IDLE_SECONDS", "")? == "1200"
+    let mounts = root.field("mounts")?
+    let mraw = std.text.from_utf8_slice(mounts.raw() ?? []) ?? ""
+    assert mraw.contains("vol123") && mraw.contains("network") && !mraw.contains("persistent")
+
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let req492 = pc_t_mk_req(.Get, "")
+        let r492 = runpod_pod_core_api(492, mut req492)?
+        assert r492.status == 200u16
+        let tview = jdec<PcTermsView>(pc_t_resp_txt(r492))?
+        assert !tview.h3_video_accepted && !tview.h3_image_accepted && tview.h3_video_version == "2026-11-10"
+        let req493a = pc_t_mk_req(.Post, r#"{"kind":"h3_video"}"#)
+        let r493 = runpod_pod_core_api(493, mut req493a)?
+        assert r493.status == 200u16
+        assert get_kv("h3_video_terms_version")? == "2026-11-10"
+        let ltx_fail = try {
+            let req493b = pc_t_mk_req(.Post, r#"{"kind":"ltx_hf"}"#)
+            let _ = runpod_pod_core_api(493, mut req493b)?
+            false
+        } catch {
+            e => e.status == 400u16 && e.code == "hf_token_missing"
+        }
+        assert ltx_fail
+    }
+}
+
+test "PodCore GPU fallback order respects price cap and VRAM" {
+    let gpus = [
+        PodGpuInfo { id: "NVIDIA L40S", memory: 48, price: PodGpuPrice { secure: 1.09 } },
+        PodGpuInfo { id: "NVIDIA RTX 6000 Ada Generation", memory: 48, price: PodGpuPrice { secure: 0.99 } },
+        PodGpuInfo { id: "NVIDIA GeForce RTX 4090", memory: 24, price: PodGpuPrice { secure: 0.89 } },
+        PodGpuInfo { id: "NVIDIA A100 80GB PCIe", memory: 80, price: PodGpuPrice { secure: 2.09 } },
+    ].to_vec()
+    let order = pod_gpu_fallback_order("NVIDIA L40S", gpus.view_of(), 120)
+    assert order.len() == 3
+    assert order[0] == "NVIDIA L40S"
+    assert order[1] == "NVIDIA RTX 6000 Ada Generation"
+    assert order[2] == "NVIDIA GeForce RTX 4090"
+
+    let non_l40_pref = pod_gpu_fallback_order("NVIDIA GeForce RTX 4090", gpus.view_of(), 120)
+    assert non_l40_pref[0] == "NVIDIA GeForce RTX 4090"
+    assert non_l40_pref.len() == 3
+
+    let low_cap = pod_gpu_fallback_order("NVIDIA L40S", gpus.view_of(), 50)
+    assert low_cap.len() == 0
+
+    assert pod_model_required_files("h3-pod-image").len() == 3
+    assert pod_model_required_files("ltx-pod-video").len() == 5
+    assert pod_model_required_files("h3-pod-video").len() == 5
+    assert pod_model_fetch_ids("h3-pod-image").contains("h3image")
+    assert pod_model_fetch_ids("ltx-pod-video").len() == 5
+}
+
+test "PodCore stubbed auto lifecycle reaches ready and boot payload clean" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        pc_t_setup_ready_lane()?
+        let pc = get_pod_cloud_row()?
+        assert pc.status == "ready" && pc.stage == "ready"
+        assert pc.pod_id == "podabc123" && pc.pod_name == "flick-mm-unittest"
+        assert pc.owned_by_flick == 1 && pc.allow_auto_terminate == 1 && pc.auto_terminate == 1
+        assert pc.nodes_verified == 1 && pc.gate_url == "https://podabc123-8189.proxy.runpod.net"
+        assert !pc.pod_token.is_empty()
+        assert pc.gpu_per_hour_micros == 1090000
+        let vol = get_pod_volume_row()?
+        assert vol.volume_id == "vol_test_1" && vol.data_center == "US-TX-3" && vol.size_gb == 150
+        assert vol.std_price_per_gb_month_micros == 90000
+
+        let saw_pod_post = false
+        let saw_create_body_ok = false
+        for rq in http.ClientStubCtrl.requests() {
+            assert !rq.url.contains("/action")
+            if rq.method == .Post && rq.url == "https://api.runpod.io/v2/pods" {
+                saw_pod_post = true
+                let rb = pc_t_req_body(rq)
+                assert rb.contains("FLK_BUNDLE") && rb.contains("FLK_SETUP_PROFILE") && !rb.contains("RUNPOD_API_KEY") && !rb.contains("templateId")
+                let pbody = jdec<PodBodyInspect>(rb) catch { _ => PodBodyInspect {} }
+                if pbody.env.flk_setup_profile == "video" && pbody.env.flk_token == pc.pod_token && pbody.stopAt.contains("T") {
+                    saw_create_body_ok = true
+                }
+            }
+        }
+        assert saw_pod_post && saw_create_body_ok
+    }
+}
+
+@derive(std.Json)
+priv struct PodBodyEnvInspect {
+    @std.Json(rename: "FLK_TOKEN")
+    pub flk_token: str = "",
+    @std.Json(rename: "FLK_SETUP_PROFILE")
+    pub flk_setup_profile: str = "",
+}
+
+@derive(std.Json)
+priv struct PodBodyInspect {
+    pub stopAt: str = "",
+    pub env: PodBodyEnvInspect = PodBodyEnvInspect {},
+}
+
+test "PodCore idle teardown uses DELETE only, retries failures, keeps network volume" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        pc_t_setup_ready_lane()?
+        let gate = "https://podabc123-8189.proxy.runpod.net"
+        let _ = update_settings_patch(SettingsPatchBody { runpod_pod_idle_seconds: 60 })?
+        let now_wall = std.time.wall_ns()
+        let old_act = now_wall - 120 * 60_000_000_000
+
+        http.ClientStubCtrl.clear_routes()
+        pc_t_stub_common(gate)
+        http.ClientStubCtrl.on(.Delete, .Url { url: "https://api.runpod.io/v2/pods/podabc123" }, 500, r#"{"detail":"runpod transient error"}"#)
+        let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${old_act}, pin_until_ns = 0, prewarm_until_ns = 0, next_poll_ns = 0, next_hb_ns = ${now_wall + 600000000000}, next_lease_extend_ns = ${now_wall + 600000000000}, next_reconcile_ns = ${now_wall + 600000000000} WHERE id = 'default'")?
+
+        advance_runpod_pod()?
+        let mid = get_pod_cloud_row()?
+        assert mid.status == "deleting" && mid.pod_id == "podabc123"
+
+        pc_t_zero_throttles()?
+        advance_runpod_pod()?
+        let still_del = get_pod_cloud_row()?
+        assert still_del.status == "deleting" && still_del.pod_id == "podabc123"
+
+        http.ClientStubCtrl.clear_routes()
+        pc_t_stub_common(gate)
+        http.ClientStubCtrl.on(.Delete, .Url { url: "https://api.runpod.io/v2/pods/podabc123" }, 404, r#"{"detail":"already gone"}"#)
+        pc_t_zero_throttles()?
+        let _ = q_exec(sql"UPDATE pod_cloud SET next_hb_ns = ${now_wall + 600000000000}, next_lease_extend_ns = ${now_wall + 600000000000}, next_reconcile_ns = ${now_wall + 600000000000} WHERE id = 'default'")?
+        advance_runpod_pod()?
+        let after = get_pod_cloud_row()?
+        assert after.status == "idle" && after.pod_id.is_empty()
+        let vol_after = get_pod_volume_row()?
+        assert vol_after.volume_id == "vol_test_1"
+
+        for rq in http.ClientStubCtrl.requests() {
+            assert rq.method != .Delete || rq.url == "https://api.runpod.io/v2/pods/podabc123"
+            assert !rq.url.contains("/action")
+        }
+    }
+}
+
+priv fn pc_t_step_tag(g: GenRow, tag: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    step_runpod_pod_gen(g) catch { e => fail api_err(e.status, "${e.code}@${tag}", e.detail) }
+}
+
+priv fn pc_t_insert_pod_job(gid: str, tid: str, pid: str, model: str, prompt: str, kind: str, dur_ms: i64) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = now_ns()
+    let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${tid}, ${pid}, '', ${kind}, 'queued', ${prompt}, '', '', ${prompt}, '', 42, ${model}, 'runpod_pod', 0, ${dur_ms}, 0, '', ${now})")?
+    let _ = q_exec(sql"INSERT INTO take_extras(take_id) VALUES (${tid})")?
+    let params = jenc(StageItemIn { kind: kind.clone(), prompt: prompt.clone(), model: model.clone(), aspect_ratio: "16:9", width: 1024, height: 1024 })
+    let _ = q_exec(sql"INSERT INTO generations(id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns) VALUES(${gid}, ${pid}, '', '', '', ${kind}, 'runpod_pod', ${model}, 'queued', ${prompt}, '', ${params}, '[]', 42, 0, 0, '', ${tid}, '', 0, 1024, 1024, ${dur_ms}, ${now}, ${now})")?
+}
+
+test "PodCore H3 Image job submit serialization ingest cost and cancel" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_pod_img_test" })?
+        put_kv("h3_image_terms_version", "2026-12-30")?
+
+        let proj = create_project_with_structure(CreateProjectBody { name: "Pod Core Unit Film", act_mode: "preset3" })?
+        let gate = "https://podunit-8189.proxy.runpod.net"
+        let now_w = std.time.wall_ns()
+        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'auto', status = 'ready', stage = 'ready', percent = 100, pod_id = 'podunit', pod_name = 'podunit', gate_url = ${gate}, pod_token = 'gate_tok_podunit', nodes_verified = 1, gpu_per_hour_micros = 1090000, owned_by_flick = 1, allow_auto_terminate = 1, auto_terminate = 1, last_family = 'h3_video', last_activity_ns = ${now_w}, pin_until_ns = ${now_w + 3600000000000} WHERE id = 'default'")?
+
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":{"diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors":20979314802,"text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors":14952506624,"vae/minimax_h3_image_vae_fp16.safetensors":1168505312}}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/fetch" }, 200, r#"{"state":"idle","percent":100,"error":""}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/queue" }, 200, r#"{"queue_running":[],"queue_pending":[]}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/free" }, 200, r#"{"ok":true}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/prompt" }, 200, r#"{"prompt_id":"p_img_1","number":1,"node_errors":{}}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/history/p_img_1" }, 200, r#"{"p_img_1":{"status":{"status_str":"success","completed":true,"messages":[["execution_start",{"prompt_id":"p_img_1","timestamp":1704067200000}],["execution_success",{"prompt_id":"p_img_1","timestamp":1704067272000}]]},"outputs":{"save_img":{"images":[{"filename":"out_1.png","subfolder":"flicklong","type":"output"}]}}}}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/interrupt" }, 200, r#"{}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/queue" }, 200, r#"{"ok":true}"#)
+
+        let png_bytes = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAYklEQVR4nO3PQREAIBADMcC/Z1Bx5LMR0M7uu2btNftwRtc/KEArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0B7MlcCf2/t1vwAAAAASUVORK5CYII=")?
+        let view_url = "${gate}/view?filename=out_1.png&subfolder=flicklong&type=output"
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: view_url.clone() }, 200, move png_bytes)
+
+        let g1 = "pcg_img_1"
+        let t1 = "pct_img_1"
+        let g2 = "pcg_img_2"
+        let t2 = "pct_img_2"
+        let g3 = "pcg_img_3"
+        let t3 = "pct_img_3"
+        
+        pc_t_insert_pod_job(g1, t1, proj.id, "h3-pod-image", "A lone lighthouse under neon rain", "frame", 0)?
+        pc_t_insert_pod_job(g2, t2, proj.id, "h3-pod-image", "A second lighthouse variant", "frame", 0)?
+
+        
+        pc_t_step_tag(get_gen(g1)?, "submit_g1")?
+        let after_submit = get_gen(g1)?
+        assert after_submit.status == "running" && after_submit.provider_job_id == "prompt:p_img_1" && after_submit.progress == 50
+
+        
+        pc_t_step_tag(get_gen(g2)?, "submit_g2")?
+        let g2_wait = get_gen(g2)?
+        assert g2_wait.status == "running" && g2_wait.provider_job_id == "pod_wait"
+
+        
+        pc_t_step_tag(get_gen(g1)?, "ingest_g1")?
+        let g1_done = get_gen(g1)?
+        assert g1_done.status == "succeeded"
+        let t1_done = get_take_by_id(t1)?
+        assert t1_done.status == "succeeded" && t1_done.asset_path.starts_with("/media/pod_")
+        let cost_row = q_one<PcTestCostRow>(sql"SELECT cost_micros FROM take_extras WHERE take_id = ${t1}")?
+        assert cost_row.cost_micros > 0 && cost_row.cost_micros == 21800
+        let meta_row = q_one<PcTestMetaRow>(sql"SELECT meta_json FROM takes WHERE id = ${t1}")?
+        assert meta_row.meta_json.contains("pod_gpu_seconds_estimate")
+        let pc_after = get_pod_cloud_row()?
+        assert pc_after.status == "ready" && pc_after.pod_id == "podunit"
+
+        let disk_path = local_path_from_url(t1_done.asset_path)
+        assert std.sys.Fs.exists(disk_path) ?? false
+        let saved = std.sys.Fs.read(disk_path) ?? Vec.new()
+        assert saved.len() >= 8 && saved[0] == 137u8 && saved[1] == 80u8 && saved[2] == 78u8 && saved[3] == 71u8
+
+        let _ = remove_quiet("data/media/pod_${g1}.png")
+        let _ = remove_quiet("data/media/pod_${g1}_thumb.jpg")
+        let _ = remove_quiet("data/media/pod_${g1}.jpg")
+        assert !(std.sys.Fs.exists(disk_path) ?? false)
+
+        pc_t_insert_pod_job(g3, t3, proj.id, "h3-pod-image", "Cancel target prompt", "frame", 0)?
+        let _ = q_exec(sql"UPDATE generations SET status = 'cancelled' WHERE id = ${g2}")?
+        put_kv("pod_files_cache_ns", "0")?
+        pc_t_step_tag(get_gen(g3)?, "submit_g3")?
+        let g3_sub = get_gen(g3)?
+        assert g3_sub.provider_job_id.starts_with("prompt:")
+
+        cancel_runpod_pod_gen(g3_sub)?
+        let g3_can = get_gen(g3)?
+        assert g3_can.status == "cancelled"
+        let pc_end = get_pod_cloud_row()?
+        assert pc_end.status == "ready" && pc_end.pod_id == "podunit"
+
+        let saw_interrupt = false
+        for rq in http.ClientStubCtrl.requests() {
+            assert !rq.url.contains("DELETE") && rq.method != .Delete
+            if rq.url == "${gate}/interrupt" { saw_interrupt = true }
+        }
+        assert saw_interrupt
+
+    }
+}

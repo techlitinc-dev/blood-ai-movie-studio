@@ -1,0 +1,590 @@
+namespace server
+
+@derive(sql.Row)
+priv struct OaTestCostRow {
+    pub cost_micros: i64,
+}
+
+@derive(sql.Row)
+priv struct OaTestTakeInfo {
+    pub status: str,
+    pub asset_path: str,
+    pub thumb_path: str,
+    pub cost_cents: i64,
+    pub meta_json: str,
+}
+
+priv fn oa_t_read_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+}
+
+priv fn oa_t_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn oa_t_rm(path: str) -> () needs { std.sys.Fs } {
+    let _ = remove_quiet(path)
+}
+
+priv fn oa_t_rmdir(path: str) -> () needs { std.sys.Process } {
+    let args: Vec<str> = Vec.new()
+    args.push("rmdir")
+    args.push(path.clone())
+    try { run_cmd_args(args)? } catch { _ => () }
+}
+
+priv fn oa_t_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn oa_t_wait_file(path: str, tries: i64) -> bool needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let mut_i: i64 = 0
+    while mut_i < tries {
+        if oa_t_exists(path) { return true }
+        run_cmd_args(["sleep", "0.1"].to_vec())?
+        mut_i += 1
+    }
+    oa_t_exists(path)
+}
+
+priv fn oa_t_script_text() -> str {
+    r#"import json, os, sys, time
+
+jd = sys.argv[1]
+try:
+    os.setsid()
+except Exception:
+    pass
+
+def write_json(name, obj):
+    p = os.path.join(jd, name)
+    t = p + ".tmp"
+    with open(t, "w") as f:
+        json.dump(obj, f)
+    os.replace(t, p)
+
+sp = os.path.join(jd, "spawn_count")
+n = 0
+try:
+    n = int(open(sp).read().strip())
+except Exception:
+    pass
+with open(sp, "w") as f:
+    f.write(str(n + 1))
+
+with open(os.path.join(jd, "request.json"), "rb") as f:
+    req = json.loads(f.read().decode("utf-8"))
+write_json("echo_req.json", req)
+
+write_json("worker.json", {"pid": os.getpid(), "pgid": os.getpgid(0)})
+
+kp = os.path.join(jd, "key.json")
+saw = "no"
+try:
+    with open(kp, "r") as kf:
+        kobj = json.load(kf)
+    if kobj.get("openai_key") == "sk-test-oai-key-123456" and "base_url" not in kobj:
+        saw = "yes-ok"
+except Exception:
+    pass
+try:
+    os.unlink(kp)
+except Exception:
+    pass
+with open(os.path.join(jd, "saw_key.txt"), "w") as f:
+    f.write(saw)
+
+try:
+    mode = open(os.path.join(jd, "mode.txt")).read().strip()
+except Exception:
+    mode = "hold"
+
+def write_ok(ext, with_usage=True):
+    try:
+        fx = open(os.path.join(jd, "fixture.txt")).read().strip()
+        with open(fx, "rb") as ff:
+            data = ff.read()
+    except Exception:
+        data = b""
+    t = os.path.join(jd, "image.bin.tmp")
+    with open(t, "wb") as out:
+        out.write(data)
+    os.replace(t, os.path.join(jd, "image.bin"))
+    usage = {"input_tokens": 150, "output_tokens": 1449, "input_tokens_details": {"text_tokens": 100, "image_tokens": 50}} if with_usage else None
+    write_json("done.json", {
+        "ok": True,
+        "http_status": 200,
+        "ext": ext,
+        "request_id": "req_test_123",
+        "model": req.get("model", ""),
+        "size": req.get("size", ""),
+        "quality": req.get("quality", ""),
+        "image_file": "image.bin",
+        "usage": usage,
+    })
+
+if mode == "ok_immediate":
+    write_ok("png")
+elif mode == "ok_jpeg":
+    write_ok("jpg", False)
+elif mode == "err400":
+    write_json("done.json", {"ok": False, "http_status": 400, "error_code": "invalid_value", "error_message": "Invalid size or parameter"})
+elif mode == "err409":
+    write_json("done.json", {"ok": False, "http_status": 409, "error_code": "conflict", "error_message": "Conflict in request"})
+elif mode == "err429":
+    write_json("done.json", {"ok": False, "http_status": 429, "error_code": "rate_limit_exceeded", "error_message": "Rate limit reached", "retry_after_s": 30})
+elif mode == "err403verif":
+    write_json("done.json", {"ok": False, "http_status": 403, "error_code": "permission_denied", "error_message": "Organization must be verified for key sk-test-oai-key-123456"})
+elif mode == "hang":
+    time.sleep(60)
+else:
+    t0 = time.time()
+    while time.time() - t0 < 6.0:
+        if os.path.exists(os.path.join(jd, "cancel.flag")):
+            write_json("done.json", {"ok": False, "cancelled": True, "http_status": 0, "error_code": "cancelled", "error_message": "cancelled"})
+            sys.exit(0)
+        if os.path.exists(os.path.join(jd, "release")):
+            break
+        time.sleep(0.05)
+    if os.path.exists(os.path.join(jd, "release")):
+        write_ok("png")
+"#
+}
+
+priv fn oa_t_write_script(path: str) -> () needs { std.sys.Fs } fails { ApiError } {
+    write_file_text(path, oa_t_script_text())?
+}
+
+priv fn oa_t_make_fixture_png(path: str) -> () needs { std.sys.Process } fails { ApiError } {
+    let py = "import sys,zlib,struct\nw,h=16,16\nraw=b''.join(b'\\x00'+b''.join(bytes([(x*13)%256,(y*13)%256,200,170]) for x in range(w)) for y in range(h))\ndef ck(t,d):\n    return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)\npng=b'\\x89PNG\\r\\n\\x1a\\n'+ck(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+ck(b'IDAT',zlib.compress(raw))+ck(b'IEND',b'')\nopen(sys.argv[1],'wb').write(png)\n"
+    run_cmd_args(["python3", "-c", py, path.clone()].to_vec())?
+}
+
+priv fn oa_t_setup_job(gid: str, model: str, quality: str, fmt: str, bg: str, ar: str, res: str) -> GenRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    save_gen_keys(GenKeys { openai_key: "sk-test-oai-key-123456", openai_model: "gpt-image-2.6-flare" })?
+    let proj = create_project_with_structure(CreateProjectBody { name: "OA Test Film", aspect_ratio: ar.clone() })?
+    let tid = "tk_${gid}"
+    let trow = TakeRow {
+        id: tid.clone(), project_id: proj.id.clone(), shot_id: "", kind: "frame", status: "staged",
+        label: "staged", asset_path: "", thumb_path: "", prompt: "Rainy ferry crossing at night", negative_prompt: "",
+        seed: -1, model: model.clone(), provider: "openai", cost_cents: 0, duration_ms: 3000, in_use: 0, error: "", created_ns: now_ns(),
+    }
+    let _ = q_exec(take_insert_q(trow))?
+    let params = StageItemIn {
+        kind: "frame", prompt: "Rainy ferry crossing at night", model: model.clone(), provider: "openai",
+        width: 1024, height: 1024, aspect_ratio: ar.clone(), resolution: res.clone(),
+        format: fmt.clone(), quality: quality.clone(), complexity: "medium", background: bg.clone(),
+    }
+    let grow = GenRow {
+        id: gid.clone(), project_id: proj.id.clone(), scene_id: "", shot_id: "", node_id: "", kind: "frame",
+        provider: "openai", model: model.clone(), status: "queued", prompt: "Rainy ferry crossing at night", negative_prompt: "",
+        params_json: jenc(params), ref_paths_json: "[]", seed: -1, est_cost_cents: 5, cost_cents: 0, provider_job_id: "",
+        take_id: tid.clone(), error: "", progress: 2, width: 1024, height: 1024, duration_ms: 3000,
+        created_ns: now_ns(), updated_ns: now_ns(),
+    }
+    let _ = q_exec(gen_insert_q(grow))?
+    get_gen(gid)?
+}
+
+priv fn oa_t_prep_job_dir(gid: str, mode: str, fixture_path: str) -> str needs { std.sys.Fs } fails { ApiError } {
+    let jd = "data/tmp/oa_jobs/${gid}"
+    ensure_dir(jd)?
+    write_file_text("${jd}/mode.txt", mode)?
+    write_file_text("${jd}/fixture.txt", fixture_path)?
+    jd
+}
+
+priv fn oa_t_cleanup_job(gid: str, script_path: str, fixture_path: str) -> () needs { std.sys.Fs, std.sys.Process } {
+    let jd = "data/tmp/oa_jobs/${gid}"
+    for f in [
+        "request.json", "request.json.tmp", "done.json", "image.bin", "worker.json", "key.json", "cancel.flag",
+        "worker.log", "launcher_pid.txt", "mode.txt", "fixture.txt", "spawn_count", "saw_key.txt", "echo_req.json", "release",
+    ] {
+        oa_t_rm("${jd}/${f}")
+    }
+    oa_t_rmdir(jd)
+    oa_t_rmdir("data/tmp/oa_jobs")
+    oa_t_rmdir("data/tmp")
+    oa_t_rm("data/media/oa_${gid}.png")
+    oa_t_rm("data/media/oa_${gid}_thumb.png")
+    oa_t_rm("data/media/oa_${gid}.jpg")
+    oa_t_rm("data/media/oa_${gid}_thumb.jpg")
+    oa_t_rm("data/media/tmp/oa_raw_${gid}.bin")
+    oa_t_rm(script_path)
+    oa_t_rm(fixture_path)
+}
+
+priv fn oa_t_take_info(tid: str) -> OaTestTakeInfo needs { sql.Db } fails { ApiError } {
+    q_one<OaTestTakeInfo>(sql"SELECT status, asset_path, thumb_path, cost_cents, meta_json FROM takes WHERE id = ${tid}")?
+}
+
+priv fn oa_t_cost_micros(tid: str) -> i64 needs { sql.Db } fails { ApiError } {
+    let rows = q_all<OaTestCostRow>(sql"SELECT cost_micros FROM take_extras WHERE take_id = ${tid}")?
+    if rows.len() > 0 { rows[0].cost_micros } else { -1 }
+}
+
+test "OpenAI size presets match verified table and pass size constraints" {
+    assert openai_size_for("1:1", "1k", 0, 0) == "1024x1024"
+    assert openai_size_for("1:1", "2k", 0, 0) == "1536x1536"
+    assert openai_size_for("1:1", "4k", 0, 0) == "2880x2880"
+    assert openai_size_for("16:9", "1k", 0, 0) == "1360x768"
+    assert openai_size_for("16:9", "2k", 0, 0) == "2064x1152"
+    assert openai_size_for("16:9", "4k", 0, 0) == "3840x2160"
+    assert openai_size_for("9:16", "1k", 0, 0) == "768x1360"
+    assert openai_size_for("9:16", "2k", 0, 0) == "1152x2064"
+    assert openai_size_for("9:16", "4k", 0, 0) == "2160x3840"
+    assert openai_size_for("4:3", "1k", 0, 0) == "1168x880"
+    assert openai_size_for("4:3", "2k", 0, 0) == "1776x1328"
+    assert openai_size_for("4:3", "4k", 0, 0) == "3312x2480"
+    assert openai_size_for("3:4", "1k", 0, 0) == "880x1168"
+    assert openai_size_for("3:4", "2k", 0, 0) == "1328x1776"
+    assert openai_size_for("3:4", "4k", 0, 0) == "2480x3312"
+    assert openai_size_for("21:9", "1k", 0, 0) == "1552x656"
+    assert openai_size_for("21:9", "2k", 0, 0) == "2352x1008"
+    assert openai_size_for("21:9", "4k", 0, 0) == "3840x1648"
+    assert openai_size_for("2.39:1", "1k", 0, 0) == "1584x656"
+    assert openai_size_for("2.39:1", "2k", 0, 0) == "2384x992"
+    assert openai_size_for("2.39:1", "4k", 0, 0) == "3840x1600"
+
+    let aspects = ["1:1", "16:9", "9:16", "4:3", "3:4", "21:9", "2.39:1"].to_vec()
+    let reses = ["1k", "2k", "4k"].to_vec()
+    for a in aspects {
+        for r in reses {
+            assert is_valid_openai_size(openai_size_for(a, r, 0, 0))
+        }
+    }
+    assert is_valid_openai_size("3840x2160")
+    assert is_valid_openai_size("2880x2880")
+    assert !is_valid_openai_size("3841x2160")
+    assert !is_valid_openai_size("1000x1000")
+    assert !is_valid_openai_size("3000x1000")
+    assert !is_valid_openai_size("800x800")
+    assert !is_valid_openai_size("1008x3072")
+    assert !is_valid_openai_size("bogus")
+}
+
+test "OpenAI pricing helpers exact micro-USD, estimates and expected durations" {
+    assert openai_usage_cost_micros(OpenAiUsageIn { text_tokens: 100, image_tokens: 50, output_tokens: 1449 }) == 44370
+    assert openai_usage_cost_micros(OpenAiUsageIn { text_tokens: 100, image_tokens: 200, output_tokens: 1449 }) == 45570
+    assert openai_image_est_micros("low", "1024x1024", 400) == 824 * 30 + 100 * 5
+    assert openai_image_est_micros("medium", "1024x1024", 400) == 43970
+    assert openai_image_est_micros("low", "1536x1024", 0) == 664 * 30 + 50
+    assert openai_image_est_micros("low", "1024x1024", 0) < openai_image_est_micros("medium", "1024x1024", 0)
+    assert openai_image_est_micros("medium", "1024x1024", 0) < openai_image_est_micros("high", "1024x1024", 0)
+    assert openai_image_est_micros("high", "1024x1024", 0) < openai_image_est_micros("xhigh", "1024x1024", 0)
+    assert openai_image_est_micros("xhigh", "1024x1024", 0) < openai_image_est_micros("max", "1024x1024", 0)
+    assert openai_image_est_micros("high", "2064x1152", 200) > openai_image_est_micros("high", "1024x1024", 200)
+
+    let (m_actual, b_actual) = openai_usage_micros_or_estimate(.Some(OpenAiUsageIn { input_tokens: 150, output_tokens: 1449, text_tokens: 100, image_tokens: 50 }), "medium", "1024x1024", 40)
+    assert m_actual == 44370 && b_actual == "openai_usage_actual"
+    let (m_fallback, b_fallback) = openai_usage_micros_or_estimate(.Some(OpenAiUsageIn { input_tokens: 120, output_tokens: 100, text_tokens: 0, image_tokens: 0 }), "medium", "1024x1024", 40)
+    assert m_fallback == 120 * 5 + 100 * 30 && b_fallback == "openai_usage_actual"
+    let (m_est, b_est) = openai_usage_micros_or_estimate(.None, "medium", "1024x1024", 400)
+    assert m_est == 43970 && b_est == "openai_token_estimate_no_usage"
+
+    assert openai_expected_seconds("gpt-image-2.6-flare", "low") == 20
+    assert openai_expected_seconds("gpt-image-2.6-flare", "max") == 150
+    assert openai_expected_seconds("gpt-image-2.6-sunburst", "low") == 25
+    assert openai_expected_seconds("gpt-image-2.6-sunburst", "max") == 240
+
+    assert openai_resolve_model("gpt-image-2.6-sunburst", "gpt-image-2.6-flare")? == "gpt-image-2.6-sunburst"
+    assert openai_resolve_model("openai-image", "gpt-image-2.6-sunburst")? == "gpt-image-2.6-sunburst"
+    assert openai_resolve_model("", "gpt-image-2.6-sunburst")? == "gpt-image-2.6-sunburst"
+    assert openai_resolve_model("gpt-image-1.5", "gpt-image-2.6-sunburst")? == "gpt-image-2.6-sunburst"
+    assert openai_resolve_model("gpt-image-1", "gpt-image-1.5")? == "gpt-image-2.6-flare"
+    let bad_m: Option<ApiError> = try {
+        let _ = openai_resolve_model("dall-e-3", "gpt-image-2.6-flare")?
+        .None
+    } catch { e => .Some(e) }
+    assert bad_m.is_some()
+}
+
+test "OpenAI job Mode A async spawn once, non-blocking progress, native PNG lossless ingest and exact usage cost" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let gid = "gn_oatest_${new_id("a")}"
+        let script = "/tmp/flick_fake_oa_${gid}.py"
+        let fixture = "/tmp/flick_oa_fixture_${gid}.png"
+        oa_t_write_script(script)?
+        oa_t_make_fixture_png(fixture)?
+
+        let g0 = oa_t_setup_job(gid, "gpt-image-2.6-flare", "high", "webp", "transparent", "16:9", "2k")?
+        let jd = oa_t_prep_job_dir(gid, "hold", fixture)?
+        let proj_id = g0.project_id.clone()
+        let spent0 = get_project(proj_id)?.spent_cents
+
+        step_openai_gen_with_script(g0.clone(), script)?
+        assert get_gen(gid)?.status == "running"
+        assert get_gen(gid)?.provider_job_id == "openai_daemon"
+        assert get_kv("oa_started_${gid}")? != ""
+
+        let got_wj = oa_t_wait_file("${jd}/worker.json", 30)?
+        assert got_wj
+        run_cmd_args(["sleep", "0.25"].to_vec())?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        assert (std.num.parse_i64(oa_t_read_text("${jd}/spawn_count").trim()) ?? 0) == 1
+        assert !oa_t_exists("${jd}/done.json")
+        assert oa_t_read_text("${jd}/saw_key.txt") == "yes-ok"
+        assert !oa_t_exists("${jd}/key.json")
+
+        write_file_text("${jd}/release", "1")?
+        assert oa_t_wait_file("${jd}/done.json", 50)?
+
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        assert get_gen(gid)?.status == "succeeded"
+        assert get_gen(gid)?.cost_cents == 5
+        let ti = oa_t_take_info(g0.take_id)?
+        assert ti.status == "succeeded"
+        assert ti.cost_cents == 5
+        assert ti.asset_path == "/media/oa_${gid}.png"
+        assert ti.thumb_path == "/media/oa_${gid}_thumb.png"
+        assert ti.meta_json.contains("openai_usage_actual") && ti.meta_json.contains("req_test_123")
+        assert oa_t_cost_micros(g0.take_id)? == 44370
+        assert get_project(proj_id)?.spent_cents == spent0 + 5
+
+        let saved_png: Vec<u8> = std.sys.Fs.read("data/media/oa_${gid}.png") ?? Vec.new()
+        let orig_png: Vec<u8> = std.sys.Fs.read(fixture) ?? Vec.new()
+        assert saved_png.len() > 0 && oa_t_bytes_eq(saved_png, orig_png)
+        assert oa_t_exists("data/media/oa_${gid}_thumb.png")
+
+        let echo_raw = oa_t_read_text("${jd}/echo_req.json")
+        let echo_req: OpenAiWorkerReq = jdec<OpenAiWorkerReq>(echo_raw)?
+        assert echo_req.mode == "generate" && echo_req.model == "gpt-image-2.6-flare"
+        assert echo_req.size == "2064x1152" && echo_req.quality == "high" && echo_req.complexity == "medium"
+        assert echo_req.output_format == "png" && echo_req.background == "transparent"
+        assert echo_req.output_compression.is_none() && !echo_raw.contains("\"output_compression\"")
+        assert echo_req.idem_key == "flick-oa-${gid}" && !echo_raw.contains("base_url")
+
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        assert get_project(proj_id)?.spent_cents == spent0 + 5
+        assert get_gen(gid)?.status == "succeeded"
+
+        oa_t_cleanup_job(gid, script, fixture)
+    }
+}
+
+test "OpenAI job JPEG output writes jpg directly and falls back to token estimate without usage" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let gid = "gn_oatest_${new_id("j")}"
+        let script = "/tmp/flick_fake_oa_${gid}.py"
+        let fixture_png = "/tmp/flick_oa_fixture_${gid}.png"
+        let fixture_jpg = "/tmp/flick_oa_fixture_${gid}.jpg"
+        oa_t_write_script(script)?
+        oa_t_make_fixture_png(fixture_png)?
+        convert_image_to_jpg(fixture_png, fixture_jpg, 3840)?
+
+        let g0 = oa_t_setup_job(gid, "gpt-image-2.6-sunburst", "medium", "jpeg", "auto", "1:1", "1k")?
+        let jd = oa_t_prep_job_dir(gid, "ok_jpeg", fixture_jpg)?
+
+        step_openai_gen_with_script(g0.clone(), script)?
+        assert oa_t_wait_file("${jd}/done.json", 50)?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+
+        assert get_gen(gid)?.status == "succeeded"
+        let ti = oa_t_take_info(g0.take_id)?
+        assert ti.asset_path == "/media/oa_${gid}.jpg" && ti.thumb_path == "/media/oa_${gid}_thumb.jpg"
+        assert ti.meta_json.contains("openai_token_estimate_no_usage")
+
+        let p_dec = jdec<StageItemIn>(g0.params_json)?
+        let style_p = get_project(g0.project_id)?.style_prompt
+        let full_p = openai_prompt_for(g0.prompt, g0.negative_prompt, p_dec, style_p, [])
+        let expected_mic = openai_image_est_micros("medium", "1024x1024", full_p.len().to_i64())
+        assert expected_mic > 0 && oa_t_cost_micros(g0.take_id)? == expected_mic
+
+        let echo_raw = oa_t_read_text("${jd}/echo_req.json")
+        let echo_req: OpenAiWorkerReq = jdec<OpenAiWorkerReq>(echo_raw)?
+        assert echo_req.output_format == "jpeg" && (echo_req.output_compression ?? 0) == 95
+
+        let saved_jpg: Vec<u8> = std.sys.Fs.read("data/media/oa_${gid}.jpg") ?? Vec.new()
+        let orig_jpg: Vec<u8> = std.sys.Fs.read(fixture_jpg) ?? Vec.new()
+        assert oa_t_bytes_eq(saved_jpg, orig_jpg)
+
+        oa_t_rm(fixture_png)
+        oa_t_cleanup_job(gid, script, fixture_jpg)
+    }
+}
+
+priv fn oa_t_check_err_case(mode: str, want_code: str, want_status: u16) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let gid = "gn_oatest_${new_id("e")}"
+    let script = "/tmp/flick_fake_oa_${gid}.py"
+    let fixture = "/tmp/flick_oa_fixture_${gid}.png"
+    oa_t_write_script(script)?
+    oa_t_make_fixture_png(fixture)?
+    let g0 = oa_t_setup_job(gid, "gpt-image-2.6-flare", "medium", "png", "auto", "1:1", "1k")?
+    let jd = oa_t_prep_job_dir(gid, mode, fixture)?
+
+    step_openai_gen_with_script(g0.clone(), script)?
+    assert oa_t_wait_file("${jd}/done.json", 50)?
+
+    let err_opt: Option<ApiError> = try {
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    assert err_opt.is_some()
+    let e = err_opt ?? api_err(0u16, "", "")
+    assert e.status == want_status && e.code == want_code
+    if mode == "err400" {
+        assert e.detail.contains("Invalid size or parameter")
+    }
+    if mode == "err403verif" {
+        assert e.detail.contains("https://platform.openai.com/settings/organization/general")
+        assert !e.detail.contains("sk-test-oai-key-123456")
+        assert e.detail.contains("REDACTED")
+    }
+    oa_t_cleanup_job(gid, script, fixture)
+}
+
+test "OpenAI job 400 and 409 map to non-transient api errors and org verification gets link plus redaction" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        oa_t_check_err_case("err400", "openai_api_error", 400u16)?
+        oa_t_check_err_case("err409", "openai_api_error", 400u16)?
+        oa_t_check_err_case("err403verif", "openai_org_verification", 403u16)?
+    }
+}
+
+test "OpenAI job 429 rate limit backs off globally and requeues without touching gen_retry counter" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let gid = "gn_oatest_${new_id("r")}"
+        let script = "/tmp/flick_fake_oa_${gid}.py"
+        let fixture = "/tmp/flick_oa_fixture_${gid}.png"
+        oa_t_write_script(script)?
+        oa_t_make_fixture_png(fixture)?
+        let g0 = oa_t_setup_job(gid, "gpt-image-2.6-flare", "medium", "png", "auto", "1:1", "1k")?
+        let jd = oa_t_prep_job_dir(gid, "err429", fixture)?
+
+        step_openai_gen_with_script(g0.clone(), script)?
+        assert oa_t_wait_file("${jd}/done.json", 50)?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+
+        assert get_gen(gid)?.status == "queued"
+        assert get_gen(gid)?.provider_job_id == ""
+        assert get_kv("gen_retry_${gid}")? == ""
+        assert (std.num.parse_i64(get_kv("oa_429_count_${gid}")?) ?? 0) == 1
+        let rl_until = std.num.parse_i64(get_kv("openai_rate_limited_until_ns")?) ?? 0
+        assert rl_until > std.time.wall_ns()
+        assert !oa_t_exists("${jd}/done.json")
+
+        write_file_text("${jd}/mode.txt", "ok_immediate")?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        assert (std.num.parse_i64(oa_t_read_text("${jd}/spawn_count").trim()) ?? 0) == 1
+        assert get_gen(gid)?.status == "queued"
+
+        put_kv("openai_rate_limited_until_ns", "0")?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        assert get_gen(gid)?.status == "running"
+        assert oa_t_wait_file("${jd}/done.json", 50)?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        assert get_gen(gid)?.status == "succeeded"
+        assert (std.num.parse_i64(oa_t_read_text("${jd}/spawn_count").trim()) ?? 0) == 2
+
+        oa_t_cleanup_job(gid, script, fixture)
+    }
+}
+
+test "OpenAI job concurrency cap of 3 leaves extra jobs queued without spawning" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let gid = "gn_oatest_${new_id("c")}"
+        let script = "/tmp/flick_fake_oa_${gid}.py"
+        let fixture = "/tmp/flick_oa_fixture_${gid}.png"
+        oa_t_write_script(script)?
+        oa_t_make_fixture_png(fixture)?
+        let g0 = oa_t_setup_job(gid, "gpt-image-2.6-flare", "medium", "png", "auto", "1:1", "1k")?
+        let jd = oa_t_prep_job_dir(gid, "ok_immediate", fixture)?
+
+        for i in 0..3 {
+            let fake_id = "gn_oafake_running_${i}"
+            let other = oa_t_setup_job(fake_id, "gpt-image-2.6-flare", "low", "png", "auto", "1:1", "1k")?
+            let _ = q_exec(sql"UPDATE generations SET status = 'running', provider_job_id = 'openai_daemon' WHERE id = ${other.id}")?
+        }
+        step_openai_gen_with_script(g0.clone(), script)?
+        assert get_gen(gid)?.status == "queued"
+        assert !oa_t_exists("${jd}/spawn_count")
+
+        let _ = q_exec(sql"UPDATE generations SET status = 'cancelled' WHERE provider = 'openai' AND id != ${gid}")?
+        step_openai_gen_with_script(g0.clone(), script)?
+        assert get_gen(gid)?.status == "running"
+        assert oa_t_wait_file("${jd}/done.json", 50)?
+        step_openai_gen_with_script(get_gen(gid)?, script)?
+        assert get_gen(gid)?.status == "succeeded"
+
+        oa_t_cleanup_job(gid, script, fixture)
+    }
+}
+
+test "OpenAI job cancel never ingests late done.json and cancel_openai_gen writes flag safely" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let gid = "gn_oatest_${new_id("d")}"
+        let script = "/tmp/flick_fake_oa_${gid}.py"
+        let fixture = "/tmp/flick_oa_fixture_${gid}.png"
+        oa_t_write_script(script)?
+        oa_t_make_fixture_png(fixture)?
+        let g0 = oa_t_setup_job(gid, "gpt-image-2.6-flare", "medium", "png", "auto", "1:1", "1k")?
+        let jd = oa_t_prep_job_dir(gid, "hold", fixture)?
+
+        step_openai_gen_with_script(g0.clone(), script)?
+        assert oa_t_wait_file("${jd}/worker.json", 30)?
+        cancel_openai_gen(g0.clone())?
+        assert oa_t_exists("${jd}/cancel.flag")
+        let _ = q_exec(sql"UPDATE generations SET status = 'cancelled' WHERE id = ${gid}")?
+
+        run_cmd_args(["sleep", "0.3"].to_vec())?
+        let fake_img_bytes: Vec<u8> = std.sys.Fs.read(fixture) ?? Vec.new()
+        write_file_bytes("${jd}/image.bin", fake_img_bytes)?
+        write_file_text("${jd}/done.json", r#"{"ok":true,"http_status":200,"ext":"png","request_id":"late_req","usage":null}"#)?
+
+        step_openai_gen_with_script(g0.clone(), script)?
+        let ti = oa_t_take_info(g0.take_id)?
+        assert ti.status == "staged" && ti.asset_path == ""
+        assert get_gen(gid)?.status == "cancelled"
+        assert get_project(g0.project_id)?.spent_cents == 0
+        assert !oa_t_exists("data/media/oa_${gid}.png")
+
+        oa_t_cleanup_job(gid, script, fixture)
+    }
+}
+
+test "OpenAI job hard timeout kills worker and fails with 504 openai_timeout" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let gid = "gn_oatest_${new_id("t")}"
+        let script = "/tmp/flick_fake_oa_${gid}.py"
+        let fixture = "/tmp/flick_oa_fixture_${gid}.png"
+        oa_t_write_script(script)?
+        oa_t_make_fixture_png(fixture)?
+        let g0 = oa_t_setup_job(gid, "gpt-image-2.6-flare", "max", "png", "auto", "1:1", "1k")?
+        let jd = oa_t_prep_job_dir(gid, "hang", fixture)?
+
+        step_openai_gen_with_script(g0.clone(), script)?
+        assert oa_t_wait_file("${jd}/worker.json", 30)?
+        put_kv("oa_started_${gid}", "${std.time.wall_ns() - 901000000000}")?
+
+        let err_opt: Option<ApiError> = try {
+            step_openai_gen_with_script(get_gen(gid)?, script)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert err_opt.is_some()
+        let e = err_opt ?? api_err(0u16, "", "")
+        assert e.status == 504u16 && e.code == "openai_timeout"
+        assert oa_t_exists("${jd}/cancel.flag")
+        assert !oa_t_exists("${jd}/done.json")
+
+        cancel_openai_gen(get_gen(gid)?)?
+        oa_t_cleanup_job(gid, script, fixture)
+    }
+}

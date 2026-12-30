@@ -19,7 +19,10 @@ import {
   initImageStudioPanel, openImagePanel, closeImagePanel, isImagePanelOpen, imagePanelAnchorId, positionImagePanel,
 } from './cv_imgpanel.js';
 import { openVideoGuide } from './video_guide.js';
-import { refinePromptModal, ensureH3ImageTermsAccepted } from './prompt_refine_ui.js';
+import { openVideoPanelForNode, openVideoGenSettings, openVideoPromptModal, isVideoPanelOpen, closeVideoPanel, retryVideoGenNoAudio, openCompareForVariants, findAbcVariantGroup, estimateVideoUnitMicros } from './cv_video_panel.js';
+import { formatMoneyMicros } from './cv_image_studio.js';
+import { openOverlay } from './pod_common.js';
+import { refinePromptModal, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
 import { openSceneInStory, openSceneInStoryboard } from './scene_links.js';
 import {
   createImagePlaceholderAndOpenPanel, openSmartSettingsForNode, actionEditMerge, actionAdjustColor,
@@ -43,6 +46,15 @@ let mmRectCache = null;
 
 const UPLOAD_IC = svgIconRaw('<path d="M12 16V4M7 9l5-5 5 5M5 16v4h14v-4"/>', 16);
 const PLUS_BOX_IC = svgIconRaw('<path d="M12 5v14M5 12h14"/>', 16);
+const PLAY_TRI_IC = svgIconRaw('<path d="M7.5 4.5l12 7.5-12 7.5z"/>', 16);
+const SCISSOR_IC = svgIconRaw('<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M8.6 8.6L20 20M8.6 15.4L20 4"/>', 16);
+const TAG_IC = svgIconRaw('<path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>', 16);
+const EXT_ARROWS_IC = svgIconRaw('<path d="M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4"/>', 16);
+const NOTE_SFX_IC = svgIconRaw('<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>', 16);
+const HD_IC = svgIconRaw('<rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M6 9v6M10 9v6M6 12h4M14 9v6h2a3 3 0 0 0 0-6h-2z"/>', 16);
+const MOVE_IC = svgIconRaw('<path d="M12 2v20M2 12h20M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/>', 16);
+const CAMERA_IC = svgIconRaw('<rect x="3" y="6" width="18" height="14" rx="2"/><circle cx="12" cy="13" r="3.5"/><path d="M8 6l1.5-2h5L16 6"/>', 14);
+const DL_IC = svgIconRaw('<path d="M12 4v12M7 11l5 5 5-5M5 20h14"/>', 14);
 
 function fmtShortScene(s) {
   if (!s) return 'Canvas';
@@ -1480,27 +1492,116 @@ async function deletePromptEdgeById(eid) {
   syncAll();
 }
 
-function animateMenuForNode(n, x, y) {
+async function refreshCanvasViewNow() {
+  try { if (window.__appActions && window.__appActions.triggerPoll) window.__appActions.triggerPoll(); } catch {}
+  await loadCanvasData({ quiet: true }).catch(() => {});
+  syncAll();
+}
+
+function rawSourceAssetPath(n) {
   const t = takeForNode(n);
-  const sourceTakeId = (t && t.id) || '';
-  const shotId = (t && t.shot_id) || (n.kind === 'shot_card' ? n.ref_id : '') || '';
+  if (t && t.asset_path) return t.asset_path;
+  if (n && n.ref_id && CV.assetsById && CV.assetsById.get(n.ref_id)) {
+    const a = CV.assetsById.get(n.ref_id);
+    if (a.asset_path) return a.asset_path;
+  }
+  if (n && n.ref_id && (n.ref_id.startsWith('/media/') || n.ref_id.startsWith('data/'))) return n.ref_id;
+  if (n && n.body && (n.body.startsWith('/media/') || n.body.startsWith('data/'))) return n.body;
+  return imageUrlForNode(n) || '';
+}
+
+function wanUnavailableReasonText() {
+  const st = S.settings || {};
+  if (st.has_runpod === false) return 'Set RunPod API key in Settings';
+  if (!st.runpod_vid_ep) return 'Set RunPod video endpoint (runpod_vid_ep) in Settings';
+  return 'Key / video endpoint not configured in Settings';
+}
+
+function podVideoTermsTarget(modelId) {
+  return (modelId === 'h3-pod-video-fast' || modelId === 'h3-pod-ref-video') ? 'h3-pod-video' : modelId;
+}
+
+function extractFrameAtTimeMs(n, timeMs) {
+  if (!n) return Promise.resolve(false);
+  const t = takeForNode(n);
+  let raw = (t && t.asset_path) || '';
+  if (!raw && n.ref_id && CV.assetsById && CV.assetsById.get(n.ref_id)) raw = CV.assetsById.get(n.ref_id).asset_path || '';
+  if (!raw && isMediaishLocal(n.ref_id)) raw = n.ref_id;
+  if (!raw && isMediaishLocal(n.body)) raw = n.body;
+  const src = mediaUrl(raw || resolveVideoSrc(n));
+  if (!src.startsWith('/media/')) {
+    toast('Extract Frame needs a local video on this machine', true, 4500);
+    return Promise.resolve(false);
+  }
+  const ms = Math.max(0, Math.round(Number(timeMs) || 0));
+  return (async () => {
+    try {
+      const res = await api('/api/v1/extract-frame', 'POST', {
+        project_id: S.projectId, source_url: src, video_node_id: n.id,
+        canvas_id: n.canvas_id, position: 'at', time_ms: ms,
+      });
+      if (res && res.asset) {
+        if (!CV.assets.some(a => a && a.id === res.asset.id)) CV.assets.push(res.asset);
+        reindexAssets(CV.assets);
+      }
+      await loadCanvasData({ quiet: true }).catch(() => {});
+      if (res && res.node) CV.highlight = { nodeId: res.node.id, until: Date.now() + 2400 };
+      syncAll();
+      setTimeout(() => { if (CV.hooks.draw) CV.hooks.draw(); }, 2300);
+      toast(`Extracted frame at ${(ms / 1000).toFixed(2)}s added to canvas`);
+      return true;
+    } catch (e) {
+      toast(e.message || 'Frame extraction failed', true, 5000);
+      return false;
+    }
+  })();
+}
+
+function isMediaishLocal(s) {
+  return typeof s === 'string' && (s.startsWith('/media/') || s.startsWith('data/media/') || /^https?:\/\//.test(s));
+}
+
+function animateMenuForNode(n, x, y) {
+  const isVidSrc = n.kind === 'video_ref' || n.kind === 'gen_video';
   const doStage = async (modelId, provider) => {
     const mi = modelInfo(modelId);
-    if (mi && !mi.available) { toast(`${mi.label} is unavailable — configure key in Settings`, true); return; }
-    const prompt = nodePrompt(n) || 'Cinematic motion, gentle camera movement';
+    if (mi && !mi.available) { toast(`${mi.label}: ${modelId === 'wan22-i2v' ? wanUnavailableReasonText() : 'unavailable — check Settings'}`, true, 4600); return; }
+    if (provider === 'runpod_pod' && !(await ensurePodTermsForModel(podVideoTermsTarget(modelId)))) return;
+    const prompt = nodePrompt(n) || 'Smooth natural subject motion, gentle camera movement';
+    const srcPath = rawSourceAssetPath(n);
     const item = {
-      kind: 'video', scene_id: n.scene_id || S.activeSceneId || '', shot_id: shotId,
+      kind: 'video', scene_id: n.scene_id || S.activeSceneId || '', shot_id: (takeForNode(n) && takeForNode(n).shot_id) || (n.kind === 'shot_card' ? n.ref_id : '') || '',
       prompt, motion_prompt: prompt, model: modelId, provider,
-      place_node: true, source_take_id: sourceTakeId, source_node_id: n.id, seed: -1,
+      place_node: true, place_anchor_id: n.id,
+      source_take_id: (takeForNode(n) && takeForNode(n).id) || '',
+      source_node_id: n.id, start_ref_path: srcPath,
+      duration_s: 5, resolution: 'preview', format: 'mp4',
+      aspect_ratio: (S.bundle && S.bundle.project && S.bundle.project.aspect_ratio) || '16:9',
+      generate_audio: modelId === 'h3-pod-video' || modelId === 'h3-pod-video-fast',
+      seed: -1,
     };
+    if (modelId === 'wan22-i2v' && isVidSrc) item.start_ref_path = srcPath;
     await stageItems([item]);
   };
+  const h3M = modelInfo('h3-pod-video');
+  const h3Ok = !!(h3M && h3M.available);
+  const h3fM = modelInfo('h3-pod-video-fast');
+  const h3fOk = !!(h3fM && h3fM.available);
+  const ltxM = modelInfo('ltx-pod-video');
+  const ltxOk = !!(ltxM && ltxM.available);
   const wanOk = modelAvailableFor('wan22-i2v');
-  const localOk = modelAvailableFor('studio_animatic');
+  const h3Est = formatMoneyMicros(estimateVideoUnitMicros('h3-pod-video', { durationS: 5, resolution: 'preview' }));
+  const h3fEst = formatMoneyMicros(estimateVideoUnitMicros('h3-pod-video-fast', { durationS: 5, resolution: 'preview' }));
+  const hrRate = formatMoneyMicros((h3M && h3M.pod_hourly_rate_micros) || S.podHourlyRateMicros || 1090000);
   showExtMenu(x, y, [
-    { label: 'Animate (Local Motion Clip — Free)', icon: 'video', subtitle: 'Offline MP4 on this machine · $0', disabled: !localOk, action: () => doStage('studio_animatic', 'local') },
-    { label: 'Animate (Wan 2.2 I2V — RunPod)', icon: 'spark', subtitle: wanOk ? 'Cloud image-to-video render' : 'Key / endpoint not configured', disabled: !wanOk, action: () => doStage('wan22-i2v', 'runpod') },
-    { label: 'Pick another video model…', icon: 'panel', action: () => openStagePromptModal('video', n) },
+    { label: 'Generate Video…', icon: PLAY_TRI_IC, subtitle: 'Frame to Video & Omni Reference settings panel', action: () => openVideoPanelForNode(n.id).catch(err => toast(err.message || 'Could not open video panel', true)) },
+    { divider: true },
+    { label: 'MiniMax H3 Video on Pod (with sound)', icon: 'video', subtitle: h3Ok ? `~${h3Est} est. · ${hrRate}/hr pod · 4–15s` : 'Needs RunPod API key & Pod enabled', disabled: !h3Ok, action: () => doStage('h3-pod-video', 'runpod_pod') },
+    { label: 'MiniMax H3 Video Fast (4-step Pod)', icon: 'video', subtitle: h3fOk ? `Faster preview · sound on · ~${h3fEst} est.` : 'Needs RunPod API key & Pod enabled', disabled: !h3fOk, action: () => doStage('h3-pod-video-fast', 'runpod_pod') },
+    { label: 'LTX 2.5 Video on Pod', icon: 'spark', subtitle: ltxOk ? 'Sound toggleable · negative prompt · up to 20s' : 'Needs RunPod key + HF token (LTX 2.5)', disabled: !ltxOk, action: () => doStage('ltx-pod-video', 'runpod_pod') },
+    { label: 'Studio Motion Clip — Free · local silent', icon: 'video', subtitle: 'Offline MP4 on this machine · $0', action: () => doStage('studio_animatic', 'local') },
+    { label: 'Wan 2.2 I2V (RunPod serverless)', icon: 'spark', subtitle: wanOk ? '~5s (81-frame) cap, silent · serverless billing' : wanUnavailableReasonText(), disabled: !wanOk, action: () => doStage('wan22-i2v', 'runpod') },
+    { divider: true },
     { label: 'Motion prompt guide…', icon: 'spark', action: () => openVideoGuide('frame') },
   ]);
 }
@@ -1572,8 +1673,11 @@ async function handleNodeAction(act, n, btnEl, ev) {
       const gRun = gid ? (CV.gensById.get(gid) || genForNode(n)) : genForNode(n);
       if (gRun && gRun.status === 'staged' && !String(gRun.prompt || '').trim() && (n.kind === 'gen_frame' || n.kind === 'gen_image' || n.kind === 'image_ref')) {
         openImagePanel({ nodeId: n.id, genId: gRun.id });
-      } else if (gid) await runGenById(gid);
-      else await retryNodeGen(n);
+      } else if (gid) {
+        const gModel = (gRun && gRun.model) || '';
+        if ((gModel === 'h3-pod-video-fast' || gModel === 'h3-pod-ref-video') && !(await ensurePodTermsForModel('h3-pod-video'))) break;
+        await runGenById(gid);
+      } else await retryNodeGen(n);
       break;
     }
     case 'favorite': {
@@ -1585,6 +1689,7 @@ async function handleNodeAction(act, n, btnEl, ev) {
     }
     case 'folder': showFolderMenuForNode(n, btnEl); break;
     case 'open-img-panel': await openSmartSettingsForNode(n); break;
+    case 'open-video-panel': openVideoPanelForNode(n.id).catch(err => toast(err.message || 'Could not open video settings', true)); break;
     case 'cancel-gen': {
       const gid = btnEl.dataset.gid;
       if (!gid) break;
@@ -1597,6 +1702,8 @@ async function handleNodeAction(act, n, btnEl, ev) {
       break;
     }
     case 'retry': await retryNodeGen(n); break;
+    case 'retry-no-audio': await retryVideoGenNoAudio(n); break;
+    case 'compare-takes': openCompareForVariants(n); break;
     case 'animate': {
       const r = btnEl.getBoundingClientRect();
       animateMenuForNode(n, r.left, r.bottom + 4);
@@ -1656,7 +1763,7 @@ async function handleNodeAction(act, n, btnEl, ev) {
       openGenPanelFor(n.id, 'frame');
       break;
     case 'gen-vid':
-      openGenPanelFor(n.id, 'video');
+      openVideoPanelForNode(n.id).catch(err => toast(err.message || 'Could not open video panel', true));
       break;
     case 'edit-merge':
       openEditMergeModal(n);
@@ -1731,6 +1838,179 @@ async function wireNoteToExistingPrompt(noteNode, refNode) {
   toast(`Added reference to note prompt`);
 }
 
+async function stripSoundOnNode(n, t) {
+  const assetPath = resolveVideoSrc(n);
+  if (!assetPath && !(t && t.id)) { toast('No local video on this card to strip sound from', true); return; }
+  try {
+    await api('/api/v1/video/strip-sound', 'POST', {
+      project_id: S.projectId, take_id: t && t.asset_path ? t.id : '', asset_path: assetPath || '',
+      canvas_id: n.canvas_id || '', scene_id: n.scene_id || '', near_node_id: n.id,
+    });
+    toast('Sound stripped into new clip');
+    await refreshCanvasViewNow();
+  } catch (e) { toast(e.message || 'Strip sound failed', true, 5200); }
+}
+
+async function toGifOnNode(n, t) {
+  const assetPath = resolveVideoSrc(n);
+  if (!assetPath && !(t && t.id)) { toast('No video on this card to convert to GIF', true); return; }
+  try {
+    const res = await api('/api/v1/video/to-gif', 'POST', {
+      project_id: S.projectId, take_id: t && t.asset_path ? t.id : '', asset_path: assetPath || '',
+      fps: 12, width_px: 640, canvas_id: n.canvas_id || '', scene_id: n.scene_id || '', near_node_id: n.id,
+    });
+    toast('Converting to GIF locally (12 fps, 640px wide)…');
+    import('./video_actions.js').then(m => {
+      if (m.startMediaJobsWatcher) m.startMediaJobsWatcher({
+        projectId: S.projectId, jobId: res && res.job_id,
+        onRefresh: () => refreshCanvasViewNow(), onJobDone: () => refreshCanvasViewNow(),
+      });
+      if (m.pollMediaJobs) m.pollMediaJobs({ projectId: S.projectId }).catch(() => {});
+    }).catch(() => {});
+    await refreshCanvasViewNow();
+  } catch (e) { toast(e.message || 'GIF conversion failed', true, 5200); }
+}
+
+async function addVideoToTimelineAction(n, t) {
+  const assetPath = resolveVideoSrc(n);
+  try {
+    await api('/api/v1/media/add-to-timeline', 'POST', {
+      project_id: S.projectId, take_id: t && t.asset_path ? t.id : '', asset_path: assetPath || '',
+      kind: 'video', track: 'main', start_ms: -1, title: n.title || 'Video',
+    });
+    toast('Added video to Main timeline');
+  } catch (e) { toast(e.message || 'Could not add video to timeline', true, 5000); }
+}
+
+async function openVideoShotPickerModal(n, t) {
+  let shots = [];
+  try {
+    const r = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/shots?limit=500`);
+    const arr = Array.isArray(r) ? r : ((r && (r.items || r.shots)) || []);
+    shots = arr.map(sv => sv.row || sv).filter(s => s && s.id);
+  } catch (e) { toast(e.message || 'Could not load shots', true); return; }
+  if (!shots.length) { toast('Create a shot on a scene first to add this video to Storyboard', true, 4200); return; }
+  const scenes = (S.sceneTiles || []).map(x => x.row || x);
+  const scLabel = sid => {
+    const sc = scenes.find(s => s.id === sid);
+    return sc ? `Sc ${sc.scene_num} · ${(sc.heading || '').replace(/^(INT\.|EXT\.)\s*/i, '').slice(0, 30)}` : 'Scene';
+  };
+  const ov = openOverlay({ title: 'Add video to Storyboard', subtitle: 'Creates a real video take on the chosen shot and selects it in use', zIndex: 1220, width: 'min(640px, 94vw)', maxWidth: '640px' });
+  const draw = filter => {
+    const q = String(filter || '').toLowerCase();
+    const filtered = shots.filter(s => !q || `${scLabel(s.scene_id)} ${s.shot_number} ${s.description || s.action || ''}`.toLowerCase().includes(q)).slice(0, 120);
+    ov.body.innerHTML = `<input class="vp-select" data-shot-q style="width:100%;margin-bottom:10px" placeholder="Filter by scene or shot…" value="${esc(filter || '')}" />
+      <div style="max-height:52vh;overflow:auto;display:flex;flex-direction:column;gap:5px">
+        ${filtered.map(s => `<button type="button" class="pc-btn" style="justify-content:flex-start;text-align:left;width:100%" data-shot-pick="${esc(s.id)}">
+          <b style="min-width:135px">${esc(scLabel(s.scene_id))}</b><span class="vp-muted">Shot ${esc(String(s.shot_number ?? ''))}</span>
+          <span style="font-size:11px;color:#475467;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(String(s.description || s.action || '').slice(0, 40))}</span>
+        </button>`).join('') || '<div class="vp-muted" style="padding:12px">No matching shots</div>'}
+      </div>`;
+    const qInp = ov.body.querySelector('[data-shot-q]');
+    qInp.oninput = () => { const v = qInp.value; const pos = qInp.selectionStart; draw(v); const ni = ov.body.querySelector('[data-shot-q]'); ni.focus(); try { ni.setSelectionRange(pos, pos); } catch {} };
+  };
+  draw('');
+  ov.body.addEventListener('click', async e => {
+    const b = e.target.closest('[data-shot-pick]');
+    if (!b) return;
+    b.disabled = true;
+    try {
+      await api('/api/v1/videos/add-to-shot', 'POST', {
+        shot_id: b.dataset.shotPick, take_id: t ? t.id : '', asset_path: resolveVideoSrc(n) || (t && t.asset_path) || '',
+        title: n.title || 'Video', select_in_use: true,
+      });
+      ov.close('added');
+      toast('Video added to storyboard & selected in use');
+      await refreshCanvasViewNow();
+    } catch (err) { b.disabled = false; toast(err.message || 'Could not add to storyboard', true, 4800); }
+  });
+}
+
+function fe2VideoOpts(n, t) {
+  const refresh = () => refreshCanvasViewNow();
+  return {
+    node: n, take: t || null, sourceTakeId: t && t.asset_path ? t.id : '',
+    sourceAssetPath: resolveVideoSrc(n), assetPath: resolveVideoSrc(n), projectId: S.projectId,
+    canvasId: n.canvas_id || '', sceneId: n.scene_id || S.activeSceneId || '', nearNodeId: n.id,
+    durationMs: (t && t.duration_ms) || 0, title: n.title || 'Video',
+    onDone: refresh, onRefresh: refresh,
+  };
+}
+
+function videoNodeMenuChildren(n, t) {
+  const openV = opts => () => { openVideoPanelForNode(n.id, opts).catch(err => toast(err.message || 'Could not open video panel', true)); };
+  const openDyn = (loader, fnName, args) => () => {
+    import(loader).then(m => {
+      if (typeof m[fnName] === 'function') m[fnName](args);
+      else toast(`${fnName} is not available`, true);
+    }).catch(err => toast(`Could not open action: ${err.message || err}`, true, 4800));
+  };
+  return [
+    { label: 'Generate Video', icon: PLAY_TRI_IC, subtitle: 'New Frame to Video settings from this clip', action: openV({ mode: 'frame', videoAction: 'frame_to_video' }) },
+    { label: 'Trim', icon: SCISSOR_IC, action: openDyn('./video_trim.js', 'openVideoTrimModal', {
+      takeId: t && t.asset_path ? t.id : '', assetPath: resolveVideoSrc(n) || (t && t.asset_path) || '',
+      title: n.title || 'Video', kind: 'video', projectId: S.projectId, canvasId: n.canvas_id || '',
+      sceneId: n.scene_id || S.activeSceneId || '', nearNodeId: n.id, durationMs: (t && t.duration_ms) || 0,
+      onDone: () => refreshCanvasViewNow(),
+    }) },
+    { label: 'Edit Video', icon: TAG_IC, subtitle: 'Describe one change via Omni Reference', action: openV({ mode: 'omni', videoAction: 'edit', modelId: 'h3-pod-ref-video', provider: 'runpod_pod' }) },
+    { label: 'Extend Video', icon: EXT_ARROWS_IC, subtitle: 'Continue with frame-chain bridge', action: openDyn('./video_actions.js', 'openExtendVideoModal', fe2VideoOpts(n, t)) },
+    { label: 'Generate Sound Effects', icon: NOTE_SFX_IC, subtitle: 'Local sound mix / TTS / custom SFX', action: openDyn('./video_actions.js', 'openSfxVideoModal', fe2VideoOpts(n, t)) },
+    { label: 'Upscale Video', icon: HD_IC, subtitle: 'Local ffmpeg Lanczos · Free · $0', action: openDyn('./video_actions.js', 'openUpscaleVideoModal', fe2VideoOpts(n, t)) },
+    { label: 'Motion Reference', icon: MOVE_IC, subtitle: 'Use motion in Omni Reference', action: openV({ mode: 'omni', videoAction: 'motion_ref', modelId: 'h3-pod-ref-video', provider: 'runpod_pod' }) },
+    { divider: true },
+    { label: 'Strip sound (local ffmpeg · Free)', icon: 'audio', action: () => stripSoundOnNode(n, t) },
+    { label: 'Convert to GIF (local ffmpeg)', icon: 'film', subtitle: '12 fps · 640px wide', action: () => toGifOnNode(n, t) },
+    { label: 'Add to Timeline', icon: 'film', subtitle: 'Add real video clip to Main track', action: () => addVideoToTimelineAction(n, t) },
+    { label: 'Add to Storyboard', icon: 'board', subtitle: 'Create video take on a shot & select in use', action: () => openVideoShotPickerModal(n, t) },
+    { label: 'Compare A/B/C takes', icon: 'grid', subtitle: '3-up comparison of variant takes', action: () => openCompareForVariants(n) },
+    { divider: true },
+    { label: 'Extract first frame', icon: 'film', action: () => extractFrameFromNode(n, 'first') },
+    { label: 'Extract frame at playhead', icon: 'frame', action: () => extractFrameFromNode(n, 'at') },
+    { label: 'Extract last frame', icon: 'film', action: () => extractFrameFromNode(n, 'last') },
+    { label: 'Motion prompt guide…', icon: 'spark', action: () => openVideoGuide('menu') },
+  ];
+}
+
+function imageNodeVideoMenuItems(n) {
+  const openV = opts => () => { openVideoPanelForNode(n.id, opts).catch(err => toast(err.message || 'Could not open video panel', true)); };
+  return [
+    { label: 'Generate Video', icon: PLAY_TRI_IC, subtitle: 'Frame to Video settings panel', action: openV({ mode: 'frame' }) },
+    { label: 'Character Dialogue', icon: 'mic', subtitle: 'Character image + dialogue audio (≤15s)', action: openV({ mode: 'omni', videoAction: 'dialogue', modelId: 'h3-pod-ref-video', provider: 'runpod_pod' }) },
+    { label: 'Motion Reference', icon: MOVE_IC, subtitle: 'Follow action & camera from a reference video', action: openV({ mode: 'omni', videoAction: 'motion_ref', modelId: 'h3-pod-ref-video', provider: 'runpod_pod' }) },
+    { divider: true },
+    { label: 'Studio Motion Clip (Local MP4)', icon: 'video', subtitle: 'Free · offline silent motion preview', action: () => stageAnimateVariant(n, 'studio_animatic', 'local') },
+    { label: 'Wire as start_frame reference', icon: 'link', action: () => armWireWithRole(n.id, 'start_frame') },
+    { label: 'Motion prompt guide…', icon: 'spark', action: () => openVideoGuide('frame') },
+  ];
+}
+
+function openImportWorkflowFromCanvas() {
+  import('./pod_workflows_ui.js').then(async m => {
+    const opts = {
+      projectId: S.projectId,
+      onSaved: async () => {
+        try { const models = await api('/api/v1/models'); if (Array.isArray(models)) S.models = models; } catch {}
+        await refreshCanvasViewNow();
+      },
+    };
+    if (typeof m.openImportWorkflowModal === 'function') await m.openImportWorkflowModal(opts);
+    else if (typeof m.openWorkflowLibraryModal === 'function') await m.openWorkflowLibraryModal(opts);
+    else toast('Workflow import UI is not available yet', true);
+  }).catch(err => toast('Could not open workflow import: ' + (err && err.message ? err.message : ''), true, 4500));
+}
+
+function openEmotionFromCanvas(worldPt) {
+  const c = worldPt || viewportCenterWorld();
+  import('./emotion_card.js').then(m => {
+    if (typeof m.openEmotionCard !== 'function') { toast('Emotion card UI is not available yet — try again shortly', true, 3600); return; }
+    m.openEmotionCard({
+      projectId: S.projectId, sceneId: S.activeSceneId || '',
+      canvasId: defaultCanvasId(), x: c.x, y: c.y,
+    });
+  }).catch(err => toast('Emotion card is unavailable: ' + (err && err.message ? err.message : ''), true, 4500));
+}
+
 function openNodeContextMenu(x, y, n) {
   const selNodes = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).filter(Boolean);
   const targets = selNodes.length > 1 && selNodes.some(s => s.id === n.id) ? selNodes : [n];
@@ -1794,14 +2074,7 @@ function openNodeContextMenu(x, y, n) {
       label: 'Image', icon: 'image', children: extractMenuItems(n),
     });
     items.push({
-      label: 'Video', icon: 'video', children: [
-        { label: 'Animate (Local Motion Clip — Free)', icon: 'video', action: () => stageAnimateVariant(n, 'studio_animatic', 'local') },
-        { label: 'Animate (Wan 2.2 I2V — RunPod)', icon: 'spark', disabled: !modelAvailableFor('wan22-i2v'), action: () => stageAnimateVariant(n, 'wan22-i2v', 'runpod') },
-        { label: 'Extract first frame', icon: 'film', action: () => extractFrameFromNode(n, 'first') },
-        { label: 'Extract frame at playhead', icon: 'frame', action: () => extractFrameFromNode(n, 'at') },
-        { label: 'Extract last frame', icon: 'film', action: () => extractFrameFromNode(n, 'last') },
-        { label: 'Motion prompt guide…', icon: 'spark', action: () => openVideoGuide('menu') },
-      ],
+      label: 'Video', icon: 'video', children: videoNodeMenuChildren(n, t),
     });
     items.push({ divider: true });
   } else if (n.kind === 'gen_frame' || n.kind === 'gen_image' || n.kind === 'image_ref') {
@@ -1820,12 +2093,7 @@ function openNodeContextMenu(x, y, n) {
       ],
     });
     items.push({
-      label: 'Video', icon: 'video', children: [
-        { label: 'Generate video from this frame', icon: 'video', subtitle: 'Local Motion Clip — Free', action: () => stageAnimateVariant(n, 'studio_animatic', 'local') },
-        { label: 'Animate (Wan 2.2 I2V — RunPod)', icon: 'spark', disabled: !modelAvailableFor('wan22-i2v'), action: () => stageAnimateVariant(n, 'wan22-i2v', 'runpod') },
-        { label: 'Wire as start_frame reference', icon: 'link', action: () => armWireWithRole(n.id, 'start_frame') },
-        { label: 'Motion prompt guide…', icon: 'spark', action: () => openVideoGuide('frame') },
-      ],
+      label: 'Video', icon: 'video', children: imageNodeVideoMenuItems(n),
     });
     items.push({ label: 'Wire as identity reference', icon: 'link', action: () => armWireWithRole(n.id, 'identity') });
     items.push({ label: 'Save as Style', icon: 'spark', action: () => actionSaveAsStyle(n) });
@@ -1838,7 +2106,7 @@ function openNodeContextMenu(x, y, n) {
   if (n.kind === 'text_note') {
     items.push({ label: 'Generate Image', icon: 'image', action: () => openGenPanelFor(n.id, 'frame') });
     items.push({ label: 'Edit & Merge', icon: 'layers', action: () => openEditMergeModal(n) });
-    items.push({ label: 'Generate Video', icon: 'video', action: () => openGenPanelFor(n.id, 'video') });
+    items.push({ label: 'Generate Video', icon: 'video', action: () => openVideoPanelForNode(n.id).catch(err => toast(err.message || 'Could not open video panel', true)) });
     items.push({ label: 'Link to existing generation…', icon: 'link', action: () => handleNodeAction('link-note', n, CV.domNodes.get(n.id)) });
     items.push({
       label: 'Download .txt', icon: 'download', action: () => {
@@ -1943,13 +2211,28 @@ function resolveImgForCopy(n) {
 }
 
 async function stageAnimateVariant(n, modelId, provider) {
-  if (!modelAvailableFor(modelId)) { toast('Selected video model is unavailable — check Settings', true); return; }
+  const mi = modelInfo(modelId);
+  if (!modelAvailableFor(modelId)) {
+    const reason = modelId === 'wan22-i2v' ? wanUnavailableReasonText() : `${(mi && mi.label) || modelId} is unavailable — check Settings`;
+    toast(reason, true, 4800);
+    return;
+  }
+  if (provider === 'runpod_pod' && !(await ensurePodTermsForModel(podVideoTermsTarget(modelId)))) return;
   const t = takeForNode(n);
-  const prompt = nodePrompt(n) || 'Smooth cinematic motion';
+  const prompt = nodePrompt(n) || 'Smooth natural motion, gentle camera movement';
+  const srcPath = rawSourceAssetPath(n);
+  const shotId = (t && t.shot_id) || (n.kind === 'shot_card' ? n.ref_id : '') || '';
+  const sv = shotId && CV.shots ? CV.shots.get(shotId) : null;
+  const durS = Math.max(2, Math.min(20, Math.round(((sv && sv.row && sv.row.duration_ms) || 5000) / 1000))) || 5;
+  const useDur = (modelId === 'h3-pod-video' || modelId === 'h3-pod-video-fast' || modelId === 'h3-pod-ref-video') ? Math.max(4, durS) : (modelId === 'wan22-i2v' ? Math.min(5, durS) : durS);
   await stageItems([{
-    kind: 'video', scene_id: n.scene_id || S.activeSceneId || '', shot_id: (t && t.shot_id) || '',
-    prompt, motion_prompt: prompt, model: modelId, provider, place_node: true,
-    source_take_id: t ? t.id : '', source_node_id: n.id, seed: -1,
+    kind: 'video', scene_id: n.scene_id || S.activeSceneId || '', shot_id: shotId,
+    prompt, motion_prompt: prompt, model: modelId, provider, place_node: true, place_anchor_id: n.id,
+    source_take_id: t ? t.id : '', source_node_id: n.id, start_ref_path: srcPath,
+    duration_s: useDur, resolution: 'preview', format: 'mp4',
+    aspect_ratio: (S.bundle && S.bundle.project && S.bundle.project.aspect_ratio) || '16:9',
+    generate_audio: modelId === 'h3-pod-video' || modelId === 'h3-pod-video-fast' || modelId === 'h3-pod-ref-video',
+    seed: -1,
   }]);
 }
 
@@ -2001,7 +2284,7 @@ function openCanvasContextMenu(x, y, wpt) {
     { divider: true },
     { label: 'Upload files…', icon: 'image', subtitle: 'Image, video or audio', action: () => triggerUploadPicker() },
     { label: 'Generate Image', icon: 'spark', action: () => createImagePlaceholderAndOpenPanel({ world: { x: wpt.x, y: wpt.y - 120 } }) },
-    { label: 'Generate Video', icon: 'video', action: () => openGenerateModal('video') },
+    { label: 'Generate Video', icon: 'video', action: () => openVideoPromptModal({ world: { x: wpt.x, y: wpt.y } }) },
   ];
   if (CV.clipboard && CV.clipboard.nodes.length) items.push({ label: 'Paste copied nodes', icon: 'plus', action: () => pasteClipboardNodes(wpt) });
   items.push({ divider: true });
@@ -2063,22 +2346,176 @@ async function createWireBetween(src, dst, role) {
 // ---------------- Modals (fullscreen viewer, Edit & Merge, Generate prompt, Custom scenes) ----------------
 
 function openNodeFullscreen(n) {
-  const srcImg = resolveImageSrc(n) || (takeForNode(n) && takeForNode(n).asset_path ? mediaUrl(takeForNode(n).asset_path) : '');
+  if (!n) return;
+  document.querySelectorAll('.vp-full-backdrop').forEach(el => { if (el._cleanupFs) el._cleanupFs(); el.remove(); });
+
+  const t = takeForNode(n);
+  const g = genForNode(n);
+  const te = (t && n.ref_id && CV.takeExtras.get(n.ref_id)) || (t && CV.takeExtras.get(t.id)) || null;
+  const srcImg = resolveImageSrc(n) || (t && t.asset_path && !/\.mp4/i.test(t.asset_path) ? mediaUrl(t.asset_path) : '');
   const vSrc = resolveVideoSrc(n);
-  const isVid = n.kind === 'gen_video' || n.kind === 'video_ref';
-  const prompt = nodePrompt(n);
-  openModal(nodeDisplayTitle(n), `
-    <div class="cv-full-wrap">
-      <div class="cv-full-stage">
-        ${isVid && vSrc ? `<video src="${esc(vSrc)}" controls autoplay loop playsinline style="max-width:100%;max-height:64vh;border-radius:8px"></video>` : srcImg ? `<img src="${esc(srcImg)}" style="max-width:100%;max-height:64vh;border-radius:8px;display:block" alt="" />` : `<div class="muted" style="padding:60px">No media rendered yet</div>`}
+  const isVid = (n.kind === 'gen_video' || n.kind === 'video_ref' || !!(t && t.kind === 'video')) && !!vSrc;
+  const prompt = (g && g.prompt) || (t && t.prompt) || nodePrompt(n) || '';
+  let meta = {};
+  try { if (t && t.meta_json) meta = JSON.parse(t.meta_json) || {}; } catch { meta = {}; }
+  let params = {};
+  try { if (g && g.params_json) params = JSON.parse(g.params_json) || {}; } catch { params = {}; }
+
+  const gcd = (a, b) => { a = Math.abs(a | 0); b = Math.abs(b | 0); while (b) { const r = a % b; a = b; b = r; } return a || 1; };
+  const ratioStr = (w, h) => (w > 0 && h > 0) ? `${w / gcd(w, h)}:${h / gcd(w, h)}` : '';
+  const fmtSecClean = s => {
+    const num = Number(s);
+    if (!isFinite(num) || num <= 0) return '—';
+    const r = Math.round(num * 100) / 100;
+    return `${r}s`;
+  };
+  const actionTitle = code => {
+    const map = {
+      frame_to_video: 'Frame To Video', image_to_video: 'Frame To Video', omni: 'Reference To Video',
+      reference_to_video: 'Reference To Video', ref_to_video: 'Reference To Video', text_to_video: 'Text To Video',
+      motion_ref: 'Motion Reference', extend: 'Extend', edit: 'Edit', dialogue: 'Dialogue',
+    };
+    const k = String(code || '').toLowerCase();
+    return map[k] || '';
+  };
+  const modelRaw = (t && t.model) || (g && g.model) || params.model || '';
+  const modelObj = (S.models || []).find(m => m.id === modelRaw) || null;
+  const w0 = (te && te.width) || (g && g.width) || (params.width) || 0;
+  const h0 = (te && te.height) || (g && g.height) || (params.height) || 0;
+  const dur0 = (t && t.duration_ms) || (g && g.duration_ms) || 0;
+  const actionLabel = actionTitle(meta.video_action || meta.action || params.video_action) || (g ? ((params.source_take_id || params.source_node_id) ? 'Frame To Video' : 'Text To Video') : (isVid ? 'Uploaded Video' : '—'));
+  const genMs = Number(meta.gen_time_ms || (meta.render_seconds ? Number(meta.render_seconds) * 1000 : 0)) || 0;
+  const genTimeStr = genMs > 0 ? (genMs < 1000 ? '<1s' : (Math.floor(genMs / 60000) > 0 ? `${Math.floor(genMs / 60000)}m ${Math.round((genMs % 60000) / 1000)}s` : `${(genMs / 1000).toFixed(1).replace(/\.0$/, '')}s`)) : '—';
+  const tier = meta.resolution || meta.resolution_tier || params.resolution || '';
+  const res0 = (tier === 'preview' ? 'Preview' : tier === 'standard' ? 'Standard' : tier === 'finish' ? '2-Pass Finish' : (tier || '—')) || '—';
+  const wirePrompt = meta.compiled_prompt || (g && g.prompt) || (t && t.prompt) || nodePrompt(n) || '—';
+
+  const root = document.createElement('div');
+  root.className = 'vp-full-backdrop';
+  root.setAttribute('data-stop-drag', '1');
+  root.innerHTML = `
+    <div class="vp-full-card" role="dialog" aria-modal="true">
+      <div class="vp-full-topbar">
+        <span class="vp-full-title">${esc(nodeDisplayTitle(n) || (isVid ? 'Video' : 'Image'))}</span>
+        <button type="button" class="vp-icon-btn" data-vpfs="x" title="Close">×</button>
       </div>
-      ${prompt ? `<div class="cv-prompt-box cv-light-pbox" style="margin-top:12px">${esc(prompt)}</div>` : ''}
-      ${(isVid && vSrc) ? `<div class="muted" style="font-size:11px;margin-top:8px">Tip: close this viewer and use Image › Extract Frame on the canvas video node to extract at its playhead.</div>` : ''}
-    </div>`,
-    `<button class="btn ghost" id="cv-fs-show">Show on canvas</button><button class="btn" id="cv-fs-compare">Compare with related</button><button class="btn" id="cv-fs-dl">Download</button><button class="btn primary" data-modal-close="1">Close</button>`, 'wide');
-  document.getElementById('cv-fs-show').onclick = () => { closeModal(); focusNodeById(n.id, true); };
-  document.getElementById('cv-fs-compare').onclick = () => { closeModal(); openCompareRelatedForNode(n); };
-  document.getElementById('cv-fs-dl').onclick = () => downloadNodeAsset(n);
+      <div class="vp-full-main">
+        <div class="vp-full-left">
+          ${isVid ? `<video class="vp-full-video" src="${esc(vSrc)}" controls autoplay loop muted playsinline></video>` : srcImg ? `<img class="vp-full-img" src="${esc(srcImg)}" alt="" />` : `<div class="muted" style="padding:60px">No media rendered yet</div>`}
+          ${isVid ? `<div class="vp-full-media-tools">
+            <button type="button" class="vp-mini-btn" data-vpfs="mute">Unmute</button>
+            <button type="button" class="vp-mini-btn" data-vpfs="extract2">${CAMERA_IC} Extract Frame</button>
+            <select class="vp-select" data-vpfs-rate title="Playback rate"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="1.5">1.5x</option><option value="2">2x</option></select>
+          </div>` : ''}
+        </div>
+        <aside class="vp-full-side">
+          <div class="vp-side-head"><span class="vp-side-title">${isVid ? 'Video' : 'Image'}</span><button type="button" class="vp-icon-btn" data-vpfs="x2" title="Close">×</button></div>
+          ${isVid ? `<div class="vp-side-row"><span class="vp-side-lbl">Extract Frame:</span><button type="button" class="vp-side-ic" data-vpfs="extract" title="Extract frame at current playhead">${CAMERA_IC}</button></div>
+          <div class="vp-side-row"><span class="vp-side-lbl">Download Video:</span><button type="button" class="vp-side-ic" data-vpfs="download" title="Download video">${DL_IC}</button></div>` : ''}
+          <div class="vp-side-row"><span class="vp-side-lbl">Dimensions:</span><span class="vp-side-val" data-vpfs-dims>${w0 && h0 ? `${w0} × ${h0}px` : '—'}</span></div>
+          ${isVid ? `<div class="vp-side-row"><span class="vp-side-lbl">Duration:</span><span class="vp-side-val" data-vpfs-dur>${dur0 > 0 ? fmtSecClean(dur0 / 1000) : '—'}</span></div>` : ''}
+          <div class="vp-side-row"><span class="vp-side-lbl">Aspect Ratio:</span><span class="vp-side-val" data-vpfs-ar>${esc(params.aspect_ratio || ratioStr(w0, h0) || '—')}</span></div>
+          <div class="vp-side-row"><span class="vp-side-lbl">Action:</span><span class="vp-side-val">${esc(actionLabel)}</span></div>
+          <div class="vp-side-row"><span class="vp-side-lbl">Model:</span><span class="vp-side-val">${esc((modelObj && modelObj.label) || modelRaw || '—')}</span></div>
+          ${isVid ? `<div class="vp-side-row"><span class="vp-side-lbl">Generation Time:</span><span class="vp-side-val" data-vpfs-gentime>${esc(genTimeStr)}</span></div>
+          <div class="vp-side-row"><span class="vp-side-lbl">Resolution:</span><span class="vp-side-val" data-vpfs-res title="${esc(tier)}">${esc(res0)}</span></div>` : ''}
+          <div class="vp-wire-lbl"><div class="vp-between"><span>${isVid ? 'Wire Prompt:' : 'Prompt:'}</span><button type="button" class="vp-link-btn" data-vpfs="copy-wire">Copy</button></div></div>
+          <div class="vp-wire-box" data-vpfs-wire></div>
+        </aside>
+      </div>
+      <div class="vp-full-foot">
+        ${isVid && findAbcVariantGroup(n).filter(x => x.url).length >= 2 ? '<button type="button" class="btn" data-vpfs="cmpabc">Compare A/B/C</button>' : ''}
+        <button type="button" class="btn ghost" data-vpfs="show">Show on canvas</button>
+        <button type="button" class="btn" data-vpfs="compare">Compare with related</button>
+        <button type="button" class="btn" data-vpfs="dl">Download</button>
+        <button type="button" class="btn primary" data-vpfs="close">Close</button>
+      </div>
+    </div>`;
+  document.body.appendChild(root);
+
+  const v = root.querySelector('video');
+  const wireBox = root.querySelector('[data-vpfs-wire]');
+  wireBox.textContent = wirePrompt;
+  if (t && t.id) {
+    api(`/api/v1/takes/meta?take_ids=${encodeURIComponent(t.id)}`).then(res => {
+      if (closed || !root.isConnected || !res || !Array.isArray(res.items) || !res.items.length) return;
+      try {
+        const m = JSON.parse(res.items[0].meta_json || '{}') || {};
+        if (m.compiled_prompt) wireBox.textContent = m.compiled_prompt;
+        const gms = Number(m.gen_time_ms || (m.render_seconds ? Number(m.render_seconds) * 1000 : 0)) || 0;
+        const gtEl = root.querySelector('[data-vpfs-gentime]');
+        if (gtEl && gms > 0) gtEl.textContent = gms < 1000 ? '<1s' : (Math.floor(gms / 60000) > 0 ? `${Math.floor(gms / 60000)}m ${Math.round((gms % 60000) / 1000)}s` : `${(gms / 1000).toFixed(1).replace(/\.0$/, '')}s`);
+      } catch {}
+    }).catch(() => {});
+  }
+
+  let closed = false;
+  const onFsKey = e => {
+    if (e.key !== 'Escape') return;
+    if (document.querySelector('.pc-backdrop')) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeFs();
+  };
+  const closeFs = () => {
+    if (closed) return;
+    closed = true;
+    window.removeEventListener('keydown', onFsKey, true);
+    try { if (v) { v.pause(); v.removeAttribute('src'); v.load(); } } catch {}
+    root.remove();
+  };
+  root._cleanupFs = closeFs;
+  window.addEventListener('keydown', onFsKey, true);
+  root.addEventListener('mousedown', e => { if (e.target === root) closeFs(); });
+
+  if (v) {
+    v.muted = true;
+    const dimsEl = root.querySelector('[data-vpfs-dims]');
+    const durEl = root.querySelector('[data-vpfs-dur]');
+    const arEl = root.querySelector('[data-vpfs-ar]');
+    const resEl = root.querySelector('[data-vpfs-res]');
+    v.addEventListener('loadedmetadata', () => {
+      const vw = v.videoWidth, vh = v.videoHeight;
+      if (vw && vh) {
+        dimsEl.textContent = `${vw} × ${vh}px`;
+        if (!params.aspect_ratio) arEl.textContent = ratioStr(vw, vh) || '—';
+        resEl.textContent = `${vh}p`;
+        resEl.title = `${vw} × ${vh} (${tier || 'actual output'})`;
+      }
+      if (v.duration && isFinite(v.duration)) durEl.textContent = fmtSecClean(v.duration);
+    });
+    const muteBtn = root.querySelector('[data-vpfs="mute"]');
+    const syncMuteBtn = () => { muteBtn.textContent = v.muted ? 'Unmute' : 'Mute'; };
+    muteBtn.onclick = () => {
+      v.muted = !v.muted;
+      if (!v.muted && v.volume === 0) v.volume = 0.7;
+      syncMuteBtn();
+    };
+    v.addEventListener('volumechange', syncMuteBtn);
+    const rateSel = root.querySelector('[data-vpfs-rate]');
+    if (rateSel) rateSel.onchange = () => { v.playbackRate = Number(rateSel.value) || 1; };
+    const runExtract = async btn => {
+      btn.disabled = true;
+      try { await extractFrameAtTimeMs(n, Math.round((v.currentTime || 0) * 1000)); }
+      finally { btn.disabled = false; }
+    };
+    root.querySelector('[data-vpfs="extract"]').onclick = e => runExtract(e.currentTarget);
+    root.querySelector('[data-vpfs="extract2"]').onclick = e => runExtract(e.currentTarget);
+  }
+
+  root.querySelectorAll('[data-vpfs="x"], [data-vpfs="x2"]').forEach(b => { b.onclick = closeFs; });
+  root.querySelector('[data-vpfs="close"]').onclick = closeFs;
+  root.querySelector('[data-vpfs="show"]').onclick = () => { closeFs(); focusNodeById(n.id, true); };
+  root.querySelector('[data-vpfs="compare"]').onclick = () => { closeFs(); openCompareRelatedForNode(n); };
+  root.querySelector('[data-vpfs="dl"]').onclick = () => downloadNodeAsset(n);
+  const dlSideBtn = root.querySelector('[data-vpfs="download"]');
+  if (dlSideBtn) dlSideBtn.onclick = () => {
+    const fname = `${(nodeDisplayTitle(n) || 'video').replace(/[^a-z0-9_-]/gi, '_').slice(0, 40)}.mp4`;
+    downloadUrl(vSrc, fname);
+  };
+  root.querySelector('[data-vpfs="copy-wire"]').onclick = () => copyText(wireBox.textContent, 'Wire prompt copied');
+  const cmpAbcBtn = root.querySelector('[data-vpfs="cmpabc"]');
+  if (cmpAbcBtn) cmpAbcBtn.onclick = () => { openCompareForVariants(n); };
 }
 
 function openEditMergeModal(noteNode) {
@@ -2110,6 +2547,7 @@ function openEditMergeModal(noteNode) {
     const prompt = document.getElementById('cv-em-prompt').value.trim();
     if (!prompt) { toast('Write a prompt', true); return; }
     const pm = pickModel('frame', document.getElementById('cv-em-model').value);
+    if (!(await ensurePodTermsForModel(pm.model))) return;
     const checkedRefs = Array.from(document.querySelectorAll('[data-em-ref]')).filter(c => c.checked).map(c => c.dataset.emRef);
     try {
       const res = await api('/api/v1/generations/stage', 'POST', {
@@ -2133,6 +2571,10 @@ function openEditMergeModal(noteNode) {
 }
 
 function openStagePromptModal(kind, sourceNode) {
+  if (kind === 'video') {
+    openVideoPromptModal({ sourceNode: sourceNode || null, sourceNodeId: sourceNode ? sourceNode.id : '', initialPrompt: sourceNode ? (nodePrompt(sourceNode) || '') : '' });
+    return;
+  }
   openModal(kind === 'video' ? 'Generate Video' : 'Generate Image', `
     <div style="display:flex;align-items:center;justify-content:space-between"><label class="field-label">Prompt</label><button type="button" class="btn ghost sm" id="cv-gen-refine" style="margin-left:8px">✨ Refine</button></div>
     <textarea class="txt" id="cv-gen-prompt" style="width:100%;min-height:110px" placeholder="Describe shot, subject, lighting…">${esc(sourceNode ? (nodePrompt(sourceNode) || '') : '')}</textarea>
@@ -2174,6 +2616,7 @@ function openStagePromptModal(kind, sourceNode) {
     if (chosen.model === 'minimax-h3-image') {
       if (!(await ensureH3ImageTermsAccepted())) return;
     }
+    if (!(await ensurePodTermsForModel(chosen.model))) return;
     const mi = modelInfo(chosen.model);
     if (mi && !mi.available) { toast('Model unavailable — pick a model with key configured', true); return; }
     const ratio = document.getElementById('cv-gen-ratio').value;
@@ -2208,6 +2651,7 @@ function getPrefsRatioInit() {
 }
 
 function openGenerateModal(kind = 'frame') {
+  if (kind === 'video') { openVideoPromptModal({}); return; }
   const selNote = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).find(n => n && n.kind === 'text_note');
   openStagePromptModal(kind, selNote || null);
 }
@@ -2286,7 +2730,9 @@ function openPlusMenu(btn) {
     { label: 'Text Note', icon: 'type', hint: 'T', action: () => createNodeOfKind('text_note', viewportCenterWorld()) },
     { label: 'Text Label', icon: 'type', hint: 'T plain', action: () => createNodeOfKind('text_label', viewportCenterWorld()) },
     { label: 'Generate Image', icon: 'image', hint: 'I', action: () => createImagePlaceholderAndOpenPanel() },
-    { label: 'Generate Video', icon: 'video', action: () => openGenerateModal('video') },
+    { label: 'Generate Video', icon: 'video', subtitle: 'Frame to Video & Omni Reference panel', action: () => openVideoPromptModal({}) },
+    { label: 'Import ComfyUI workflow…', icon: 'layers', subtitle: 'Custom Pod video workflow from ComfyUI JSON', action: () => openImportWorkflowFromCanvas() },
+    { label: 'Generate Emotion', icon: 'spark', subtitle: 'Performance / emotion reference video', action: () => openEmotionFromCanvas(viewportCenterWorld()) },
     { label: 'Section', icon: SVG_SECTION, hint: 'S', action: () => createNodeOfKind('section', viewportCenterWorld()) },
     { divider: true },
     { label: 'Assets', icon: 'folder', action: () => { const b = document.getElementById('cv-assets-btn'); if (b) b.click(); } },
@@ -3450,13 +3896,19 @@ function bindGlobalListenersOnce() {
     syncWirePill();
     requestCanvasDraw();
   });
+  window.addEventListener('flick:open-video-panel', e => {
+    const d = (e && e.detail) || {};
+    if (d.genId && !d.nodeId) openVideoGenSettings(d.genId, d).catch(err => toast(err.message || 'Could not open video settings', true));
+    else if (d.nodeId) openVideoPanelForNode(d.nodeId, d).catch(err => toast(err.message || 'Could not open video panel', true));
+  });
   window.addEventListener('flick:escape', () => {
     if (S.tab !== 'canvas') return;
-    const hadUi = !!(CV.pickRef || CV.selectedEdgeId || CV.settingsOpen || CV.genPanel.open || CV.wireDraft || CV.marquee || isImagePanelOpen());
+    const hadUi = !!(CV.pickRef || CV.selectedEdgeId || CV.settingsOpen || CV.genPanel.open || CV.wireDraft || CV.marquee || isImagePanelOpen() || isVideoPanelOpen());
     CV.pickRef = null; CV.wireDraft = null; CV.wireSticky = false; CV.wireHoverId = '';
     CV.selectedEdgeId = ''; CV.marquee = null; CV.drag = null;
     if (CV.settingsOpen) toggleSettingsPopover(false);
     if (isImagePanelOpen()) closeImagePanel();
+    if (isVideoPanelOpen()) closeVideoPanel();
     CV.genPanel.open = false;
     syncGenPanel();
     syncPickBanner();

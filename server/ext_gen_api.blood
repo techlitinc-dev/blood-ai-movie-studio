@@ -12,6 +12,19 @@ pub struct PatchGenBody {
     pub aspect_ratio: Option<str> = .None,
     pub resolution: Option<str> = .None,
     pub format: Option<str> = .None,
+    pub motion_prompt: Option<str> = .None,
+    pub source_take_id: Option<str> = .None,
+    pub duration_s: Option<i64> = .None,
+    pub end_take_id: Option<str> = .None,
+    pub end_frame_node_id: Option<str> = .None,
+    pub end_ref_path: Option<str> = .None,
+    pub start_ref_path: Option<str> = .None,
+    pub generate_audio: Option<bool> = .None,
+    pub video_action: Option<str> = .None,
+    pub param_overrides_json: Option<str> = .None,
+    pub steps: Option<i64> = .None,
+    pub loras: Option<Vec<StageLoraIn>> = .None,
+    pub refs: Option<Vec<StageRefIn>> = .None,
 }
 
 @derive(std.Json)
@@ -147,14 +160,18 @@ pub fn dispatch_gen_ext(rid: i64, mut req: http.Request) -> http.Response needs 
         let proj = if b.project_id.is_empty() { get_project(list_projects()?[0].id)? } else { get_project(b.project_id)? }
         let out_q: Vec<QuoteItem> = Vec.new()
         for it in b.items {
-            let prov = resolve_quote_provider(it, proj, keys, catalog.view_of())
-            let model = if !it.model.is_empty() { it.model.clone() } else { default_model_quote(prov, it.kind) }
-            let dur = if it.shot_id.is_empty() { 5000 } else { get_shot(it.shot_id)?.duration_ms }
+            let prov = resolve_item_provider(it, proj, keys, catalog.view_of())
+            let model = resolve_item_model(it, prov, keys, proj, catalog.view_of())
+            let base_dur = if it.shot_id.is_empty() { 5000 } else { get_shot(it.shot_id)?.duration_ms }
+            let dur = if it.kind == "video" && it.duration_s > 0 { core.clamp_i64(it.duration_s, 1, 60) * 1000 } else { base_dur }
+            let out_dur = if it.kind == "video" { video_out_dur_ms_for(model, it.kind, dur) } else { dur }
             let proj_ar = if it.aspect_ratio.is_empty() { proj.aspect_ratio.clone() } else { it.aspect_ratio.clone() }
-            let dims_q = public_dims_for_aspect(proj_ar, it.resolution)
-            let wq = if it.width > 0 { it.width } else { dims_q.0 }
-            let hq = if it.height > 0 { it.height } else { dims_q.1 }
-            let mic = if it.kind == "video" { estimate_item_cost_for(prov, model, it.kind, dur) * 10000 } else { image_cost_micros_for(prov, model, wq, hq, it.resolution) }
+            let dims_q = if it.kind == "video" { video_dims_resolve(model, proj_ar, it.resolution, it.quality, it.width, it.height) } else { public_dims_for_aspect(proj_ar, it.resolution) }
+            let wq = if it.kind != "video" && it.width > 0 { it.width } else { dims_q.0 }
+            let hq = if it.kind != "video" && it.height > 0 { it.height } else { dims_q.1 }
+            let mic = if it.kind == "video" {
+                video_cost_micros_quote(prov, model, wq, hq, out_dur, it.generate_audio, model_audio_mult_permille(catalog.view_of(), model))
+            } else if prov == "runpod_pod" { pod_est_cost_micros(model, wq, hq, dur) } else { image_cost_micros_for_params(prov, model, wq, hq, it.resolution, it.quality, it.prompt.len().to_i64()) }
             let cost = cost_cents_ceil_micros(mic)
             let eta: i64 = 8000
             for m in catalog { if m.id == model { eta = m.eta_ms } }
@@ -234,7 +251,8 @@ fn resolve_quote_provider(it: StageItemIn, proj: ProjectRow, keys: GenKeys, cata
 
 fn default_model_quote(provider: str, kind: str) -> str {
     if provider == "runpod" { return if kind == "video" { "wan22-i2v" } else { "black-forest-labs-flux-1-schnell" } }
-    if provider == "openai" { return "gpt-image-1" }
+    if provider == "runpod_pod" { return if kind == "video" { "h3-pod-video" } else { "h3-pod-image" } }
+    if provider == "openai" { return "gpt-image-2.6-flare" }
     if provider == "gemini" { return "gemini-2.5-flash-image" }
     if provider == "bfl" { return "bfl-flux-pro" }
     if kind == "video" { return "studio_animatic" }

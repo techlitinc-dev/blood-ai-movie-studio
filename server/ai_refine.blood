@@ -284,12 +284,19 @@ priv fn newest_project_opt() -> Option<ProjectRow> needs { sql.Db } {
 }
 
 priv fn model_max_refs_for(model: str) -> i64 {
-    if model == "minimax-h3-image" { return 16 }
+    if model == "minimax-h3-image" || model == "h3-pod-image" || model.starts_with("gpt-image") { return 16 }
+    if model == "h3-pod-still" || model == "h3-pod-video" || model == "ltx-pod-video" { return 0 }
     if is_public_image_slug(model) {
         let pm = public_model_max_refs(model)
         if pm > 0 { return pm }
     }
     10
+}
+
+priv fn refine_model_supports_negative(model: str) -> bool {
+    if model == "minimax-h3-image" || model.starts_with("h3-pod") || model.starts_with("gpt-image") { return false }
+    if is_public_image_slug(model) { return public_model_supports_negative(model) }
+    true
 }
 
 priv fn model_grammar_rules(model: str, kind: str, edit_mode: str) -> str {
@@ -612,7 +619,7 @@ priv fn refine_prompt_ai(body: PromptRefineBody, ctx: PromptCtx, keys: GenKeys) 
             prompt_out = "${prompt_out} ${h3_ref_appendix(ctx.refs.view_of(), body.edit_mode)}"
             changes.push("Appended <Picture N> reference role legend required by H3")
         }
-    } else if is_public_image_slug(body.model) && !public_model_supports_negative(body.model) {
+    } else if !refine_model_supports_negative(body.model) {
         neg_out = ""
     }
     if changes.len() == 0 {
@@ -750,14 +757,14 @@ priv fn refine_prompt_local(body: PromptRefineBody, ctx: PromptCtx) -> PromptRef
                 changes.push("Appended ${ctx.refs.len().to_i64()} numbered reference role clause(s) and note text".clone())
             }
         }
-        if !is_h3 && ctx.style_negative.trim().is_empty() == false {
+        if refine_model_supports_negative(body.model) && ctx.style_negative.trim().is_empty() == false {
             if neg_out.trim().is_empty() {
                 neg_out = ctx.style_negative.trim().clone()
             }
         }
     }
 
-    if is_h3 { neg_out = "" }
+    if !refine_model_supports_negative(body.model) { neg_out = "" }
     PromptRefineOut {
         mode: "local",
         model_used: "local-craft-v1",

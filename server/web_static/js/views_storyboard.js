@@ -651,7 +651,12 @@ function shotRowHtml(sv, idxInScene, sc) {
   const selected = S.sbSelected.has(r.id);
   const numLabel = shotNumLabel(sv, idxInScene, sc);
   const pic = mediaThumbForShot(sv);
-  const durPill = sv.video_asset || S.picMode === 'video' ? (fmtPillSec(r.duration_ms) || '▷') : '';
+  const picMode = S.picMode || 'frame';
+  const vUrl = picMode === 'video' ? (sv.video_url || '') : '';
+  const hasVideo = !!(sv.video_url || sv.video_asset || r.video_take_id || sv.video_duration_ms);
+  const realDurMs = Number(sv.video_duration_ms || 0) > 0 ? Number(sv.video_duration_ms) : Number(r.duration_ms || 0);
+  const realDurTxt = realDurMs > 0 ? (realDurMs / 1000).toFixed(1).replace(/\.0$/, '') + 's' : '';
+  const durPill = picMode === 'video' && hasVideo ? (realDurTxt ? `▷ ${realDurTxt}` : '▷') : '';
 
   const camTxt = `${labelFrom(ANGLE_OPTS, r.angle) || r.angle || 'Eye Level'} · ${labelFrom(MOVE_OPTS, r.move_kind) || r.move_kind || 'Static'}`;
   const secVal = Number(r.duration_ms || 0) > 0 ? +(Number(r.duration_ms) / 1000).toFixed(2) : '';
@@ -666,8 +671,8 @@ function shotRowHtml(sv, idxInScene, sc) {
     <td class="sb-cell">
       <div class="sb-thumb-wrap">
         <div class="sb-thumb-box" data-preview-shot="${esc(r.id)}" title="Open Large Shot details">
-          ${pic ? `<img src="${esc(pic)}" loading="lazy" alt="">` : `<div class="sb-thumb-empty">${icon('image', 22)}<span>+ Add frame</span></div>`}
-          ${sv.video_asset && durPill ? `<span class="sb-dur-pill">▷ ${esc(durPill)}</span>` : ''}
+          ${vUrl ? `<video class="sb-thumb-video" src="${esc(mediaUrl(vUrl))}"${sv.video_thumb || pic ? ` poster="${esc(mediaUrl(sv.video_thumb || pic))}"` : ''} muted playsinline preload="metadata"></video>` : (pic ? `<img src="${esc(pic)}" loading="lazy" alt="">` : `<div class="sb-thumb-empty">${icon('image', 22)}<span>${picMode === 'video' ? '+ Add video' : '+ Add frame'}</span></div>`)}
+          ${durPill ? `<span class="sb-dur-pill">${esc(durPill)}</span>` : ''}
         </div>
         <div class="sb-thumb-actions">
           <button type="button" class="sb-takes-link" data-takes-shot="${esc(r.id)}" title="Open Takes tab">${sv.takes_count || 0} take${(sv.takes_count || 0) === 1 ? '' : 's'}</button>

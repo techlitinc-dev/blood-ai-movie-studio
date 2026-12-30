@@ -8,9 +8,9 @@ import {
   stageItems, runGenById, retryNodeGen, extractFrameFromNode, undoCanvasLocal, toastWithUndo,
   openColorRowAt, worldToScreen, isGeomLocked, nodeDims, getPrefs, setPref, genExactCostLabel, ratioDimsForResolution,
 } from './cv_util.js';
-import { estimateModelCostMicros, formatUsdMicros } from './cv_image_studio.js';
+import { estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, videoDurationsFor, videoDurationLabel } from './cv_image_studio.js';
 import { scheduleNoteSave } from './cv_nodes.js';
-import { refinePromptModal, ensureH3ImageTermsAccepted } from './prompt_refine_ui.js';
+import { refinePromptModal, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
 
 function escAttr(v) { return esc(v); }
 
@@ -521,7 +521,7 @@ function requestQuoteForGp() {
       const sceneId = ctx.anchor.scene_id || S.activeSceneId || '';
       const r = await api('/api/v1/generations/quote', 'POST', {
         project_id: S.projectId,
-        items: [{ kind: gp.kind, model: m.id, provider: m.provider, prompt, scene_id: sceneId, shot_id: '' }],
+        items: [{ kind: gp.kind, model: m.id, provider: m.provider, prompt, scene_id: sceneId, shot_id: '', ...(gp.kind === 'video' ? { duration_s: gp.durationS || 5 } : {}) }],
       });
       if (CV._quoteSeq !== seq || !CV.genPanel.open) return;
       if (r && r.items && r.items[0]) {
@@ -539,11 +539,20 @@ function requestQuoteForGp() {
 }
 
 function gpRunNewCostLabel(mInfo, ctx) {
-  if (!mInfo) return 'Free';
+  if (!mInfo) return 'Est. n/a';
   if (mInfo.provider === 'local') return 'Free';
+  if (mInfo.kind === 'video') {
+    const durMs = (Number(CV.genPanel.durationS) || 5) * 1000;
+    const micros = estimateModelCostMicros(mInfo, { durationMs: durMs });
+    if (micros <= 0) return 'Quote unavailable';
+    return mInfo.pricing_mode === 'hourly_pod' || mInfo.provider === 'runpod_pod'
+      ? `${formatMoneyMicros(micros)} GPU est.`
+      : `~${formatMoneyMicros(micros)}`;
+  }
   const dims = ratioDimsForResolution(CV.genPanel.ratio, '1k');
   const cnt = ctx && ctx.note ? (CV.genPanel.count || 1) : 1;
-  return formatUsdMicros(estimateModelCostMicros(mInfo, { resolution: '1k', width: dims[0], height: dims[1] }) * cnt, mInfo.provider);
+  const lbl = formatUsdMicros(estimateModelCostMicros(mInfo, { resolution: '1k', width: dims[0], height: dims[1], quality: CV.genPanel.quality || 'medium' }) * cnt, mInfo.provider);
+  return mInfo.pricing_mode === 'hourly_pod' || mInfo.pricing_mode === 'token_image' ? lbl + ' est' : lbl;
 }
 
 export function syncGenPanel() {
@@ -570,6 +579,10 @@ export function syncGenPanel() {
     const promptVal = note ? (note.body || '') : (gp.promptDraft !== '' && gp._draftFor === targetNode && targetNode ? gp.promptDraft : (targetGen && targetGen.prompt) || (targetNode && targetNode.body) || '');
     if (!note) { gp.promptDraft = promptVal; gp._draftFor = targetNode; }
     const mInfo = modelInfo(gp.model);
+    if (gp.kind === 'video') {
+      const dList = videoDurationsFor(mInfo);
+      if (!dList.includes(Number(gp.durationS))) gp.durationS = dList.includes(5) ? 5 : dList[0];
+    }
     const maxRefs = mInfo && mInfo.max_identity_refs !== undefined && mInfo.max_identity_refs !== null ? Number(mInfo.max_identity_refs) : 0;
     const costTxt = gpRunNewCostLabel(mInfo, { note, targetNode });
     const headerLabel = isLinkedNote
@@ -578,7 +591,8 @@ export function syncGenPanel() {
 
     panel.innerHTML = `
       <div class="cv-gp-top-row" data-stop-drag="1">
-        <div class="cv-gp-sel-box cv-gp-model-box">${icon('spark', 14)}<select id="cv-gp-model" class="cv-gp-sel">${modelOptionsHtml(gp.kind, gp.model)}</select></div>
+        <div class="cv-gp-sel-box cv-gp-model-box">${icon('spark', 14)}<select id="cv-gp-model" class="cv-gp-sel">${modelOptionsHtml(gp.kind, gp.model, { durationMs: (gp.durationS || 5) * 1000 })}</select></div>
+        ${gp.kind === 'video' ? `<select id="cv-gp-dur" class="cv-gp-sel cv-dur" title="Video duration in seconds" style="width:auto;min-width:62px;flex-shrink:0">${videoDurationsFor(mInfo).map(d => `<option value="${d}" ${Number(d) === Number(gp.durationS || 5) ? 'selected' : ''}>${d}s</option>`).join('')}</select>` : ''}
         <div class="cv-gp-ratio-pills" id="cv-gp-ratio-pills">
           ${['16:9', '9:16', '1:1', '21:9'].map(r => `<button type="button" class="cv-gp-ratio ${gp.ratio === r ? 'active' : ''}" data-gp-ratio="${r}">${r}</button>`).join('')}
           <select id="cv-gp-ratio-more" class="cv-gp-ratio-more" title="More aspect ratios">
@@ -671,16 +685,37 @@ function bindGpEventsOnce(panel) {
 
   panel.addEventListener('change', async e => {
     const t = e.target;
+    if (t.id === 'cv-gp-dur') {
+      const gp = CV.genPanel;
+      gp.durationS = Math.max(1, parseInt(t.value || '5', 10) || 5);
+      const ctx = gpContext();
+      const mInfo = modelInfo(gp.model);
+      const costEl = document.getElementById('cv-gp-run-cost');
+      if (costEl) costEl.textContent = gpRunNewCostLabel(mInfo, ctx);
+      if (ctx && ctx.targetGen && ctx.targetGen.status === 'staged' && gp.kind === 'video') {
+        try {
+          await api(`/api/v1/generations/${encodeURIComponent(ctx.targetGen.id)}`, 'PATCH', { duration_s: gp.durationS });
+          if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true });
+          if (CV.hooks.syncAll) CV.hooks.syncAll();
+        } catch (err) { toast(err.message || 'Duration update failed', true); }
+      }
+      requestQuoteForGp();
+      return;
+    }
     if (t.id === 'cv-gp-model') {
       const gp = CV.genPanel;
       gp.model = t.value;
       const mi = modelInfo(gp.model);
       gp.provider = mi ? mi.provider : 'local';
       gp.costCents = mi ? mi.est_cost_cents : 0;
+      if (gp.kind === 'video') {
+        const dl = videoDurationsFor(mi);
+        if (!dl.includes(Number(gp.durationS))) gp.durationS = dl.includes(5) ? 5 : dl[0];
+      }
       const ctx = gpContext();
       if (ctx && ctx.targetGen && ctx.targetGen.status === 'staged' && mi && mi.available) {
         try {
-          await api(`/api/v1/generations/${encodeURIComponent(ctx.targetGen.id)}`, 'PATCH', { model: mi.id, provider: mi.provider });
+          await api(`/api/v1/generations/${encodeURIComponent(ctx.targetGen.id)}`, 'PATCH', { model: mi.id, provider: mi.provider, ...(gp.kind === 'video' ? { duration_s: gp.durationS || 5 } : {}) });
           if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true });
           if (CV.hooks.syncAll) CV.hooks.syncAll();
         } catch (err) { toast(err.message || 'Model update failed', true); }
@@ -800,8 +835,9 @@ function bindGpEventsOnce(panel) {
       if (effModelId === 'minimax-h3-image') {
         if (!(await ensureH3ImageTermsAccepted())) return;
       }
-      if (useModel && ctx.targetGen.status === 'staged') {
-        try { await api(`/api/v1/generations/${encodeURIComponent(ctx.targetGen.id)}`, 'PATCH', { model: useModel.id, provider: useModel.provider, prompt: ctx.note ? ctx.note.body : CV.genPanel.promptDraft }); } catch {}
+      if (!(await ensurePodTermsForModel(effModelId))) return;
+      if (ctx.targetGen.status === 'staged' && (useModel || (CV.genPanel.kind === 'video'))) {
+        try { await api(`/api/v1/generations/${encodeURIComponent(ctx.targetGen.id)}`, 'PATCH', { ...(useModel ? { model: useModel.id, provider: useModel.provider } : {}), prompt: ctx.note ? ctx.note.body : CV.genPanel.promptDraft, ...(CV.genPanel.kind === 'video' ? { duration_s: CV.genPanel.durationS || 5 } : {}) }); } catch {}
       }
       await runGenById(ctx.targetGen.id);
       return;
@@ -825,6 +861,7 @@ async function runGenPanelGenerate() {
   if (chosen.model === 'minimax-h3-image' || gp.model === 'minimax-h3-image') {
     if (!(await ensureH3ImageTermsAccepted())) return;
   }
+  if (!(await ensurePodTermsForModel(chosen.model || gp.model))) return;
   const prompt = ctx.note ? (ctx.note.body || '').trim() : (gp.promptDraft || '').trim();
   if (!prompt) { toast('Write a prompt first', true); return; }
 
@@ -885,6 +922,7 @@ async function runGenPanelGenerate() {
     prompt, motion_prompt: gp.kind === 'video' ? prompt : '',
     model: chosen.model, provider: chosen.provider, place_node: true,
     source_node_id: ctx.anchor.id, width: dims[0], height: dims[1], seed: -1,
+    ...(gp.kind === 'video' ? { duration_s: gp.durationS || 5 } : {}),
   };
   await stageItems([item]);
 }

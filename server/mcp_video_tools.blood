@@ -1,0 +1,203 @@
+namespace server
+
+pub fn mcp_video_tools_json() -> str {
+    r#"[{"name":"generate_video","description":"Stage (and optionally enqueue) a video generation from a motion prompt, shot, or start-frame take/node","inputSchema":{"type":"object","properties":{"project_id":{"type":"string","description":"Project ID (required)"},"prompt":{"type":"string","description":"Motion/action prompt for the clip"},"model":{"type":"string","description":"Video model ID (default h3-pod-video when a RunPod key is saved, otherwise studio_animatic). Examples: h3-pod-video, ltx-pod-video, wan22-i2v, studio_animatic"},"provider":{"type":"string","description":"Optional provider override; leave empty to infer from model catalog"},"shot_id":{"type":"string","description":"Optional shot ID to animate"},"scene_id":{"type":"string","description":"Optional scene ID for canvas placement (defaults to project active scene)"},"source_take_id":{"type":"string","description":"Optional still take ID supplying the start image"},"source_node_id":{"type":"string","description":"Optional canvas node ID supplying the start image / lineage anchor"},"duration_s":{"type":"integer","description":"Optional clip duration in seconds (default 0 = model/shot default)"},"aspect_ratio":{"type":"string","description":"Optional aspect ratio such as 16:9"},"count":{"type":"integer","description":"Number of candidate clips 1..4 (default 1)"},"auto_run":{"type":"boolean","description":"When true, enqueue staged generations immediately (default false)"}},"required":["project_id"]}},{"name":"list_video_takes","description":"List video takes for a project, newest first","inputSchema":{"type":"object","properties":{"project_id":{"type":"string","description":"Project ID (required)"},"limit":{"type":"integer","description":"Maximum takes to return, 1..50 (default 20)"}},"required":["project_id"]}},{"name":"add_video_to_timeline","description":"Insert an existing rendered video take as a clip on a project or scene timeline using SQL metadata","inputSchema":{"type":"object","properties":{"take_id":{"type":"string","description":"ID of a video take (required)"},"project_id":{"type":"string","description":"Optional project ID check"},"timeline_key":{"type":"string","description":"Explicit timeline_key (overrides scope)"},"scope":{"type":"string","description":"Timeline scope: scene (default when a scene is known) or project"},"scope_id":{"type":"string","description":"Scene ID when scope is scene"},"scene_id":{"type":"string","description":"Scene ID override for scene timeline"},"track":{"type":"string","description":"Track name (default main)"},"start_ms":{"type":"integer","description":"Start position in ms (default -1 appends at end of track)"},"duration_ms":{"type":"integer","description":"Clip duration in ms (default uses take duration)"}},"required":["take_id"]}}]"#
+}
+
+@derive(std.Json)
+priv struct McpGenVideoIn {
+    pub project_id: str = "",
+    pub prompt: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+    pub shot_id: str = "",
+    pub scene_id: str = "",
+    pub source_take_id: str = "",
+    pub source_node_id: str = "",
+    pub duration_s: i64 = 0,
+    pub aspect_ratio: str = "",
+    pub count: i64 = 1,
+    pub auto_run: bool = false,
+}
+
+@derive(std.Json)
+pub struct McpGenVideoOut {
+    pub gen_ids: Vec<str> = [],
+    pub node_ids: Vec<str> = [],
+    pub status: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+    pub staged: i64 = 0,
+    pub enqueued: i64 = 0,
+    pub approval_id: str = "",
+    pub warnings: Vec<str> = [],
+    pub note: str = "",
+}
+
+@derive(std.Json)
+priv struct McpListVideoTakesIn {
+    pub project_id: str = "",
+    pub limit: i64 = 20,
+}
+
+@derive(sql.Row, std.Json)
+pub struct McpVideoTakeItem {
+    pub id: str,
+    pub shot_id: str,
+    pub label: str,
+    pub asset_path: str,
+    pub duration_ms: i64,
+    pub model: str,
+    pub provider: str,
+    pub status: str,
+}
+
+@derive(std.Json)
+priv struct McpAddVideoTimelineIn {
+    pub take_id: str = "",
+    pub project_id: str = "",
+    pub timeline_key: str = "",
+    pub scope: str = "",
+    pub scope_id: str = "",
+    pub scene_id: str = "",
+    pub track: str = "",
+    pub start_ms: i64 = -1,
+    pub duration_ms: i64 = 0,
+    pub source_in_ms: i64 = 0,
+    pub volume: f64 = 1.0,
+    pub title: str = "",
+}
+
+@derive(sql.Row)
+priv struct McpTimelineTrackBounds {
+    pub max_ord: i64,
+    pub end_ms: i64,
+}
+
+@derive(std.Json)
+pub struct McpAddVideoTimelineOut {
+    pub ok: bool = true,
+    pub clip_id: str = "",
+    pub timeline_key: str = "",
+    pub track: str = "",
+    pub start_ms: i64 = 0,
+    pub duration_ms: i64 = 0,
+    pub asset_path: str = "",
+}
+
+pub fn handle_mcp_video_call(name: str, args_json: str) -> Option<str> needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let aj = if args_json.trim().is_empty() { "{}" } else { args_json.clone() }
+    if name == "generate_video" { return .Some(mcp_tool_generate_video(aj)?) }
+    if name == "list_video_takes" { return .Some(mcp_tool_list_video_takes(aj)?) }
+    if name == "add_video_to_timeline" { return .Some(mcp_tool_add_video_to_timeline(aj)?) }
+    .None
+}
+
+priv fn mcp_tool_generate_video(args_json: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let a = jdec<McpGenVideoIn>(args_json)?
+    let pid = a.project_id.trim().clone()
+    if pid.is_empty() { fail api_err(400, "project_id_required", "project_id is required for generate_video") }
+    let proj = get_project(pid)?
+    let keys = load_gen_keys()?
+    let vmodel = if !a.model.is_empty() { a.model.clone() } else if !keys.runpod_key.is_empty() { "h3-pod-video" } else { "studio_animatic" }
+
+    let shot_id = a.shot_id.clone()
+    let src_node = a.source_node_id.clone()
+    let src_take = a.source_take_id.clone()
+    let scene_id = ""
+    if !shot_id.is_empty() {
+        let sh = get_shot(shot_id)?
+        if sh.project_id != pid { fail api_err(400, "shot_project_mismatch", "Shot ${shot_id} does not belong to project ${pid}") }
+        scene_id = if !a.scene_id.is_empty() { a.scene_id.clone() } else { sh.scene_id.clone() }
+    } else if !a.scene_id.is_empty() {
+        let sc = get_scene(a.scene_id)?
+        if sc.project_id != pid { fail api_err(400, "scene_project_mismatch", "Scene ${a.scene_id} does not belong to project ${pid}") }
+        scene_id = a.scene_id.clone()
+    } else if !proj.active_scene_id.is_empty() {
+        scene_id = proj.active_scene_id.clone()
+    } else {
+        let scs = list_all_scenes(pid)?
+        scene_id = if scs.len() > 0 { scs[0].id.clone() } else { "" }
+    }
+
+    let final_shot_id = shot_id.clone()
+    let final_src_take = src_take
+    if !src_node.is_empty() {
+        let anchor = resolve_video_node_anchor(src_node)?
+        if final_src_take.is_empty() && !anchor.source_take_id.is_empty() { final_src_take = anchor.source_take_id.clone() }
+        if final_shot_id.is_empty() && !anchor.shot_id.is_empty() {
+            let sh2 = get_shot(anchor.shot_id)?
+            if sh2.project_id == pid { final_shot_id = anchor.shot_id.clone() }
+        }
+    }
+
+    if final_shot_id.is_empty() {
+        if a.prompt.trim().is_empty() { fail api_err(400, "video_prompt_required", "prompt is required for a shotless generate_video call") }
+        if vmodel == "wan22-i2v" && final_src_take.is_empty() && src_node.is_empty() {
+            fail api_err(400, "no_start_frame", "wan22-i2v requires a start frame image — pass source_take_id, source_node_id, or a shot_id with a frame take")
+        }
+    }
+
+    let cnt: i64 = if a.count < 1 { 1 } else if a.count > 4 { 4 } else { a.count }
+    let item = StageItemIn { kind: "video", shot_id: final_shot_id, scene_id: scene_id, prompt: a.prompt.clone(), motion_prompt: a.prompt.clone(), model: vmodel.clone(), provider: a.provider.clone(), source_take_id: final_src_take, source_node_id: src_node, duration_s: a.duration_s, aspect_ratio: a.aspect_ratio.clone(), count: cnt }
+    let r = stage_items_full(pid, [item], "")?
+    if a.auto_run && r.gen_ids.len() > 0 {
+        enqueue_generation_ids(r.gen_ids.view_of())?
+    }
+    let status_s = if !r.approval_id.is_empty() { "staged_awaiting_approval" } else { "staged" }
+    let real_model = vmodel.clone()
+    let real_provider = a.provider.clone()
+    if r.gen_ids.len() > 0 {
+        let g0 = get_gen(r.gen_ids[0])?
+        status_s = g0.status.clone()
+        real_model = g0.model.clone()
+        real_provider = g0.provider.clone()
+    }
+    let warns = lint_video_motion_prompt(a.prompt, a.duration_s)
+    let note = if !r.approval_id.is_empty() && !a.auto_run {
+        "Staged pending approval (approval_id returned). After approval, call get_generation_status with a generation_id to poll progress."
+    } else {
+        "Call get_generation_status with generation_id from gen_ids to poll progress and find the finished video take."
+    }
+    jenc(McpGenVideoOut { gen_ids: r.gen_ids.clone(), node_ids: r.node_ids.clone(), status: status_s, model: real_model, provider: real_provider, staged: r.staged, enqueued: r.enqueued, approval_id: r.approval_id.clone(), warnings: warns, note: note })
+}
+
+priv fn mcp_tool_list_video_takes(args_json: str) -> str needs { sql.Db } fails { ApiError } {
+    let a = jdec<McpListVideoTakesIn>(args_json)?
+    let pid = a.project_id.trim().clone()
+    if pid.is_empty() { fail api_err(400, "project_id_required", "project_id is required for list_video_takes") }
+    let lim: i64 = if a.limit < 1 { 20 } else if a.limit > 50 { 50 } else { a.limit }
+    let rows = q_all<McpVideoTakeItem>(sql"SELECT id, shot_id, label, asset_path, duration_ms, model, provider, status FROM takes WHERE project_id = ${pid} AND kind = 'video' ORDER BY created_ns DESC, id DESC LIMIT ${lim}")?
+    jenc(rows)
+}
+
+priv fn mcp_tool_add_video_to_timeline(args_json: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let a = jdec<McpAddVideoTimelineIn>(args_json)?
+    if a.take_id.trim().is_empty() { fail api_err(400, "take_id_required", "take_id is required for add_video_to_timeline") }
+    let take = get_take_by_id(a.take_id.trim())?
+    if take.kind != "video" { fail api_err(400, "take_not_video", "Take ${take.id} has kind ${take.kind}; add_video_to_timeline expects a video take") }
+    if take.asset_path.trim().is_empty() { fail api_err(400, "take_asset_missing", "Video take ${take.id} has no rendered asset_path yet — wait for generation to succeed first") }
+    let pid = if !a.project_id.is_empty() { a.project_id.clone() } else { take.project_id.clone() }
+    if pid.is_empty() { fail api_err(400, "project_id_required", "project_id is required when the take has no project_id") }
+    if !take.project_id.is_empty() && take.project_id != pid { fail api_err(400, "take_project_mismatch", "Take belongs to a different project") }
+
+    let sc_id = if !a.scene_id.is_empty() { a.scene_id.clone() } else if a.scope == "scene" && !a.scope_id.is_empty() { a.scope_id.clone() } else if !take.shot_id.is_empty() { get_shot(take.shot_id)?.scene_id } else { "" }
+    let tl_key = if !a.timeline_key.is_empty() {
+        a.timeline_key.clone()
+    } else if a.scope == "project" || sc_id.is_empty() {
+        timeline_key_str("project", pid)
+    } else {
+        timeline_key_str("scene", sc_id)
+    }
+    let trk = if a.track.trim().is_empty() { "main" } else { a.track.trim().clone() }
+    let clip_kind = if trk == "dialogue" || trk == "music" { "audio" } else { "video" }
+    let bounds = q_one<McpTimelineTrackBounds>(sql"SELECT COALESCE(MAX(ord), -1) AS max_ord, COALESCE(MAX(start_ms + duration_ms), 0) AS end_ms FROM timeline_clips WHERE timeline_key = ${tl_key} AND track = ${trk}")?
+    let start_ms = if a.start_ms >= 0 { a.start_ms } else { bounds.end_ms }
+    let dur_ms = if a.duration_ms > 0 { a.duration_ms } else if take.duration_ms > 0 { take.duration_ms } else { 5000 }
+    let src_in = if a.source_in_ms > 0 { a.source_in_ms } else { 0 }
+    let vol = if a.volume < 0.0 { 1.0 } else { a.volume }
+    let title_s = if !a.title.is_empty() { a.title.clone() } else if !take.label.is_empty() { take.label.clone() } else { "Video take" }
+    let cid = new_id("cl")
+    let _ = q_exec(sql"INSERT INTO timeline_clips(id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to) VALUES(${cid}, ${tl_key}, ${trk}, ${bounds.max_ord + 1}, ${start_ms}, ${dur_ms}, ${src_in}, ${vol}, ${title_s}, ${take.asset_path}, ${clip_kind}, ${take.shot_id}, 1.0, 1.0)")?
+    jenc(McpAddVideoTimelineOut { ok: true, clip_id: cid.clone(), timeline_key: tl_key.clone(), track: trk.clone(), start_ms: start_ms, duration_ms: dur_ms, asset_path: take.asset_path.clone() })
+}

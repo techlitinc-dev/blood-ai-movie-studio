@@ -7,11 +7,12 @@ import {
   genForNode, ASPECT_LIST, runBatch,
 } from './cv_util.js';
 import { scheduleNoteSave } from './cv_nodes.js';
-import { refinePromptModal, ensureH3ImageTermsAccepted } from './prompt_refine_ui.js';
+import { refinePromptModal, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
 import {
-  modelOptionsHtmlRich, modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros,
+  modelOptionsHtmlRich, modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, openaiSizeDimsJs,
   openRefPicker, openExploreStylesModal,
 } from './cv_image_studio.js';
+import { openLoraStackPicker, openLoraStudio } from './lora_picker.js';
 
 const DEFAULT_PROMPT_PH = 'Describe the image you want to generate... (or connect a text node) · @ to reference an asset';
 const EDIT_MERGE_PH = 'Describe what to change or how to merge the references...';
@@ -37,6 +38,10 @@ const P = {
   showGear: false,
   refs: [],
   running: false,
+  quality: 'medium',
+  complexity: 'medium',
+  background: 'auto',
+  loras: [],
 };
 
 let listenersInit = false;
@@ -269,6 +274,11 @@ function effectivePromptText() {
   return note ? (note.body || P.prompt || '') : (P.prompt || '');
 }
 
+function isOpenAiPanel() {
+  const m = modelInfo(P.model);
+  return !!(m && (m.provider === 'openai' || m.pricing_mode === 'token_image'));
+}
+
 function computeRunState() {
   const m = modelInfo(P.model);
   const promptOk = !!effectivePromptText().trim();
@@ -279,7 +289,9 @@ function computeRunState() {
   let reason = '';
   if (!m || !m.available) {
     disabled = true;
-    reason = m && m.provider === 'runpod' ? 'Save your RunPod API key in Settings to run this model' : 'Model unavailable — pick an available model';
+    if (m && m.provider === 'openai') reason = 'Save your OpenAI API key in Settings to run this model';
+    else if (m && m.provider === 'runpod_pod') reason = m.id === 'ltx-pod-video' ? 'Enable RunPod Pod and save RunPod + Hugging Face tokens in Settings' : 'Enable RunPod Pod and save your RunPod API key in Settings';
+    else reason = m && m.provider === 'runpod' ? 'Save your RunPod API key in Settings to run this model' : 'Model unavailable — pick an available model';
   } else if (P.editMode) {
     if (m.provider === 'local') {
       disabled = true; reason = 'Local preview cannot edit images — choose a RunPod Edit model (add RunPod key in Settings)';
@@ -294,10 +306,16 @@ function computeRunState() {
     if (!promptOk) { disabled = true; reason = 'Write a prompt first'; }
     else if (m.supports_t2i === false && effRefs === 0) { disabled = true; reason = 'Attach at least one reference image for this edit model'; }
   }
-  const [w, h] = ratioDimsForResolution(P.ratio, P.resolution);
-  const micros = m ? estimateModelCostMicros(m, { resolution: P.resolution, width: w, height: h }) : 0;
+  const [w, h] = m && m.pricing_mode === 'token_image' ? openaiSizeDimsJs(P.ratio, P.resolution) : ratioDimsForResolution(P.ratio, P.resolution);
+  const micros = m ? estimateModelCostMicros(m, {
+    resolution: P.resolution, width: w, height: h, aspect_ratio: P.ratio,
+    quality: P.quality || 'medium', promptLength: (effectivePromptText() || '').length, refCount: P.refs.length,
+  }) : 0;
   const totalMicros = micros * (P.count || 1);
-  const costLabel = m && m.provider === 'local' ? 'Free' : formatUsdMicros(totalMicros, m ? m.provider : '');
+  let costLabel;
+  if (m && m.provider === 'local') costLabel = 'Free';
+  else if (m && (m.pricing_mode === 'hourly_pod' || m.pricing_mode === 'token_image')) costLabel = '~' + formatMoneyMicros(totalMicros) + ' est';
+  else costLabel = formatUsdMicros(totalMicros, m ? m.provider : '');
   return { disabled, reason, costLabel, m, effRefs, w, h };
 }
 
@@ -359,7 +377,15 @@ export function renderImagePanel(opts = {}) {
   const promptVal = linkedNote ? (noteText(linkedNote)) : P.prompt;
 
   const resOpts = supportedResolutions(m);
-  const fmtOpts = [['png', 'PNG'], ['jpeg', 'JPG']];
+  const isOpenAi = !!(m && (m.provider === 'openai' || m.pricing_mode === 'token_image'));
+  const isPodModel = !!(m && m.provider === 'runpod_pod');
+  if (P.background === 'transparent') P.format = 'png';
+  const fmtOpts = isOpenAi || String((m && m.formats) || '').includes('webp')
+    ? [['png', 'PNG'], ['jpeg', 'JPEG'], ['webp', 'WebP']]
+    : [['png', 'PNG'], ['jpeg', 'JPG']];
+  const oaQualityOpts = [['low', 'Low · draft'], ['medium', 'Medium · standard'], ['high', 'High'], ['xhigh', 'Extra high (costs ~2× high)'], ['max', 'Max · best detail (priciest)']];
+  const oaComplexityOpts = [['low', 'Low · focused edit'], ['medium', 'Medium'], ['high', 'High · complex layout']];
+  const oaBgOpts = [['auto', 'Auto'], ['transparent', 'Transparent (PNG)'], ['opaque', 'Opaque']];
 
   const hints = [];
   if (maxRefs === 0) {
@@ -376,17 +402,22 @@ export function renderImagePanel(opts = {}) {
       <div class="cs-ig-head-row">
         <select id="cs-ig-model" class="cs-ig-sel cs-ig-model" data-ig-change="model" title="Generation model">${modelOptionsHtmlRich(modelsForKind('frame').map(m => ({ ...m, label: String(m.label || m.id).replace(/\s*\(RunPod Public\)\s*/g, '') })), P.model, { kind: 'frame', allowLocal: true })}</select>
         <select class="cs-ig-sel cs-ig-res" data-ig-change="resolution" title="Resolution" ${resOpts.length <= 1 ? '' : ''}>
-          ${resOpts.map(r => `<option value="${esc(r)}" ${r === P.resolution ? 'selected' : ''}>${esc(r.toUpperCase())}</option>`).join('')}
+          ${resOpts.map(r => {
+            const lbl = isOpenAi ? `${r.toUpperCase()} · ${openaiSizeDimsJs(P.ratio, r).join('×')}` : r.toUpperCase();
+            return `<option value="${esc(r)}" ${P.resolution === r ? 'selected' : ''}>${esc(lbl)}</option>`;
+          }).join('')}
         </select>
         <select class="cs-ig-sel cs-ig-fmt" data-ig-change="format" title="Image format">
-          ${fmtOpts.map(([v, l]) => `<option value="${v}" ${P.format === v ? 'selected' : ''}>${l}</option>`).join('')}
+          ${fmtOpts.map(([v, l]) => `<option value="${v}" ${P.format === v ? 'selected' : ''} ${P.background === 'transparent' && v !== 'png' ? 'disabled' : ''}>${l}</option>`).join('')}
         </select>
         <button type="button" class="cs-ig-icon-btn ${P.showGear ? 'active' : ''}" data-ig-act="gear" title="Seed & negative prompt">${icon('settings', 15)}</button>
         <button type="button" class="cs-ig-icon-btn" data-ig-act="close" title="Close panel">${icon('x', 16)}</button>
       </div>
       ${badge ? `<div class="cs-ig-subhead"><span class="cs-ig-mode-pill">${esc(badge)}</span><span class="cs-ig-subhead-model">${m ? esc(String(m.label).replace(/\s*\(RunPod Public\)\s*/g, '')) : ''}</span></div>` : ''}
       <div class="cs-ig-gear-row" style="display:${P.showGear ? 'flex' : 'none'}">
-        <label>Seed <input type="number" class="cs-ig-inp cs-ig-seed" data-ig-input="seed" value="${esc(P.seed)}" title="Seed (-1 = random)" /></label>
+        ${m && m.supports_seed === false
+          ? '<span class="cs-ig-neg-off" style="font-size:11px;color:#6a6e77" title="OpenAI GPT Image 2.6 does not support seed">Seed not used by this model</span>'
+          : `<label>Seed <input type="number" class="cs-ig-inp cs-ig-seed" data-ig-input="seed" value="${esc(P.seed)}" title="Seed (-1 = random)" /></label>`}
         ${m && m.supports_negative === false ? '<span class="cs-ig-neg-off" style="font-size:11px;color:#6a6e77">Negative prompt not used by this model</span>' : `<label class="cs-ig-neg-lbl">Negative <input type="text" class="cs-ig-inp cs-ig-neg" data-ig-input="negative" value="${esc(P.negativePrompt)}" placeholder="Negative prompt…" /></label>`}
       </div>
     </div>
@@ -398,6 +429,32 @@ export function renderImagePanel(opts = {}) {
       </div>
       <div class="cs-ig-refs-strip" data-role="refstrip">${renderRefChipsHtml()}</div>
       ${hints.join('')}
+      ${isOpenAi ? `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin:6px 0;padding:7px 8px;background:#f6f8fb;border:1px solid #e4e9f2;border-radius:8px">
+        <label style="font-size:10.5px;color:#475467;font-weight:600">Quality
+          <select class="cs-ig-sel" data-ig-change="quality" style="display:block;margin-top:2px">${oaQualityOpts.map(([v, l]) => `<option value="${v}" ${(P.quality || 'medium') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        </label>
+        <label style="font-size:10.5px;color:#475467;font-weight:600">Complexity
+          <select class="cs-ig-sel" data-ig-change="complexity" style="display:block;margin-top:2px">${oaComplexityOpts.map(([v, l]) => `<option value="${v}" ${(P.complexity || 'medium') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        </label>
+        <label style="font-size:10.5px;color:#475467;font-weight:600">Background
+          <select class="cs-ig-sel" data-ig-change="background" style="display:block;margin-top:2px">${oaBgOpts.map(([v, l]) => `<option value="${v}" ${(P.background || 'auto') === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        </label>
+        <span style="font-size:10px;color:#6b7280;line-height:1.35;max-width:210px">Planning effort — no separate fee for complexity. Low recommended for simple edits. Token billing: final charge uses OpenAI usage.</span>
+      </div>` : ''}
+      ${isPodModel ? `<div style="margin:6px 0;padding:7px 8px;background:#f7f8fb;border:1px solid #e3e7f0;border-radius:8px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span style="font-size:11.5px;font-weight:600;color:#374151">LoRA stack <span style="font-weight:400;color:#6b7280">(${P.loras.length}/${P.model === 'h3-pod-image' ? 4 : 3})</span></span>
+          <div style="display:flex;gap:5px">
+            <button type="button" class="cs-ig-pill-btn" data-ig-act="open-lora-studio" style="font-size:10.5px">LoRA Studio</button>
+            <button type="button" class="cs-ig-pill-btn" data-ig-act="add-lora" style="font-size:11px;font-weight:600">+ Add LoRA</button>
+          </div>
+        </div>
+        ${P.loras.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">${P.loras.map((l, i) => `<span class="lora-chip" title="${esc(l.lora_id)}">
+          <span style="max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(l.name || String(l.lora_id).slice(0, 8))}</span>
+          <input type="number" min="0" max="2" step="0.05" value="${esc(l.strength)}" data-ig-lora-str="${i}" title="LoRA strength (0–2)" />
+          <button type="button" data-ig-lora-rm="${i}" title="Remove LoRA" style="border:none;background:none;cursor:pointer;color:#6b7280;font-size:14px;line-height:1;padding:0 2px">×</button>
+        </span>`).join('')}</div>` : '<div style="font-size:10.5px;color:#6b7280;margin-top:4px">Optional Civitai LoRA chain — family must match this model graph.</div>'}
+      </div>` : ''}
       ${linkedEdge ? `<div class="cs-ig-linked-row">${icon('link', 12)} <span>From connected text note</span> <button type="button" data-ig-act="disconnect" data-eid="${esc(linkedEdge.id)}">Disconnect</button></div>` : ''}
       <div class="cs-ig-prompt-wrap">
         <textarea id="cs-ig-prompt" class="cs-ig-prompt ${linkedEdge ? 'linked' : ''}" placeholder="${esc(placeholder)}" spellcheck="true">${esc(promptVal)}</textarea>
@@ -405,7 +462,7 @@ export function renderImagePanel(opts = {}) {
       </div>
       <div class="cs-ig-lint-host">${lintTipsHtml(promptVal)}</div>
       <div class="cs-ig-foot">
-        <span class="cs-ig-foot-left">${m ? esc(modelCostRangeLabel(m)) : ''}</span>
+        <span class="cs-ig-foot-left">${m ? esc(isOpenAi ? modelCostRangeLabel(m, { quality: P.quality || 'medium', width: rs.w, height: rs.h, promptLength: promptVal.length, refCount: P.refs.length }) : modelCostRangeLabel(m)) : ''}</span>
         <div class="cs-ig-foot-right">
           <button type="button" class="cs-ig-pill-btn cs-ig-ratio" data-ig-act="ratio" title="Aspect ratio">▭ ${esc(P.ratio)}</button>
           <button type="button" class="cs-ig-pill-btn cs-ig-style" data-ig-act="style" title="Visual style — click to change">${styleChipInnerHtml()}</button>
@@ -689,7 +746,17 @@ async function runPanelGenerate() {
   if (P.model === 'minimax-h3-image' || (m && m.id === 'minimax-h3-image')) {
     if (!(await ensureH3ImageTermsAccepted())) return;
   }
+  if (!(await ensurePodTermsForModel(P.model))) return;
   const negForRun = (m && m.supports_negative === false) ? '' : (P.negativePrompt || '');
+  const fmtForRun = P.background === 'transparent' ? 'png' : P.format;
+  const extraParams = {
+    quality: P.quality || 'medium',
+    complexity: P.complexity || 'medium',
+    background: P.background || 'auto',
+  };
+  if (m && m.provider === 'runpod_pod') {
+    extraParams.loras = P.loras.map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(x => x.lora_id);
+  }
   P.running = true;
   updateRunAndLintOnly();
   try {
@@ -715,7 +782,8 @@ async function runPanelGenerate() {
         const ph = await api('/api/v1/generations/placeholder', 'POST', {
           project_id: S.projectId, scene_id: (anchor && anchor.scene_id) || S.activeSceneId || '',
           canvas_id: (anchor && anchor.canvas_id) || '', model: P.model, provider: m.provider, title: 'Image',
-          aspect_ratio: P.ratio, resolution: P.resolution, format: P.format,
+          aspect_ratio: P.ratio, resolution: P.resolution, format: fmtForRun,
+          ...extraParams,
         });
         gid = ph.gen_id;
         P.genId = gid;
@@ -723,7 +791,7 @@ async function runPanelGenerate() {
       }
       const body = {
         prompt, model: P.model, provider: m.provider,
-        width: rs.w, height: rs.h, aspect_ratio: P.ratio, resolution: P.resolution, format: P.format,
+        width: rs.w, height: rs.h, aspect_ratio: P.ratio, resolution: P.resolution, format: fmtForRun,
         count: P.count, negative_prompt: negForRun, refs: P.refs.map(r => {
           const o = { role: r.role || 'reference' };
           if (r.node_id) o.node_id = r.node_id;
@@ -732,8 +800,9 @@ async function runPanelGenerate() {
         }),
         edit_mode: '', style_prompt_override: P.styleOverride || '',
         source_node_id: P.sourceNodeId || '',
+        ...extraParams,
       };
-      if (P.seed !== '' && P.seed !== null && Number(P.seed) >= 0) body.seed = Number(P.seed);
+      if (m.supports_seed !== false && P.seed !== '' && P.seed !== null && Number(P.seed) >= 0) body.seed = Number(P.seed);
       res = await api(`/api/v1/generations/${encodeURIComponent(gid)}/run-panel`, 'POST', body);
     } else {
       const srcNode = P.sourceNodeId ? CV.nodes.get(P.sourceNodeId) : null;
@@ -742,14 +811,20 @@ async function runPanelGenerate() {
         project_id: S.projectId, scene_id: (srcNode && srcNode.scene_id) || (anchor && anchor.scene_id) || S.activeSceneId || '',
         source_node_id: P.sourceNodeId, source_url: sourceImgUrl, edit_mode: P.editMode || 'edit',
         prompt, model: P.model, provider: m.provider,
-        width: rs.w, height: rs.h, aspect_ratio: P.ratio, resolution: P.resolution, format: P.format,
+        width: rs.w, height: rs.h, aspect_ratio: P.ratio, resolution: P.resolution, format: fmtForRun,
         count: P.count, refs: extraRefs, negative_prompt: negForRun, style_prompt_override: P.styleOverride || '',
+        ...extraParams,
       });
     }
 
     if (res && res.approval_id) {
       toast('Staged for approval — review in Approvals or press Run on the staged card', false, 4800);
     } else if (m.provider === 'local') {
+      toast('Rendering locally on this machine…');
+    } else if (m.provider === 'openai') {
+      toast('Running on OpenAI GPT Image 2.6…');
+    } else if (m.provider === 'runpod_pod') {
+      toast('Queued on RunPod Pod — auto-starts pod and stops when idle (hourly GPU billing)…', false, 5200);
       toast('Rendering locally on this machine…');
     } else if (P.model === 'minimax-h3-image') {
       toast('Running MiniMax H3 Image on RunPod…');
@@ -793,8 +868,22 @@ export function openImagePanel(opts = {}) {
   P.model = ensureUsableModel(opts.model || g?.model || '', isEdit);
   P.resolution = opts.resolution || params.resolution || '1k';
   normalizeResolution();
+  P.quality = opts.quality || params.quality || 'medium';
+  P.complexity = opts.complexity || params.complexity || 'medium';
+  P.background = opts.background || params.background || 'auto';
   P.format = opts.format || params.format || (g && g.format) || 'png';
-  if (!['png', 'jpeg'].includes(P.format)) P.format = 'png';
+  if (P.background === 'transparent') P.format = 'png';
+  else if (!['png', 'jpeg', 'webp'].includes(P.format)) P.format = 'png';
+  const rawLoras = Array.isArray(opts.loras) ? opts.loras : (Array.isArray(params.loras) ? params.loras : []);
+  P.loras = rawLoras.map(l => ({ lora_id: String(l.lora_id || l.id || ''), strength: Number(l.strength !== undefined ? l.strength : 1), name: l.name || '', family: l.family || '' })).filter(l => l.lora_id);
+  if (P.loras.length && P.loras.some(l => !l.name)) {
+    const curLoras = P.loras;
+    api('/api/v1/runpod-pod/loras').then(rows => {
+      const arr = Array.isArray(rows) ? rows : ((rows && rows.items) || []);
+      for (const l of curLoras) { const hit = arr.find(r => r.id === l.lora_id); if (hit) { l.name = hit.name || hit.file_name; l.family = l.family || hit.family; } }
+      if (P.open) renderImagePanel({ keepFocus: true });
+    }).catch(() => {});
+  }
   P.ratio = opts.ratio || params.aspect_ratio || lsGet('cvLastRatio', '') || (S.bundle && S.bundle.project && S.bundle.project.aspect_ratio) || '16:9';
   if (!ASPECT_LIST.includes(P.ratio)) P.ratio = '16:9';
   P.count = Math.max(1, Math.min(8, Number(opts.count || 1) || 1));
@@ -866,6 +955,13 @@ export function initImageStudioPanel() {
       renderImagePanel();
       return;
     }
+    const rmLora = e.target.closest('[data-ig-lora-rm]');
+    if (rmLora) {
+      const idx = Number(rmLora.dataset.igLoraRm);
+      if (idx >= 0 && idx < P.loras.length) P.loras.splice(idx, 1);
+      renderImagePanel({ keepFocus: false });
+      return;
+    }
     const b = e.target.closest('[data-ig-act]');
     if (!b) return;
     const act = b.dataset.igAct;
@@ -876,6 +972,14 @@ export function initImageStudioPanel() {
     else if (act === 'ratio') { openRatioMenu(b); }
     else if (act === 'style') { openStyleExplorer(); }
     else if (act === 'run') { await runPanelGenerate(); }
+    else if (act === 'add-lora') {
+      const fam = P.model === 'h3-pod-image' ? 'h3image' : (P.model === 'ltx-pod-video' ? 'ltx' : 'h3');
+      openLoraStackPicker(fam, P.loras, next => {
+        P.loras = Array.isArray(next) ? next : [];
+        if (P.open) renderImagePanel({ keepFocus: false });
+      }, { zIndex: 1010 });
+    }
+    else if (act === 'open-lora-studio') { openLoraStudio({ zIndex: 1010 }); }
     else if (act === 'refine') {
       const anchor = P.anchorNodeId ? CV.nodes.get(P.anchorNodeId) : null;
       refinePromptModal({
@@ -935,12 +1039,26 @@ export function initImageStudioPanel() {
       if (m && m.available) P.model = m.id;
       normalizeResolution();
       if (P.refs.length > maxSelectableRefs() && maxModelRefs() > 0) P.refs = P.refs.slice(0, maxSelectableRefs());
-      renderImagePanel();
+      if (m && m.provider === 'runpod_pod') {
+        const fam = P.model === 'h3-pod-image' ? 'h3image' : 'h3';
+        P.loras = P.loras.filter(l => !l.family || l.family === fam);
+      }
+      renderImagePanel({ keepFocus: true });
     } else if (kind === 'resolution') {
       P.resolution = t.value;
-      updateRunAndLintOnly();
+      if (isOpenAiPanel()) renderImagePanel({ keepFocus: true });
+      else updateRunAndLintOnly();
+    } else if (kind === 'quality') {
+      P.quality = t.value;
+      renderImagePanel({ keepFocus: true });
+    } else if (kind === 'complexity') {
+      P.complexity = t.value;
+    } else if (kind === 'background') {
+      P.background = t.value;
+      if (P.background === 'transparent') P.format = 'png';
+      renderImagePanel({ keepFocus: true });
     } else if (kind === 'format') {
-      P.format = t.value;
+      P.format = P.background === 'transparent' ? 'png' : t.value;
     } else if (kind === 'count') {
       P.count = Math.max(1, Math.min(8, Number(t.value) || 1));
       updateRunAndLintOnly();
@@ -952,6 +1070,11 @@ export function initImageStudioPanel() {
     if (!t || !t.dataset || !P.open) return;
     const panel = document.getElementById('cv-imgpanel');
     if (!panel || !panel.contains(t)) return;
+    if (t.dataset.igLoraStr !== undefined) {
+      const l = P.loras[Number(t.dataset.igLoraStr)];
+      if (l) l.strength = Math.max(0, Math.min(2, Number(t.value) || 0));
+      return;
+    }
     const kind = t.dataset.igInput;
     if (kind === 'seed') {
       P.seed = t.value.trim() === '' ? -1 : Number(t.value);
@@ -989,7 +1112,7 @@ export function initImageStudioPanel() {
   // Capture-phase Escape so closing #cv-imgpanel never wipes selection or text notes via app.js handlers
   window.addEventListener('keydown', e => {
     if (!P.open || e.key !== 'Escape') return;
-    if (document.querySelector('.cs-backdrop, .cs-float-root, .cs-ref-pop, .cs-popover, .modal-backdrop')) return;
+    if (document.querySelector('.cs-backdrop, .cs-float-root, .cs-ref-pop, .cs-popover, .modal-backdrop, [data-pod-ui]')) return;
     if (document.querySelector('.exm-pop')) return;
     if (mention && mention.items.length && e.target && e.target.id === 'cs-ig-prompt') return;
     e.preventDefault();
@@ -1006,4 +1129,5 @@ export function initImageStudioPanel() {
   window.addEventListener('flick:escape', () => { if (P.open) closeImagePanel(); });
   window.addEventListener('flick-canvas-redraw', () => { if (P.open) positionImagePanel(); });
   window.addEventListener('flick:style-changed', () => { styleRefCache = ''; if (P.open) renderImagePanel(); });
+  window.addEventListener('flick:currency-changed', () => { if (P.open) renderImagePanel({ keepFocus: true }); });
 }

@@ -1,5 +1,5 @@
 import { api, esc, icon, toast, openModal, closeModal, showCtxMenu, hideCtxMenu, mediaUrl, debounce } from './api.js';
-import { S, isInputFocused } from './state.js';
+import { S, isInputFocused, applySettingsToState } from './state.js';
 import { renderStoryView, toggleFloatingStory, refreshFloatingStory, loadStoryData } from './views_story.js';
 import { renderStoryboardView, loadStoryboardData, openTakesModal, openPlanModal, stageItemsModal } from './views_storyboard.js';
 import { renderSceneCanvasView, updateCanvasFromServer } from './views_canvas.js';
@@ -11,6 +11,7 @@ import { renderStudioHome, renderActBoard, openCreateProjectModal, openAddSceneM
 import './ui_ext.js';
 import './share_shell.js';
 import { openExploreStylesModal } from './cv_image_studio.js';
+import { openPodStudio } from './pod_studio.js';
 
 window.__appCtxMenu = showCtxMenu;
 
@@ -399,10 +400,32 @@ function openSettingsModal() {
         <label class="field-label">MiniMax H3 Image serverless endpoint ID (ComfyUI on RunPod)</label><input class="inp" id="set-rp-h3" value="${esc(st.runpod_h3_ep || '')}" placeholder="Endpoint ID for MiniMax H3 Image (blank = use image endpoint)" style="width:100%">
         <div style="font-size:11px;color:var(--text-2);margin-top:3px;line-height:1.45">Leave blank to use your main image endpoint below — it must have MiniMax H3 Image weights installed. <a href="https://www.runpod.io/blog/minimax-h3-image-runpod-comfyui" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">H3 Image on RunPod guide ↗</a></div>
         <label class="field-label">Main ComfyUI image serverless endpoint ID (fallback for H3 Image)</label><input class="inp" id="set-rp-img" value="${esc(st.runpod_img_ep || '')}" placeholder="Optional image ComfyUI endpoint ID" style="width:100%">
-        <label class="field-label">Video (Wan 2.2 I2V) serverless endpoint ID</label><input class="inp" id="set-rp-vid" value="${esc(st.runpod_vid_ep || '')}" placeholder="Private video endpoint ID (video generation — later)" style="width:100%">
+        <label class="field-label">Video (Wan 2.2 I2V) serverless endpoint ID</label><input class="inp" id="set-rp-vid" value="${esc(st.runpod_vid_ep || '')}" placeholder="Wan 2.2 I2V serverless video endpoint ID" style="width:100%">
         <div style="display:flex;gap:8px;align-items:center;margin-top:12px">
           <button class="btn sm" id="set-test-rp">Test RunPod connection</button>
           <span id="set-rp-test-out" class="muted" style="font-size:11px"></span>
+        </div>
+        <div style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+          <div><b style="color:var(--teal)">RunPod Pod lane (H3 Video / H3 Image / LTX 2.5)</b></div>
+          <div class="muted" style="font-size:11px;line-height:1.5;margin-top:3px">Managed GPU pod on one persistent network volume — hourly GPU billing with auto-stop, LoRAs and volume files.</div>
+          <button type="button" class="btn sm primary" id="set-open-pod-studio" style="margin-top:8px">RunPod Pod Studio…</button>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+            <button type="button" class="btn sm" id="set-open-wf-library">Workflow library…</button>
+            <button type="button" class="btn sm" id="set-import-wf">Import ComfyUI workflow…</button>
+          </div>
+          <div style="font-size:11px;color:var(--text-2);margin-top:4px;line-height:1.45">Import ComfyUI API-format JSON workflows to add custom image/video models to model dropdowns. Resolve weights and run preflight from the Workflow library.</div>
+          <label class="field-label">Hugging Face token (for LTX 2.5 gated weights)</label>
+          <div style="display:flex;gap:6px;align-items:center">
+            <input type="password" class="inp" id="set-hf-token" placeholder="${st.has_hf_token ? 'Saved — leave blank to keep' : 'Not saved — hf_…'}" style="flex:1;min-width:0" autocomplete="off">
+            ${st.has_hf_token ? '<button type="button" class="btn sm" id="set-clear-hf" title="Clear saved Hugging Face token">Clear</button>' : ''}
+          </div>
+          <div style="font-size:11px;color:var(--text-2);margin-top:3px;line-height:1.45">Needed for LTX 2.5 weights from Lightricks — accept the license on Hugging Face for your HF account.</div>
+          <label class="field-label">Civitai API key (LoRA downloads on pod)</label>
+          <div style="display:flex;gap:6px;align-items:center">
+            <input type="password" class="inp" id="set-civitai-key" placeholder="${st.has_civitai_key ? 'Saved — leave blank to keep' : 'Not saved — Civitai API key'}" style="flex:1;min-width:0" autocomplete="off">
+            ${st.has_civitai_key ? '<button type="button" class="btn sm" id="set-clear-civ" title="Clear saved Civitai API key">Clear</button>' : ''}
+          </div>
+          <div style="font-size:11px;color:var(--text-2);margin-top:3px;line-height:1.45">Required to download Civitai LoRAs — free from Civitai account settings → API keys.</div>
         </div>
       </div>
       <div style="border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg-1)">
@@ -410,7 +433,15 @@ function openSettingsModal() {
         <div class="muted" style="font-size:12px;line-height:1.6;margin-top:10px">Image generation uses <b>RunPod Public Endpoints</b> (Flux, Qwen, Seedream, Nano Banana, P-Image, Z-Image) plus <b>MiniMax H3 Image</b> on your RunPod Serverless ComfyUI endpoint (T2I &amp; multi-reference edit up to 16 refs, native audio-free stills, 4 MP grid). Model costs are shown in every model dropdown.</div>
         <div class="muted" style="font-size:11.5px;line-height:1.6;margin-top:10px">Studio Concept Art (Local preview) stays available offline at $0. Adjust Color and Upscale also run locally at $0.</div>
         <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
+          <div class="pc-between" style="display:flex;justify-content:space-between;align-items:center"><b style="color:#1b7a6f">OpenAI GPT Image 2.6 (Flare &amp; Sunburst)</b><span class="badge ${st.has_openai ? 'green' : ''}">${st.has_openai ? 'Key saved ' + esc(st.openai_mask || '') : 'OpenAI key needed'}</span></div>
+          <label class="field-label">OpenAI API key (image generation &amp; edits, billed in USD)</label><input type="password" class="inp" id="set-openai-key" placeholder="${st.has_openai ? 'Saved — leave blank to keep' : 'sk-…'}" style="width:100%" autocomplete="off">
+          <label class="field-label">OpenAI image model</label><select class="sel" id="set-openai-model" style="width:100%">
+            <option value="gpt-image-2.6-flare" ${(st.openai_model || 'gpt-image-2.6-flare') === 'gpt-image-2.6-flare' ? 'selected' : ''}>GPT Image 2.6 Flare — Fast (default)</option>
+            <option value="gpt-image-2.6-sunburst" ${st.openai_model === 'gpt-image-2.6-sunburst' ? 'selected' : ''}>GPT Image 2.6 Sunburst — Detailed</option>
+          </select>
+          <div style="font-size:11px;color:var(--text-2);margin-top:3px;line-height:1.45">OpenAI organization verification may be required before GPT Image API calls succeed (<a href="https://platform.openai.com/settings/organization/general" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">OpenAI org settings ↗</a>). Token prices are estimated in ₹ at the current FX rate.</div>
           <label class="field-label">ElevenLabs API key (voice, optional)</label><input type="password" class="inp" id="set-eleven-key" placeholder="${st.has_eleven ? esc(st.eleven_mask || 'Saved — leave blank to keep') : 'Leave blank to skip'}" style="width:100%">
+          <div style="font-size:11px;color:var(--text-2);margin-top:3px;line-height:1.45">Used for real TTS speech generation in Video Editor <b>Add audio</b> and the video Sound panel.</div>
         </div>
       </div>
       <div style="border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg-1)">
@@ -431,6 +462,11 @@ function openSettingsModal() {
         <select class="sel" id="set-def-prov" style="width:100%">
           ${[['local', 'Studio Local (offline preview, $0)'], ['runpod', 'RunPod Public Endpoints (AI images)']].map(([v, l]) => `<option value="${v}" ${defProv === v ? 'selected' : ''}>${l}</option>`).join('')}
         </select>
+        <label class="field-label" style="margin-top:12px">Price display currency</label>
+        <select class="sel" id="set-currency" style="width:100%">
+          <option value="INR" ${(st.currency_display || 'INR') === 'INR' ? 'selected' : ''}>₹ INR — Indian Rupees (converted at ₹${((Number(st.usd_inr_milli) || 93631) / 1000).toFixed(2)}/$)</option>
+          <option value="USD" ${st.currency_display === 'USD' ? 'selected' : ''}>$ USD — US Dollars (billing currency)</option>
+        </select>
         <div class="muted" style="font-size:11px;margin-top:10px">Keys are stored locally in the studio database and only sent to the provider you choose.</div>
         <button class="btn sm danger" id="set-clear-keys" style="margin-top:14px">Clear saved API keys</button>
       </div>
@@ -438,14 +474,61 @@ function openSettingsModal() {
   `, `<button class="btn ghost" id="set-cancel">Cancel</button><button class="btn primary" id="set-save">Save settings</button>`, 'wide');
 
   document.getElementById('set-cancel').onclick = closeModal;
+  const podStudioBtn = document.getElementById('set-open-pod-studio');
+  if (podStudioBtn) podStudioBtn.onclick = () => {
+    try { openPodStudio({ zIndex: 1000 }); }
+    catch (e) { toast(e.message || 'Could not open Pod Studio', true); }
+  };
+  const refreshModelsAfterWf = async () => {
+    S.models = await api('/api/v1/models').catch(() => S.models);
+  };
+  const wfLibBtn = document.getElementById('set-open-wf-library');
+  if (wfLibBtn) wfLibBtn.onclick = () => {
+    import('./pod_workflows_ui.js')
+      .then(m => m.openWorkflowLibraryModal({ onSaved: refreshModelsAfterWf }))
+      .catch(e => toast(e.message || 'Could not open Workflow library', true));
+  };
+  const wfImpBtn = document.getElementById('set-import-wf');
+  if (wfImpBtn) wfImpBtn.onclick = () => {
+    import('./pod_workflows_ui.js')
+      .then(m => m.openImportWorkflowModal({ onSaved: refreshModelsAfterWf }))
+      .catch(e => toast(e.message || 'Could not open Import workflow', true));
+  };
+  const clearHfBtn = document.getElementById('set-clear-hf');
+  if (clearHfBtn) clearHfBtn.onclick = async () => {
+    if (!confirm('Clear the saved Hugging Face token? LTX 2.5 pod weights cannot download until a new token is saved. Undo by re-entering your token in Settings.')) return;
+    try {
+      const saved = await api('/api/v1/settings', 'POST', { clear_hf_token: true });
+      applySettingsToState(saved);
+      S.models = await api('/api/v1/models').catch(() => S.models);
+      closeModal(); openSettingsModal();
+      toast('Hugging Face token cleared — re-enter in Settings and Save to restore');
+    } catch (e) { toast(e.message || 'Could not clear Hugging Face token', true, 5000); }
+  };
+  const clearCivBtn = document.getElementById('set-clear-civ');
+  if (clearCivBtn) clearCivBtn.onclick = async () => {
+    if (!confirm('Clear the saved Civitai API key? LoRA downloads will require entering it again in Settings.')) return;
+    try {
+      const saved = await api('/api/v1/settings', 'POST', { clear_civitai_key: true });
+      applySettingsToState(saved);
+      S.models = await api('/api/v1/models').catch(() => S.models);
+      closeModal(); openSettingsModal();
+      toast('Civitai API key cleared — re-enter in Settings and Save to restore');
+    } catch (e) { toast(e.message || 'Could not clear Civitai API key', true, 5000); }
+  };
   document.getElementById('set-save').onclick = async () => {
     try {
-      S.settings = await api('/api/v1/settings', 'POST', {
+      const saved = await api('/api/v1/settings', 'POST', {
         runpod_key: document.getElementById('set-rp-key').value,
         runpod_h3_ep: document.getElementById('set-rp-h3').value,
         clear_runpod_h3_ep: !document.getElementById('set-rp-h3').value.trim(),
         runpod_img_ep: document.getElementById('set-rp-img').value,
         runpod_vid_ep: document.getElementById('set-rp-vid').value,
+        openai_key: document.getElementById('set-openai-key').value,
+        openai_model: document.getElementById('set-openai-model').value,
+        hf_token: document.getElementById('set-hf-token').value,
+        civitai_key: document.getElementById('set-civitai-key').value,
+        currency_display: document.getElementById('set-currency').value || 'INR',
         eleven_key: document.getElementById('set-eleven-key').value,
         llm_key: document.getElementById('set-llm-key').value,
         llm_base: document.getElementById('set-llm-base').value,
@@ -453,7 +536,9 @@ function openSettingsModal() {
         llm_mode: document.getElementById('set-llm-mode').value,
         default_provider: document.getElementById('set-def-prov').value,
       });
+      applySettingsToState(saved);
       S.models = await api('/api/v1/models').catch(() => S.models);
+      try { window.dispatchEvent(new CustomEvent('flick:currency-changed')); } catch {}
       closeModal(); toast('Settings saved');
     } catch (e) { toast(e.message, true, 5000); }
   };
@@ -461,7 +546,8 @@ function openSettingsModal() {
     const out = document.getElementById('set-rp-test-out');
     out.textContent = 'Testing…';
     try {
-      S.settings = await api('/api/v1/settings', 'POST', { runpod_key: document.getElementById('set-rp-key').value, runpod_vid_ep: document.getElementById('set-rp-vid').value });
+      const saved = await api('/api/v1/settings', 'POST', { runpod_key: document.getElementById('set-rp-key').value, runpod_vid_ep: document.getElementById('set-rp-vid').value });
+      applySettingsToState(saved);
       S.models = await api('/api/v1/models').catch(() => S.models);
       const r = await api('/api/v1/runpod/test', 'POST', {});
       const isOk = !!(r && (r.ok !== false && (r.ok || r.jobs || r.workers || r.status || Object.keys(r).length)));
@@ -476,7 +562,8 @@ function openSettingsModal() {
   };
   document.getElementById('set-clear-keys').onclick = async () => {
     if (!confirm('Clear all saved API keys? Local models keep working.')) return;
-    S.settings = await api('/api/v1/settings', 'POST', { clear_keys: true });
+    const saved = await api('/api/v1/settings', 'POST', { clear_keys: true });
+    applySettingsToState(saved);
     S.models = await api('/api/v1/models').catch(() => S.models);
     closeModal(); openSettingsModal();
   };
@@ -520,6 +607,7 @@ function openCommandPalette() {
     { label: 'Add scene', act: () => openAddSceneModal() },
     { label: 'Toggle floating Story panel', act: () => toggleFloatingStory() },
     { label: 'Settings & API keys', act: openSettingsModal },
+    { label: 'RunPod Pod Studio (volumes, pods, LoRAs, files)', act: () => openPodStudio({ zIndex: 1000 }) },
     { label: 'Undo last change', act: undoProject },
   );
   openModal('Command Palette', `
@@ -588,6 +676,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
+    if (document.querySelector('[data-pod-ui]')) return;
     if (document.querySelector('.modal-backdrop')) { closeModal(); return; }
     hideCtxMenu();
     const fst = document.getElementById('floating-story');
@@ -641,7 +730,7 @@ async function boot() {
     ]);
     S.projects = projects || [];
     S.models = models || [];
-    S.settings = settings || {};
+    applySettingsToState(settings || {});
     if (!S.projects.length) {
       // No project — create starter film
       const p = await api('/api/v1/projects', 'POST', { name: 'My First Feature', logline: '', genre: 'Cinematic drama' });

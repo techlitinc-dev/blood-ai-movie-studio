@@ -116,6 +116,143 @@ CREATE INDEX IF NOT EXISTS episodes_proj_idx ON episodes(project_id, ord);
 CREATE INDEX IF NOT EXISTS scene_episodes_ep_idx ON scene_episodes(episode_id);
 CREATE INDEX IF NOT EXISTS story_block_scenes_sc_idx ON story_block_scenes(scene_id);"
     out.push(sql.Migration { version: 9, name: "studio_series_episodes_and_links", up: v9 })
+    let v10 = "CREATE TABLE pod_volume(
+  id TEXT PRIMARY KEY,
+  volume_id TEXT NOT NULL DEFAULT '',
+  volume_name TEXT NOT NULL DEFAULT 'flick-models',
+  data_center TEXT NOT NULL DEFAULT '',
+  volume_type TEXT NOT NULL DEFAULT 'STANDARD',
+  size_gb INTEGER NOT NULL DEFAULT 150,
+  std_price_per_gb_month_micros INTEGER NOT NULL DEFAULT 90000,
+  created_ns INTEGER NOT NULL DEFAULT 0,
+  updated_ns INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE pod_cloud(
+  id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL DEFAULT 'auto',
+  volume_mount_path TEXT NOT NULL DEFAULT '/workspace',
+  pod_id TEXT NOT NULL DEFAULT '',
+  pod_name TEXT NOT NULL DEFAULT '',
+  pending_pod_name TEXT NOT NULL DEFAULT '',
+  owned_by_flick INTEGER NOT NULL DEFAULT 0,
+  allow_auto_terminate INTEGER NOT NULL DEFAULT 1,
+  auto_terminate INTEGER NOT NULL DEFAULT 1,
+  pod_token TEXT NOT NULL DEFAULT '',
+  gate_url TEXT NOT NULL DEFAULT '',
+  gpu_id TEXT NOT NULL DEFAULT '',
+  gpu_per_hour_micros INTEGER NOT NULL DEFAULT 1090000,
+  status TEXT NOT NULL DEFAULT 'idle',
+  stage TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
+  percent INTEGER NOT NULL DEFAULT 0,
+  selected INTEGER NOT NULL DEFAULT 0,
+  nodes_verified INTEGER NOT NULL DEFAULT 0,
+  last_activity_ns INTEGER NOT NULL DEFAULT 0,
+  next_hb_ns INTEGER NOT NULL DEFAULT 0,
+  next_poll_ns INTEGER NOT NULL DEFAULT 0,
+  next_reconcile_ns INTEGER NOT NULL DEFAULT 0,
+  next_lease_extend_ns INTEGER NOT NULL DEFAULT 0,
+  stop_at_iso TEXT NOT NULL DEFAULT '',
+  prewarm_until_ns INTEGER NOT NULL DEFAULT 0,
+  pin_until_ns INTEGER NOT NULL DEFAULT 0,
+  last_family TEXT NOT NULL DEFAULT '',
+  error_pod_delete_at_ns INTEGER NOT NULL DEFAULT 0,
+  session_est_cost_micros INTEGER NOT NULL DEFAULT 0,
+  run_started_ns INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  created_ns INTEGER NOT NULL DEFAULT 0,
+  updated_ns INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE pod_lora_library(
+  id TEXT PRIMARY KEY,
+  site TEXT NOT NULL DEFAULT 'safe',
+  model_id INTEGER NOT NULL DEFAULT 0,
+  version_id INTEGER NOT NULL DEFAULT 0,
+  name TEXT NOT NULL DEFAULT '',
+  version_name TEXT NOT NULL DEFAULT '',
+  base_model TEXT NOT NULL DEFAULT '',
+  family TEXT NOT NULL DEFAULT '',
+  rel_path TEXT NOT NULL DEFAULT '',
+  file_name TEXT NOT NULL DEFAULT '',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  sha256 TEXT NOT NULL DEFAULT '',
+  local_cache_path TEXT NOT NULL DEFAULT '',
+  on_volume INTEGER NOT NULL DEFAULT 0,
+  trigger_words_json TEXT NOT NULL DEFAULT '[]',
+  default_strength REAL NOT NULL DEFAULT 1.0,
+  auto_trigger INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'downloading',
+  progress INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  commercial_use TEXT NOT NULL DEFAULT '',
+  created_ns INTEGER NOT NULL DEFAULT 0,
+  updated_ns INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE pod_uploads(
+  upload_id TEXT PRIMARY KEY,
+  file_name TEXT NOT NULL DEFAULT '',
+  target_relpath TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT 'loras',
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  chunk_sha256_json TEXT NOT NULL DEFAULT '[]',
+  transport TEXT NOT NULL DEFAULT 's3',
+  s3_upload_id TEXT NOT NULL DEFAULT '',
+  parts_json TEXT NOT NULL DEFAULT '[]',
+  bytes_staged INTEGER NOT NULL DEFAULT 0,
+  bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'uploading',
+  lora_family TEXT NOT NULL DEFAULT '',
+  overwrite INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  created_ns INTEGER NOT NULL DEFAULT 0,
+  updated_ns INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO pod_volume(id) VALUES ('shared');
+INSERT OR IGNORE INTO pod_cloud(id) VALUES ('default');"
+    out.push(sql.Migration { version: 10, name: "runpod_pod_cloud_loras_uploads", up: v10 })
+    let v11 = "CREATE TABLE pod_workflows(
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'frame',
+  capability TEXT NOT NULL DEFAULT 'general',
+  graph_template TEXT NOT NULL DEFAULT '{}',
+  bindings_json TEXT NOT NULL DEFAULT '{}',
+  extra_params_json TEXT NOT NULL DEFAULT '[]',
+  models_json TEXT NOT NULL DEFAULT '[]',
+  filename_aliases_json TEXT NOT NULL DEFAULT '{}',
+  node_packs_json TEXT NOT NULL DEFAULT '[]',
+  static_images_json TEXT NOT NULL DEFAULT '[]',
+  max_refs INTEGER NOT NULL DEFAULT 0,
+  frame_mode TEXT NOT NULL DEFAULT 'literal',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_ns INTEGER NOT NULL DEFAULT 0,
+  updated_ns INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE media_jobs(
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT '',
+  src_path TEXT NOT NULL DEFAULT '',
+  src_take_id TEXT NOT NULL DEFAULT '',
+  asset_kind TEXT NOT NULL DEFAULT 'video',
+  params_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'queued',
+  out_asset_path TEXT NOT NULL DEFAULT '',
+  out_thumb_path TEXT NOT NULL DEFAULT '',
+  out_take_id TEXT NOT NULL DEFAULT '',
+  node_id TEXT NOT NULL DEFAULT '',
+  canvas_id TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  created_ns INTEGER NOT NULL DEFAULT 0,
+  updated_ns INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE timeline_clip_audio(
+  clip_id TEXT PRIMARY KEY,
+  audio_clip_id TEXT NOT NULL DEFAULT '',
+  orig_volume REAL NOT NULL DEFAULT 1
+);"
+    out.push(sql.Migration { version: 11, name: "pod_workflows_media_jobs_timeline_audio", up: v11 })
     out
 }
 

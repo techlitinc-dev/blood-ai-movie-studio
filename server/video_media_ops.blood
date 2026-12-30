@@ -1,0 +1,1009 @@
+namespace server
+
+@derive(std.Json)
+pub struct MediaJobStartOut {
+    pub job_id: str = "",
+    pub node_id: str = "",
+    pub label: str = "",
+    pub status: str = "queued",
+}
+
+@derive(std.Json)
+pub struct StripSoundOut {
+    pub take_id: str = "",
+    pub asset_path: str = "",
+    pub thumb_path: str = "",
+    pub node_id: str = "",
+    pub label: str = "",
+}
+
+@derive(sql.Row, std.Json)
+pub struct MediaJobRow {
+    pub id: str,
+    pub project_id: str,
+    pub kind: str,
+    pub src_path: str,
+    pub src_take_id: str,
+    pub asset_kind: str,
+    pub params_json: str,
+    pub status: str,
+    pub out_asset_path: str,
+    pub out_thumb_path: str,
+    pub out_take_id: str,
+    pub node_id: str,
+    pub canvas_id: str,
+    pub error: str,
+    pub created_ns: i64,
+    pub updated_ns: i64,
+}
+
+@derive(std.Json)
+priv struct VmoJobParams {
+    pub base_label: str = "",
+    pub trim_in_ms: i64 = 0,
+    pub trim_out_ms: i64 = 0,
+    pub target_height: i64 = 0,
+    pub target_width: i64 = 0,
+    pub fps: i64 = 12,
+    pub width_px: i64 = 640,
+    pub audio_path: str = "",
+    pub keep_dialogue: bool = true,
+    pub volume_pct: i64 = 100,
+    pub title: str = "",
+    pub scene_id: str = "",
+    pub near_node_id: str = "",
+    pub duration_ms: i64 = 0,
+    pub base_name: str = "",
+    pub take_idx: i64 = 1,
+    pub webm_path: str = "",
+    pub ext_path: str = "",
+    pub direction: str = "after",
+}
+
+@derive(sql.Row)
+priv struct VmoCanvasLookup {
+    pub id: str,
+    pub scene_id: str,
+    pub project_id: str,
+}
+
+@derive(sql.Row)
+priv struct VmoScenePid {
+    pub id: str,
+    pub project_id: str,
+}
+
+@derive(sql.Row)
+priv struct VmoCountRow {
+    pub n: i64,
+}
+
+@derive(sql.Row)
+priv struct VmoMetaJsonRow {
+    pub meta_json: str,
+}
+
+@derive(sql.Row)
+priv struct VmoExtGenRow {
+    pub id: str,
+    pub take_id: str,
+    pub params_json: str,
+}
+
+@derive(std.Json)
+priv struct VmoProbeStream {
+    pub codec_type: str = "",
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct VmoProbeStreams {
+    pub streams: Vec<VmoProbeStream> = [],
+}
+
+@derive(std.Json)
+priv struct VmoTrimMeta {
+    pub trimmed_from: str = "",
+    pub trim_range_ms: Vec<i64> = [],
+    pub source: str = "local_media_job",
+}
+
+@derive(std.Json)
+priv struct VmoStripMeta {
+    pub sound_stripped: bool = true,
+    pub source: str = "local_media_job",
+}
+
+@derive(std.Json)
+priv struct VmoExtendMeta {
+    pub extended_from: str = "",
+    pub extend_join: bool = true,
+}
+
+@derive(std.Json)
+priv struct VmoMixMeta {
+    pub mixed_audio_path: str = "",
+    pub keep_dialogue: bool = true,
+    pub volume_pct: i64 = 100,
+    pub source: str = "local_media_job",
+}
+
+@derive(std.Json)
+priv struct VmoUpscaleMeta {
+    pub upscaled_from: str = "",
+    pub target_height: i64 = 1080,
+    pub local_lanczos_unsharp: bool = true,
+}
+
+pub fn list_media_jobs(project_id: str, job_id: str) -> Vec<MediaJobRow> needs { sql.Db } fails { ApiError } {
+    if !job_id.is_empty() {
+        q_all<MediaJobRow>(sql"SELECT id, project_id, kind, src_path, src_take_id, asset_kind, params_json, status, out_asset_path, out_thumb_path, out_take_id, node_id, canvas_id, error, created_ns, updated_ns FROM media_jobs WHERE id = ${job_id} AND (${project_id} = '' OR project_id = ${project_id}) ORDER BY created_ns DESC, id ASC")?
+    } else if !project_id.is_empty() {
+        q_all<MediaJobRow>(sql"SELECT id, project_id, kind, src_path, src_take_id, asset_kind, params_json, status, out_asset_path, out_thumb_path, out_take_id, node_id, canvas_id, error, created_ns, updated_ns FROM media_jobs WHERE project_id = ${project_id} ORDER BY created_ns DESC, id ASC")?
+    } else {
+        q_all<MediaJobRow>(sql"SELECT id, project_id, kind, src_path, src_take_id, asset_kind, params_json, status, out_asset_path, out_thumb_path, out_take_id, node_id, canvas_id, error, created_ns, updated_ns FROM media_jobs ORDER BY created_ns DESC, id ASC LIMIT 500")?
+    }
+}
+
+priv fn vmo_next_queued_job() -> Option<MediaJobRow> needs { sql.Db } fails { ApiError } {
+    q_opt<MediaJobRow>(sql"SELECT id, project_id, kind, src_path, src_take_id, asset_kind, params_json, status, out_asset_path, out_thumb_path, out_take_id, node_id, canvas_id, error, created_ns, updated_ns FROM media_jobs WHERE status = 'queued' ORDER BY created_ns ASC, id ASC LIMIT 1")?
+}
+
+priv fn vmo_insert_job(r: MediaJobRow) needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"INSERT INTO media_jobs(id, project_id, kind, src_path, src_take_id, asset_kind, params_json, status, out_asset_path, out_thumb_path, out_take_id, node_id, canvas_id, error, created_ns, updated_ns) VALUES(${r.id}, ${r.project_id}, ${r.kind}, ${r.src_path}, ${r.src_take_id}, ${r.asset_kind}, ${r.params_json}, ${r.status}, ${r.out_asset_path}, ${r.out_thumb_path}, ${r.out_take_id}, ${r.node_id}, ${r.canvas_id}, ${r.error}, ${r.created_ns}, ${r.updated_ns})")?
+}
+
+priv fn vmo_clean_ext_name(raw: str) -> str {
+    let q = raw.split("?")
+    if q.len() > 0 { q[0].clone() } else { raw.clone() }
+}
+
+priv fn vmo_ext_of(path_in: str) -> str {
+    let path = vmo_clean_ext_name(path_in)
+    let parts = path.split("/")
+    if parts.len() == 0 { return "" }
+    let name = parts[parts.len() - 1].clone()
+    let dots = name.split(".")
+    if dots.len() < 2 { return "" }
+    core.low(dots[dots.len() - 1].clone())
+}
+
+priv fn vmo_stem_of(path_in: str) -> str {
+    let path = vmo_clean_ext_name(path_in)
+    let parts = path.split("/")
+    let name = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { path.clone() }
+    let ext = vmo_ext_of(name)
+    if ext.is_empty() { return name }
+    let suffix = ".${ext}"
+    if name.ends_with(suffix) { return name[0..name.len() - suffix.len()].clone() }
+    name
+}
+
+priv fn vmo_is_video_ext(ext: str) -> bool {
+    ",mp4,mov,webm,mkv,avi,m4v,".contains(",${ext},")
+}
+
+priv fn vmo_is_audio_ext(ext: str) -> bool {
+    ",wav,mp3,m4a,aac,ogg,flac,".contains(",${ext},")
+}
+
+priv fn vmo_local_disk_quiet(raw_in: str) -> str needs { std.sys.Fs } {
+    let t = raw_in.trim()
+    if t.is_empty() || t.contains("://") || t.contains("..") { return "" }
+    let d = if t.starts_with("/media/") { local_path_from_url(t) } else { t.clone() }
+    if !(d.starts_with("data/") || d.starts_with("/tmp/")) { return "" }
+    if !(std.sys.Fs.exists(d) ?? false) { return "" }
+    d
+}
+
+priv fn vmo_input_disk(raw: str) -> str needs { std.sys.Fs } fails { ApiError } {
+    let t = raw.trim()
+    if t.is_empty() { fail api_err(400, "source_path_empty", "Media path is empty") }
+    let d = vmo_local_disk_quiet(t)
+    if d.is_empty() { fail api_err(400, "unsafe_or_missing_media_path", "Local media file must exist under data/ or /tmp/: ${t}") }
+    d
+}
+
+priv fn vmo_public_url(disk: str) -> str {
+    let prefix = "data/media/"
+    if disk.starts_with(prefix) { return "/media/${disk[prefix.len()..].clone()}" }
+    disk.clone()
+}
+
+priv fn vmo_run_ffmpeg(args: Vec<str>, what: str) needs { std.sys.Process } fails { ApiError } {
+    let cmd = std.sys.command("ffmpeg")
+    std.sys.arg(mut cmd, "-y")
+    std.sys.arg(mut cmd, "-loglevel")
+    std.sys.arg(mut cmd, "error")
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail api_err(500, "process_io", "Could not run ffmpeg for ${what}: ${e}") }
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+    if !ok {
+        let msg = out.stderr.trim()
+        if msg.is_empty() { fail api_err(500, "ffmpeg_failed", "${what} failed") }
+        fail api_err(500, "ffmpeg_failed", "${what} failed: ${msg}")
+    }
+}
+
+priv fn vmo_probe_streams(path: str) -> Vec<VmoProbeStream> needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    for pa in ["-v", "error", "-show_entries", "stream=codec_type,width,height", "-of", "json", path.clone()] {
+        std.sys.arg(mut cmd, pa.clone())
+    }
+    let res = try { std.sys.Process.run(cmd)? } catch { _ => return Vec.new() }
+    let out = std.json.decode<VmoProbeStreams>(res.stdout) ?? VmoProbeStreams {}
+    out.streams
+}
+
+priv fn vmo_has_audio(path: str) -> bool needs { std.sys.Process } {
+    for s in vmo_probe_streams(path) {
+        if s.codec_type == "audio" { return true }
+    }
+    false
+}
+
+priv fn vmo_ms_sec_2dec(ms: i64) -> str {
+    let pos = if ms < 0 { 0 } else { ms }
+    let cents = (pos * 100) / 1000
+    let whole = cents / 100
+    let frac = cents % 100
+    if frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn vmo_pct_ratio_str(pct_in: i64) -> str {
+    let p = if pct_in < 0 { 0 } else { pct_in }
+    let whole = p / 100
+    let frac = p % 100
+    if frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn vmo_trim_label(base: str, in_ms: i64, out_ms: i64) -> str {
+    "${base} (Trimmed ${vmo_ms_sec_2dec(in_ms)}-${vmo_ms_sec_2dec(out_ms)})"
+}
+
+priv fn vmo_merge_meta(orig: str, patch: str) -> str {
+    let o = orig.trim()
+    let p = patch.trim()
+    if !p.starts_with("{") || !p.ends_with("}") { return o.clone() }
+    let pi = p[1..p.len() - 1].trim()
+    if pi.is_empty() { return if o.is_empty() { "{}" } else { o.clone() } }
+    if o.starts_with("{") && o.ends_with("}") && o.len() >= 2 {
+        let oi = o[1..o.len() - 1].trim()
+        if oi.is_empty() { return "{${pi}}" }
+        return "{${oi},${pi}}"
+    }
+    "{${pi}}"
+}
+
+priv fn vmo_ensure_canvas_sql(scene_id: str, project_id: str) -> (str, str) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let existing = q_opt<VmoCanvasLookup>(sql"SELECT id, scene_id, project_id FROM canvases WHERE scene_id = ${scene_id} LIMIT 1")?
+    match existing {
+        .Some(c) => { return (c.id.clone(), c.scene_id.clone()) },
+        .None => (),
+    }
+    let cid = new_id("cv")
+    let sid = scene_id.clone()
+    let pid = project_id.clone()
+    let _ = q_exec(sql"INSERT INTO canvases(id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom) VALUES(${cid}, ${sid}, ${pid}, 1, 0.0, 0.0, 0.85)")?
+    (cid, sid)
+}
+
+priv fn vmo_resolve_canvas(project_id: str, scene_id: str, canvas_id: str) -> (str, str) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if !canvas_id.is_empty() {
+        let cv = q_opt<VmoCanvasLookup>(sql"SELECT id, scene_id, project_id FROM canvases WHERE id = ${canvas_id}")?
+        match cv {
+            .Some(c) => {
+                if project_id.is_empty() || c.project_id == project_id {
+                    let sid = if !scene_id.is_empty() { scene_id.clone() } else { c.scene_id.clone() }
+                    return (c.id.clone(), sid)
+                }
+            },
+            .None => (),
+        }
+    }
+    if !scene_id.is_empty() {
+        let cv = q_opt<VmoCanvasLookup>(sql"SELECT id, scene_id, project_id FROM canvases WHERE scene_id = ${scene_id} LIMIT 1")?
+        match cv {
+            .Some(c) => { return (c.id.clone(), c.scene_id.clone()) },
+            .None => {
+                let sc = q_opt<VmoScenePid>(sql"SELECT id, project_id FROM scenes WHERE id = ${scene_id}")?
+                match sc {
+                    .Some(s) => { return vmo_ensure_canvas_sql(s.id, s.project_id)? },
+                    .None => (),
+                }
+            },
+        }
+    }
+    if !project_id.is_empty() {
+        let first_cv = q_opt<VmoCanvasLookup>(sql"SELECT id, scene_id, project_id FROM canvases WHERE project_id = ${project_id} ORDER BY rowid ASC LIMIT 1")?
+        match first_cv {
+            .Some(c) => { return (c.id.clone(), c.scene_id.clone()) },
+            .None => {
+                let first_sc = q_opt<VmoScenePid>(sql"SELECT id, project_id FROM scenes WHERE project_id = ${project_id} ORDER BY ord ASC, rowid ASC LIMIT 1")?
+                match first_sc {
+                    .Some(s) => { return vmo_ensure_canvas_sql(s.id, s.project_id)? },
+                    .None => { return vmo_ensure_canvas_sql("", project_id)? },
+                }
+            },
+        }
+    }
+    ("", "")
+}
+
+priv fn vmo_free_pos(nodes: [NodeRow], near_node_id: str, w: f64, h: f64) -> (f64, f64) {
+    let nx = 40.0
+    let ny = 40.0
+    let found_near = false
+    if !near_node_id.is_empty() {
+        for n in nodes {
+            if n.id == near_node_id {
+                nx = n.x + n.w + 60.0
+                ny = n.y
+                found_near = true
+                break
+            }
+        }
+    }
+    if !found_near {
+        let bottom = 0.0
+        for n in nodes {
+            if n.kind != "section" && n.y + n.h > bottom { bottom = n.y + n.h }
+        }
+        ny = if bottom > 0.0 { bottom + 60.0 } else { 40.0 }
+    }
+    for _try in 0..80 {
+        let hit = false
+        for n in nodes {
+            if n.kind == "section" { continue }
+            if nx < n.x + n.w + 40.0 && nx + w + 40.0 > n.x && ny < n.y + n.h + 40.0 && ny + h + 40.0 > n.y {
+                hit = true
+                break
+            }
+        }
+        if !hit { break }
+        ny += h + 60.0
+    }
+    (nx, ny)
+}
+
+priv fn vmo_make_node(canvas_id: str, scene_id: str, kind: str, ref_id: str, title: str, body: str, near_node_id: str, w: f64, h: f64) -> NodeRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let existing = list_canvas_nodes(canvas_id)?
+    let (nx, ny) = vmo_free_pos(existing, near_node_id, w, h)
+    let n = node_seed_row(canvas_id, scene_id, NodeSeed { kind: kind.clone(), title: title.clone(), ref_id: ref_id.clone(), body: body.clone(), x: nx, y: ny, w, h, locked: 0 })
+    let _ = q_exec(node_insert_q(n.clone()))?
+    let _ = q_exec(sql"UPDATE canvases SET rev = rev + 1 WHERE id = ${canvas_id}")?
+    n
+}
+
+priv fn vmo_placeholder_for_kind(canvas_id: str, scene_id: str, out_kind: str, title: str, body: str, near_node_id: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if canvas_id.is_empty() { return "" }
+    let nkind = if out_kind == "audio" { "audio_ref" } else if out_kind == "gif" || out_kind == "image" { "image_ref" } else { "gen_video" }
+    let nw: f64 = if nkind == "audio_ref" { 340.0 } else { 390.0 }
+    let nh: f64 = if nkind == "audio_ref" { 150.0 } else if nkind == "image_ref" { 240.0 } else { 275.0 }
+    let n = vmo_make_node(canvas_id, scene_id, nkind, "", title, body, near_node_id, nw, nh)?
+    n.id.clone()
+}
+
+priv fn vmo_add_lineage_edge(canvas_id: str, src_id: str, dst_id: str) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if canvas_id.is_empty() || src_id.is_empty() || dst_id.is_empty() || src_id == dst_id { return }
+    let cnt = q_one<VmoCountRow>(sql"SELECT COUNT(*) AS n FROM canvas_nodes WHERE canvas_id = ${canvas_id} AND (id = ${src_id} OR id = ${dst_id})")?
+    if cnt.n < 2 { return }
+    let dup = q_one<VmoCountRow>(sql"SELECT COUNT(*) AS n FROM canvas_edges WHERE canvas_id = ${canvas_id} AND src_id = ${src_id} AND dst_id = ${dst_id} AND role = 'lineage'")?
+    if dup.n > 0 { return }
+    let e = EdgeRow { id: new_id("ed"), canvas_id: canvas_id.clone(), src_id: src_id.clone(), dst_id: dst_id.clone(), role: "lineage", label: "" }
+    let _ = q_exec(edge_insert_q(e))?
+}
+
+priv fn vmo_update_node_done(node_id: str, kind: str, ref_id: str, title: str, body: str) needs { sql.Db } fails { ApiError } {
+    if node_id.is_empty() { return }
+    let _ = q_exec(sql"UPDATE canvas_nodes SET kind = ${kind}, ref_id = ${ref_id}, title = ${title}, body = ${body}, rev = rev + 1 WHERE id = ${node_id}")?
+}
+
+priv fn vmo_insert_take_full(t: TakeRow, meta_patch: str, w: i64, h: i64) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = q_exec(take_insert_q(t))?
+    let cur = q_one<VmoMetaJsonRow>(sql"SELECT meta_json FROM takes WHERE id = ${t.id}")?
+    let merged = vmo_merge_meta(cur.meta_json, meta_patch)
+    let _ = q_exec(sql"UPDATE takes SET meta_json = ${merged} WHERE id = ${t.id}")?
+    let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height) VALUES(${t.id}, ${w}, ${h}) ON CONFLICT(take_id) DO UPDATE SET width = ${w}, height = ${h}")?
+    t.id.clone()
+}
+
+priv fn vmo_thumb_for_video(src_disk: str, thumb_disk: str, fallback_url: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let ok = extract_video_frame_jpg(src_disk, thumb_disk, "first", 0)
+    if ok { return vmo_public_url(thumb_disk) }
+    fallback_url.clone()
+}
+
+priv fn vmo_file_size(path: str) -> i64 needs { std.sys.Fs } {
+    let b = try { std.sys.Fs.read(path)? } catch { _ => return 0 }
+    b.len().to_i64()
+}
+
+priv fn vmo_insert_asset(kind: str, name: str, asset_url: str, thumb_url: str, mime: str, w: i64, h: i64, dur_ms: i64, size_bytes: i64, project_id: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let aid = new_id("as")
+    let row = AssetRow {
+        id: aid.clone(), project_id: project_id.clone(), kind: kind.clone(), name: name.clone(),
+        asset_path: asset_url.clone(), thumb_path: thumb_url.clone(), mime: mime.clone(), width: w, height: h,
+        duration_ms: dur_ms, size_bytes, sha256: "", folder_id: "", favorite: 0, archived: 0, saved: 0,
+        peaks_json: "[]", created_ns: now_ns(),
+    }
+    insert_asset_row(row)?
+    aid
+}
+
+priv fn vmo_job_done(row_id: str, out_asset: str, out_thumb: str, out_take_id: str) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = now_ns()
+    let _ = q_exec(sql"UPDATE media_jobs SET status = 'done', out_asset_path = ${out_asset}, out_thumb_path = ${out_thumb}, out_take_id = ${out_take_id}, error = '', updated_ns = ${now} WHERE id = ${row_id}")?
+}
+
+priv fn vmo_finish_take_job(row: MediaJobRow, p: VmoJobParams, label: str, out_disk: str, thumb_disk: str, take_kind: str, model_name: str, node_kind: str, meta_json: str, shot_id: str, dur_hint_ms: i64) -> (str, str, str) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media/media_jobs")?
+    let asset_url = vmo_public_url(out_disk)
+    let thumb_url = if take_kind == "video" { vmo_thumb_for_video(out_disk, thumb_disk, asset_url) } else { "" }
+    let dims = probe_media_info(out_disk)
+    let dur_ms = if dims.2 > 0 { dims.2 } else { dur_hint_ms }
+    let w = if dims.0 > 0 { dims.0 } else if take_kind == "video" && p.target_width > 0 { p.target_width } else { 0 }
+    let h = if dims.1 > 0 { dims.1 } else if take_kind == "video" && p.target_height > 0 { p.target_height } else { 0 }
+    let now = now_ns()
+    let tid = new_id("tk")
+    let t = TakeRow {
+        id: tid.clone(), project_id: row.project_id.clone(), shot_id: shot_id.clone(), kind: take_kind.clone(),
+        status: "succeeded", label: label.clone(), asset_path: asset_url.clone(), thumb_path: thumb_url.clone(),
+        prompt: "", negative_prompt: "", seed: 0, model: model_name.clone(), provider: "local", cost_cents: 0,
+        duration_ms: dur_ms, in_use: 0, error: "", created_ns: now,
+    }
+    let saved_tid = vmo_insert_take_full(t, meta_json, w, h)?
+    let body = if take_kind == "audio" { asset_url.clone() } else { "" }
+    if !row.node_id.is_empty() {
+        vmo_update_node_done(row.node_id, node_kind, saved_tid, label, body)?
+    } else if !row.canvas_id.is_empty() {
+        let nw: f64 = if node_kind == "audio_ref" { 340.0 } else { 390.0 }
+        let nh: f64 = if node_kind == "audio_ref" { 150.0 } else { 275.0 }
+        let _ = vmo_make_node(row.canvas_id, p.scene_id, node_kind, saved_tid, label, body, p.near_node_id, nw, nh)?
+    }
+    vmo_job_done(row.id, asset_url, thumb_url, saved_tid)?
+    (saved_tid, asset_url, thumb_url)
+}
+
+pub fn start_trim_job(project_id: str, source_take_id: str, source_asset_path: str, base_label: str, trim_in_ms: i64, trim_out_ms: i64, canvas_id: str, scene_id: str, near_node_id: str, kind: str) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if trim_in_ms < 0 || trim_out_ms <= trim_in_ms {
+        fail api_err(400, "bad_trim_range", "Trim range must satisfy 0 <= trim_in_ms < trim_out_ms")
+    }
+    let mut_raw_src = source_asset_path.clone()
+    let mut_base = base_label.trim().clone()
+    if !source_take_id.is_empty() {
+        let t = get_take_by_id(source_take_id)?
+        mut_raw_src = t.asset_path.clone()
+        if mut_base.is_empty() { mut_base = t.label.clone() }
+    }
+    let ext = vmo_ext_of(mut_raw_src)
+    if !vmo_is_video_ext(ext) && !vmo_is_audio_ext(ext) {
+        fail api_err(400, "trim_unsupported_format", "Unsupported trim format .${ext} — use MP4/MOV/WebM/MKV/AVI/M4V video or WAV/MP3/M4A/AAC/OGG/FLAC audio")
+    }
+    let src_disk = vmo_input_disk(mut_raw_src)?
+    if mut_base.is_empty() { mut_base = vmo_stem_of(src_disk) }
+    vmo_start_trim_inner(project_id, source_take_id, src_disk, ext, mut_base, trim_in_ms, trim_out_ms, canvas_id, scene_id, near_node_id, kind)?
+}
+
+priv fn vmo_start_trim_inner(project_id: str, src_take_id: str, src_disk: str, ext: str, base_label: str, trim_in_ms: i64, trim_out_ms_in: i64, canvas_id: str, scene_id: str, near_node_id: str, kind_in: str) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let is_audio = if kind_in == "audio" { true } else if kind_in == "video" { false } else { vmo_is_audio_ext(ext) }
+    let asset_kind = if is_audio { "audio" } else { "video" }
+    let probe = probe_media_info(src_disk)
+    let src_dur = probe.2
+    let mut_to = trim_out_ms_in
+    if src_dur > 0 {
+        if trim_in_ms >= src_dur { fail api_err(400, "bad_trim_range", "Trim start ${trim_in_ms} ms is past source duration ${src_dur} ms") }
+        if mut_to > src_dur { mut_to = src_dur }
+    }
+    if mut_to <= trim_in_ms { fail api_err(400, "bad_trim_range", "Trim end must be after trim start") }
+    let label = vmo_trim_label(base_label, trim_in_ms, mut_to)
+    let (cid, sid_in) = vmo_resolve_canvas(project_id, scene_id, canvas_id)?
+    let sid = if !scene_id.is_empty() { scene_id.clone() } else { sid_in }
+    let ph_body = "Queued local ${asset_kind} trim..."
+    let ph_node = vmo_placeholder_for_kind(cid, sid, asset_kind, label, ph_body, near_node_id)?
+    let jid = new_id("mj")
+    let now = now_ns()
+    let p = VmoJobParams {
+        base_label: base_label.clone(), trim_in_ms, trim_out_ms: mut_to,
+        scene_id: sid.clone(), near_node_id: near_node_id.clone(), duration_ms: src_dur,
+    }
+    let row = MediaJobRow {
+        id: jid.clone(), project_id: project_id.clone(), kind: "trim", src_path: src_disk.clone(),
+        src_take_id: src_take_id.clone(), asset_kind: asset_kind.clone(), params_json: jenc(p), status: "queued",
+        out_asset_path: "", out_thumb_path: "", out_take_id: "", node_id: ph_node.clone(), canvas_id: cid.clone(),
+        error: "", created_ns: now, updated_ns: now,
+    }
+    vmo_insert_job(row)?
+    MediaJobStartOut { job_id: jid, node_id: ph_node, label, status: "queued" }
+}
+
+priv fn vmo_run_trim(row: MediaJobRow, p: VmoJobParams) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media/media_jobs")?
+    let in_s = vmo_ms_sec_2dec(p.trim_in_ms)
+    let span_ms = p.trim_out_ms - p.trim_in_ms
+    let dur_s = vmo_ms_sec_2dec(span_ms)
+    let label = vmo_trim_label(p.base_label, p.trim_in_ms, p.trim_out_ms)
+    let src_shot = if !row.src_take_id.is_empty() { get_take_by_id(row.src_take_id)?.shot_id.clone() } else { "" }
+    let range_vec: Vec<i64> = [p.trim_in_ms, p.trim_out_ms].to_vec()
+    let trimmed_from = if !row.src_take_id.is_empty() { row.src_take_id.clone() } else { vmo_public_url(row.src_path) }
+    let meta = jenc(VmoTrimMeta { trimmed_from: trimmed_from, trim_range_ms: range_vec, source: "local_media_job" })
+    if row.asset_kind == "audio" {
+        let out_disk = "data/media/media_jobs/trim_${row.id}.wav"
+        let args: Vec<str> = Vec.new()
+        for a in ["-ss", in_s.clone(), "-i", row.src_path.clone(), "-t", dur_s.clone(), "-vn", "-c:a", "pcm_s16le", "-ar", "48000", out_disk.clone()] { args.push(a.clone()) }
+        vmo_run_ffmpeg(args, "audio trim")?
+        if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "trim_missing_output", "Trim output was not produced") }
+        let dims = probe_media_info(out_disk)
+        let out_dur = if dims.2 > 0 { dims.2 } else { span_ms }
+        let _ = vmo_finish_take_job(row, p, label, out_disk, "", "audio", "local_trim", "audio_ref", meta, src_shot, out_dur)?
+        return
+    }
+    let out_disk = "data/media/media_jobs/trim_${row.id}.mp4"
+    let thumb_disk = "data/media/media_jobs/trim_${row.id}_thumb.jpg"
+    let args: Vec<str> = Vec.new()
+    for a in ["-ss", in_s.clone(), "-i", row.src_path.clone(), "-t", dur_s.clone(), "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", out_disk.clone()] { args.push(a.clone()) }
+    vmo_run_ffmpeg(args, "video trim")?
+    if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "trim_missing_output", "Trim output was not produced") }
+    let dims = probe_media_info(out_disk)
+    if dims.2 > 0 {
+        let diff = if dims.2 > span_ms { dims.2 - span_ms } else { span_ms - dims.2 }
+        let tol: i64 = if span_ms / 4 > 400 { span_ms / 4 } else { 400 }
+        if diff > tol { fail api_err(500, "trim_duration_mismatch", "Trimmed duration ${dims.2} ms did not match expected ${span_ms} ms") }
+    }
+    let _ = vmo_finish_take_job(row, p, label, out_disk, thumb_disk, "video", "local_trim", "gen_video", meta, src_shot, span_ms)?
+}
+
+pub fn run_strip_sound_now(project_id: str, src_take_id: str, src_asset_path: str, canvas_id: str, scene_id: str, near_node_id: str) -> StripSoundOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let mut_src_raw = src_asset_path.clone()
+    let mut_base = ""
+    let mut_shot = ""
+    if !src_take_id.is_empty() {
+        let t = get_take_by_id(src_take_id)?
+        mut_src_raw = t.asset_path.clone()
+        mut_base = t.label.clone()
+        mut_shot = t.shot_id.clone()
+    }
+    let src_disk = vmo_input_disk(mut_src_raw)?
+    if mut_base.is_empty() { mut_base = vmo_stem_of(src_disk) }
+    ensure_dir("data/media/media_jobs")?
+    let id = new_id("sl")
+    let out_disk = "data/media/media_jobs/silent_${id}.mp4"
+    let thumb_disk = "data/media/media_jobs/silent_${id}_thumb.jpg"
+    let args: Vec<str> = Vec.new()
+    for a in ["-i", src_disk.clone(), "-map", "0:v:0", "-c:v", "copy", "-an", "-movflags", "+faststart", out_disk.clone()] { args.push(a.clone()) }
+    vmo_run_ffmpeg(args, "strip sound")?
+    if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "strip_sound_failed", "Silent MP4 was not produced") }
+    let label = "${mut_base} (Silent)"
+    let (cid, sid) = vmo_resolve_canvas(project_id, scene_id, canvas_id)?
+    let asset_url = vmo_public_url(out_disk)
+    let thumb_url = vmo_thumb_for_video(out_disk, thumb_disk, asset_url)
+    let dims = probe_media_info(out_disk)
+    let now = now_ns()
+    let tid = new_id("tk")
+    let t = TakeRow {
+        id: tid.clone(), project_id: project_id.clone(), shot_id: mut_shot, kind: "video", status: "succeeded",
+        label: label.clone(), asset_path: asset_url.clone(), thumb_path: thumb_url.clone(), prompt: "", negative_prompt: "",
+        seed: 0, model: "local_strip_sound", provider: "local", cost_cents: 0, duration_ms: dims.2, in_use: 0,
+        error: "", created_ns: now,
+    }
+    let meta = jenc(VmoStripMeta { sound_stripped: true, source: "local_media_job" })
+    let saved_tid = vmo_insert_take_full(t, meta, dims.0, dims.1)?
+    let mut_node_id = ""
+    if !cid.is_empty() {
+        let n = vmo_make_node(cid, sid, "gen_video", saved_tid.clone(), label, "", near_node_id, 390.0, 275.0)?
+        mut_node_id = n.id
+    }
+    StripSoundOut { take_id: saved_tid, asset_path: asset_url, thumb_path: thumb_url, node_id: mut_node_id, label }
+}
+
+pub fn start_upscale_video_job(project_id: str, src_take_id: str, src_asset_path: str, target_height: i64, canvas_id: str, scene_id: str, near_node_id: str) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let mut_src_raw = src_asset_path.clone()
+    let mut_base = ""
+    if !src_take_id.is_empty() {
+        let t = get_take_by_id(src_take_id)?
+        mut_src_raw = t.asset_path.clone()
+        mut_base = t.label.clone()
+    }
+    let src_disk = vmo_input_disk(mut_src_raw)?
+    if mut_base.is_empty() { mut_base = vmo_stem_of(src_disk) }
+    let probe = probe_media_info(src_disk)
+    if probe.0 <= 0 || probe.1 <= 0 { fail api_err(400, "upscale_source_invalid", "Could not read source video dimensions") }
+    let th = if target_height < 480 { 480 } else if target_height > 2160 { 2160 } else { target_height }
+    let raw_w = (probe.0 * th + probe.1 / 2) / probe.1
+    let tw = if raw_w % 2 == 0 { raw_w } else { raw_w + 1 }
+    let label = "${mut_base} (Upscaled ${th}p local)"
+    let (cid, sid) = vmo_resolve_canvas(project_id, scene_id, canvas_id)?
+    let ph_node = vmo_placeholder_for_kind(cid, sid, "video", label, "Queued local Lanczos upscale...", near_node_id)?
+    let jid = new_id("mj")
+    let now = now_ns()
+    let p = VmoJobParams {
+        base_label: mut_base, target_height: th, target_width: tw, scene_id: sid.clone(),
+        near_node_id: near_node_id.clone(), duration_ms: probe.2,
+    }
+    let row = MediaJobRow {
+        id: jid.clone(), project_id: project_id.clone(), kind: "upscale", src_path: src_disk.clone(),
+        src_take_id: src_take_id.clone(), asset_kind: "video", params_json: jenc(p), status: "queued",
+        out_asset_path: "", out_thumb_path: "", out_take_id: "", node_id: ph_node.clone(), canvas_id: cid.clone(),
+        error: "", created_ns: now, updated_ns: now,
+    }
+    vmo_insert_job(row)?
+    MediaJobStartOut { job_id: jid, node_id: ph_node, label, status: "queued" }
+}
+
+priv fn vmo_run_upscale(row: MediaJobRow, p: VmoJobParams) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media/media_jobs")?
+    let th = if p.target_height < 480 { 480 } else if p.target_height > 2160 { 2160 } else { p.target_height }
+    let tw = if p.target_width >= 2 { p.target_width } else { (th * 16 / 9 + 1) / 2 * 2 }
+    let out_disk = "data/media/media_jobs/upscale_${row.id}.mp4"
+    let thumb_disk = "data/media/media_jobs/upscale_${row.id}_thumb.jpg"
+    let vf = "scale=${tw}:${th}:flags=lanczos,unsharp=3:3:0.3"
+    let args: Vec<str> = Vec.new()
+    for a in ["-i", row.src_path.clone(), "-vf", vf, "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", out_disk.clone()] { args.push(a.clone()) }
+    vmo_run_ffmpeg(args, "video upscale")?
+    if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "upscale_missing_output", "Upscaled MP4 was not produced") }
+    let label = "${p.base_label} (Upscaled ${th}p local)"
+    let src_shot = if !row.src_take_id.is_empty() { get_take_by_id(row.src_take_id)?.shot_id.clone() } else { "" }
+    let meta = jenc(VmoUpscaleMeta { upscaled_from: row.src_path.clone(), target_height: th, local_lanczos_unsharp: true })
+    let _ = vmo_finish_take_job(row, p, label, out_disk, thumb_disk, "video", "local_lanczos_upscale", "gen_video", meta, src_shot, p.duration_ms)?
+}
+
+pub fn start_to_gif_job(project_id: str, src_take_id: str, src_asset_path: str, fps: i64, width_px: i64, canvas_id: str, scene_id: str, near_node_id: str) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let mut_src_raw = src_asset_path.clone()
+    let mut_base = ""
+    if !src_take_id.is_empty() {
+        let t = get_take_by_id(src_take_id)?
+        mut_src_raw = t.asset_path.clone()
+        mut_base = t.label.clone()
+    }
+    let src_disk = vmo_input_disk(mut_src_raw)?
+    if mut_base.is_empty() { mut_base = vmo_stem_of(src_disk) }
+    let f = if fps <= 0 { 12 } else if fps < 5 { 5 } else if fps > 24 { 24 } else { fps }
+    let w = if width_px <= 0 { 640 } else if width_px < 160 { 160 } else if width_px > 1280 { 1280 } else { width_px }
+    let label = "${mut_base} (GIF ${f} fps)"
+    let (cid, sid) = vmo_resolve_canvas(project_id, scene_id, canvas_id)?
+    let ph_node = vmo_placeholder_for_kind(cid, sid, "gif", label, "Queued local GIF conversion...", near_node_id)?
+    let jid = new_id("mj")
+    let now = now_ns()
+    let p = VmoJobParams {
+        base_label: mut_base, fps: f, width_px: w, scene_id: sid.clone(), near_node_id: near_node_id.clone(),
+    }
+    let row = MediaJobRow {
+        id: jid.clone(), project_id: project_id.clone(), kind: "to_gif", src_path: src_disk.clone(),
+        src_take_id: src_take_id.clone(), asset_kind: "image", params_json: jenc(p), status: "queued",
+        out_asset_path: "", out_thumb_path: "", out_take_id: "", node_id: ph_node.clone(), canvas_id: cid.clone(),
+        error: "", created_ns: now, updated_ns: now,
+    }
+    vmo_insert_job(row)?
+    MediaJobStartOut { job_id: jid, node_id: ph_node, label, status: "queued" }
+}
+
+priv fn vmo_run_to_gif(row: MediaJobRow, p: VmoJobParams) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media/gif")?
+    let fps = if p.fps == 0 { 12 } else if p.fps < 5 { 5 } else if p.fps > 24 { 24 } else { p.fps }
+    let w = if p.width_px == 0 { 640 } else if p.width_px < 160 { 160 } else if p.width_px > 1280 { 1280 } else { p.width_px }
+    let out_disk = "data/media/gif/gif_${row.id}.gif"
+    let fc = "fps=${fps},scale=${w}:-2:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+    let args: Vec<str> = Vec.new()
+    for a in ["-i", row.src_path.clone(), "-filter_complex", fc, "-loop", "0", out_disk.clone()] { args.push(a.clone()) }
+    vmo_run_ffmpeg(args, "MP4 to GIF")?
+    if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "gif_missing_output", "GIF output was not produced") }
+    let label = "${p.base_label} (GIF ${fps} fps)"
+    let asset_url = vmo_public_url(out_disk)
+    let dims = probe_media_info(out_disk)
+    let size_b = vmo_file_size(out_disk)
+    let _ = vmo_insert_asset("image", label.clone(), asset_url.clone(), asset_url.clone(), "image/gif", dims.0, dims.1, dims.2, size_b, row.project_id)?
+    if !row.node_id.is_empty() {
+        vmo_update_node_done(row.node_id, "image_ref", asset_url.clone(), label.clone(), asset_url.clone())?
+    } else if !row.canvas_id.is_empty() {
+        let _ = vmo_make_node(row.canvas_id, p.scene_id, "image_ref", asset_url.clone(), label.clone(), asset_url.clone(), p.near_node_id, 360.0, 240.0)?
+    }
+    vmo_job_done(row.id, asset_url.clone(), asset_url, "")?
+}
+
+pub fn start_mix_sound_job(project_id: str, src_asset_path: str, audio_path: str, keep_dialogue: bool, volume_pct: i64, canvas_id: str, scene_id: str, near_node_id: str, title: str) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let src_disk = vmo_input_disk(src_asset_path)?
+    let audio_disk = vmo_input_disk(audio_path)?
+    let probe = probe_media_info(src_disk)
+    if probe.0 <= 0 || probe.1 <= 0 { fail api_err(400, "mix_source_invalid", "Mix sound source must contain a video stream") }
+    let vol = if volume_pct < 0 { 0 } else if volume_pct > 400 { 400 } else { volume_pct }
+    let label = if !title.trim().is_empty() { title.trim().clone() } else { "${vmo_stem_of(src_disk)} (Mixed sound)" }
+    let (cid, sid) = vmo_resolve_canvas(project_id, scene_id, canvas_id)?
+    let ph_node = vmo_placeholder_for_kind(cid, sid, "video", label, "Queued local sound mix...", near_node_id)?
+    let jid = new_id("mj")
+    let now = now_ns()
+    let p = VmoJobParams {
+        base_label: label.clone(), audio_path: audio_disk, keep_dialogue, volume_pct: vol,
+        scene_id: sid.clone(), near_node_id: near_node_id.clone(), duration_ms: probe.2,
+    }
+    let row = MediaJobRow {
+        id: jid.clone(), project_id: project_id.clone(), kind: "mix_sound", src_path: src_disk.clone(),
+        src_take_id: "", asset_kind: "video", params_json: jenc(p), status: "queued",
+        out_asset_path: "", out_thumb_path: "", out_take_id: "", node_id: ph_node.clone(), canvas_id: cid.clone(),
+        error: "", created_ns: now, updated_ns: now,
+    }
+    vmo_insert_job(row)?
+    MediaJobStartOut { job_id: jid, node_id: ph_node, label, status: "queued" }
+}
+
+priv fn vmo_run_mix_sound(row: MediaJobRow, p: VmoJobParams) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media/media_jobs")?
+    let audio_disk = vmo_input_disk(p.audio_path)?
+    let vdur_ms = if p.duration_ms > 0 { p.duration_ms } else { probe_media_info(row.src_path).2 }
+    let vol_s = vmo_pct_ratio_str(p.volume_pct)
+    let src_has_a = vmo_has_audio(row.src_path)
+    let fc = if src_has_a && p.keep_dialogue && vdur_ms > 0 {
+        let vs = ms_to_secs_str(vdur_ms)
+        "[1:a]volume=${vol_s},aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=0:${vs},asetpts=PTS-STARTPTS[na];[0:a]aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=0:${vs},asetpts=PTS-STARTPTS[o];[o][na]amix=inputs=2:duration=first:dropout_transition=0[aout]"
+    } else if src_has_a && p.keep_dialogue {
+        "[1:a]volume=${vol_s},aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[na];[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[o];[o][na]amix=inputs=2:duration=first:dropout_transition=0[aout]"
+    } else if vdur_ms > 0 {
+        let vs = ms_to_secs_str(vdur_ms)
+        "[1:a]volume=${vol_s},aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=0:${vs},asetpts=PTS-STARTPTS[aout]"
+    } else {
+        "[1:a]volume=${vol_s},aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[aout]"
+    }
+    let out_disk = "data/media/media_jobs/mix_${row.id}.mp4"
+    let thumb_disk = "data/media/media_jobs/mix_${row.id}_thumb.jpg"
+    let args: Vec<str> = Vec.new()
+    for a in ["-i", row.src_path.clone(), "-i", audio_disk.clone(), "-filter_complex", fc, "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy", "-c:a", "aac", "-shortest", "-movflags", "+faststart", out_disk.clone()] { args.push(a.clone()) }
+    vmo_run_ffmpeg(args, "mix sound")?
+    if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "mix_missing_output", "Mixed MP4 was not produced") }
+    let label = if !p.base_label.is_empty() { p.base_label.clone() } else { "${vmo_stem_of(row.src_path)} (Mixed sound)" }
+    let meta = jenc(VmoMixMeta { mixed_audio_path: p.audio_path.clone(), keep_dialogue: p.keep_dialogue, volume_pct: p.volume_pct, source: "local_media_job" })
+    let _ = vmo_finish_take_job(row, p, label, out_disk, thumb_disk, "video", "local_mix_sound", "gen_video", meta, "", vdur_ms)?
+}
+
+pub fn start_emotion_import_job(project_id: str, scene_id: str, canvas_id: str, base_name: str, take_idx: i64, webm_bytes: [u8], duration_ms: i64, near_node_id: str) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if webm_bytes.len() == 0 { fail api_err(400, "empty_emotion_upload", "Emotion WebM recording is empty") }
+    ensure_dir("data/media")?
+    let jid = new_id("mj")
+    let webm_disk = "data/media/emotion_src_${jid}.webm"
+    write_file_bytes(webm_disk, webm_bytes.to_vec())?
+    let bn = if base_name.trim().is_empty() { "Emotion" } else { base_name.trim().clone() }
+    let k = if take_idx <= 0 { 1 } else { take_idx }
+    let label = "${bn} - Take ${k}"
+    let (cid, sid_in) = vmo_resolve_canvas(project_id, scene_id, canvas_id)?
+    let sid = if !scene_id.is_empty() { scene_id.clone() } else { sid_in }
+    let ph_node = vmo_placeholder_for_kind(cid, sid, "video", label, "Transcoding emotion performance WebM...", near_node_id)?
+    let now = now_ns()
+    let p = VmoJobParams {
+        base_name: bn, take_idx: k, webm_path: webm_disk.clone(), duration_ms,
+        scene_id: sid.clone(), near_node_id: near_node_id.clone(), base_label: label.clone(),
+    }
+    let row = MediaJobRow {
+        id: jid.clone(), project_id: project_id.clone(), kind: "emotion_import", src_path: webm_disk,
+        src_take_id: "", asset_kind: "video", params_json: jenc(p), status: "queued",
+        out_asset_path: "", out_thumb_path: "", out_take_id: "", node_id: ph_node.clone(), canvas_id: cid.clone(),
+        error: "", created_ns: now, updated_ns: now,
+    }
+    vmo_insert_job(row)?
+    MediaJobStartOut { job_id: jid, node_id: ph_node, label, status: "queued" }
+}
+
+priv fn vmo_run_emotion_import(row: MediaJobRow, p: VmoJobParams) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media")?
+    let src_webm = if !p.webm_path.is_empty() { p.webm_path.clone() } else { row.src_path.clone() }
+    if !(std.sys.Fs.exists(src_webm) ?? false) { fail api_err(400, "emotion_source_missing", "Emotion WebM source file is missing") }
+    let out_disk = "data/media/emotion_${row.id}.mp4"
+    let first_disk = "data/media/emotion_${row.id}_first.jpg"
+    let args: Vec<str> = Vec.new()
+    for a in ["-i", src_webm.clone(), "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", out_disk.clone()] { args.push(a.clone()) }
+    vmo_run_ffmpeg(args, "emotion WebM transcode")?
+    if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "emotion_missing_output", "Emotion MP4 was not produced") }
+    let bn = if p.base_name.trim().is_empty() { "Emotion" } else { p.base_name.trim().clone() }
+    let k = if p.take_idx <= 0 { 1 } else { p.take_idx }
+    let video_label = "${bn} - Take ${k}"
+    let frame_label = "${bn} - Take ${k}, first frame"
+    if !extract_video_frame_jpg(out_disk, first_disk, "first", 0) {
+        fail api_err(500, "emotion_frame_missing", "Could not extract first frame JPEG")
+    }
+    let _ = vmo_finish_take_job(row, p, video_label, out_disk, first_disk, "video", "local_emotion_import", "gen_video", "{\"source\":\"local_emotion_import\"}", "", p.duration_ms)?
+    let f_url = vmo_public_url(first_disk)
+    let vdims = probe_media_info(first_disk)
+    let fsize = vmo_file_size(first_disk)
+    let _ = vmo_insert_asset("image", frame_label.clone(), f_url.clone(), f_url.clone(), "image/jpeg", vdims.0, vdims.1, 0, fsize, row.project_id)?
+    if !row.canvas_id.is_empty() {
+        let near_for_frame = if !row.node_id.is_empty() { row.node_id.clone() } else { p.near_node_id.clone() }
+        let img_node = vmo_make_node(row.canvas_id, p.scene_id, "image_ref", f_url.clone(), frame_label.clone(), f_url.clone(), near_for_frame, 360.0, 240.0)?
+        if !p.near_node_id.is_empty() {
+            vmo_add_lineage_edge(row.canvas_id, p.near_node_id, row.node_id)?
+            vmo_add_lineage_edge(row.canvas_id, p.near_node_id, img_node.id)?
+        }
+    }
+}
+
+priv fn vmo_enqueue_extend_join(gid: str, ext_take: TakeRow, p: StageItemIn) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    let direction = if p.extend_direction == "before" { "before" } else { "after" }
+    let mut_orig_raw = p.extend_source_path.clone()
+    let mut_orig_take_id = p.extend_source_take_id.clone()
+    let mut_base_label = ""
+    if !mut_orig_take_id.is_empty() {
+        let ot_opt = q_opt<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE id = ${mut_orig_take_id}")?
+        match ot_opt {
+            .Some(ot) => {
+                if mut_orig_raw.is_empty() { mut_orig_raw = ot.asset_path.clone() }
+                mut_base_label = ot.label.clone()
+            },
+            .None => (),
+        }
+    }
+    if mut_orig_raw.is_empty() { return }
+    let orig_disk = vmo_local_disk_quiet(mut_orig_raw)
+    let ext_disk = vmo_local_disk_quiet(ext_take.asset_path)
+    if orig_disk.is_empty() || ext_disk.is_empty() { return }
+    if !(orig_disk.ends_with(".mp4") || orig_disk.ends_with(".mov") || orig_disk.ends_with(".webm")) { return }
+    if !(ext_disk.ends_with(".mp4") || ext_disk.ends_with(".mov") || ext_disk.ends_with(".webm")) { return }
+    let mut_pid = ext_take.project_id.clone()
+    if mut_pid.is_empty() && !p.scene_id.is_empty() {
+        let sc = q_opt<VmoScenePid>(sql"SELECT id, project_id FROM scenes WHERE id = ${p.scene_id}")?
+        match sc { .Some(s) => { mut_pid = s.project_id.clone() }, .None => () }
+    }
+    if mut_pid.is_empty() { return }
+    if mut_base_label.is_empty() {
+        let orig_take_opt = q_opt<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE asset_path = ${mut_orig_raw} LIMIT 1")?
+        match orig_take_opt {
+            .Some(ot) => {
+                if ot.label.len() > 0 { mut_base_label = ot.label.clone() }
+                if mut_orig_take_id.is_empty() { mut_orig_take_id = ot.id.clone() }
+            },
+            .None => (),
+        }
+    }
+    if mut_base_label.is_empty() { mut_base_label = vmo_stem_of(orig_disk) }
+    let (cid, sid) = vmo_resolve_canvas(mut_pid, p.scene_id, "")?
+    let scene_id = if !p.scene_id.is_empty() { p.scene_id.clone() } else { sid }
+    let near_node = if !p.place_anchor_id.is_empty() { p.place_anchor_id.clone() } else { p.source_node_id.clone() }
+    let job_id = new_id("mj")
+    let jp = VmoJobParams {
+        base_label: mut_base_label, ext_path: ext_disk, direction: direction,
+        scene_id: scene_id, near_node_id: near_node, duration_ms: ext_take.duration_ms,
+    }
+    let now = now_ns()
+    let row = MediaJobRow {
+        id: job_id.clone(), project_id: mut_pid, kind: "join_extend", src_path: orig_disk,
+        src_take_id: mut_orig_take_id, asset_kind: "video", params_json: jenc(jp), status: "queued",
+        out_asset_path: "", out_thumb_path: "", out_take_id: "", node_id: "", canvas_id: cid,
+        error: "", created_ns: now, updated_ns: now,
+    }
+    vmo_insert_job(row)?
+    put_kv("ext_join_enq_${gid}", job_id)?
+}
+
+priv fn vmo_scan_extend_joins() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    let now = now_ns()
+    let last_raw = get_kv("ext_join_scan_at")?
+    let last = std.num.parse_i64(last_raw) ?? 0
+    if last > 0 && now - last < 3000000000 { return }
+    put_kv("ext_join_scan_at", "${now}")?
+    let gens = q_all<VmoExtGenRow>(sql"SELECT g.id, g.take_id, g.params_json FROM generations g WHERE g.kind = 'video' AND g.status = 'succeeded' AND g.params_json LIKE '%extend_source%' LIMIT 20")?
+    for g in gens {
+        let guard_key = "ext_join_enq_${g.id}"
+        if !(get_kv(guard_key)?).is_empty() { continue }
+        let p = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
+        if p.video_action != "extend" { continue }
+        let ext_opt = q_opt<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE id = ${g.take_id}")?
+        match ext_opt {
+            .Some(et) => { vmo_enqueue_extend_join(g.id, et, p)? },
+            .None => (),
+        }
+    }
+}
+
+priv fn vmo_run_join_extend(row: MediaJobRow, p: VmoJobParams) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    ensure_dir("data/media/media_jobs")?
+    let orig_disk = vmo_input_disk(row.src_path)?
+    let ext_disk = vmo_input_disk(p.ext_path)?
+    let po = probe_media_info(orig_disk)
+    let pe = probe_media_info(ext_disk)
+    let mut_w = if po.0 > 0 { po.0 } else { 1280 }
+    let mut_h = if po.1 > 0 { po.1 } else { 720 }
+    if mut_w % 2 != 0 { mut_w += 1 }
+    if mut_h % 2 != 0 { mut_h += 1 }
+    let orig_dur = if po.2 > 0 { po.2 } else { 2000 }
+    let ext_dur = if pe.2 > 0 { pe.2 } else { 2000 }
+    let before = p.direction == "before"
+    let first_dur = if before { ext_dur } else { orig_dur }
+    let second_dur = if before { orig_dur } else { ext_dur }
+    let half_min = if first_dur < second_dur { first_dur / 2 } else { second_dur / 2 }
+    let mut_fade = 500
+    if mut_fade > half_min { mut_fade = half_min }
+    if mut_fade < 20 { mut_fade = 20 }
+    let fade_s = ms_to_secs_str(mut_fade)
+    let offset_s = ms_to_secs_str(first_dur - mut_fade)
+    let idx0: i64 = if before { 1 } else { 0 }
+    let idx1: i64 = if before { 0 } else { 1 }
+    let d0_ms = if before { ext_dur } else { orig_dur }
+    let d1_ms = if before { orig_dur } else { ext_dur }
+    let path0 = if before { ext_disk.clone() } else { orig_disk.clone() }
+    let path1 = if before { orig_disk.clone() } else { ext_disk.clone() }
+
+    let args: Vec<str> = Vec.new()
+    for a in ["-i", orig_disk.clone(), "-i", ext_disk.clone()] { args.push(a.clone()) }
+    let mut_next_lavfi: i64 = 2
+    let mut_a0_idx: i64 = 0
+    let mut_a1_idx: i64 = 1
+    if vmo_has_audio(path0) {
+        mut_a0_idx = idx0
+    } else {
+        mut_a0_idx = mut_next_lavfi
+        mut_next_lavfi += 1
+        for a in ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"] { args.push(a.clone()) }
+    }
+    if vmo_has_audio(path1) {
+        mut_a1_idx = idx1
+    } else {
+        mut_a1_idx = mut_next_lavfi
+        for a in ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"] { args.push(a.clone()) }
+    }
+    let v0_norm = "scale=${mut_w}:${mut_h}:force_original_aspect_ratio=decrease,pad=${mut_w}:${mut_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p,setpts=PTS-STARTPTS,settb=AVTB"
+    let fc = "[${idx0}:v]${v0_norm}[v0];[${idx1}:v]${v0_norm}[v1];[${mut_a0_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=0:${ms_to_secs_str(d0_ms)},asetpts=PTS-STARTPTS[a0];[${mut_a1_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=0:${ms_to_secs_str(d1_ms)},asetpts=PTS-STARTPTS[a1];[v0][v1]xfade=transition=fade:duration=${fade_s}:offset=${offset_s}[v];[a0][a1]acrossfade=d=${fade_s}[a]"
+    for a in ["-filter_complex", fc, "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart"] { args.push(a.clone()) }
+    let out_disk = "data/media/media_jobs/extend_${row.id}.mp4"
+    let thumb_disk = "data/media/media_jobs/extend_${row.id}_thumb.jpg"
+    args.push(out_disk.clone())
+    vmo_run_ffmpeg(args, "extend crossfade join")?
+    if !(std.sys.Fs.exists(out_disk) ?? false) { fail api_err(500, "extend_join_missing_output", "Extended MP4 was not produced") }
+    let base = if !p.base_label.is_empty() { p.base_label.clone() } else { vmo_stem_of(orig_disk) }
+    let label = "${base} (Extended)"
+    let src_shot = if !row.src_take_id.is_empty() { get_take_by_id(row.src_take_id)?.shot_id.clone() } else { "" }
+    let ext_from = if !row.src_take_id.is_empty() { row.src_take_id.clone() } else { orig_disk }
+    let meta = jenc(VmoExtendMeta { extended_from: ext_from, extend_join: true })
+    let _ = vmo_finish_take_job(row, p, label, out_disk, thumb_disk, "video", "local_extend_join", "gen_video", meta, src_shot, orig_dur + ext_dur - mut_fade)?
+}
+
+priv fn run_one_media_job(row: MediaJobRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let p = jdec<VmoJobParams>(row.params_json) catch { _ => VmoJobParams {} }
+    if row.kind == "trim" {
+        vmo_run_trim(row, p)?
+    } else if row.kind == "upscale" {
+        vmo_run_upscale(row, p)?
+    } else if row.kind == "to_gif" {
+        vmo_run_to_gif(row, p)?
+    } else if row.kind == "mix_sound" {
+        vmo_run_mix_sound(row, p)?
+    } else if row.kind == "emotion_import" {
+        vmo_run_emotion_import(row, p)?
+    } else if row.kind == "join_extend" {
+        vmo_run_join_extend(row, p)?
+    } else {
+        fail api_err(400, "unknown_media_job_kind", "Unknown media job kind ${row.kind}")
+    }
+}
+
+priv fn vmo_mark_job_failed(row: MediaJobRow, err: ApiError) needs { sql.Db, std.sys.Clock } {
+    let detail = if err.detail.is_empty() { err.code.clone() } else { err.detail.clone() }
+    let msg = "${detail}"
+    let now = now_ns()
+    let _ = try { q_exec(sql"UPDATE media_jobs SET status = 'failed', error = ${msg}, updated_ns = ${now} WHERE id = ${row.id}")? } catch { _ => 0 }
+    if !row.node_id.is_empty() {
+        let fail_body = "Failed: ${msg}"
+        let _ = try { q_exec(sql"UPDATE canvas_nodes SET title = CASE WHEN title LIKE '%(Failed)' THEN title ELSE title || ' (Failed)' END, body = ${fail_body}, rev = rev + 1 WHERE id = ${row.node_id}")? } catch { _ => 0 }
+    }
+}
+
+pub fn advance_media_jobs() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    try { vmo_scan_extend_joins()? } catch { _ => {} }
+    let next_opt = vmo_next_queued_job()?
+    match next_opt {
+        .None => (),
+        .Some(row) => {
+            let now = now_ns()
+            let _ = q_exec(sql"UPDATE media_jobs SET status = 'running', updated_ns = ${now} WHERE id = ${row.id} AND status = 'queued'")?
+            let err_opt: Option<ApiError> = try {
+                run_one_media_job(row)?
+                .None
+            } catch {
+                e => .Some(e)
+            }
+            match err_opt {
+                .Some(err) => { vmo_mark_job_failed(row, err) },
+                .None => (),
+            }
+        },
+    }
+}

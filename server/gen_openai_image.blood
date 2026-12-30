@@ -1,0 +1,720 @@
+namespace server
+
+@derive(std.Json)
+pub struct OpenAiUsageIn {
+    pub input_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub text_tokens: i64 = 0,
+    pub image_tokens: i64 = 0,
+}
+
+pub fn openai_size_for(aspect: str, resolution: str, w: i64, h: i64) -> str {
+    let res = if resolution == "2k" || resolution == "4k" { resolution } else { "1k" }
+    if aspect == "1:1" {
+        if res == "4k" { return "2880x2880" }
+        if res == "2k" { return "1536x1536" }
+        return "1024x1024"
+    }
+    if aspect == "16:9" {
+        if res == "4k" { return "3840x2160" }
+        if res == "2k" { return "2064x1152" }
+        return "1360x768"
+    }
+    if aspect == "9:16" {
+        if res == "4k" { return "2160x3840" }
+        if res == "2k" { return "1152x2064" }
+        return "768x1360"
+    }
+    if aspect == "4:3" {
+        if res == "4k" { return "3312x2480" }
+        if res == "2k" { return "1776x1328" }
+        return "1168x880"
+    }
+    if aspect == "3:4" {
+        if res == "4k" { return "2480x3312" }
+        if res == "2k" { return "1328x1776" }
+        return "880x1168"
+    }
+    if aspect == "21:9" {
+        if res == "4k" { return "3840x1648" }
+        if res == "2k" { return "2352x1008" }
+        return "1552x656"
+    }
+    if aspect == "2.39:1" {
+        if res == "4k" { return "3840x1600" }
+        if res == "2k" { return "2384x992" }
+        return "1584x656"
+    }
+    if w > 0 && h > 0 {
+        let mut_w = core.clamp_i64(((w + 8) / 16) * 16, 256, 3840)
+        let mut_h = core.clamp_i64(((h + 8) / 16) * 16, 256, 3840)
+        let sw = if mut_w > mut_h * 3 { mut_h * 3 } else { mut_w }
+        let sh = if mut_h > sw * 3 { sw * 3 } else { mut_h }
+        return "${sw}x${sh}"
+    }
+    if res == "4k" { return "2880x2880" }
+    if res == "2k" { return "1536x1536" }
+    "1024x1024"
+}
+
+fn openai_base_tokens_for_quality(quality: str, square: bool) -> i64 {
+    if quality == "low" { return if square { 824 } else { 664 } }
+    if quality == "high" { return if square { 1756 } else { 1372 } }
+    if quality == "xhigh" { return if square { 3122 } else { 2459 } }
+    if quality == "max" { return if square { 7024 } else { 5488 } }
+    if square { 1449 } else { 1132 }
+}
+
+pub fn openai_image_est_micros(quality: str, size: str, prompt_len: i64) -> i64 {
+    let square_ref: i64 = 1024 * 1024
+    let rect_ref: i64 = 1536 * 1024
+    let mut_square = true
+    let mut_pixels: i64 = square_ref
+    if size == "1024x1024" {
+        mut_square = true
+        mut_pixels = square_ref
+    } else if size == "1536x1024" || size == "1024x1536" {
+        mut_square = false
+        mut_pixels = rect_ref
+    } else {
+        let parts = size.split("x")
+        if parts.len() == 2 {
+            let pw: i64 = try { std.num.parse_i64(parts[0])? } catch { _ => 0 }
+            let ph: i64 = try { std.num.parse_i64(parts[1])? } catch { _ => 0 }
+            if pw > 0 && ph > 0 {
+                mut_pixels = pw * ph
+                let rw = pw * 100
+                let rh = ph * 150
+                let d_rect = if rw >= rh { rw - rh } else { rh - rw }
+                let dsq_diff = pw * 100 - ph * 100
+                let dsq = if dsq_diff >= 0 { dsq_diff } else { -dsq_diff }
+                mut_square = dsq <= d_rect
+            }
+        }
+    }
+    let base_tokens = openai_base_tokens_for_quality(quality, mut_square)
+    let ref_pixels: i64 = if mut_square { square_ref } else { rect_ref }
+    let out_tokens = (base_tokens * mut_pixels + ref_pixels / 2) / ref_pixels
+    let text_tokens = core.clamp_i64(prompt_len / 4, 10, 8000)
+    out_tokens * 30 + text_tokens * 5
+}
+
+pub fn openai_usage_cost_micros(u: OpenAiUsageIn) -> i64 {
+    u.text_tokens * 5 + u.image_tokens * 8 + u.output_tokens * 30
+}
+
+pub fn is_valid_openai_size(size_str: str) -> bool {
+    let parts = size_str.split("x")
+    if parts.len() != 2 { return false }
+    let w: i64 = try { std.num.parse_i64(parts[0])? } catch { _ => 0 }
+    let h: i64 = try { std.num.parse_i64(parts[1])? } catch { _ => 0 }
+    if w <= 0 || h <= 0 { return false }
+    if w % 16 != 0 || h % 16 != 0 { return false }
+    if w > 3840 || h > 3840 { return false }
+    let px = w * h
+    if px < 655360 || px > 8294400 { return false }
+    if w * 3 < h || h * 3 < w { return false }
+    true
+}
+
+pub fn openai_expected_seconds(model: str, quality: str) -> i64 {
+    let sunburst = model == "gpt-image-2.6-sunburst"
+    if quality == "low" { return if sunburst { 25 } else { 20 } }
+    if quality == "high" { return if sunburst { 90 } else { 50 } }
+    if quality == "xhigh" { return if sunburst { 180 } else { 90 } }
+    if quality == "max" { return if sunburst { 240 } else { 150 } }
+    if sunburst { 50 } else { 35 }
+}
+
+pub fn openai_usage_micros_or_estimate(u: Option<OpenAiUsageIn>, quality: str, size: str, prompt_len: i64) -> (i64, str) {
+    match u {
+        .Some(usage) => {
+            let eff_text = if usage.text_tokens == 0 && usage.image_tokens == 0 && usage.input_tokens > 0 { usage.input_tokens } else { usage.text_tokens }
+            let micros = openai_usage_cost_micros(OpenAiUsageIn {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                text_tokens: eff_text,
+                image_tokens: usage.image_tokens,
+            })
+            if micros > 0 {
+                return (micros, "openai_usage_actual")
+            }
+            (openai_image_est_micros(quality, size, prompt_len), "openai_token_estimate_no_usage")
+        },
+        .None => (openai_image_est_micros(quality, size, prompt_len), "openai_token_estimate_no_usage"),
+    }
+}
+
+pub fn openai_worker_script_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let custom = std.sys.Env.var("FLICK_OA_WORKER_SCRIPT") ?? ""
+    if !custom.trim().is_empty() { return custom.trim() }
+    oa_default_script_path()
+}
+
+@derive(std.Json)
+pub struct OpenAiWorkerReq {
+    pub gen_id: str = "",
+    pub mode: str = "generate",
+    pub model: str = "gpt-image-2.6-flare",
+    pub prompt: str = "",
+    pub size: str = "1024x1024",
+    pub quality: str = "medium",
+    pub complexity: str = "medium",
+    pub output_format: str = "png",
+    pub background: str = "auto",
+    @std.Json(omit_empty: true)
+    pub output_compression: Option<i64> = .None,
+    pub image_paths: Vec<str> = [],
+    pub mask_path: str = "",
+    pub markup_path: str = "",
+    pub idem_key: str = "",
+}
+
+@derive(std.Json)
+pub struct OpenAiDoneUsageDetails {
+    pub text_tokens: i64 = 0,
+    pub image_tokens: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct OpenAiDoneUsage {
+    pub input_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub input_tokens_details: Option<OpenAiDoneUsageDetails> = .None,
+}
+
+@derive(std.Json)
+pub struct OpenAiDoneFile {
+    pub ok: bool = false,
+    pub cancelled: bool = false,
+    pub http_status: i64 = 0,
+    pub error_code: str = "",
+    pub error_message: str = "",
+    pub retry_after_s: f64 = 0.0,
+    pub ext: str = "png",
+    pub request_id: str = "",
+    pub model: str = "",
+    pub size: str = "",
+    pub quality: str = "",
+    pub image_file: str = "image.bin",
+    pub usage: Option<OpenAiDoneUsage> = .None,
+}
+
+@derive(std.Json)
+pub struct OpenAiTakeMeta {
+    pub cost_basis: str = "",
+    pub openai_request_id: str = "",
+    pub openai_x_request_id: str = "",
+    pub openai_model: str = "",
+    pub model: str = "",
+    pub quality: str = "",
+    pub complexity: str = "",
+    pub size: str = "",
+    pub input_tokens: i64 = 0,
+    pub text_input_tokens: i64 = 0,
+    pub image_input_tokens: i64 = 0,
+    pub input_text_tokens: i64 = 0,
+    pub input_image_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub cost_usd_micros: i64 = 0,
+    pub fx_inr_milli_at_run: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct OpenAiKeyFile {
+    pub openai_key: str = "",
+}
+
+@derive(std.Json)
+priv struct OpenAiWorkerProc {
+    pub pid: i64 = 0,
+    pub pgid: i64 = 0,
+}
+
+fn oa_jobs_root() -> str { "data/tmp/oa_jobs" }
+
+fn oa_job_marker() -> str { "openai_daemon" }
+
+priv fn oa_default_script_path() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("server/openai_worker.py") ?? false { return "server/openai_worker.py" }
+    "openai_worker.py"
+}
+
+priv fn oa_id_safe(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn oa_job_dir(gen_id: str) -> str {
+    "${oa_jobs_root()}/${gen_id}"
+}
+
+priv fn oa_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn oa_del_kv(key: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"DELETE FROM settings_kv WHERE k = ${key}")?
+}
+
+priv fn oa_clean_job_files(job_dir: str) -> () needs { std.sys.Fs } {
+    for name in ["request.json", "request.json.tmp", "done.json", "image.bin", "worker.json", "key.json", "cancel.flag", "worker.log", "launcher_pid.txt"] {
+        let _ = remove_quiet("${job_dir}/${name}")
+    }
+}
+
+priv fn oa_remove_empty_dir(job_dir: str) -> () needs { std.sys.Process } {
+    let args: Vec<str> = Vec.new()
+    args.push("rmdir")
+    args.push(job_dir.clone())
+    try { run_cmd_args(args)? } catch { _ => () }
+}
+
+priv fn oa_kill_worker(job_dir: str) -> () needs { std.sys.Fs, std.sys.Process } {
+    let wpath = "${job_dir}/worker.json"
+    if !oa_exists(wpath) { return }
+    let raw = try { std.sys.Fs.read_text(wpath)? } catch { _ => return }
+    let wf: OpenAiWorkerProc = try { jdec<OpenAiWorkerProc>(raw)? } catch { _ => return }
+    if wf.pgid > 1 {
+        let neg = -wf.pgid
+        let args: Vec<str> = Vec.new()
+        args.push("kill")
+        args.push("-TERM")
+        args.push("--")
+        args.push("${neg}")
+        try { run_cmd_args(args)? } catch { _ => () }
+    } else if wf.pid > 1 {
+        let args: Vec<str> = Vec.new()
+        args.push("kill")
+        args.push("-TERM")
+        args.push("${wf.pid}")
+        try { run_cmd_args(args)? } catch { _ => () }
+    }
+}
+
+priv fn oa_model_allowed(m: str) -> bool {
+    m == "gpt-image-2.6-flare" || m == "gpt-image-2.6-sunburst"
+}
+
+priv fn oa_retired_model(m: str) -> bool {
+    m == "gpt-image-1" || m == "gpt-image-1-mini" || m == "gpt-image-1.5" || m == "gpt-image-1.5-2025-12-16" || m == "chatgpt-image-latest" || m == "gpt-image-2" || m == "gpt-image-2-2026-04-21"
+}
+
+pub fn openai_resolve_model(g_model: str, default_model: str) -> str fails { ApiError } {
+    if oa_model_allowed(g_model) { return g_model.clone() }
+    if g_model == "openai-image" || g_model.is_empty() || oa_retired_model(g_model) {
+        let mut_dm = default_model.clone()
+        if oa_retired_model(mut_dm) { mut_dm = "gpt-image-2.6-flare" }
+        if oa_model_allowed(mut_dm) { return mut_dm }
+        return "gpt-image-2.6-flare"
+    }
+    fail api_err(400, "model_unavailable", "Unsupported OpenAI image model ${g_model} — choose gpt-image-2.6-flare or gpt-image-2.6-sunburst")
+}
+
+priv fn oa_quality_valid(q: str) -> str {
+    if q == "low" || q == "medium" || q == "high" || q == "xhigh" || q == "max" { return q.clone() }
+    "medium"
+}
+
+priv fn oa_complexity_valid(c: str) -> str {
+    if c == "low" || c == "medium" || c == "high" { return c.clone() }
+    "medium"
+}
+
+priv fn oa_bg_valid(b: str) -> str {
+    if b == "auto" || b == "opaque" || b == "transparent" { return b.clone() }
+    "auto"
+}
+
+pub fn openai_prompt_for(g_prompt: str, negative_prompt: str, p: StageItemIn, style_prompt: str, roles: [str]) -> str {
+    let base = if p.edit_mode == "remove_bg" {
+        public_prompt_with_ref_roles("Isolate the main subject cleanly with a transparent background and crisp subject edges. Keep the subject unchanged.", roles, "")
+    } else {
+        compose_public_send_prompt(g_prompt, p, style_prompt, roles)
+    }
+    let neg = if !p.negative_prompt.is_empty() { p.negative_prompt } else { negative_prompt }
+    let nt = neg.trim()
+    if nt.is_empty() { return base }
+    "${base}. Avoid: ${nt}"
+}
+
+priv fn oa_read_worker_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+}
+
+priv fn oa_handle_done(g: GenRow, p: StageItemIn, model: str, job_dir: str, full_prompt_len: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let done_path = "${job_dir}/done.json"
+    let raw = try { std.sys.Fs.read_text(done_path)? } catch { _ => return }
+    let done: OpenAiDoneFile = try { jdec<OpenAiDoneFile>(raw)? } catch {
+        _ => {
+            let _ = remove_quiet(done_path)
+            fail api_err(502, "openai_bad_done", "OpenAI worker wrote malformed done.json")
+        }
+    }
+    let fresh = get_gen(g.id)?
+    let cancel_flag = oa_exists("${job_dir}/cancel.flag")
+    if fresh.status == "cancelled" || done.cancelled || cancel_flag {
+        oa_clean_job_files(job_dir)
+        oa_remove_empty_dir(job_dir)
+        oa_del_kv("oa_started_${g.id}")?
+        return
+    }
+
+    if done.ok {
+        let img_name = if !done.image_file.is_empty() && !done.image_file.contains("/") && !done.image_file.contains("\\") && !done.image_file.contains("..") { done.image_file.clone() } else { "image.bin" }
+        let img_disk = "${job_dir}/${img_name}"
+        if !oa_exists(img_disk) { fail api_err(502, "openai_no_image", "OpenAI worker reported success without an image file") }
+        let bytes: Vec<u8> = try { std.sys.Fs.read(img_disk)? } catch { _ => Vec.new() }
+        if bytes.len() == 0 { fail api_err(502, "openai_no_image", "OpenAI worker produced an empty image file") }
+
+        ensure_dir("data/media")?
+        let is_png = bytes.len() >= 4 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+        let is_jpg = bytes.len() >= 3 && bytes[0] == 255u8 && bytes[1] == 216u8 && bytes[2] == 255u8
+        let mut_asset_url = ""
+        let mut_thumb_url = ""
+        if is_png {
+            let final_disk = "data/media/oa_${g.id}.png"
+            let thumb_disk = "data/media/oa_${g.id}_thumb.png"
+            write_file_bytes(final_disk, bytes)?
+            convert_image_to_png(final_disk, thumb_disk, 480)?
+            mut_asset_url = "/media/oa_${g.id}.png"
+            mut_thumb_url = "/media/oa_${g.id}_thumb.png"
+        } else if is_jpg || done.ext == "jpg" || done.ext == "jpeg" {
+            let final_disk = "data/media/oa_${g.id}.jpg"
+            let thumb_disk = "data/media/oa_${g.id}_thumb.jpg"
+            write_file_bytes(final_disk, bytes)?
+            convert_image_to_jpg(final_disk, thumb_disk, 480)?
+            mut_asset_url = "/media/oa_${g.id}.jpg"
+            mut_thumb_url = "/media/oa_${g.id}_thumb.jpg"
+        } else {
+            let raw_disk = "data/media/tmp/oa_raw_${g.id}.bin"
+            ensure_dir("data/media/tmp")?
+            write_file_bytes(raw_disk, bytes)?
+            let final_disk = "data/media/oa_${g.id}.png"
+            let thumb_disk = "data/media/oa_${g.id}_thumb.png"
+            convert_image_to_png(raw_disk, final_disk, 3840)?
+            let _ = remove_quiet(raw_disk)
+            convert_image_to_png(final_disk, thumb_disk, 480)?
+            mut_asset_url = "/media/oa_${g.id}.png"
+            mut_thumb_url = "/media/oa_${g.id}_thumb.png"
+        }
+
+        let req_opt: Option<OpenAiWorkerReq> = try { .Some(jdec<OpenAiWorkerReq>(oa_read_worker_text("${job_dir}/request.json"))?) } catch { _ => .None }
+        let req_size = ""
+        let req_quality = ""
+        let req_model = ""
+        let comp_prompt_len = full_prompt_len
+        if req_opt.is_some() {
+            let rq = req_opt ?? OpenAiWorkerReq {}
+            req_size = rq.size
+            req_quality = rq.quality
+            req_model = rq.model
+            comp_prompt_len = rq.prompt.len().to_i64()
+        }
+        let size_str = if !done.size.is_empty() && is_valid_openai_size(done.size) { done.size.clone() } else { "" }
+        if size_str.is_empty() {
+            if is_valid_openai_size(req_size) { size_str = req_size } else { size_str = openai_size_for(p.aspect_ratio, p.resolution, p.width, p.height) }
+        }
+        let quality_str = oa_quality_valid(if done.quality.is_empty() { if req_quality.is_empty() { p.quality } else { req_quality } } else { done.quality })
+        let usage_in: Option<OpenAiUsageIn> = match done.usage {
+            .Some(u) => {
+                match u.input_tokens_details {
+                    .Some(d) => .Some(OpenAiUsageIn { input_tokens: u.input_tokens, output_tokens: u.output_tokens, text_tokens: d.text_tokens, image_tokens: d.image_tokens }),
+                    .None => .Some(OpenAiUsageIn { input_tokens: u.input_tokens, output_tokens: u.output_tokens, text_tokens: u.input_tokens, image_tokens: 0 }),
+                }
+            },
+            .None => .None,
+        }
+        let (actual_micros, cost_basis) = openai_usage_micros_or_estimate(usage_in, quality_str, size_str, comp_prompt_len)
+        let cost_cents = cost_cents_ceil_micros(actual_micros)
+        let tid = g.take_id.clone()
+        let meta_model = if !done.model.is_empty() { done.model.clone() } else if !req_model.is_empty() { req_model } else { model.clone() }
+        let in_tok: i64 = match done.usage {
+            .Some(u2) => u2.input_tokens,
+            .None => 0,
+        }
+        let out_tok: i64 = match done.usage {
+            .Some(u3) => u3.output_tokens,
+            .None => 0,
+        }
+        let txt_tok: i64 = match usage_in {
+            .Some(ui) => ui.text_tokens,
+            .None => 0,
+        }
+        let img_tok: i64 = match usage_in {
+            .Some(ui2) => ui2.image_tokens,
+            .None => 0,
+        }
+        finalize_gen_success(g.id, mut_asset_url, mut_thumb_url, g.duration_ms, cost_cents)?
+        let _ = q_exec(sql"UPDATE take_extras SET cost_micros = ${actual_micros} WHERE take_id = ${tid}")?
+        let meta_j = jenc(OpenAiTakeMeta {
+            cost_basis: cost_basis.clone(),
+            openai_request_id: done.request_id.clone(),
+            openai_x_request_id: done.request_id.clone(),
+            openai_model: meta_model.clone(),
+            model: meta_model.clone(),
+            quality: quality_str.clone(),
+            complexity: oa_complexity_valid(p.complexity),
+            size: size_str.clone(),
+            input_tokens: in_tok,
+            text_input_tokens: txt_tok,
+            image_input_tokens: img_tok,
+            input_text_tokens: txt_tok,
+            input_image_tokens: img_tok,
+            output_tokens: out_tok,
+            cost_usd_micros: actual_micros,
+            fx_inr_milli_at_run: get_fx_inr_milli()?,
+        })
+        let _ = q_exec(sql"UPDATE takes SET meta_json = ${meta_j} WHERE id = ${tid}")?
+
+        oa_clean_job_files(job_dir)
+        oa_remove_empty_dir(job_dir)
+        oa_del_kv("oa_started_${g.id}")?
+        oa_del_kv("oa_429_count_${g.id}")?
+        return
+    }
+
+    oa_clean_job_files(job_dir)
+    oa_remove_empty_dir(job_dir)
+
+    if done.http_status == 429 {
+        let mut_backoff: i64 = if done.retry_after_s >= 5.0 { done.retry_after_s.to_i64() } else { 20 }
+        if mut_backoff > 300 { mut_backoff = 300 }
+        if mut_backoff < 5 { mut_backoff = 5 }
+        let cnt_key = "oa_429_count_${g.id}"
+        let cnt = (std.num.parse_i64(get_kv(cnt_key)?) ?? 0) + 1
+        put_kv(cnt_key, "${cnt}")?
+        if cnt > 10 {
+            oa_del_kv("oa_started_${g.id}")?
+            fail api_err(429, "openai_rate_limit", "OpenAI rate limit persisted after repeated retries — try again later or use a lower quality")
+        }
+        let now_wall = std.time.wall_ns()
+        put_kv("openai_rate_limited_until_ns", "${now_wall + mut_backoff * 1000000000}")?
+        oa_del_kv("oa_started_${g.id}")?
+        let _ = q_exec(sql"UPDATE generations SET status = 'queued', provider_job_id = '', progress = 2, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+        return
+    }
+
+    let mut_msg = done.error_message.clone()
+    let keys = load_gen_keys()?
+    if !keys.openai_key.is_empty() && mut_msg.contains(keys.openai_key) {
+        mut_msg = mut_msg.replace(keys.openai_key, "REDACTED")
+    }
+    if mut_msg.is_empty() { mut_msg = "OpenAI image generation failed" }
+    let low_msg = core.low(mut_msg)
+    let low_code = core.low(done.error_code)
+    if low_msg.contains("verif") && (low_msg.contains("organization") || low_msg.contains("organisation") || low_code.contains("verification")) {
+        fail api_err(403, "openai_org_verification", "${mut_msg} — verify your OpenAI organization at https://platform.openai.com/settings/organization/general")
+    }
+    let detail = if done.error_code.is_empty() { mut_msg.clone() } else { "${mut_msg} (${done.error_code})" }
+    if done.http_status >= 400 && done.http_status < 500 {
+        let st = done.http_status
+        let err_st: u16 = if st == 400 || st == 401 || st == 403 || st == 404 || st == 422 { st.to_u16() } else { 400u16 }
+        fail api_err(err_st, "openai_api_error", detail)
+    }
+    fail api_err(502, "openai_network_error", detail)
+}
+
+pub fn step_openai_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.sys.Env } fails { ApiError } {
+    let sp = openai_worker_script_path()
+    step_openai_gen_with_script(g, sp)?
+}
+
+pub fn step_openai_gen_with_script(g: GenRow, script_path: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if !oa_id_safe(g.id) { fail api_err(400, "openai_bad_gen_id", "Generation id contains unsupported characters") }
+    ensure_dir(oa_jobs_root())?
+    ensure_dir("data/media")?
+    let job_dir = oa_job_dir(g.id)
+    let gen = get_gen(g.id)?
+
+    if gen.status == "cancelled" {
+        if oa_exists(job_dir) {
+            try { write_file_bytes("${job_dir}/cancel.flag", std.bytes.of_str("cancel"))? } catch { _ => () }
+            oa_clean_job_files(job_dir)
+            oa_remove_empty_dir(job_dir)
+        }
+        return
+    }
+    if gen.status != "queued" && gen.status != "running" { return }
+
+    if gen.status == "queued" {
+        let now_wall = std.time.wall_ns()
+        let rl_until = std.num.parse_i64(get_kv("openai_rate_limited_until_ns")?) ?? 0
+        if now_wall > 0 && now_wall < rl_until { return }
+        let marker_val = oa_job_marker()
+        let active_rows = q_all<CountRow>(sql"SELECT count(*) AS n FROM generations WHERE provider = 'openai' AND status = 'running' AND provider_job_id = ${marker_val} AND id != ${g.id}")?
+        if active_rows.len() > 0 && active_rows[0].n >= 3 { return }
+
+        let keys = load_gen_keys()?
+        if keys.openai_key.is_empty() {
+            fail api_err(400, "openai_key_missing", "OpenAI API key not configured — open Settings → Providers & API Keys")
+        }
+        let model = openai_resolve_model(gen.model, keys.openai_model)?
+        let p = jdec<StageItemIn>(gen.params_json)?
+        let quality = oa_quality_valid(p.quality)
+        let complexity = oa_complexity_valid(p.complexity)
+        let background = oa_bg_valid(p.background)
+        let mut_fmt = p.format
+        if mut_fmt == "jpg" { mut_fmt = "jpeg" }
+        if mut_fmt != "png" && mut_fmt != "jpeg" && mut_fmt != "webp" { mut_fmt = "png" }
+        if background == "transparent" { mut_fmt = "png" }
+
+        let refs = resolve_refs_for_gen(g)?
+        let image_paths: Vec<str> = Vec.new()
+        let roles: Vec<str> = Vec.new()
+        for r in refs {
+            if image_paths.len().to_i64() >= 16 { break }
+            if !image_paths.contains(r.path) {
+                image_paths.push(r.path.clone())
+                roles.push(r.role.clone())
+            }
+        }
+        for sr in p.refs {
+            if image_paths.len().to_i64() >= 16 { break }
+            let d = resolve_still_image_disk(sr.node_id, sr.path, "")?
+            if !d.is_empty() && !image_paths.contains(d) {
+                image_paths.push(d)
+                roles.push(if sr.role.is_empty() { "reference" } else { sr.role.clone() })
+            }
+        }
+        let mut_editing = p.edit_mode == "edit" || p.edit_mode == "style" || p.edit_mode == "camera_angle" || p.edit_mode == "inpaint" || p.edit_mode == "remove_bg" || p.edit_mode == "character_ref"
+        if image_paths.len() == 0 && (mut_editing || !p.mask_path.is_empty()) {
+            let base_disk = resolve_still_image_disk(p.source_node_id, "", p.source_take_id)?
+            if !base_disk.is_empty() {
+                image_paths.push(base_disk)
+                roles.push("base")
+            }
+        }
+        let mode = if image_paths.len() > 0 { "edit" } else { "generate" }
+
+        let style_p = get_project(gen.project_id)?.style_prompt
+        let user_prompt = if !gen.prompt.trim().is_empty() { gen.prompt } else { p.prompt }
+        let full_prompt = openai_prompt_for(user_prompt, gen.negative_prompt, p, style_p, roles.view_of())
+        if full_prompt.trim().is_empty() { fail api_err(400, "prompt_empty", "Prompt is required for OpenAI image generation") }
+        if full_prompt.len() > 32000 { fail api_err(400, "prompt_too_long", "Prompt exceeds OpenAI's 32,000 character limit — shorten it and retry") }
+
+        let mut_w = if p.width > 0 { p.width } else { gen.width }
+        let mut_h = if p.height > 0 { p.height } else { gen.height }
+        let mut_size = openai_size_for(p.aspect_ratio, p.resolution, mut_w, mut_h)
+        if !is_valid_openai_size(mut_size) {
+            mut_size = openai_size_for(p.aspect_ratio, p.resolution, 0, 0)
+            if !is_valid_openai_size(mut_size) { mut_size = "1024x1024" }
+        }
+
+        let mut_mp = if p.mask_path.starts_with("/media/") { local_path_from_url(p.mask_path) } else { p.mask_path.clone() }
+        if !mut_mp.is_empty() && !oa_exists(mut_mp) { mut_mp = "" }
+
+        let comp: Option<i64> = if mut_fmt == "jpeg" || mut_fmt == "webp" { .Some(95) } else { .None }
+        let req = OpenAiWorkerReq {
+            gen_id: g.id.clone(),
+            mode: mode.clone(),
+            model: model.clone(),
+            prompt: full_prompt.clone(),
+            size: mut_size.clone(),
+            quality: quality.clone(),
+            complexity: complexity.clone(),
+            output_format: mut_fmt.clone(),
+            background: background.clone(),
+            output_compression: comp,
+            image_paths: image_paths,
+            mask_path: mut_mp,
+            markup_path: "",
+            idem_key: "flick-oa-${g.id}",
+        }
+
+        if script_path.is_empty() || script_path.contains("'") {
+            fail api_err(500, "openai_launch_failed", "Invalid OpenAI worker script path")
+        }
+        if !oa_exists(script_path) {
+            fail api_err(500, "openai_launch_failed", "OpenAI worker script not found: ${script_path}")
+        }
+
+        oa_clean_job_files(job_dir)
+        ensure_dir(job_dir)?
+        write_file_bytes("${job_dir}/request.json", std.bytes.of_str(jenc(req)))?
+        write_file_bytes("${job_dir}/key.json", std.bytes.of_str(jenc(OpenAiKeyFile { openai_key: keys.openai_key })))?
+        let chmod_args: Vec<str> = Vec.new()
+        chmod_args.push("chmod")
+        chmod_args.push("600")
+        chmod_args.push("${job_dir}/key.json")
+        try { run_cmd_args(chmod_args)? } catch { _ => () }
+
+        let now_mono = now_ns()
+        let job_marker = oa_job_marker()
+        let _ = q_exec(sql"UPDATE generations SET status = 'running', provider_job_id = ${job_marker}, progress = 10, updated_ns = ${now_mono} WHERE id = ${g.id} AND status = 'queued'")?
+
+        let dollar = "$"
+        let launch_script = "nohup python3 '${script_path}' '${job_dir}' >'${job_dir}/worker.log' 2>&1 < /dev/null & echo ${dollar}! > '${job_dir}/launcher_pid.txt'"
+        let cmd_argv: Vec<str> = Vec.new()
+        cmd_argv.push("bash")
+        cmd_argv.push("-c")
+        cmd_argv.push(launch_script)
+        let cmd = std.sys.argv_command(cmd_argv)
+        try {
+            let _ = std.sys.Process.run(cmd)?
+        } catch {
+            _ => {
+                let _ = remove_quiet("${job_dir}/key.json")
+                fail api_err(500, "openai_launch_failed", "Failed to launch OpenAI worker process")
+            }
+        }
+        put_kv("oa_started_${g.id}", "${std.time.wall_ns()}")?
+        return
+    }
+
+    if gen.status == "running" {
+        let done_path = "${job_dir}/done.json"
+        if !oa_exists(done_path) {
+            let skey = "oa_started_${g.id}"
+            let mut_started = std.num.parse_i64(get_kv(skey)?) ?? 0
+            let now_wall = std.time.wall_ns()
+            if mut_started <= 0 {
+                mut_started = now_wall
+                put_kv(skey, "${mut_started}")?
+            }
+            let mut_elapsed_ns = now_wall - mut_started
+            if mut_elapsed_ns < 0 { mut_elapsed_ns = 0 }
+            let elapsed_s = mut_elapsed_ns / 1000000000
+            let has_worker_json = oa_exists("${job_dir}/worker.json")
+            if elapsed_s > 900 || (!has_worker_json && elapsed_s > 120) {
+                if oa_exists(job_dir) {
+                    try { write_file_bytes("${job_dir}/cancel.flag", std.bytes.of_str("cancel"))? } catch { _ => () }
+                    oa_kill_worker(job_dir)
+                    let _ = remove_quiet(done_path)
+                    let _ = remove_quiet("${job_dir}/request.json")
+                }
+                fail api_err(504, "openai_timeout", "OpenAI image generation timed out — click Retry to run again")
+            }
+            let model_for_eta = openai_resolve_model(gen.model, "gpt-image-2.6-flare") catch { _ => "gpt-image-2.6-flare" }
+            let p_eta = jdec<StageItemIn>(gen.params_json) catch { _ => StageItemIn {} }
+            let expected_s = openai_expected_seconds(model_for_eta, oa_quality_valid(p_eta.quality))
+            let scaled = if expected_s > 0 { core.clamp_i64(elapsed_s * 75 / expected_s, 0, 75) } else { 0 }
+            let pct = 15 + scaled
+            let mut_diff = pct - gen.progress
+            if mut_diff < 0 { mut_diff = -mut_diff }
+            if mut_diff >= 2 {
+                let _ = q_exec(sql"UPDATE generations SET progress = ${pct}, updated_ns = ${now_ns()} WHERE id = ${g.id} AND status = 'running'")?
+            }
+            return
+        }
+
+        let p = jdec<StageItemIn>(gen.params_json) catch { _ => StageItemIn {} }
+        let prompt_for_len = if !gen.prompt.is_empty() { gen.prompt } else { p.prompt }
+        oa_handle_done(gen, p, gen.model, job_dir, prompt_for_len.len().to_i64())?
+        return
+    }
+}
+
+pub fn cancel_openai_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if !oa_id_safe(g.id) { return }
+    let job_dir = oa_job_dir(g.id)
+    if oa_exists(job_dir) {
+        try { write_file_bytes("${job_dir}/cancel.flag", std.bytes.of_str("cancel"))? } catch { _ => () }
+        oa_kill_worker(job_dir)
+    }
+}

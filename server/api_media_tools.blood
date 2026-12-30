@@ -1,27 +1,31 @@
 namespace server
 
 pub fn mime_for_path(p: str) -> str {
-    if p.ends_with(".html") { return "text/html; charset=utf-8" }
-    if p.ends_with(".css") { return "text/css; charset=utf-8" }
-    if p.ends_with(".js") { return "text/javascript; charset=utf-8" }
-    if p.ends_with(".json") { return "application/json; charset=utf-8" }
-    if p.ends_with(".svg") { return "image/svg+xml" }
-    if p.ends_with(".png") { return "image/png" }
-    if p.ends_with(".jpg") || p.ends_with(".jpeg") { return "image/jpeg" }
-    if p.ends_with(".webp") { return "image/webp" }
-    if p.ends_with(".mp4") || p.ends_with(".m4v") { return "video/mp4" }
-    if p.ends_with(".mov") { return "video/quicktime" }
-    if p.ends_with(".webm") { return "video/webm" }
-    if p.ends_with(".mkv") { return "video/x-matroska" }
-    if p.ends_with(".wav") { return "audio/wav" }
-    if p.ends_with(".mp3") { return "audio/mpeg" }
-    if p.ends_with(".m4a") { return "audio/mp4" }
-    if p.ends_with(".ogg") { return "audio/ogg" }
-    if p.ends_with(".flac") { return "audio/flac" }
-    if p.ends_with(".heic") || p.ends_with(".heif") { return "image/heic" }
-    if p.ends_with(".pdf") { return "application/pdf" }
-    if p.ends_with(".xml") || p.ends_with(".fdx") { return "application/xml; charset=utf-8" }
-    if p.ends_with(".csv") { return "text/csv; charset=utf-8" }
+    let lp = core.low(p)
+    if lp.ends_with(".html") { return "text/html; charset=utf-8" }
+    if lp.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lp.ends_with(".js") || lp.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if lp.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lp.ends_with(".svg") { return "image/svg+xml" }
+    if lp.ends_with(".png") { return "image/png" }
+    if lp.ends_with(".gif") { return "image/gif" }
+    if lp.ends_with(".jpg") || lp.ends_with(".jpeg") { return "image/jpeg" }
+    if lp.ends_with(".webp") { return "image/webp" }
+    if lp.ends_with(".avif") { return "image/avif" }
+    if lp.ends_with(".mp4") || lp.ends_with(".m4v") { return "video/mp4" }
+    if lp.ends_with(".mov") { return "video/quicktime" }
+    if lp.ends_with(".webm") { return "video/webm" }
+    if lp.ends_with(".mkv") { return "video/x-matroska" }
+    if lp.ends_with(".wav") { return "audio/wav" }
+    if lp.ends_with(".mp3") { return "audio/mpeg" }
+    if lp.ends_with(".m4a") { return "audio/mp4" }
+    if lp.ends_with(".aac") { return "audio/aac" }
+    if lp.ends_with(".ogg") { return "audio/ogg" }
+    if lp.ends_with(".flac") { return "audio/flac" }
+    if lp.ends_with(".heic") || lp.ends_with(".heif") { return "image/heic" }
+    if lp.ends_with(".pdf") { return "application/pdf" }
+    if lp.ends_with(".xml") || lp.ends_with(".fdx") { return "application/xml; charset=utf-8" }
+    if lp.ends_with(".csv") { return "text/csv; charset=utf-8" }
     "application/octet-stream"
 }
 
@@ -57,11 +61,27 @@ fn parse_range_spec(header: str, file_len: u64) -> (u64, u64, bool) {
     (start, end, true)
 }
 
+fn read_bounded_range(disk_path: str, start: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if len == 0u64 || len > 16u64 * 1024u64 * 1024u64 { return .None }
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Fs.open(disk_path, .Read)?) } catch { _ => .None }
+    let .Some(fd) = fd_opt else { return .None }
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let got: u64 = 0u64
+    let ok = true
+    while got < len && ok {
+        let n = try { std.sys.Fs.read_at(fd, start + got, len - got, mut buf)? } catch { _ => 0u64 }
+        if n == 0u64 || n > len - got { ok = false } else { got += n }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok { return .None }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
 pub fn serve_disk_file(disk_path: str, range_header: str, cache_secs: i64) -> http.Response needs { std.sys.Fs } {
     let exists = std.sys.Fs.exists(disk_path) ?? false
     if !exists { return http.Response.text(404, "not found") }
-    let data = try { std.sys.Fs.read(disk_path)? } catch { _ => { return http.Response.text(500, "read failed") } }
-    let total = data.len()
+    let st = try { std.sys.Fs.stat(disk_path)? } catch { _ => { return http.Response.text(500, "stat failed") } }
+    let total = st.len
     let mt = mime_for_path(disk_path)
     let cache_val = "public, max-age=${cache_secs}"
     let pr = parse_range_spec(range_header, total)
@@ -69,13 +89,24 @@ pub fn serve_disk_file(disk_path: str, range_header: str, cache_secs: i64) -> ht
         return http.Response.text(416, "range not satisfiable").with_header("Content-Range", "bytes */${total}")
     }
     if pr.2 {
-        let slice_b = data.slice(pr.0, pr.1 + 1)
+        let max_chunk: u64 = 16u64 * 1024u64 * 1024u64
+        let want = pr.1 + 1u64 - pr.0
+        let take_len = if want > max_chunk { max_chunk } else { want }
+        let end_out = pr.0 + take_len - 1u64
+        let slice_b = match read_bounded_range(disk_path, pr.0, take_len) {
+            .Some(b) => b,
+            .None => {
+                let data = try { std.sys.Fs.read(disk_path)? } catch { _ => { return http.Response.text(500, "read failed") } }
+                data.slice(pr.0, end_out + 1u64)
+            },
+        }
         return http.Response.bytes(206u16, slice_b)
             .with_content_type(mt)
-            .with_header("Content-Range", "bytes ${pr.0}-${pr.1}/${total}")
+            .with_header("Content-Range", "bytes ${pr.0}-${end_out}/${total}")
             .with_header("Accept-Ranges", "bytes")
             .with_header("Cache-Control", cache_val)
     }
+    let data = try { std.sys.Fs.read(disk_path)? } catch { _ => { return http.Response.text(500, "read failed") } }
     http.Response.bytes(200u16, data)
         .with_content_type(mt)
         .with_header("Accept-Ranges", "bytes")

@@ -9,6 +9,9 @@ pub struct ShotView {
     pub sketch_asset: str = "",
     pub takes_count: i64 = 0,
     pub motion_prompt: str = "",
+    pub video_url: str = "",
+    pub video_thumb: str = "",
+    pub video_duration_ms: i64 = 0,
 }
 
 @derive(std.Json)
@@ -160,16 +163,56 @@ pub fn shot_motion_text(s: ShotRow) -> str {
     core.compile_motion_prompt(s.action, cam, s.duration_ms.to_u64())
 }
 
+@derive(sql.Row)
+priv struct ShotVideoTakeCols {
+    pub asset_path: str,
+    pub thumb_path: str,
+    pub duration_ms: i64,
+}
+
+priv fn selected_video_take_cols(take_id: str, shot_id: str) -> (str, str, i64) needs { sql.Db } fails { ApiError } {
+    if !take_id.is_empty() {
+        let direct = q_opt<ShotVideoTakeCols>(sql"SELECT asset_path, thumb_path, duration_ms FROM takes WHERE id = ${take_id} AND asset_path != ''")?
+        match direct {
+            .Some(t) => { return (t.asset_path.clone(), t.thumb_path.clone(), t.duration_ms) },
+            .None => (),
+        }
+    }
+    let latest = q_opt<ShotVideoTakeCols>(sql"SELECT asset_path, thumb_path, duration_ms FROM takes WHERE shot_id = ${shot_id} AND kind = 'video' AND status = 'succeeded' AND asset_path != '' ORDER BY created_ns DESC, id DESC LIMIT 1")?
+    match latest {
+        .Some(t) => (t.asset_path.clone(), t.thumb_path.clone(), t.duration_ms),
+        .None => ("", "", 0),
+    }
+}
+
+priv fn batch_video_take_cols(take_id: str, tlist: [TakeRow], takes_by_id: Map<str, TakeRow>) -> (str, str, i64) {
+    if !take_id.is_empty() {
+        match takes_by_id.lookup(take_id.clone()) {
+            .Some(t) => {
+                if !t.asset_path.is_empty() { return (t.asset_path.clone(), t.thumb_path.clone(), t.duration_ms) }
+            },
+            .None => (),
+        }
+    }
+    for t in tlist {
+        if t.kind == "video" && t.status == "succeeded" && !t.asset_path.is_empty() {
+            return (t.asset_path.clone(), t.thumb_path.clone(), t.duration_ms)
+        }
+    }
+    ("", "", 0)
+}
+
 pub fn build_shot_view(s: ShotRow) -> ShotView needs { sql.Db } fails { ApiError } {
     let proj = get_project(s.project_id)?
     let scene = get_scene(s.scene_id)?
     let frame_asset = take_asset_path_or_latest(s.frame_take_id, s.id.clone(), "frame")?
     let video_asset = take_asset_path_or_latest(s.video_take_id, s.id.clone(), "video")?
     let sketch_asset = take_asset_path_or_latest(s.sketch_take_id, s.id.clone(), "sketch")?
+    let (video_url, video_thumb, video_duration_ms) = selected_video_take_cols(s.video_take_id, s.id.clone())?
     let cnt_rows = q_all<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE shot_id = ${s.id} AND status = 'succeeded'")?
     let prompt_preview = shot_prompt_text(s, proj, scene)?
     let mp = shot_motion_text(s)
-    ShotView { row: s.clone(), prompt_preview, frame_asset, video_asset, sketch_asset, takes_count: cnt_rows[0].n, motion_prompt: mp }
+    ShotView { row: s.clone(), prompt_preview, frame_asset, video_asset, sketch_asset, takes_count: cnt_rows[0].n, motion_prompt: mp, video_url, video_thumb, video_duration_ms }
 }
 
 priv fn take_asset_path_or_latest(take_id: str, shot_id: str, kind: str) -> str needs { sql.Db } fails { ApiError } {
@@ -224,13 +267,14 @@ pub fn build_shot_views_batch(project_id: str, shots_in: Vec<ShotRow>) -> Vec<Sh
         let frame_asset = batch_take_asset(s.frame_take_id, s.id.clone(), "frame", tlist.view_of(), takes_by_id)?
         let video_asset = batch_take_asset(s.video_take_id, s.id.clone(), "video", tlist.view_of(), takes_by_id)?
         let sketch_asset = batch_take_asset(s.sketch_take_id, s.id.clone(), "sketch", tlist.view_of(), takes_by_id)?
+        let (video_url, video_thumb, video_duration_ms) = batch_video_take_cols(s.video_take_id, tlist.view_of(), takes_by_id)
         let cnt: i64 = 0
         for t in tlist {
             if t.status == "succeeded" { cnt += 1 }
         }
         let prompt_preview = shot_prompt_compose(s, proj, scene, chars.view_of(), locs.view_of(), wmap, cmap)
         let mp = shot_motion_text(s)
-        out.push(ShotView { row: s.clone(), prompt_preview, frame_asset, video_asset, sketch_asset, takes_count: cnt, motion_prompt: mp })
+        out.push(ShotView { row: s.clone(), prompt_preview, frame_asset, video_asset, sketch_asset, takes_count: cnt, motion_prompt: mp, video_url, video_thumb, video_duration_ms })
     }
     out
 }
@@ -653,6 +697,7 @@ pub fn select_take_for_shot(shot_id: str, kind: str, take_id: str) -> ShotView n
         let t = get_take_by_id(take_id)?
         if t.shot_id != shot_id && !t.shot_id.is_empty() { fail api_err(400, "take_mismatch", "This take belongs to a different shot") }
         if t.status != "succeeded" { fail api_err(422, "take_not_ready", "Only finished takes can be placed in use") }
+        if t.kind != kind { fail api_err(400, "take_kind_mismatch", "Take kind ${t.kind} cannot be placed in ${kind} slot") }
         if t.shot_id.is_empty() { let _ = q_exec(sql"UPDATE takes SET shot_id = ${shot_id} WHERE id = ${take_id}")? }
     }
     if kind == "frame" {

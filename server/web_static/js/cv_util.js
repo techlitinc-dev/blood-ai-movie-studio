@@ -1,7 +1,17 @@
 import { api, esc, icon, toast, mediaUrl, SIZE_OPTS, labelFrom } from './api.js';
 import { S } from './state.js';
 import { openColorRow, closeColorRows, downloadUrl } from './ui_ext.js';
-import { modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros } from './cv_image_studio.js';
+import { modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros, modelUnavailableHint, formatMoneyMicros, videoDurationLabel, videoUnavailableReason as videoUnavailableReasonImpl } from './cv_image_studio.js';
+
+export function videoUnavailableReason(m) {
+  return videoUnavailableReasonImpl(m);
+}
+
+export function modelAvailableFor(id) {
+  const m = modelInfo(id);
+  return m ? !!m.available : false;
+}
+import { ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
 
 if (!S.linesMode || (S.linesMode === 'none' && !S.__linesInit)) {
   S.linesMode = 'all';
@@ -391,17 +401,38 @@ export function modelOptionsHtml(kind, currentModel, opts = {}) {
   }
   const out = [];
   if (chosen && chosenInfo && !chosenUsable && chosen !== effective) {
-    const naTxt = chosenInfo.provider === 'runpod' ? ' (needs RunPod key)' : ' — key not configured';
+    const naTxt = chosenInfo.provider === 'local' ? '' : ` (${kind === 'video' ? videoUnavailableReason(chosenInfo) : modelUnavailableHint(chosenInfo)})`;
     out.push(`<option value="${esc(chosen)}" disabled data-unavailable="1" data-provider="${esc(chosenInfo.provider)}">${esc(chosenInfo.label + naTxt)}</option>`);
   } else if (chosen && !chosenInfo && chosen !== effective) {
     out.push(`<option value="${esc(chosen)}">${esc(chosen)} (legacy)</option>`);
   }
   for (const m of list) {
     const isEff = m.id === effective;
-    const cost = kind === 'frame' ? ` · ${modelCostRangeLabel(m)}` : (m.est_cost_cents > 0 ? ` · ~$${(m.est_cost_cents / 100).toFixed(2)}` : ' · Free');
-    const na = m.available ? '' : (m.provider === 'runpod' ? ' (needs RunPod key)' : ' — key not configured');
-    const micros = kind === 'frame' ? estimateModelCostMicros(m, { resolution: '1k' }) : (m.est_cost_cents || 0) * 10000;
-    out.push(`<option value="${esc(m.id)}" data-cost="${m.est_cost_cents || 0}" data-provider="${esc(m.provider)}" data-micros="${micros}" ${isEff ? 'selected' : ''} ${!m.available ? 'disabled' : ''}>${esc(String(m.label).replace(/\s*\(RunPod Public\)\s*/g, '') + cost + na)}</option>`);
+    const baseLabel = String(m.label || m.id).replace(/\s*\(RunPod Public\)\s*/g, '');
+    let cost = '';
+    let micros = 0;
+    if (kind === 'video') {
+      const durMs = Number(opts.durationMs) > 0 ? Number(opts.durationMs) : 5000;
+      const durLbl = videoDurationLabel(durMs);
+      micros = estimateModelCostMicros(m, { durationMs: durMs, width: opts.width || 0, height: opts.height || 0 });
+      if (m.provider === 'local') {
+        cost = ' — Free · local';
+      } else if (m.pricing_mode === 'hourly_pod' || m.provider === 'runpod_pod') {
+        const hr = Number(m.pod_hourly_rate_micros) > 0 ? Number(m.pod_hourly_rate_micros) : 1090000;
+        cost = micros > 0 ? ` — ~${formatMoneyMicros(micros)}/job est. (${durLbl} · ${formatMoneyMicros(hr)}/hr pod)` : ` — Quote unavailable (${durLbl})`;
+      } else {
+        cost = micros > 0 ? ` — ~${formatMoneyMicros(micros)} (${durLbl})` : ` — Quote unavailable (${durLbl})`;
+      }
+    } else {
+      cost = m.pricing_mode === 'hourly_pod' || kind === 'frame'
+        ? ` · ${modelCostRangeLabel(m)}`
+        : (m.est_cost_cents > 0 ? ` · ~${formatUsdMicros((m.est_cost_cents || 0) * 10000)}` : (m.provider === 'local' ? ' · Free' : ' · Est. n/a'));
+      micros = estimateModelCostMicros(m, { resolution: '1k' });
+    }
+    const reason = m.available || m.provider === 'local' ? '' : (kind === 'video' ? videoUnavailableReason(m) : modelUnavailableHint(m));
+    const na = reason ? ` (${reason})` : '';
+    const title = !m.available && reason ? reason : (m.note || baseLabel);
+    out.push(`<option value="${esc(m.id)}" data-cost="${m.est_cost_cents || 0}" data-provider="${esc(m.provider)}" data-micros="${micros}" title="${esc(title)}" ${isEff ? 'selected' : ''} ${!m.available ? 'disabled' : ''}>${esc(baseLabel + cost + na)}</option>`);
   }
   return out.join('');
 }
@@ -432,8 +463,8 @@ export function ratioDimsForResolution(ratio, resolution = '1k') {
 
 export function costLabel(cents, provider = '') {
   if (provider === 'local') return 'Free';
-  if (!cents || cents <= 0) return provider === 'runpod' ? '~$0.01' : 'Free';
-  return `$${(cents / 100).toFixed(2)}`;
+  if (!cents || cents <= 0) return provider === 'runpod' ? '~' + formatUsdMicros(10000) + ' est' : 'Est. n/a';
+  return formatUsdMicros(Math.round(Number(cents) * 10000));
 }
 
 export function exactModelCostLabel(m, opts = {}) {
@@ -442,13 +473,26 @@ export function exactModelCostLabel(m, opts = {}) {
 }
 
 export function genExactCostLabel(g, modelObj = null) {
-  if (!g) return 'Free';
+  if (!g) return 'Est. n/a';
   if (g.provider === 'local') return 'Free';
-  let m = modelObj || (g.model ? modelInfo(g.model) : null);
-  if (m && (m.cost_usd_micros || m.price_per_mp_micros)) {
-    let resolution = '1k';
-    try { if (g.params_json) resolution = JSON.parse(g.params_json).resolution || '1k'; } catch {}
-    return formatUsdMicros(estimateModelCostMicros(m, { resolution, width: g.width || 0, height: g.height || 0 }), g.provider || m.provider);
+  const m = modelObj || (g.model ? modelInfo(g.model) : null);
+  let params = {};
+  try { if (g.params_json) params = JSON.parse(g.params_json) || {}; } catch {}
+  if (m && m.kind === 'video') {
+    const durMs = Number(params.duration_s) > 0 ? Number(params.duration_s) * 1000 : (Number(g.duration_ms) > 0 ? Number(g.duration_ms) : 5000);
+    const micros = estimateModelCostMicros(m, { durationMs: durMs, width: g.width || 0, height: g.height || 0 });
+    if (micros <= 0 && m.provider !== 'local') return 'Quote unavailable';
+    return m.pricing_mode === 'hourly_pod' ? formatMoneyMicros(micros) + ' GPU est.' : '~' + formatMoneyMicros(micros);
+  }
+  if (m && (m.cost_usd_micros || m.price_per_mp_micros || m.pricing_mode === 'hourly_pod')) {
+    const resolution = params.resolution || '1k', quality = params.quality || '';
+    const micros = estimateModelCostMicros(m, { resolution, width: g.width || 0, height: g.height || 0, quality, promptLength: (g.prompt || '').length });
+    const lbl = formatUsdMicros(micros, g.provider || m.provider);
+    return m.pricing_mode === 'hourly_pod' || m.pricing_mode === 'token_image' ? lbl + ' est' : lbl;
+  }
+  if (g.kind === 'video') {
+    const micros = Number(g.cost_cents) > 0 ? Number(g.cost_cents) * 10000 : (Number(g.est_cost_cents) || 0) * 10000;
+    return micros > 0 ? '~' + formatMoneyMicros(micros) : 'Quote unavailable';
   }
   return costLabel(g.est_cost_cents, g.provider);
 }
@@ -472,20 +516,25 @@ export function looksLikeFilePath(s) {
   return /\.(png|jpe?g|webp|gif|mp4|webm|mov|wav|mp3|m4a|ogg|flac|aac)(?:\?|$)/i.test(s);
 }
 
+function isNonImageMediaUrl(p) {
+  return /\.(mp4|webm|mov|m4v|mkv|avi|mp3|wav|ogg|m4a|flac|aac)(?:\?|$)/i.test(String(p || ''));
+}
+
 export function resolveImageSrc(n) {
+  if (!n) return '';
   const t = takeForNode(n);
   if (t) {
-    const p = t.thumb_path || t.asset_path || '';
-    if (p && !(t.status !== 'succeeded' && t.kind === 'video')) return mediaUrl(p);
-    if (p && t.kind !== 'video') return mediaUrl(p);
+    if (t.thumb_path) return mediaUrl(t.thumb_path);
+    const p = t.asset_path || '';
+    if (p && !isNonImageMediaUrl(p) && !(t.status !== 'succeeded' && t.kind === 'video')) return mediaUrl(p);
   }
   const a = assetByPathOrId(n.ref_id) || assetByPathOrId(n.body);
   if (a) {
-    const p = a.thumb_path || a.asset_path || '';
-    if (p) return mediaUrl(p);
+    if (a.thumb_path) return mediaUrl(a.thumb_path);
+    if (a.asset_path && !isNonImageMediaUrl(a.asset_path)) return mediaUrl(a.asset_path);
   }
   const cand = looksLikeFilePath(n.ref_id) ? n.ref_id : (looksLikeFilePath(n.body) ? n.body : '');
-  return cand ? mediaUrl(cand) : '';
+  return cand && !isNonImageMediaUrl(cand) ? mediaUrl(cand) : '';
 }
 
 export function imageUrlForNode(n) {
@@ -896,6 +945,10 @@ export async function stageItems(items, title = 'Canvas generation') {
 export async function runGenById(gid) {
   if (!gid) return false;
   try {
+    const g = (CV.gensById && CV.gensById.get(gid)) || (S.gens || []).find(x => x.id === gid) || null;
+    const mdl = (g && g.model) || '';
+    if (mdl === 'minimax-h3-image' && !(await ensureH3ImageTermsAccepted())) return false;
+    if (!(await ensurePodTermsForModel(mdl))) return false;
     await api(`/api/v1/generations/${encodeURIComponent(gid)}/run`, 'POST');
     toast('Running generation…');
     if (window.__appActions && window.__appActions.triggerPoll) window.__appActions.triggerPoll();
@@ -915,6 +968,8 @@ export async function runGenById(gid) {
 export async function retryNodeGen(n) {
   const g = genForNode(n);
   if (g) {
+    if (g.model === 'minimax-h3-image' && !(await ensureH3ImageTermsAccepted())) return;
+    if (!(await ensurePodTermsForModel(g.model))) return;
     try {
       await api(`/api/v1/generations/${encodeURIComponent(g.id)}/retry`, 'POST', { reuse_seed: false, dispatch: true });
       toast('Re-run started — new result placed beside this card');

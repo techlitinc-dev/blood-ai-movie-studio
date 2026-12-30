@@ -4,6 +4,10 @@ pub fn worker_tick_step(db_path: str) -> () needs { std.sys.Clock, std.sys.Fs, s
     try {
         provide { sql.sqlite.Open(db_path, .{}) } {
             let _ = advance_jobs("", 2) catch { _ => 0 }
+            try { advance_runpod_pod()? } catch { _ => {} }
+            try { advance_pod_lora_downloads()? } catch { _ => {} }
+            try { advance_pod_uploads()? } catch { _ => {} }
+            try { advance_media_jobs()? } catch { _ => {} }
             let _ = advance_exports("") catch { _ => 0 }
             let _ = advance_agent_messages("") catch { _ => 0 }
         }

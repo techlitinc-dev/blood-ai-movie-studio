@@ -72,8 +72,20 @@ export async function ensureH3ImageTermsAccepted() {
           <button type="button" class="prf-btn primary" id="prf-h3-ok" disabled>Agree & continue</button>
         </div>
       </div>`;
+    overlay.setAttribute('data-pod-ui', '1');
     document.body.appendChild(overlay);
-    const done = v => { overlay.remove(); resolve(v); };
+    const onKey = e => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      done(false);
+    };
+    const done = v => {
+      window.removeEventListener('keydown', onKey, true);
+      overlay.remove();
+      resolve(v);
+    };
+    window.addEventListener('keydown', onKey, true);
     const cb = overlay.querySelector('#prf-h3-agree');
     const ok = overlay.querySelector('#prf-h3-ok');
     cb.onchange = () => { ok.disabled = !cb.checked; };
@@ -91,6 +103,205 @@ export async function ensureH3ImageTermsAccepted() {
     };
   });
 }
+
+function podTermsOverlay({ title, bodyHtml, zIndex = 1200, onMount }) {
+  ensureStyles();
+  return new Promise(resolve => {
+    const overlay = document.createElement('div');
+    overlay.setAttribute('data-pod-ui', '1');
+    overlay.style.cssText = `position:fixed;inset:0;z-index:${zIndex};background:rgba(22,22,22,.28);display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1f2328`;
+    overlay.innerHTML = `
+      <div style="background:#fff;border:1px solid #e2e5ea;border-radius:14px;max-width:600px;width:100%;max-height:90vh;overflow-y:auto;padding:22px 24px;box-shadow:0 24px 64px rgba(0,0,0,.18)">
+        <div style="font-size:16px;font-weight:650;margin-bottom:8px;color:#141413">${esc(title)}</div>
+        ${bodyHtml}
+      </div>`;
+    document.body.appendChild(overlay);
+    let settled = false;
+    const onKey = e => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      done(false);
+    };
+    const done = v => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('keydown', onKey, true);
+      overlay.remove();
+      resolve(v);
+    };
+    window.addEventListener('keydown', onKey, true);
+    overlay.addEventListener('mousedown', e => { if (e.target === overlay) done(false); });
+    overlay.querySelector('[data-pt-cancel]').onclick = () => done(false);
+    if (onMount) onMount(overlay, done);
+  });
+}
+
+function showH3VideoTermsModal(zIndex = 1200) {
+  const bodyHtml = `
+    <p style="font-size:12.5px;line-height:1.6;color:#45443f;margin:0 0 10px">MiniMax H3 video &amp; still weights on your RunPod Pod are governed by the <strong>MiniMax H3 Community License</strong> (separate from the H3 Image license).</p>
+    <ul style="font-size:12px;line-height:1.6;color:#3a3935;margin:0 0 12px;padding-left:18px">
+      <li><strong>Excluded territories:</strong> the license does not apply in the US, EU, UK, or South Korea (Republic of Korea).</li>
+      <li><strong>Commercial ceiling:</strong> commercial product/service use above <strong>$20M USD</strong> annual revenue requires prior written authorization from MiniMax.</li>
+      <li><strong>Attribution:</strong> commercial user interfaces must prominently display <strong>"MiniMax H3"</strong>.</li>
+      <li><strong>Acceptable use &amp; disclosure:</strong> no military/malware/high-risk uses, no training other AI models on H3 or its outputs, and AI-content disclosure on public posts.</li>
+    </ul>
+    <a href="https://huggingface.co/MiniMaxAI/MiniMax-H3" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:#2b6fc2">Read the MiniMax H3 license on Hugging Face ↗</a>
+    <label style="display:flex;gap:8px;align-items:flex-start;font-size:12px;margin:12px 0 6px;cursor:pointer">
+      <input type="checkbox" data-pt-terr style="margin-top:2px" />
+      <span>I confirm I am not in an excluded territory (US, EU, UK, or South Korea) and my use of the model complies with applicable territorial restrictions.</span>
+    </label>
+    <label style="display:flex;gap:8px;align-items:flex-start;font-size:12px;margin:6px 0 16px;cursor:pointer">
+      <input type="checkbox" data-pt-agree style="margin-top:2px" />
+      <span>I have reviewed and agree to the MiniMax H3 license and acceptable-use terms.</span>
+    </label>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="prf-btn" data-pt-cancel>Cancel</button>
+      <button type="button" class="prf-btn primary" data-pt-ok disabled>Accept terms &amp; continue</button>
+    </div>`;
+  return podTermsOverlay({
+    title: 'MiniMax H3 Video — license & terms',
+    bodyHtml,
+    zIndex,
+    onMount: (overlay, done) => {
+      const terr = overlay.querySelector('[data-pt-terr]');
+      const cb = overlay.querySelector('[data-pt-agree]');
+      const ok = overlay.querySelector('[data-pt-ok]');
+      const sync = () => { ok.disabled = !(terr.checked && cb.checked); };
+      terr.onchange = sync;
+      cb.onchange = sync;
+      ok.onclick = async () => {
+        ok.disabled = true;
+        try {
+          await api('/api/v1/runpod-pod/terms', 'POST', { kind: 'h3_video' });
+          done(true);
+        } catch (e) {
+          toast(e.message || 'Could not record H3 video terms acceptance', true);
+          ok.disabled = false;
+        }
+      };
+    },
+  });
+}
+
+function showLtxTermsModal(initialTerms, zIndex = 1200) {
+  const needToken = !(initialTerms && initialTerms.has_hf_token);
+  const bodyHtml = `
+    <p style="font-size:12.5px;line-height:1.6;color:#45443f;margin:0 0 10px">LTX 2.5 weights are gated by Lightricks on Hugging Face. They download to your pod only with <strong>your Hugging Face access token</strong> for an account that has accepted the <strong>Lightricks/LTX-2.5</strong> license.</p>
+    ${needToken ? `<label class="prf-lbl" for="pt-ltx-hf">Hugging Face token (stored in local studio Settings)</label>
+    <input type="password" id="pt-ltx-hf" class="prf-ta" style="margin-bottom:10px" placeholder="hf_…" autocomplete="off" />` : '<p style="font-size:12px;color:#1b7a4a;margin:0 0 10px">✓ A Hugging Face token is already saved in Settings.</p>'}
+    <div style="margin-bottom:12px"><a href="https://huggingface.co/Lightricks/LTX-2.5" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:#2b6fc2">Open Lightricks/LTX-2.5 on Hugging Face &amp; accept license ↗</a></div>
+    <label style="display:flex;gap:8px;align-items:flex-start;font-size:12px;margin:0 0 16px;cursor:pointer">
+      <input type="checkbox" data-pt-agree style="margin-top:2px" />
+      <span>I confirmed on Hugging Face that I accepted the Lightricks/LTX-2.5 license for this Hugging Face account.</span>
+    </label>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="prf-btn" data-pt-cancel>Cancel</button>
+      <button type="button" class="prf-btn primary" data-pt-ok ${needToken ? 'disabled' : ''} data-need-token="${needToken ? '1' : '0'}">Confirm &amp; continue</button>
+    </div>`;
+  return podTermsOverlay({
+    title: 'LTX 2.5 — Hugging Face license & token',
+    bodyHtml,
+    zIndex,
+    onMount: (overlay, done) => {
+      const cb = overlay.querySelector('[data-pt-agree]');
+      const inp = overlay.querySelector('#pt-ltx-hf');
+      const ok = overlay.querySelector('[data-pt-ok]');
+      const sync = () => {
+        const tokOk = needToken ? !!(inp && inp.value.trim()) : true;
+        ok.disabled = !(cb.checked && tokOk);
+      };
+      cb.onchange = sync;
+      if (inp) inp.oninput = sync;
+      ok.onclick = async () => {
+        ok.disabled = true;
+        try {
+          if (inp && inp.value.trim()) {
+            await api('/api/v1/settings', 'POST', { hf_token: inp.value.trim() });
+          }
+          await api('/api/v1/runpod-pod/terms', 'POST', { kind: 'ltx_hf' });
+          done(true);
+        } catch (e) {
+          toast(e.message || 'Could not confirm LTX license', true);
+          ok.disabled = false;
+        }
+      };
+    },
+  });
+}
+
+function showH3ImagePodTermsModal(zIndex = 1200) {
+  const bodyHtml = `
+    <p style="font-size:12.5px;line-height:1.6;color:#45443f;margin:0 0 10px">This accepts the <strong>MiniMax H3 Image Community License</strong> used for MiniMax H3 Image on <strong>both your RunPod Pod and RunPod Serverless</strong>. You only need to accept it once.</p>
+    <p style="font-size:12px;line-height:1.55;color:#55534e;margin:0 0 12px">Commercial product/service use above $20M USD annual revenue may require prior written authorization from MiniMax. Keep <strong>MiniMax H3</strong> attribution visible in UI labels and follow the model's acceptable-use policy.</p>
+    <a href="https://huggingface.co/MiniMaxAI/MiniMax-H3-Image" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:#2b6fc2">Review MiniMax-H3-Image model card &amp; license on Hugging Face ↗</a>
+    <label style="display:flex;gap:8px;align-items:flex-start;font-size:12px;margin:14px 0 18px;cursor:pointer">
+      <input type="checkbox" data-pt-agree style="margin-top:2px" />
+      <span>I have reviewed and agree to the MiniMax H3 Image Community License terms and confirm my use complies with applicable law.</span>
+    </label>
+    <div style="display:flex;justify-content:flex-end;gap:8px">
+      <button type="button" class="prf-btn" data-pt-cancel>Cancel</button>
+      <button type="button" class="prf-btn primary" data-pt-ok disabled>Accept terms &amp; continue</button>
+    </div>`;
+  return podTermsOverlay({
+    title: 'MiniMax H3 Image terms',
+    bodyHtml,
+    zIndex,
+    onMount: (overlay, done) => {
+      const cb = overlay.querySelector('[data-pt-agree]');
+      const ok = overlay.querySelector('[data-pt-ok]');
+      cb.onchange = () => { ok.disabled = !cb.checked; };
+      ok.onclick = async () => {
+        ok.disabled = true;
+        try {
+          await api('/api/v1/runpod-pod/terms', 'POST', { kind: 'h3_image' });
+          done(true);
+        } catch (e) {
+          toast(e.message || 'Could not record H3 Image terms acceptance', true);
+          ok.disabled = false;
+        }
+      };
+    },
+  });
+}
+
+export async function ensurePodTermsForModel(model) {
+  if (!model) return true;
+  if (model === 'h3-pod-image') {
+    try {
+      const st = await api('/api/v1/runpod-pod/terms');
+      if (st && st.h3_image_accepted) return true;
+    } catch (e) {
+      toast(e.message || 'Could not check H3 Image terms status', true);
+      return false;
+    }
+    return showH3ImagePodTermsModal(1200);
+  }
+  if (model === 'h3-pod-video' || model === 'h3-pod-still') {
+    try {
+      const st = await api('/api/v1/runpod-pod/terms');
+      if (st && st.h3_video_accepted) return true;
+    } catch (e) {
+      toast(e.message || 'Could not check RunPod pod terms', true);
+      return false;
+    }
+    return showH3VideoTermsModal(1200);
+  }
+  if (model === 'ltx-pod-video') {
+    let st = null;
+    try {
+      st = await api('/api/v1/runpod-pod/terms');
+      if (st && st.ltx_hf_confirmed && st.has_hf_token) return true;
+    } catch (e) {
+      toast(e.message || 'Could not check LTX license status', true);
+      return false;
+    }
+    return showLtxTermsModal(st, 1200);
+  }
+  return true;
+}
+
+export { showH3VideoTermsModal, showH3ImagePodTermsModal };
 
 export function refinePromptModal(opts = {}) {
   ensureStyles();

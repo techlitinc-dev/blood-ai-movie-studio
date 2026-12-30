@@ -1,0 +1,285 @@
+namespace server
+
+priv fn s3t_req_body_bytes(rq: http.ClientRequest) -> Vec<u8> {
+    match rq.body.clone() {
+        http.ClientBody.Bytes { data } => data,
+        http.ClientBody.Text { data } => std.bytes.of_str(data),
+        _ => Vec.new(),
+    }
+}
+
+priv fn s3t_find_req(url: str) -> http.ClientRequest needs { http.ClientStubCtrl } fails { ApiError } {
+    let reqs = http.ClientStubCtrl.requests()
+    for rq in reqs {
+        if rq.url == url { return rq.clone() }
+    }
+    fail api_err(404, "test_missing_req", "Expected request URL not recorded")
+}
+
+priv fn s3t_list_xml(prefix_key: str, truncated: bool, token: str) -> str {
+    let trunc = if truncated { "true" } else { "false" }
+    let tok = if token.is_empty() { "" } else { "<NextContinuationToken>${token}</NextContinuationToken>" }
+    "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>vol</Name><IsTruncated>${trunc}</IsTruncated>${tok}<Contents><Key>${prefix_key}</Key><Size>100</Size><LastModified>2026-12-30T00:00:00.000Z</LastModified></Contents></ListBucketResult>"
+}
+
+test "SigV4 signer matches independent Python vectors and canonical query sorting" {
+    let p1: Vec<S3Param> = [
+        S3Param { k: "partNumber", v: "3" },
+        S3Param { k: "uploadId", v: "abcDEF123+/=" },
+    ]
+    let body1 = std.bytes.of_str("hello-s3-chunk")
+    let a1 = s3_sign_request("PUT", "s3api-us-nc-1.runpod.io", "/vol123/models/loras/My%20Style/a%26b.safetensors", p1, body1, "US-NC-1", "user_testaccess123", "rps_testsecret456xyz", "20261230T120000Z")
+    assert s3_canonical_query(p1) == "partNumber=3&uploadId=abcDEF123%2B%2F%3D"
+    assert a1.payload_hash == "d7a605aeccbcf3aa28129248f94737df285aac3e2a20fa5819ef226d5a0f3239"
+    assert a1.signed_headers == "host;x-amz-content-sha256;x-amz-date"
+    let ph1 = a1.payload_hash
+    let exp_cr1 = "PUT\n/vol123/models/loras/My%20Style/a%26b.safetensors\npartNumber=3&uploadId=abcDEF123%2B%2F%3D\nhost:s3api-us-nc-1.runpod.io\nx-amz-content-sha256:${ph1}\nx-amz-date:20261230T120000Z\n\nhost;x-amz-content-sha256;x-amz-date\n${ph1}"
+    assert a1.canonical_request == exp_cr1
+    let exp_sts1 = "AWS4-HMAC-SHA256\n20261230T120000Z\n20261230/US-NC-1/s3/aws4_request\n92ae5105dac12eb77e0d235846ac17cd3dd00c5c10598225d00c5022bdd7565d"
+    assert a1.string_to_sign == exp_sts1
+    assert a1.authorization == "AWS4-HMAC-SHA256 Credential=user_testaccess123/20261230/US-NC-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=5f8fed2a8d7604fda2e34c8af0b98b57caa18e3a252ae035f97e859185bcfb16"
+
+    let p2: Vec<S3Param> = [
+        S3Param { k: "prefix", v: "models/loras/" },
+        S3Param { k: "list-type", v: "2" },
+        S3Param { k: "delimiter", v: "/" },
+    ]
+    let empty_body: Vec<u8> = Vec.new()
+    let a2 = s3_sign_request("GET", "s3api-us-nc-1.runpod.io", "/vol123", p2, empty_body, "US-NC-1", "user_testaccess123", "rps_testsecret456xyz", "20261230T120000Z")
+    assert s3_canonical_query(p2) == "delimiter=%2F&list-type=2&prefix=models%2Floras%2F"
+    assert a2.payload_hash == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let ph2 = a2.payload_hash
+    let exp_cr2 = "GET\n/vol123\ndelimiter=%2F&list-type=2&prefix=models%2Floras%2F\nhost:s3api-us-nc-1.runpod.io\nx-amz-content-sha256:${ph2}\nx-amz-date:20261230T120000Z\n\nhost;x-amz-content-sha256;x-amz-date\n${ph2}"
+    assert a2.canonical_request == exp_cr2
+    let exp_sts2 = "AWS4-HMAC-SHA256\n20261230T120000Z\n20261230/US-NC-1/s3/aws4_request\nb7c17e943946ed7d587a34de914ae0419c5ceb53d60d2384e40fdd372102e90e"
+    assert a2.string_to_sign == exp_sts2
+    assert a2.authorization == "AWS4-HMAC-SHA256 Credential=user_testaccess123/20261230/US-NC-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=bccde729bc6579109dc21f144ae69680480498c038a3819bdb6bbed07c4b89a8"
+}
+
+test "S3 pure helpers percent encoding amz date canonical URI and DC validation" {
+    assert s3_percent_encode("a b") == "a%20b"
+    assert s3_percent_encode("a/b") == "a%2Fb"
+    assert s3_percent_encode("~-._") == "~-._"
+    assert s3_percent_encode("é") == "%C3%A9"
+    assert s3_percent_encode("#") == "%23"
+    assert s3_percent_encode("&") == "%26"
+    assert s3_percent_encode("+") == "%2B"
+    assert s3_percent_encode("uploads") == "uploads"
+    assert s3_encode_key_path("models/loras/My Style/a&b.safetensors") == "models/loras/My%20Style/a%26b.safetensors"
+    assert s3_canonical_uri("vol123", "") == "/vol123"
+    assert s3_canonical_uri("vol123", "models/loras/My Style/a#b.safetensors") == "/vol123/models/loras/My%20Style/a%23b.safetensors"
+    assert s3_hex_lower(std.crypto.sha256(std.bytes.of_str(""))).len() == 64
+
+    assert s3_amz_date_from_epoch_secs(1704067200) == "20240101T000000Z"
+    assert s3_amz_date_from_epoch_secs(1704067200 + 3661) == "20240101T010101Z"
+    assert s3_amz_date_from_epoch_secs(1709164800) == "20240229T000000Z"
+    assert s3_amz_date_from_epoch_secs(0) == "19700101T000000Z"
+    assert s3_amz_date_from_epoch_secs(1798632000) == "20261230T120000Z"
+
+    assert s3_is_supported_dc("US-NC-1")
+    assert !s3_is_supported_dc("US-TX-9")
+    assert !s3_is_supported_dc("US-NC-1.evil.com")
+    assert !s3_is_supported_dc("us-nc-1.evil.com")
+    assert s3_endpoint_for_dc("US-NC-1") == "https://s3api-us-nc-1.runpod.io"
+    assert s3_endpoint_for_dc("EUR-IS-1") == "https://s3api-eur-is-1.runpod.io"
+}
+
+test "Path sandbox validator enforces models category and rejects traversal" {
+    assert validate_volume_rel_path("models/loras/a/b.safetensors", false)? == "models/loras/a/b.safetensors"
+    assert validate_volume_rel_path("models/loras/sub", true)? == "models/loras/sub"
+    let r_trailing_file = try validate_volume_rel_path("models/loras/a.safetensors/", false)
+    assert r_trailing_file.is_err()
+    let r_models_alone = try validate_volume_rel_path("models", false)
+    assert r_models_alone.is_err()
+    let r_bad_cat = try validate_volume_rel_path("models/evilcat/x", false)
+    assert r_bad_cat.is_err()
+    let r_dotdot = try validate_volume_rel_path("models/loras/../secret", false)
+    assert r_dotdot.is_err()
+    let r_dot = try validate_volume_rel_path("models/loras/./a", false)
+    assert r_dot.is_err()
+    let r_sys = try validate_volume_rel_path("models/loras/.s3compat_uploads", true)
+    assert r_sys.is_err()
+    let r_backslash = try validate_volume_rel_path("models\\loras\\x", false)
+    assert r_backslash.is_err()
+    let r_abs = try validate_volume_rel_path("/models/loras/x", false)
+    assert r_abs.is_err()
+}
+
+test "S3 XML list parser entity decoding folder normalization and Complete XML" {
+    let xml = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><IsTruncated>true</IsTruncated><NextContinuationToken>tok+1/abc=</NextContinuationToken><Contents><Key>models/loras/a&amp;b.safetensors</Key><Size>1234</Size><LastModified>2026-12-30T00:00:00.000Z</LastModified></Contents><Contents><Key>models/loras/x&amp;lt;y.safetensors</Key><Size>42</Size><LastModified>2026-12-30T01:00:00.000Z</LastModified></Contents><CommonPrefixes><Prefix>models/loras/sub/</Prefix></CommonPrefixes></ListBucketResult>"
+    let r = s3_parse_list(xml)
+    assert r.is_truncated && r.next_token == "tok+1/abc="
+    assert r.entries.len() == 3
+    assert r.entries[0].rel_path == "models/loras/a&b.safetensors" && r.entries[0].name == "a&b.safetensors" && !r.entries[0].is_dir
+    assert r.entries[0].size_bytes == 1234 && r.entries[0].modified_iso == "2026-12-30T00:00:00.000Z"
+    let amp = "&"
+    let expect_once = "models/loras/x${amp}lt;y.safetensors"
+    assert r.entries[1].rel_path == expect_once
+    assert s3_xml_unescape("&amp;lt;") == "${amp}lt;"
+    assert s3_xml_unescape("&amp;amp;") == "${amp}amp;"
+    assert r.entries[2].is_dir && !r.entries[2].rel_path.ends_with("/") && r.entries[2].rel_path == "models/loras/sub" && r.entries[2].name == "sub"
+
+    let ns_xml = "<s3:InitiateMultipartUploadResult><s3:UploadId>up_ns&amp;1</s3:UploadId></s3:InitiateMultipartUploadResult>"
+    assert s3_xml_tag_text(ns_xml, "UploadId") == "up_ns&1"
+
+    let parts: Vec<S3CompletedPart> = [
+        S3CompletedPart { part_number: 2, etag: "etag2&x" },
+        S3CompletedPart { part_number: 1, etag: "\"etag1\"" },
+    ]
+    let cxml = s3_complete_xml(parts)
+    assert cxml == "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"etag1\"</ETag></Part><Part><PartNumber>2</PartNumber><ETag>\"etag2&amp;x\"</ETag></Part></CompleteMultipartUpload>"
+
+    let epair = s3_parse_error_xml("<Error><Code>SignatureDoesNotMatch</Code><Message>bad sig &amp; key</Message><RequestId>r1</RequestId></Error>")
+    assert epair.0 == "SignatureDoesNotMatch" && epair.1 == "bad sig & key"
+}
+
+test "S3 stubbed test connection create multipart and list pagination with repeated-token guard" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_s3_access_key: "user_s3test", runpod_s3_secret_key: "rps_s3secret" })?
+
+        let conn_url = "https://s3api-us-nc-1.runpod.io/volConn?delimiter=%2F&list-type=2&max-keys=1"
+        http.ClientStubCtrl.on(.Get, .Url { url: conn_url }, 200, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+        s3_test_connection("volConn", "US-NC-1")?
+
+        let cm_url = "https://s3api-us-nc-1.runpod.io/volPages/models/loras/test.safetensors?uploads="
+        http.ClientStubCtrl.on(.Post, .Url { url: cm_url.clone() }, 200, "<InitiateMultipartUploadResult><Bucket>volPages</Bucket><UploadId>upl-123&amp;abc</UploadId></InitiateMultipartUploadResult>")
+        let upload_id = s3_create_multipart("volPages", "US-NC-1", "models/loras/test.safetensors")?
+        assert upload_id == "upl-123&abc"
+        let cm_req = s3t_find_req(cm_url)?
+        assert (cm_req.headers.get("Authorization") ?? "").starts_with("AWS4-HMAC-SHA256 ")
+
+        let base_q = "delimiter=%2F&list-type=2&max-keys=1000&prefix=models%2Floras%2F"
+        let page1_url = "https://s3api-us-nc-1.runpod.io/volPages?${base_q}"
+        let page2_url = "https://s3api-us-nc-1.runpod.io/volPages?continuation-token=tokPage2&${base_q}"
+        let p1_xml = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tokPage2</NextContinuationToken><Contents><Key>models/loras/a.safetensors</Key><Size>100</Size><LastModified>2026-12-30T00:00:00.000Z</LastModified></Contents><Contents><Key>models/loras/</Key><Size>0</Size></Contents></ListBucketResult>"
+        let p2_xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>models/loras/b.safetensors</Key><Size>200</Size><LastModified>2026-12-30T00:00:00.000Z</LastModified></Contents><CommonPrefixes><Prefix>models/loras/sub/</Prefix></CommonPrefixes></ListBucketResult>"
+        http.ClientStubCtrl.on(.Get, .Url { url: page1_url.clone() }, 200, p1_xml)
+        http.ClientStubCtrl.on(.Get, .Url { url: page2_url.clone() }, 200, p2_xml)
+        let listed = s3_list_dir("volPages", "US-NC-1", "models/loras")?
+        assert listed.entries.len() == 3
+        assert !listed.is_truncated && listed.next_token == ""
+        assert listed.entries[0].rel_path == "models/loras/a.safetensors"
+        assert listed.entries[2].is_dir && listed.entries[2].rel_path == "models/loras/sub"
+        let _ = s3t_find_req(page2_url)?
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let rep_base = "delimiter=%2F&list-type=2&max-keys=1000&prefix=models%2Floras%2Frep%2F"
+        let rep1_url = "https://s3api-us-nc-1.runpod.io/volPages?${rep_base}"
+        let rep2_url = "https://s3api-us-nc-1.runpod.io/volPages?continuation-token=sameTok&${rep_base}"
+        http.ClientStubCtrl.on(.Get, .Url { url: rep1_url.clone() }, 200, s3t_list_xml("models/loras/rep/1.safetensors", true, "sameTok"))
+        http.ClientStubCtrl.on(.Get, .Url { url: rep2_url.clone() }, 200, s3t_list_xml("models/loras/rep/2.safetensors", true, "sameTok"))
+        let rep = s3_list_dir("volPages", "US-NC-1", "models/loras/rep/")?
+        assert rep.entries.len() == 2
+        assert !rep.is_truncated && rep.next_token == ""
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "S3 stubbed upload part range head abort complete mkdir and S3 error mapping" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_s3_access_key: "user_s3test", runpod_s3_secret_key: "rps_s3secret" })?
+        let base = "https://s3api-us-nc-1.runpod.io/volOps/models/loras"
+
+        let up_url = "${base}/up.safetensors?partNumber=3&uploadId=upl123"
+        let mut_hdrs = http.ClientHeaders.new()
+        mut_hdrs.set("ETag", "\"abcETag123\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Put, .Url { url: up_url.clone() }, 200, mut_hdrs, Vec.new()))
+        let chunk = std.bytes.of_str("0123456789")
+        let etag = s3_upload_part("volOps", "US-NC-1", "models/loras/up.safetensors", "upl123", 3, chunk)?
+        assert etag == "\"abcETag123\""
+        let up_req = s3t_find_req(up_url)?
+        assert (up_req.headers.get("Content-Type") ?? "") == "application/octet-stream"
+        assert s3t_req_body_bytes(up_req).len() == 10
+        let auth_hdr = up_req.headers.get("Authorization") ?? ""
+        assert auth_hdr.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date")
+        assert !auth_hdr.contains("content-type") && !auth_hdr.contains("range")
+
+        let up2_url = "${base}/up.safetensors?partNumber=1&uploadId=upl123"
+        http.ClientStubCtrl.on(.Put, .Url { url: up2_url.clone() }, 200, "<UploadPartResult><ETag>\"bodyEtag\"</ETag></UploadPartResult>")
+        let etag2 = s3_upload_part("volOps", "US-NC-1", "models/loras/up.safetensors", "upl123", 1, std.bytes.of_str("ab"))?
+        assert etag2 == "\"bodyEtag\""
+
+        let range_url = "${base}/range.safetensors"
+        let rbytes = std.bytes.of_str("abcdefghij")
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: range_url.clone() }, 206, move rbytes)
+        let got = s3_get_range("volOps", "US-NC-1", "models/loras/range.safetensors", 10, 19)?
+        assert std.text.from_utf8_slice(got.view_of())? == "abcdefghij"
+        let r_req = s3t_find_req(range_url)?
+        assert (r_req.headers.get("Range") ?? "") == "bytes=10-19"
+
+        let head_url = "${base}/size.safetensors"
+        let mut_hh = http.ClientHeaders.new()
+        mut_hh.set("Content-Length", "987654")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: head_url.clone() }, 200, mut_hh, Vec.new()))
+        assert s3_head_size("volOps", "US-NC-1", "models/loras/size.safetensors")? == 987654
+
+        let miss_url = "${base}/missing.safetensors"
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: miss_url.clone() }, 404, http.ClientHeaders.new(), Vec.new()))
+        assert s3_head_size("volOps", "US-NC-1", "models/loras/missing.safetensors")? == -1
+
+        let abort_url = "${base}/ab.safetensors?uploadId=uplGone"
+        http.ClientStubCtrl.on(.Delete, .Url { url: abort_url.clone() }, 404, "<Error><Code>NoSuchUpload</Code><Message>Upload does not exist</Message></Error>")
+        s3_abort_multipart("volOps", "US-NC-1", "models/loras/ab.safetensors", "uplGone")?
+
+        let del_url = "${base}/del.safetensors"
+        http.ClientStubCtrl.on(.Delete, .Url { url: del_url.clone() }, 204, "")
+        s3_delete_file("volOps", "US-NC-1", "models/loras/del.safetensors")?
+
+        let mkdir_url = "${base}/newdir/"
+        http.ClientStubCtrl.on(.Put, .Url { url: mkdir_url.clone() }, 200, "")
+        s3_mkdir_marker("volOps", "US-NC-1", "models/loras/newdir/")?
+        let mk_req = s3t_find_req(mkdir_url)?
+        assert s3t_req_body_bytes(mk_req).len() == 0
+
+        let comp_ok_url = "${base}/compok.safetensors?uploadId=uplOK"
+        http.ClientStubCtrl.on(.Post, .Url { url: comp_ok_url.clone() }, 200, "<CompleteMultipartUploadResult><ETag>\"final\"</ETag></CompleteMultipartUploadResult>")
+        let ok_parts: Vec<S3CompletedPart> = [S3CompletedPart { part_number: 1, etag: "\"p1\"" }]
+        s3_complete_multipart("volOps", "US-NC-1", "models/loras/compok.safetensors", "uplOK", ok_parts)?
+
+        let comp_err_url = "${base}/comperr.safetensors?uploadId=uplErr"
+        http.ClientStubCtrl.on(.Post, .Url { url: comp_err_url.clone() }, 200, "<CompleteMultipartUploadResult><Error><Code>InternalError</Code><Message>merge failed</Message></Error></CompleteMultipartUploadResult>")
+        let comp_err = try {
+            s3_complete_multipart("volOps", "US-NC-1", "models/loras/comperr.safetensors", "uplErr", ok_parts)?
+            api_err(999, "no_throw", "expected complete to fail")
+        } catch { e => e }
+        assert comp_err.status == 502
+        assert comp_err.detail.contains("InternalError") && comp_err.detail.contains("merge failed")
+
+        let forbidden_url = "https://s3api-us-nc-1.runpod.io/volOps?delimiter=%2F&list-type=2&max-keys=1"
+        http.ClientStubCtrl.on(.Get, .Url { url: forbidden_url }, 403, "<Error><Code>SignatureDoesNotMatch</Code><Message>bad signature</Message></Error>")
+        let auth_err = try {
+            s3_test_connection("volOps", "US-NC-1")?
+            api_err(999, "no_throw", "expected connection failure")
+        } catch { e => e }
+        assert auth_err.status == 403 && auth_err.code == "runpod_s3_error"
+        assert auth_err.detail.contains("SignatureDoesNotMatch") && auth_err.detail.contains("https://console.runpod.io/user/credentials")
+        assert !auth_err.detail.contains("rps_s3secret")
+    }
+}
+
+test "S3 missing keys and invalid DC bucket or path fail with 400 before any HTTP call" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let e1 = try { let _ = s3_test_connection("volK", "US-NC-1")?; api_err(999, "no_throw", "") } catch { e => e }
+        assert e1.status == 400 && e1.code == "s3_key_missing"
+        let e2 = try { let _ = s3_list_dir("volK", "US-NC-1", "models/loras")?; api_err(999, "no_throw", "") } catch { e => e }
+        assert e2.status == 400 && e2.code == "s3_key_missing"
+        let e3 = try { let _ = s3_create_multipart("volK", "US-NC-1", "models/loras/x.safetensors")?; api_err(999, "no_throw", "") } catch { e => e }
+        assert e3.status == 400 && e3.code == "s3_key_missing"
+        let e4 = try { let _ = s3_head_size("volK", "US-NC-1", "models/loras/x.safetensors")?; api_err(999, "no_throw", "") } catch { e => e }
+        assert e4.status == 400 && e4.code == "s3_key_missing"
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let _ = update_settings_patch(SettingsPatchBody { runpod_s3_access_key: "user_k", runpod_s3_secret_key: "rps_k" })?
+        let e5 = try { let _ = s3_list_dir("volK", "US-NC-1.evil.com", "models/loras")?; api_err(999, "no_throw", "") } catch { e => e }
+        assert e5.status == 400 && e5.code == "invalid_dc"
+        let e6 = try { let _ = s3_list_dir("bad/vol", "US-NC-1", "models/loras")?; api_err(999, "no_throw", "") } catch { e => e }
+        assert e6.status == 400 && e6.code == "invalid_volume_id"
+        let e7 = try { let _ = s3_delete_file("volK", "US-NC-1", "models/evil/x")?; api_err(999, "no_throw", "") } catch { e => e }
+        assert e7.status == 400 && e7.code == "invalid_volume_path"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

@@ -1,0 +1,294 @@
+{
+  "lane": "minimax",
+  "comfyui_repo": "https://github.com/Comfy-Org/ComfyUI",
+  "comfyui_tag": "v0.50.0",
+  "comfyui": {
+    "repo": "https://github.com/Comfy-Org/ComfyUI",
+    "tag": "v0.50.0",
+    "commit": "908b255d84823bcd8449ce149bdd1ef3706a6490",
+    "verified": true,
+    "verified_classes": [
+      "MiniMaxH3ImageConditioning",
+      "MiniMaxH3ImageToVideo",
+      "MiniMaxH3ReferenceToVideo",
+      "MiniMaxH3LatentUpscaleWithModel",
+      "LTXVSeparateAVLatent",
+      "LTXVConcatAVLatent",
+      "LTXVConditioning",
+      "LTXVPreprocess",
+      "LTXVImgToVideoInplace",
+      "LTXVAddGuide",
+      "LTXVCropGuides",
+      "LTXVDualCFGGuider",
+      "LTXVEmptyLatentAudio",
+      "LTXVAudioVAEDecode",
+      "LTXVLatentUpsampler",
+      "LatentUpscaleModelLoader",
+      "VAEDecodeTiled"
+    ],
+    "nodes_files": {
+      "MiniMaxH3ImageConditioning": "comfy_extras/nodes_minimax_h3.py",
+      "MiniMaxH3ImageToVideo": "comfy_extras/nodes_minimax_h3.py",
+      "LTXVSeparateAVLatent": "comfy_extras/nodes_lt.py",
+      "LTXVLatentUpsampler": "comfy_extras/nodes_lt_upsampler.py",
+      "LTXVAudioVAEDecode": "comfy_extras/nodes_lt_audio.py"
+    }
+  },
+  "torch": {
+    "index": "https://download.pytorch.org/whl/cu128",
+    "packages": [
+      "torch==2.11.0",
+      "torchvision==0.26.0",
+      "torchaudio==2.11.0"
+    ]
+  },
+  "node_packs": [
+    {
+      "id": "ComfyUI-VideoHelperSuite",
+      "dir": "ComfyUI-VideoHelperSuite",
+      "git": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite",
+      "url": "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite",
+      "commit": "4d907bee61e92c2e65af3bd6383a4e4d356126d1"
+    },
+    {
+      "id": "ComfyUI-LTXVideo",
+      "dir": "ComfyUI-LTXVideo",
+      "git": "https://github.com/Lightricks/ComfyUI-LTXVideo",
+      "url": "https://github.com/Lightricks/ComfyUI-LTXVideo",
+      "commit": "44c8a36b7c31ee00b4271daed11dc2a4aa481140"
+    }
+  ],
+  "packs": {
+    "h3_core": [
+      "fl2va",
+      "text_encoder",
+      "video_vae",
+      "audio_vae",
+      "dmad"
+    ],
+    "video_core": [
+      "fl2va",
+      "text_encoder",
+      "video_vae",
+      "audio_vae",
+      "dmad"
+    ],
+    "ref2va": [
+      "ref2va"
+    ],
+    "h3image": [
+      "h3image",
+      "h3image_vae"
+    ],
+    "upscaler3d": [
+      "upscaler3d"
+    ],
+    "ref_turbo8": [
+      "ref_turbo8"
+    ],
+    "ltx25": [
+      "ltx25_unet",
+      "ltx25_te",
+      "ltx25_vvae",
+      "ltx25_avae",
+      "ltx25_upscaler"
+    ]
+  },
+  "models": [
+    {
+      "id": "fl2va",
+      "label": "MiniMax H3 FL2VA UNET (INT8 ConvRot)",
+      "folder": "diffusion_models/Minimax H3",
+      "match": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/54472221d27c695fca9621b0c3ed52f06c4af707/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+      "size": 20970379616,
+      "sha256": "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a",
+      "tags": [
+        "video_core"
+      ]
+    },
+    {
+      "id": "text_encoder",
+      "label": "MiniMax H3 Qwen3-VL 32B text encoder (INT4)",
+      "folder": "text_encoders",
+      "match": "qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+      "url": "https://huggingface.co/Merserk/MiniMax-H3-INT4-ConvRot/resolve/3c167bc916cab6cf3b85b9e3769952757ebb2e5d/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+      "size": 14952506624,
+      "sha256": "4389571ab5db4180bcae33d13d07855319530f60a85ab0f1061379401a8ef66c",
+      "tags": [
+        "video_core"
+      ]
+    },
+    {
+      "id": "video_vae",
+      "label": "MiniMax H3 video VAE (INT8 ConvRot)",
+      "folder": "vae",
+      "match": "minimax_h3_video_vae_int8_convrot.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/54472221d27c695fca9621b0c3ed52f06c4af707/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+      "size": 2811065184,
+      "sha256": "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e",
+      "tags": [
+        "video_core"
+      ]
+    },
+    {
+      "id": "audio_vae",
+      "label": "MiniMax H3 audio VAE (FP32)",
+      "folder": "vae",
+      "match": "minimax_h3_audio_vae_fp32.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/54472221d27c695fca9621b0c3ed52f06c4af707/vae/minimax_h3_audio_vae_fp32.safetensors",
+      "size": 605254808,
+      "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48",
+      "tags": [
+        "video_core"
+      ]
+    },
+    {
+      "id": "dmad",
+      "label": "MiniMax H3 DMAD 4-step Turbo LoRA",
+      "folder": "loras/MiniMax H3/Turbo",
+      "match": "minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors",
+      "url": "https://huggingface.co/Kijai/MiniMax-H3-experimental/resolve/c2e7b89b1800123c49a0f620a1932c01d8952256/loras/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors",
+      "size": 366647000,
+      "sha256": "ddfdd94f4c9a0f32bf3649bb8e98ca20db572e4db6bcd9cca546a5b33ea32d11",
+      "tags": [
+        "video_core"
+      ]
+    },
+    {
+      "id": "ref2va",
+      "label": "MiniMax H3 REF2VA UNET (INT8 ConvRot)",
+      "folder": "diffusion_models/Minimax H3",
+      "match": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/54472221d27c695fca9621b0c3ed52f06c4af707/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+      "size": 20970379616,
+      "sha256": "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779",
+      "tags": [
+        "lazy",
+        "ref2va"
+      ]
+    },
+    {
+      "id": "h3image",
+      "label": "MiniMax H3 Image UNET (INT8 ConvRot)",
+      "folder": "diffusion_models",
+      "match": "minimax_h3_image_pruned_int8_convrot.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/0bb149f51e3156ed4b90dd45d5620346bfe1df8f/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+      "size": 20979314802,
+      "sha256": "83eb140f1ff95c068f8a6886e6d3f3d0d4ab2e07bb2fe6d2ef992a51146ee622",
+      "tags": [
+        "lazy",
+        "h3image"
+      ]
+    },
+    {
+      "id": "h3image_vae",
+      "label": "MiniMax H3 Image VAE (FP16)",
+      "folder": "vae",
+      "match": "minimax_h3_image_vae_fp16.safetensors",
+      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/0bb149f51e3156ed4b90dd45d5620346bfe1df8f/vae/minimax_h3_image_vae_fp16.safetensors",
+      "size": 1168505312,
+      "sha256": "d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af",
+      "tags": [
+        "lazy",
+        "h3image"
+      ]
+    },
+    {
+      "id": "upscaler3d",
+      "label": "MiniMax H3 latent upscaler 3D (FP16)",
+      "folder": "latent_upscale_models",
+      "match": "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
+      "url": "https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler/resolve/85a0187096046badc0a71ab6bd6be182ab06c0f4/minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
+      "size": 690592672,
+      "sha256": "043e5a48e161610ef6c3ea974645220354d06fa618abca15f76d084812eb55c2",
+      "tags": [
+        "lazy",
+        "upscaler3d"
+      ]
+    },
+    {
+      "id": "ref_turbo8",
+      "label": "MiniMax H3 REF2V Turbo 8-step LoRA",
+      "folder": "loras",
+      "match": "minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+      "url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/1a4a150fc6707329409eb52e5d75a0e987ac1928/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+      "size": 1956193000,
+      "sha256": "6a56f41ab4229c9dd845b9501bbd475ee57e112d846cf2e819d534a1ae928c5a",
+      "tags": [
+        "lazy",
+        "ref_turbo8"
+      ]
+    },
+    {
+      "id": "ltx25_unet",
+      "label": "LTX 2.5 22B distilled UNET (INT8 ConvRot)",
+      "folder": "diffusion_models",
+      "match": "ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+      "url": "https://huggingface.co/Lightricks/LTX-2.5/resolve/49b093a39c19169a8a81721dcc541e07e945232f/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+      "size": 21504034224,
+      "sha256": "c4279eeff115cbeaca494bd2183e7d768c38fe85a184dc6afbb7159157c44334",
+      "tags": [
+        "lazy",
+        "ltx25"
+      ],
+      "gated_hf": true
+    },
+    {
+      "id": "ltx25_te",
+      "label": "LTX 2.5 Gemma4 12B text encoder (INT8 ConvRot)",
+      "folder": "text_encoders",
+      "match": "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+      "url": "https://huggingface.co/Lightricks/LTX-2.5/resolve/49b093a39c19169a8a81721dcc541e07e945232f/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+      "size": 15372969374,
+      "sha256": "6ce688a0aa98a5fa36a9f1e6c3f42152a498cc2b53ee8c15674c64244f91487f",
+      "tags": [
+        "lazy",
+        "ltx25"
+      ],
+      "gated_hf": true
+    },
+    {
+      "id": "ltx25_vvae",
+      "label": "LTX 2.5 video VAE (BF16)",
+      "folder": "vae",
+      "match": "ltx-2.5-video-vae-bf16.safetensors",
+      "url": "https://huggingface.co/Lightricks/LTX-2.5/resolve/49b093a39c19169a8a81721dcc541e07e945232f/vae/ltx-2.5-video-vae-bf16.safetensors",
+      "size": 1472223346,
+      "sha256": "847e14ca7f3355debca0cea4eaa24ac0fbcdf0061da054ac89ca638a869ddba3",
+      "tags": [
+        "lazy",
+        "ltx25"
+      ],
+      "gated_hf": true
+    },
+    {
+      "id": "ltx25_avae",
+      "label": "LTX 2.5 audio VAE (BF16)",
+      "folder": "vae",
+      "match": "ltx-2.5-audio-vae-bf16.safetensors",
+      "url": "https://huggingface.co/Lightricks/LTX-2.5/resolve/49b093a39c19169a8a81721dcc541e07e945232f/vae/ltx-2.5-audio-vae-bf16.safetensors",
+      "size": 364866540,
+      "sha256": "c52733d37f6a7fb7949c3dc0fb468c6cb2169e4d836983a73babb9f0d54837a5",
+      "tags": [
+        "lazy",
+        "ltx25"
+      ],
+      "gated_hf": true
+    },
+    {
+      "id": "ltx25_upscaler",
+      "label": "LTX 2.5 latent spatial upscaler x2 (BF16)",
+      "folder": "latent_upscale_models",
+      "match": "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+      "url": "https://huggingface.co/Lightricks/LTX-2.5/resolve/49b093a39c19169a8a81721dcc541e07e945232f/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+      "size": 995778752,
+      "sha256": "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8",
+      "tags": [
+        "lazy",
+        "ltx25"
+      ],
+      "gated_hf": true
+    }
+  ]
+}

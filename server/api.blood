@@ -195,6 +195,60 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Post, "/api/v1/story-blocks/{id}/scene-link", 475)?
         b.add(.Patch, "/api/v1/projects/{id}/series", 476)?
         b.add(.Post, "/api/v1/episodes/{id}/scenes", 477)?
+
+        b.add(.Post, "/api/v1/runpod-pod/connect", 480)?
+        b.add(.Get, "/api/v1/runpod-pod/overview", 481)?
+        b.add(.Get, "/api/v1/runpod-pod/pods", 482)?
+        b.add(.Get, "/api/v1/runpod-pod/gpu-offers", 483)?
+        b.add(.Post, "/api/v1/runpod-pod/volume", 484)?
+        b.add(.Post, "/api/v1/runpod-pod/select", 485)?
+        b.add(.Post, "/api/v1/runpod-pod/create", 486)?
+        b.add(.Post, "/api/v1/runpod-pod/wake", 487)?
+        b.add(.Post, "/api/v1/runpod-pod/shutdown", 488)?
+        b.add(.Post, "/api/v1/runpod-pod/unassign", 489)?
+        b.add(.Post, "/api/v1/runpod-pod/adopt-setup", 490)?
+        b.add(.Post, "/api/v1/runpod-pod/pin", 491)?
+        b.add(.Get, "/api/v1/runpod-pod/terms", 492)?
+        b.add(.Post, "/api/v1/runpod-pod/terms", 493)?
+        b.add(.Get, "/api/v1/runpod-pod/loras/search", 494)?
+        b.add(.Get, "/api/v1/runpod-pod/loras", 495)?
+        b.add(.Post, "/api/v1/runpod-pod/loras/download", 496)?
+        b.add(.Post, "/api/v1/runpod-pod/loras/import-url", 497)?
+        b.add(.Post, "/api/v1/runpod-pod/loras/{id}/update", 498)?
+        b.add(.Post, "/api/v1/runpod-pod/loras/sync-volume", 499)?
+        b.add(.Get, "/api/v1/runpod-pod/files", 500)?
+        b.add(.Post, "/api/v1/runpod-pod/files/mkdir", 501)?
+        b.add(.Post, "/api/v1/runpod-pod/files/upload-begin", 502)?
+        b.add(.Post, "/api/v1/runpod-pod/files/upload-chunk", 503)?
+        b.add(.Get, "/api/v1/runpod-pod/files/upload-status", 504)?
+        b.add(.Post, "/api/v1/runpod-pod/files/upload-complete", 505)?
+        b.add(.Post, "/api/v1/runpod-pod/files/upload-abort", 506)?
+        b.add(.Post, "/api/v1/runpod-pod/files/delete", 507)?
+        b.add(.Post, "/api/v1/runpod-pod/files/import-lora", 508)?
+        b.add(.Get, "/api/v1/runpod-pod/files/download", 509)?
+
+        b.add(.Post, "/api/v1/settings/fx-refresh", 225)?
+        b.add(.Post, "/api/v1/media/trim", 410)?
+        b.add(.Get, "/api/v1/media/jobs", 411)?
+        b.add(.Post, "/api/v1/video/strip-sound", 412)?
+        b.add(.Post, "/api/v1/video/upscale", 413)?
+        b.add(.Post, "/api/v1/video/to-gif", 414)?
+        b.add(.Post, "/api/v1/video/extend-bridge", 415)?
+        b.add(.Post, "/api/v1/video/abc-variants", 416)?
+        b.add(.Post, "/api/v1/timeline/audio-op", 417)?
+        b.add(.Post, "/api/v1/media/add-to-timeline", 418)?
+        b.add(.Post, "/api/v1/audio/eleven-tts", 419)?
+        b.add(.Post, "/api/v1/emotion/import", 420)?
+        b.add(.Post, "/api/v1/videos/add-to-shot", 421)?
+        b.add(.Post, "/api/v1/video/mix-sound", 422)?
+        b.add(.Get, "/api/v1/takes/meta", 423)?
+        b.add(.Get, "/api/v1/pod/workflows", 510)?
+        b.add(.Post, "/api/v1/pod/workflows/analyze", 511)?
+        b.add(.Post, "/api/v1/pod/workflows", 512)?
+        b.add(.Patch, "/api/v1/pod/workflows/{id}", 513)?
+        b.add(.Delete, "/api/v1/pod/workflows/{id}", 514)?
+        b.add(.Post, "/api/v1/pod/workflows/{id}/resolve-model", 515)?
+        b.add(.Post, "/api/v1/pod/workflows/{id}/preflight", 516)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -394,7 +448,13 @@ fn mcp_error_result(text: str) -> str {
 }
 
 fn mcp_tool_catalog_json() -> str {
-    r#"{"tools":[{"name":"list_projects","description":"List films in this studio","inputSchema":{"type":"object","properties":{}}},{"name":"get_project_summary","description":"Get project bundle summary by project_id","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}},{"name":"read_story","description":"Read screenplay lines of a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"list_boards","description":"List scene boards (canvases) in a project","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}},{"name":"read_board_shots","description":"Read shots on a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"write_story","description":"Append screenplay lines to a scene","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"speaker":{"type":"string"}},"required":["kind","text"]}}},"required":["scene_id","lines"]}},{"name":"create_scene_board","description":"Create a scene and its 1:1 canvas","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"act_id":{"type":"string"},"heading":{"type":"string"}},"required":["project_id","act_id","heading"]}},{"name":"add_text_notes","description":"Add a text note node to a scene canvas","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"},"text":{"type":"string"},"title":{"type":"string"}},"required":["scene_id","text"]}},{"name":"plan_shots","description":"Plan shots for a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"plan_scene_shots","description":"Plan shots for a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"generate_images_on_board","description":"Stage image generations on a scene board","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"scene_id":{"type":"string"},"prompt":{"type":"string"}},"required":["project_id","scene_id"]}},{"name":"get_generation_status","description":"Get status of a generation job","inputSchema":{"type":"object","properties":{"generation_id":{"type":"string"}},"required":["generation_id"]}}]}"#
+    let base = r#"{"tools":[{"name":"list_projects","description":"List films in this studio","inputSchema":{"type":"object","properties":{}}},{"name":"get_project_summary","description":"Get project bundle summary by project_id","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}},{"name":"read_story","description":"Read screenplay lines of a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"list_boards","description":"List scene boards (canvases) in a project","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"}},"required":["project_id"]}},{"name":"read_board_shots","description":"Read shots on a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"write_story","description":"Append screenplay lines to a scene","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"speaker":{"type":"string"}},"required":["kind","text"]}}},"required":["scene_id","lines"]}},{"name":"create_scene_board","description":"Create a scene and its 1:1 canvas","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"act_id":{"type":"string"},"heading":{"type":"string"}},"required":["project_id","act_id","heading"]}},{"name":"add_text_notes","description":"Add a text note node to a scene canvas","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"},"text":{"type":"string"},"title":{"type":"string"}},"required":["scene_id","text"]}},{"name":"plan_shots","description":"Plan shots for a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"plan_scene_shots","description":"Plan shots for a scene board","inputSchema":{"type":"object","properties":{"scene_id":{"type":"string"}},"required":["scene_id"]}},{"name":"generate_images_on_board","description":"Stage image generations on a scene board","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"},"scene_id":{"type":"string"},"prompt":{"type":"string"}},"required":["project_id","scene_id"]}},{"name":"get_generation_status","description":"Get status of a generation job","inputSchema":{"type":"object","properties":{"generation_id":{"type":"string"}},"required":["generation_id"]}}]}"#
+    let extra = mcp_video_tools_json()
+    if base.ends_with("]}") && extra.starts_with("[") && extra.ends_with("]") && extra.len() > 2 {
+        let inner = extra[1..extra.len() - 1].clone()
+        return "${base[..base.len() - 2].clone()},${inner}]}"
+    }
+    base
 }
 
 fn handle_mcp_body(txt: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -460,6 +520,16 @@ fn handle_mcp_body(txt: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiE
     if p.name == "get_generation_status" {
         return mcp_ok(id_json, mcp_text_result(jenc(get_gen(a.generation_id)?)))
     }
+    if p.name == "generate_video" || p.name == "list_video_takes" || p.name == "add_video_to_timeline" {
+        let v_out = try {
+            let r_opt = handle_mcp_video_call(p.name, jenc(a))?
+            match r_opt {
+                .Some(txt_res) => mcp_ok(id_json, mcp_text_result(txt_res)),
+                .None => mcp_ok(id_json, mcp_error_result("Unknown tool: ${p.name}")),
+            }
+        } catch { err => mcp_ok(id_json, mcp_error_result(err.detail)) }
+        return v_out
+    }
     mcp_ok(id_json, mcp_error_result("Unknown tool: ${p.name}"))
 }
 
@@ -478,6 +548,25 @@ pub struct McpToolArgs {
     pub text: str = "",
     pub prompt: str = "",
     pub lines: Vec<LineInput> = [],
+    pub model: str = "",
+    pub provider: str = "",
+    pub shot_id: str = "",
+    pub source_take_id: str = "",
+    pub source_node_id: str = "",
+    pub duration_s: i64 = 0,
+    pub aspect_ratio: str = "",
+    pub count: i64 = 1,
+    pub auto_run: bool = false,
+    pub take_id: str = "",
+    pub limit: i64 = 20,
+    pub timeline_key: str = "",
+    pub scope: str = "",
+    pub scope_id: str = "",
+    pub track: str = "",
+    pub start_ms: i64 = -1,
+    pub duration_ms: i64 = 0,
+    pub source_in_ms: i64 = 0,
+    pub volume: f64 = 1.0,
 }
 
 @derive(std.Json)

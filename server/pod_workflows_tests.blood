@@ -1,0 +1,357 @@
+namespace server
+
+@derive(std.Json)
+priv struct PwftNodeInputs {
+    pub text: str = "",
+    pub image: str = "",
+    pub seed: i64 = 0,
+    pub width: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct PwftNodeWrap {
+    pub inputs: PwftNodeInputs,
+}
+
+@derive(std.Json)
+priv struct PwftSimpleGraph {
+    @std.Json(rename: "1")
+    pub n1: PwftNodeWrap,
+}
+
+@derive(std.Json)
+priv struct PwftFullInputs {
+    pub text: str = "",
+    pub neg: str = "",
+    pub seed: i64 = 0,
+    pub w: i64 = 0,
+    pub h: i64 = 0,
+    @std.Json(rename: "len")
+    pub length_val: i64 = 0,
+    pub img0: str = "",
+    pub img1: str = "",
+    pub vid0: str = "",
+    pub aud0: str = "",
+    pub steps: i64 = 0,
+    pub lora: str = "",
+    pub unet: str = "",
+    pub fixed_img: str = "",
+}
+
+@derive(std.Json)
+priv struct PwftFullWrap {
+    pub inputs: PwftFullInputs,
+}
+
+@derive(std.Json)
+priv struct PwftFullGraph {
+    @std.Json(rename: "1")
+    pub n1: PwftFullWrap,
+}
+
+priv fn pwft_resp_txt(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn pwft_req(method: http.Method, target: str, body: str) -> http.Request fails { ApiError } {
+    let raw = std.bytes.of_str(body)
+    let m = if method == .Get { "GET" } else { "POST" }
+    let b = std.bytes.Bytes.new()
+    b.push_str("${m} ${target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${raw.len()}\r\n\r\n")
+    let head_end = b.len()
+    b.push_bytes(raw.view_of())
+    let head = try { http.parse_head(b.view_of(), head_end)? } catch {
+        _ => fail api_err(500, "test_head", "Failed to parse synthetic HTTP head")
+    }
+    let wire = http.WireRequest {
+        head,
+        body: std.bytes.Span { off: head_end.to_u32(), len: raw.len().to_u32() },
+        trailers: std.bytes.Span { off: 0, len: 0 },
+    }
+    http.Request.from_wire(wire, move b)
+}
+
+priv fn pwft_row(id: str, tpl: str, bindings_json: str, extra_json: str, aliases_json: str) -> PodWorkflowRow {
+    PodWorkflowRow {
+        id: id.clone(),
+        name: "Test Workflow",
+        project_id: "",
+        kind: "frame",
+        capability: "general",
+        graph_template: tpl.clone(),
+        bindings_json: bindings_json.clone(),
+        extra_params_json: extra_json.clone(),
+        models_json: "[]",
+        filename_aliases_json: aliases_json.clone(),
+        node_packs_json: "[]",
+        static_images_json: "[]",
+        max_refs: 2,
+        frame_mode: "literal",
+        enabled: 1,
+        created_ns: 100,
+        updated_ns: 100,
+    }
+}
+
+test "PodWorkflow render substitutes special strings and numeric literals safely" {
+    let prompt = "She said \"hi\"\nSecond line \\ backslash **bold** 🎬🌊 <Picture 2>"
+    let img = "ref \"A\"\\name.png"
+    let tpl = r#"{"1":{"class_type":"TestNode","inputs":{"text":"__FLK_STR_prompt__","image":"__FLK_STR_img_0__","seed":"__FLK_NUM_seed__","width":"__FLK_NUM_width__"}}}"#
+    let sk = ["prompt", "img_0"].to_vec()
+    let sv = [prompt.clone(), img.clone()].to_vec()
+    let nk = ["seed", "width"].to_vec()
+    let nv = ["42", "1024"].to_vec()
+    let rendered = render_pod_workflow_template(tpl, sk.view_of(), sv.view_of(), nk.view_of(), nv.view_of())?
+    let parsed = jdec<PwftSimpleGraph>(rendered)?
+    assert parsed.n1.inputs.text == prompt
+    assert parsed.n1.inputs.image == img
+    assert parsed.n1.inputs.seed == 42
+    assert parsed.n1.inputs.width == 1024
+
+    let empty_s: Vec<str> = Vec.new()
+    let neg_keys = ["n"].to_vec()
+    let neg_vals = ["-3.75"].to_vec()
+    let neg_ok = render_pod_workflow_template(r#"{"x":"__FLK_NUM_n__"}"#, empty_s.view_of(), empty_s.view_of(), neg_keys.view_of(), neg_vals.view_of())?
+    assert neg_ok.contains("-3.75")
+}
+
+test "PodWorkflow render rejects unresolved tokens bad numbers and invalid JSON" {
+    let tpl_unres = r#"{"1":{"inputs":{"a":"__FLK_STR_missing__","b":"__FLK_STR_prompt__"}}}"#
+    let sk = ["prompt"].to_vec()
+    let sv = ["hello"].to_vec()
+    let seed_k = ["seed"].to_vec()
+    let ek: Vec<str> = Vec.new()
+    let ev: Vec<str> = Vec.new()
+    let unresolved_caught = try {
+        let _ = render_pod_workflow_template(tpl_unres, sk.view_of(), sv.view_of(), ek.view_of(), ev.view_of())?
+        false
+    } catch {
+        e => e.status == 500u16 && e.code == "workflow_token_unresolved"
+    }
+    assert unresolved_caught
+
+    for bad_num in ["abc", "1e5", "1}drop", "-", ".", "1.2.3", "1,2"] {
+        let nums_v = [bad_num.clone()].to_vec()
+        let num_caught = try {
+            let _ = render_pod_workflow_template(r#"{"n":"__FLK_NUM_seed__"}"#, ek.view_of(), ev.view_of(), seed_k.view_of(), nums_v.view_of())?
+            false
+        } catch {
+            e => e.status == 400u16 && e.code == "bad_workflow_number"
+        }
+        assert num_caught
+    }
+
+    let bad_json_caught = try {
+        let _ = render_pod_workflow_template(r#"{"1":{"inputs":{"text":"__FLK_STR_prompt__""#, sk.view_of(), sv.view_of(), ek.view_of(), ev.view_of())?
+        false
+    } catch {
+        e => e.status == 500u16 && e.code == "workflow_graph_invalid_json"
+    }
+    assert bad_json_caught
+}
+
+test "PodWorkflow caps count bound slots and input validation enforces min and max" {
+    let bindings = r#"{
+        "image_slots":[
+            {"node_id":"10","input_key":"image","token":"img_0","bound":true,"required":true,"default_value":"a.png"},
+            {"node_id":"11","input_key":"image","token":"img_1","bound":true,"required":false,"default_value":"b.png"},
+            {"node_id":"12","input_key":"image","token":"img_fixed","bound":false,"required":false,"default_value":"fixed.png"}
+        ],
+        "video_slots":[{"node_id":"20","input_key":"video","token":"vid_0","bound":true,"required":true,"default_value":"m.mp4"}],
+        "audio_slots":[{"node_id":"30","input_key":"audio","token":"aud_0","bound":true,"required":false,"default_value":"s.wav"}],
+        "audio_mux":true,
+        "ref_token_style":"picture_n"
+    }"#
+    let w = pwft_row("w_caps", "{}", bindings, "[]", "{}")
+    let caps = pod_workflow_caps(w)
+    assert caps.max_images == 2
+    assert caps.max_videos == 1
+    assert caps.max_audios == 1
+    assert caps.needs_image && caps.needs_video && !caps.needs_audio
+    assert caps.audio_mode == "always"
+    assert caps.ref_token_style == "picture_n"
+
+    validate_pod_workflow_inputs(w, 1, 1, 0)?
+
+    let miss_img = try {
+        let _ = validate_pod_workflow_inputs(w, 0, 1, 0)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "workflow_input_missing" && e.detail.contains("Test Workflow")
+    }
+    assert miss_img
+
+    let miss_vid = try {
+        let _ = validate_pod_workflow_inputs(w, 1, 0, 0)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "workflow_input_missing"
+    }
+    assert miss_vid
+
+    let too_many = try {
+        let _ = validate_pod_workflow_inputs(w, 3, 1, 0)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "workflow_refs_too_many"
+    }
+    assert too_many
+
+    let no_slots = pwft_row("w_fb", "{}", "{}", "[]", "{}")
+    let fb_caps = pod_workflow_caps(no_slots)
+    assert fb_caps.max_images == 2 && !fb_caps.needs_image && fb_caps.audio_mode == "none"
+}
+
+test "PodWorkflow build graph handles aliases defaults picture_n mentions and extra overrides" {
+    let tpl = r#"{
+        "1":{"class_type":"Test","inputs":{
+            "text":"__FLK_STR_prompt__","neg":"__FLK_STR_negative__",
+            "seed":"__FLK_NUM_seed__","w":"__FLK_NUM_width__","h":"__FLK_NUM_height__","len":"__FLK_NUM_length__",
+            "img0":"__FLK_STR_img_0__","img1":"__FLK_STR_img_1__",
+            "vid0":"__FLK_STR_vid_0__","aud0":"__FLK_STR_aud_0__",
+            "steps":"__FLK_NUM_steps2__","lora":"__FLK_STR_lora_pick__",
+            "unet":"old_unet.safetensors","fixed_img":"fixed_default.png"
+        }}
+    }"#
+    let bindings = r#"{
+        "image_slots":[
+            {"token":"img_0","bound":true,"required":true,"default_value":"default_ref.png"},
+            {"token":"img_1","bound":true,"required":false,"default_value":"default_ref.png"},
+            {"token":"img_skip","bound":false,"required":false,"default_value":"ignored.png"}
+        ],
+        "video_slots":[{"token":"vid_0","bound":true,"required":false,"default_value":"vid_default.mp4"}],
+        "audio_slots":[{"token":"aud_0","bound":true,"required":false,"default_value":"aud_default.wav"}],
+        "ref_token_style":"picture_n",
+        "audio_mux":true
+    }"#
+    let extras = r#"[
+        {"token":"steps2","kind":"num","default_raw_json":"20"},
+        {"token":"lora_pick","kind":"str","default_raw_json":"\"style.safetensors\""}
+    ]"#
+    let aliases = r#"{"old_unet.safetensors":"new_unet.safetensors","default_ref.png":"aliased_default.png"}"#
+    let w = pwft_row("w_build", tpl, bindings, extras, aliases)
+    let imgs = ["actual_ref.png"].to_vec()
+    let empty_s: Vec<str> = Vec.new()
+    let prompt = "Hello @Image1 and @image2 and @ImageX — keep old_unet.safetensors words"
+
+    let g1 = build_pod_workflow_graph(w, prompt, "bad, blur", -99, 1024, 768, 97, imgs.view_of(), empty_s.view_of(), empty_s.view_of(), "{}", false)?
+    let p1 = jdec<PwftFullGraph>(g1)?
+    assert p1.n1.inputs.text.contains("<Picture 1> and <Picture 2> and @ImageX")
+    assert p1.n1.inputs.text.contains("keep old_unet.safetensors words")
+    assert !p1.n1.inputs.text.contains("@Image1")
+    assert p1.n1.inputs.neg == "bad, blur"
+    assert p1.n1.inputs.seed == 0
+    assert p1.n1.inputs.w == 1024 && p1.n1.inputs.h == 768 && p1.n1.inputs.length_val == 97
+    assert p1.n1.inputs.img0 == "actual_ref.png"
+    assert p1.n1.inputs.img1 == "aliased_default.png"
+    assert p1.n1.inputs.vid0 == "vid_default.mp4"
+    assert p1.n1.inputs.aud0 == "aud_default.wav"
+    assert p1.n1.inputs.steps == 20
+    assert p1.n1.inputs.lora == "style.safetensors"
+    assert p1.n1.inputs.unet == "new_unet.safetensors"
+    assert p1.n1.inputs.fixed_img == "fixed_default.png"
+
+    let ov = r#"{"steps2":28,"lora_pick":"other style.safetensors"}"#
+    let g2 = build_pod_workflow_graph(w, "plain", "", 123456789012345678, 512, 512, 25, empty_s.view_of(), empty_s.view_of(), empty_s.view_of(), ov, false)?
+    let p2 = jdec<PwftFullGraph>(g2)?
+    assert p2.n1.inputs.text == "plain"
+    assert p2.n1.inputs.steps == 28
+    assert p2.n1.inputs.lora == "other style.safetensors"
+    assert p2.n1.inputs.seed == 9007199254740991
+
+    let bad_ov = try {
+        let _ = build_pod_workflow_graph(w, "p", "", 1, 64, 64, 10, empty_s.view_of(), empty_s.view_of(), empty_s.view_of(), r#"{"steps2":"bad"}"#, false)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "bad_param_override" && e.detail.contains("steps2")
+    }
+    assert bad_ov
+}
+
+test "PodWorkflow SQLite insert list enabled model lookup routes and resolve helpers" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let r1 = pwft_row("row_b", r#"{"1":{"inputs":{}}}"#, r#"{"image_slots":[]}"#, "[]", "{}")
+        let r2 = r1.clone()
+        r2.id = "row_a"
+        r2.name = "Alpha Disabled"
+        r2.enabled = 0
+        insert_pod_workflow_row(r1)?
+        insert_pod_workflow_row(r2)?
+
+        let all = list_pod_workflows()?
+        assert all.len() == 2
+        assert all[0].id == "row_a" && all[1].id == "row_b"
+        let enabled = list_enabled_pod_workflows()?
+        assert enabled.len() == 1 && enabled[0].id == "row_b"
+
+        match get_pod_workflow_by_model_id("podwf_row_b")? {
+            .Some(got) => assert got.id == "row_b" && got.name == "Test Workflow",
+            .None => assert false,
+        }
+        let missing = get_pod_workflow_by_model_id("podwf_missing")?
+        assert missing.is_none()
+
+        let req510 = pwft_req(.Get, "/api/v1/pod/workflows", "")?
+        let resp510 = pod_workflows_api(510, mut req510)?
+        assert resp510.status == 200u16
+        let listed = jdec<PodWorkflowListOut>(pwft_resp_txt(resp510))?
+        assert listed.items.len() == 2
+
+        let tpl_only = r#"{"1":{"inputs":{"text":"__FLK_STR_prompt__"}}}"#
+        let save_body = PwfSaveBody {
+            name: "Template Only Save",
+            kind: "frame",
+            template: tpl_only,
+            bindings_json: r#"{"prompt_nodes":[{"node_id":"1","input_key":"text"}]}"#
+        }
+        let save_json = jenc(save_body)
+        let req512 = pwft_req(.Post, "/api/v1/pod/workflows", save_json)?
+        let resp512 = pod_workflows_api(512, mut req512)?
+        assert resp512.status == 201u16
+        let created = jdec<PodWorkflowRow>(pwft_resp_txt(resp512))?
+        assert created.id.starts_with("pw_") && created.enabled == 1 && created.kind == "frame"
+        assert created.graph_template.contains("__FLK_STR_prompt__")
+        let found_created = get_pod_workflow_by_model_id("podwf_${created.id}")?
+        assert found_created.is_some()
+
+        let bad_req = pwft_req(.Post, "/api/v1/pod/workflows", r#"{"name":"   "}"#)?
+        let bad_save = try {
+            let _ = pod_workflows_api(512, mut bad_req)?
+            false
+        } catch {
+            e => e.status == 400u16 && e.code == "bad_workflow_name"
+        }
+        assert bad_save
+
+        let saved_row = pwf_get_row_or_404(created.id)?
+        let alias_res = pwf_resolve_model(saved_row, PwfResolveBody { filename: "flux.safetensors", mode: "alias", target: "flux1-dev-fp8.safetensors" })?
+        let amap = pwf_aliases_map(alias_res.filename_aliases_json)
+        let got_alias = amap.lookup("flux.safetensors") ?? ""
+        assert got_alias == "flux1-dev-fp8.safetensors"
+
+        let url_res = pwf_resolve_model(alias_res, PwfResolveBody { filename: "my_lora.safetensors", mode: "url", url: "https://huggingface.co/acme/lora/resolve/main/my_lora.safetensors", folder: "loras", size: 1024 })?
+        let mlist = pwf_models_list(url_res.models_json)
+        assert mlist.len() == 1 && mlist[0].folder == "loras" && mlist[0].url.starts_with("https://") && (mlist[0].size ?? 0) == 1024
+
+        let bad_url = try {
+            let _ = pwf_resolve_model(url_res, PwfResolveBody { filename: "evil.safetensors", mode: "url", url: "http://evil.example/x.safetensors" })?
+            false
+        } catch {
+            e => e.status == 400u16 && e.code == "bad_model_url"
+        }
+        assert bad_url
+
+        let pf = pwf_preflight(url_res)?
+        assert pf.state == "pod_not_ready" && !pf.ready
+
+        let disabled_row = url_res.clone()
+        disabled_row.enabled = 0
+        update_pod_workflow_row(disabled_row)?
+        let en_after = list_enabled_pod_workflows()?
+        assert en_after.len() == 1 && en_after[0].id == "row_b"
+        let _ = q_exec(sql"DELETE FROM pod_workflows WHERE id = ${created.id}")?
+        let gone = get_pod_workflow(created.id)?
+        assert gone.is_none()
+    }
+}

@@ -1,0 +1,378 @@
+namespace server
+
+priv fn pgt_count(s: str, needle: str) -> i64 {
+    if needle.is_empty() { return 0 }
+    s.split(needle).len().to_i64() - 1
+}
+
+priv fn pgt_class_count(g: str, class_type: str) -> i64 {
+    pgt_count(g, "\"class_type\":\"${class_type}\"")
+}
+
+priv fn pgt_node(g: str, id: str) -> str {
+    let key = "\"${id}\":{"
+    let start = g.find(key) ?? std.u64.MAX
+    if start == std.u64.MAX { return "" }
+    let stop = g.find_from("}}", start) ?? std.u64.MAX
+    if stop == std.u64.MAX || stop <= start { return "" }
+    g[start..(stop + 2)].clone()
+}
+
+priv fn pgt_all_links_resolve(g: str) -> bool {
+    let needle = "[\""
+    let pos: u64 = 0
+    let seen: i64 = 0
+    while pos < g.len() {
+        let s = g.find_from(needle, pos) ?? std.u64.MAX
+        if s == std.u64.MAX { break }
+        let id_start = s + 2
+        let id_end = g.find_from("\"", id_start) ?? std.u64.MAX
+        if id_end == std.u64.MAX { return false }
+        let id = g[id_start..id_end].clone()
+        if !g.contains("\"${id}\":{") { return false }
+        if pgt_node(g, id).is_empty() { return false }
+        seen += 1
+        pos = id_end + 1
+    }
+    seen > 5
+}
+
+priv fn pgt_two_loras() -> Vec<PodGraphLora> {
+    [
+        PodGraphLora { loader_name: "flick/a_char.safetensors", strength: 0.8 },
+        PodGraphLora { loader_name: "b/style LoRA.safetensors", strength: 1.25 },
+    ].to_vec()
+}
+
+test "PodGraph frame formulas match documented H3 and LTX tables" {
+    assert h3_frames_for_seconds(1) == 39
+    assert h3_frames_for_seconds(2) == 56
+    assert h3_frames_for_seconds(3) == 73
+    assert h3_frames_for_seconds(4) == 107
+    assert h3_frames_for_seconds(5) == 124
+    assert h3_frames_for_seconds(8) == 192
+    assert h3_frames_for_seconds(10) == 243
+    assert h3_frames_for_seconds(0) == 39
+    assert h3_frames_for_seconds(-3) == 39
+    let s15 = h3_frames_for_seconds(15)
+    assert s15 % 17 == 5
+    assert h3_frames_for_seconds(30) == s15
+
+    assert ltx_frames_for_seconds(2) == 49
+    assert ltx_frames_for_seconds(5) == 121
+    assert ltx_frames_for_seconds(20) == 481
+    assert ltx_frames_for_seconds(0) == 49
+    assert ltx_frames_for_seconds(1) == 49
+    assert ltx_frames_for_seconds(25) == 481
+    assert ltx_frames_for_seconds(7) % 8 == 1
+}
+
+test "PodGraph dimension helpers match exact documented tables" {
+    assert h3_dims_mp32("16:9", 0.4) == (864, 480)
+    assert h3_dims_mp32("9:16", 0.4) == (480, 864)
+    assert h3_dims_mp32("1:1", 0.4) == (640, 640)
+    assert h3_dims_mp32("4:3", 0.4) == (736, 576)
+    assert h3_dims_mp32("21:9", 0.4) == (992, 416)
+
+    assert h3_dims_mp32("16:9", 0.6) == (1056, 608)
+    assert h3_dims_mp32("9:16", 0.6) == (608, 1056)
+    assert h3_dims_mp32("1:1", 0.6) == (800, 800)
+    assert h3_dims_mp32("4:3", 0.6) == (928, 672)
+    assert h3_dims_mp32("21:9", 0.6) == (1216, 512)
+
+    assert h3_dims_mp32("3:4", 0.4) == (576, 736)
+    assert h3_dims_mp32("unknown", 0.4) == (864, 480)
+    let custom = h3_dims_mp32("2:1", 0.4)
+    assert custom.0 % 32 == 0
+    assert custom.1 % 32 == 0
+    assert custom.0 > custom.1
+
+    assert h3_image_dims_4mp("16:9") == (2720, 1536)
+    assert h3_image_dims_4mp("9:16") == (1536, 2720)
+    assert h3_image_dims_4mp("1:1") == (2048, 2048)
+    assert h3_image_dims_4mp("4:3") == (2368, 1760)
+    assert h3_image_dims_4mp("3:4") == (1760, 2368)
+    assert h3_image_dims_4mp("21:9") == (3136, 1344)
+    assert h3_image_dims_4mp("bad") == (2720, 1536)
+
+    for preset in ["preview", "take", "finish"] {
+        assert ltx_dims_mp32("16:9", preset) == (672, 384)
+        assert ltx_dims_mp32("9:16", preset) == (384, 672)
+        assert ltx_dims_mp32("1:1", preset) == (512, 512)
+    }
+    assert ltx_dims_mp32("4:3", "preview") == (576, 448)
+    assert ltx_dims_mp32("3:4", "preview") == (448, 576)
+    assert ltx_dims_mp32("21:9", "preview") == (768, 320)
+
+    let std_dims = ltx_dims_mp32("16:9", "standard")
+    assert std_dims.0 % 32 == 0 && std_dims.1 % 32 == 0
+    assert std_dims.0 * std_dims.1 > 450000 && std_dims.0 * std_dims.1 < 600000
+    assert std_dims.0 * std_dims.1 > 672 * 384
+}
+
+test "PodGraph H3 Image graph T2I refs LoRAs and prompt escaping" {
+    let empty_l: Vec<PodGraphLora> = Vec.new()
+    let empty_r: Vec<str> = Vec.new()
+    let g0 = build_h3_pod_image_graph("A quiet lighthouse at dusk", 2720, 1536, 77, empty_r.view_of(), empty_l.view_of())
+    assert std.json.format_pretty(g0)?.len() > 0
+    assert pgt_class_count(g0, "LoadImage") == 0
+    assert pgt_class_count(g0, "LoraLoaderModelOnly") == 0
+    assert !g0.contains("images.image_")
+    assert !g0.contains("LoraLoaderModelOnly")
+    assert !g0.contains("DMAD")
+    assert !g0.contains("minimax_h3_video_vae")
+    assert g0.contains("minimax_h3_image_pruned_int8_convrot.safetensors")
+    assert g0.contains("qwen3vl_32b_minimax_h3_int4_convrot.safetensors")
+    assert g0.contains("\"type\":\"minimax\",\"device\":\"default\"")
+    assert g0.contains("minimax_h3_image_vae_fp16.safetensors")
+    assert pgt_node(g0, "cond").contains("\"width\":2720,\"height\":1536")
+    assert pgt_node(g0, "ks").contains("\"model\":[\"unet\",0],\"seed\":77,\"steps\":6,\"cfg\":1.0,\"sampler_name\":\"euler\",\"scheduler\":\"simple\",\"denoise\":1.0")
+    assert pgt_node(g0, "neg").contains("\"conditioning\":[\"cond\",0]")
+    assert pgt_node(g0, "save").contains("\"filename_prefix\":\"flicklong/podimg\"")
+
+    let refs2 = ["flicklong/a.png", "flicklong/sub/b.png"].to_vec()
+    let g2 = build_h3_pod_image_graph("Merge <Picture 1> and <Picture 2>", 2048, 2048, 9, refs2.view_of(), pgt_two_loras().view_of())
+    assert std.json.format_pretty(g2)?.len() > 0
+    assert pgt_class_count(g2, "LoadImage") == 2
+    assert pgt_class_count(g2, "ImageScaleToTotalPixels") == 2
+    assert pgt_node(g2, "cond").contains("\"images.image_1\":[\"scale1\",0]")
+    assert pgt_node(g2, "cond").contains("\"images.image_2\":[\"scale2\",0]")
+    assert !g2.contains("images.image_3")
+    assert g2.contains("\"image\":\"flicklong/sub/b.png\"")
+    assert pgt_node(g2, "scale1").contains("\"upscale_method\":\"area\",\"megapixels\":4,\"resolution_steps\":32")
+    assert pgt_class_count(g2, "LoraLoaderModelOnly") == 2
+    assert pgt_node(g2, "lora1").contains("\"model\":[\"unet\",0]")
+    assert pgt_node(g2, "lora1").contains("\"lora_name\":\"flick/a_char.safetensors\",\"strength_model\":0.8")
+    assert pgt_node(g2, "lora2").contains("\"model\":[\"lora1\",0]")
+    assert pgt_node(g2, "lora2").contains("\"lora_name\":\"b/style LoRA.safetensors\",\"strength_model\":1.25")
+    assert pgt_node(g2, "ks").contains("\"model\":[\"lora2\",0]")
+
+    let many: Vec<str> = Vec.new()
+    for i in 0..18 {
+        many.push("flicklong/ref_${i}.jpg")
+    }
+    let g18 = build_h3_pod_image_graph("18 refs", 2048, 2048, 5, many.view_of(), empty_l.view_of())
+    assert std.json.format_pretty(g18)?.len() > 0
+    assert pgt_class_count(g18, "LoadImage") == 16
+    assert g18.contains("\"images.image_16\":[\"scale16\",0]")
+    assert !g18.contains("images.image_17")
+
+    let evil = "a\"}]} , \"x\":\" \n \\ 😈 curly {brace} \t end"
+    let gev = build_h3_pod_image_graph(evil, 1024, 1024, 1, empty_r.view_of(), empty_l.view_of())
+    assert std.json.format_pretty(gev)?.len() > 0
+    assert gev.contains("\"prompt\":${std.json.encode(evil)}")
+    assert pgt_node(gev, "cond").contains("\"prompt\":${std.json.encode(evil)}")
+}
+
+test "PodGraph H3 still graph LoRA chain and exact topology" {
+    let empty_l: Vec<PodGraphLora> = Vec.new()
+    let g0 = build_h3_pod_still_graph("A ferry at night", 1024, 1024, 42, empty_l.view_of())
+    assert std.json.format_pretty(g0)?.len() > 0
+    assert pgt_class_count(g0, "LoraLoaderModelOnly") == 1
+    assert pgt_node(g0, "lora").contains("\"lora_name\":\"MiniMax H3/Turbo/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors\"")
+    assert pgt_node(g0, "lora").contains("\"model\":[\"unet\",0],\"lora_name\":")
+    assert pgt_node(g0, "lora").contains("\"strength_model\":1.0")
+    assert pgt_node(g0, "guider").contains("\"model\":[\"lora\",0],\"conditioning\":[\"cond\",0]")
+    assert pgt_node(g0, "unet").contains("\"unet_name\":\"Minimax H3/minimax_h3_fl2va_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"")
+    assert pgt_node(g0, "clip").contains("\"type\":\"minimax\"")
+    assert g0.contains("minimax_h3_video_vae_int8_convrot.safetensors")
+    assert !g0.contains("minimax_h3_image_vae")
+    assert pgt_node(g0, "cond").contains("\"length\":22")
+    assert pgt_node(g0, "sampler").contains("\"sampler_name\":\"er_sde\"")
+    assert pgt_node(g0, "sched").contains("\"model\":[\"lora\",0],\"scheduler\":\"beta\",\"steps\":8,\"denoise\":1.0")
+    assert pgt_node(g0, "noise").contains("\"noise_seed\":42")
+    assert pgt_node(g0, "samp").contains("\"sigmas\":[\"sched\",0],\"latent_image\":[\"cond\",1]")
+    assert pgt_node(g0, "split").contains("\"av_latent\":[\"samp\",0]")
+    assert pgt_node(g0, "decode").contains("\"samples\":[\"split\",0],\"vae\":[\"vae\",0]")
+    assert pgt_node(g0, "frame").contains("\"image\":[\"decode\",0],\"batch_index\":11,\"length\":1")
+    assert pgt_node(g0, "save").contains("\"images\":[\"frame\",0]")
+    assert !g0.contains("VHS_VideoCombine")
+    assert !g0.contains("\"negative\"")
+
+    let g2 = build_h3_pod_still_graph("LoRA test", 1024, 1024, 43, pgt_two_loras().view_of())
+    assert std.json.format_pretty(g2)?.len() > 0
+    assert pgt_class_count(g2, "LoraLoaderModelOnly") == 3
+    assert pgt_node(g2, "lora1").contains("\"model\":[\"lora\",0]")
+    assert pgt_node(g2, "lora1").contains("\"strength_model\":0.8")
+    assert pgt_node(g2, "lora2").contains("\"model\":[\"lora1\",0]")
+    assert pgt_node(g2, "lora2").contains("\"strength_model\":1.25")
+    assert pgt_node(g2, "guider").contains("\"model\":[\"lora2\",0]")
+    assert pgt_node(g2, "sched").contains("\"model\":[\"lora2\",0]")
+}
+
+test "PodGraph H3 video graph T2V I2V and FLF2V wiring" {
+    let empty_l: Vec<PodGraphLora> = Vec.new()
+    let gt = build_h3_pod_video_graph("Waves at dawn", 864, 480, 124, 99, "", "", empty_l.view_of())
+    assert std.json.format_pretty(gt)?.len() > 0
+    assert pgt_class_count(gt, "LoadImage") == 0
+    assert !gt.contains("\"first_frame\"")
+    assert !gt.contains("\"last_frame\"")
+    assert pgt_node(gt, "cond").contains("\"width\":864,\"height\":480,\"length\":124")
+    assert gt.contains("minimax_h3_video_vae_int8_convrot.safetensors")
+    assert gt.contains("minimax_h3_audio_vae_fp32.safetensors")
+    assert pgt_node(gt, "decode").contains("\"samples\":[\"samp\",0],\"vae\":[\"vae\",0]")
+    assert pgt_node(gt, "adecode").contains("\"samples\":[\"samp\",0],\"vae\":[\"avae\",0]")
+    assert pgt_class_count(gt, "VAEDecodeAudio") == 1
+    let save_t = pgt_node(gt, "save")
+    assert save_t.contains("\"class_type\":\"VHS_VideoCombine\"")
+    for frag in ["\"images\":[\"decode\",0]", "\"audio\":[\"adecode\",0]", "\"filename_prefix\":\"flicklong/podvid\"", "\"frame_rate\":24.0", "\"loop_count\":0", "\"format\":\"video/h264-mp4\"", "\"pingpong\":false", "\"save_output\":true", "\"pix_fmt\":\"yuv420p\"", "\"crf\":17", "\"save_metadata\":true", "\"trim_to_audio\":false"] {
+        assert save_t.contains(frag)
+    }
+
+    let gi = build_h3_pod_video_graph("Start frame move", 864, 480, 56, 7, "flicklong/start.png", "", pgt_two_loras().view_of())
+    assert std.json.format_pretty(gi)?.len() > 0
+    assert pgt_class_count(gi, "LoadImage") == 1
+    assert pgt_node(gi, "start_load").contains("\"image\":\"flicklong/start.png\"")
+    assert pgt_node(gi, "start_scale").contains("\"class_type\":\"ImageScale\"")
+    assert pgt_node(gi, "start_scale").contains("\"width\":864,\"height\":480")
+    assert pgt_node(gi, "start_scale").contains("\"crop\":\"center\"")
+    assert pgt_node(gi, "cond").contains("\"first_frame\":[\"start_scale\",0]")
+    assert !pgt_node(gi, "cond").contains("\"last_frame\"")
+    assert pgt_class_count(gi, "LoraLoaderModelOnly") == 3
+    assert pgt_node(gi, "guider").contains("\"model\":[\"lora2\",0]")
+    assert pgt_node(gi, "sched").contains("\"model\":[\"lora2\",0]")
+
+    let gf = build_h3_pod_video_graph("Both frames", 1056, 608, 192, 8, "flicklong/f.png", "flicklong/l.png", empty_l.view_of())
+    assert std.json.format_pretty(gf)?.len() > 0
+    assert pgt_class_count(gf, "LoadImage") == 2
+    assert pgt_class_count(gf, "ImageScale") == 2
+    assert pgt_node(gf, "cond").contains("\"first_frame\":[\"start_scale\",0]")
+    assert pgt_node(gf, "cond").contains("\"last_frame\":[\"end_scale\",0]")
+    assert pgt_node(gf, "end_load").contains("\"image\":\"flicklong/l.png\"")
+    assert pgt_node(gf, "end_scale").contains("\"width\":1056,\"height\":608")
+    assert pgt_node(gf, "cond").contains("\"length\":192")
+}
+
+test "PodGraph LTX 2.5 one-pass T2V matches ltx.js topology" {
+    let empty_l: Vec<PodGraphLora> = Vec.new()
+    let neg = "blurry, text"
+    let g = build_ltx25_video_graph("A train crosses a bridge", neg, 672, 384, 121, 1234, "", "", empty_l.view_of(), false)
+    assert std.json.format_pretty(g)?.len() > 0
+    assert pgt_node(g, "unet").contains("ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors")
+    assert pgt_node(g, "clip").contains("gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors")
+    assert pgt_node(g, "clip").contains("\"type\":\"ltxv\",\"device\":\"default\"")
+    assert pgt_node(g, "vae").contains("ltx-2.5-video-vae-bf16.safetensors")
+    assert pgt_node(g, "avae").contains("ltx-2.5-audio-vae-bf16.safetensors")
+    assert pgt_node(g, "pos").contains("\"text\":${std.json.encode("A train crosses a bridge")}")
+    assert pgt_node(g, "neg").contains("\"text\":${std.json.encode(neg)}")
+    assert pgt_node(g, "cond").contains("\"positive\":[\"pos\",0],\"negative\":[\"neg\",0],\"frame_rate\":24")
+    assert pgt_node(g, "sampler").contains("\"sampler_name\":\"euler_ancestral\"")
+    assert pgt_node(g, "sigmas1").contains("\"sigmas\":\"1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0\"")
+    assert pgt_node(g, "emptyV").contains("\"width\":672,\"height\":384,\"length\":121,\"batch_size\":1")
+    assert pgt_node(g, "emptyA").contains("\"frames_number\":121,\"frame_rate\":24,\"batch_size\":1,\"audio_vae\":[\"avae\",0]")
+
+    assert !g.contains("LatentUpscaleModelLoader")
+    assert !g.contains("LTXVLatentUpsampler")
+    assert !g.contains("0.85, 0.7250")
+    assert pgt_class_count(g, "SamplerCustomAdvanced") == 1
+    assert pgt_class_count(g, "LoadImage") == 0
+    assert pgt_class_count(g, "LTXVImgToVideoInplace") == 0
+    assert pgt_class_count(g, "LTXVAddGuide") == 0
+
+    assert pgt_node(g, "t1_guider").contains("\"model\":[\"unet\",0],\"positive\":[\"cond\",0],\"negative\":[\"cond\",1],\"video_cfg\":1,\"audio_cfg\":1")
+    assert pgt_node(g, "t1_noise").contains("\"noise_seed\":1234")
+    assert pgt_node(g, "t1_av").contains("\"video_latent\":[\"emptyV\",0],\"audio_latent\":[\"emptyA\",0]")
+    assert pgt_node(g, "t1_sample").contains("\"sigmas\":[\"sigmas1\",0],\"latent_image\":[\"t1_av\",0]")
+    assert pgt_node(g, "t1_split").contains("\"av_latent\":[\"t1_sample\",0]")
+    assert pgt_node(g, "save_dec").contains("\"tile_size\":512,\"overlap\":64,\"temporal_size\":64,\"temporal_overlap\":8")
+    assert pgt_node(g, "save_dec").contains("\"samples\":[\"t1_split\",0]")
+    assert pgt_node(g, "save_snd").contains("\"samples\":[\"t1_split\",1],\"audio_vae\":[\"avae\",0]")
+    let sv = pgt_node(g, "save")
+    assert sv.contains("\"class_type\":\"VHS_VideoCombine\"")
+    assert sv.contains("\"frame_rate\":24.0")
+    assert sv.contains("\"crf\":16")
+    assert sv.contains("\"format\":\"video/h264-mp4\"")
+}
+
+test "PodGraph LTX 2.5 finish pass upscaler and refine topology" {
+    let g = build_ltx25_video_graph("River mist", "bad", 672, 384, 49, 555, "", "", pgt_two_loras().view_of(), true)
+    assert std.json.format_pretty(g)?.len() > 0
+    assert pgt_class_count(g, "SamplerCustomAdvanced") == 2
+    assert pgt_node(g, "upModel").contains("\"model_name\":\"ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors\"")
+    assert pgt_node(g, "up").contains("\"samples\":[\"t1_split\",0],\"upscale_model\":[\"upModel\",0],\"vae\":[\"vae\",0]")
+    assert pgt_node(g, "sigmas2").contains("\"sigmas\":\"0.85, 0.7250, 0.4219, 0.0\"")
+    assert pgt_node(g, "t1_sample").contains("\"sigmas\":[\"sigmas1\",0]")
+    assert pgt_node(g, "f_sample").contains("\"sigmas\":[\"sigmas2\",0],\"latent_image\":[\"f_av\",0]")
+    assert pgt_node(g, "f_noise").contains("\"noise_seed\":556")
+    assert pgt_node(g, "t1_noise").contains("\"noise_seed\":555")
+    assert pgt_node(g, "f_av").contains("\"video_latent\":[\"up\",0],\"audio_latent\":[\"t1_split\",1]")
+    assert pgt_node(g, "f_split").contains("\"av_latent\":[\"f_sample\",0]")
+    assert pgt_node(g, "save_dec").contains("\"samples\":[\"f_split\",0]")
+    assert pgt_node(g, "save_snd").contains("\"samples\":[\"f_split\",1]")
+
+    assert pgt_class_count(g, "LoraLoaderModelOnly") == 2
+    assert pgt_node(g, "lora1").contains("\"model\":[\"unet\",0],\"lora_name\":\"flick/a_char.safetensors\",\"strength_model\":0.8")
+    assert pgt_node(g, "lora2").contains("\"model\":[\"lora1\",0],\"lora_name\":\"b/style LoRA.safetensors\",\"strength_model\":1.25")
+    assert pgt_node(g, "t1_guider").contains("\"model\":[\"lora2\",0]")
+    assert pgt_node(g, "f_guider").contains("\"model\":[\"lora2\",0]")
+}
+
+test "PodGraph all graph builders emit only links that resolve to existing nodes" {
+    let empty_l: Vec<PodGraphLora> = Vec.new()
+    let empty_r: Vec<str> = Vec.new()
+    let r2 = ["flicklong/1.png", "flicklong/2.png"].to_vec()
+    let checks: [str; 10] = [
+        build_h3_pod_image_graph("p", 2048, 2048, 1, empty_r.view_of(), empty_l.view_of()),
+        build_h3_pod_image_graph("p", 2048, 2048, 1, r2.view_of(), pgt_two_loras().view_of()),
+        build_h3_pod_still_graph("p", 1024, 1024, 1, empty_l.view_of()),
+        build_h3_pod_still_graph("p", 1024, 1024, 1, pgt_two_loras().view_of()),
+        build_h3_pod_video_graph("p", 864, 480, 124, 1, "", "", empty_l.view_of()),
+        build_h3_pod_video_graph("p", 864, 480, 124, 1, "flicklong/s.png", "flicklong/e.png", pgt_two_loras().view_of()),
+        build_ltx25_video_graph("p", "n", 672, 384, 121, 1, "", "", empty_l.view_of(), false),
+        build_ltx25_video_graph("p", "n", 672, 384, 121, 1, "flicklong/s.png", "", pgt_two_loras().view_of(), true),
+        build_ltx25_video_graph("p", "n", 672, 384, 121, 1, "flicklong/s.png", "flicklong/e.png", empty_l.view_of(), true),
+        build_ltx25_video_graph("p", "n", 672, 384, 121, 1, "flicklong/s.png", "flicklong/e.png", pgt_two_loras().view_of(), false),
+    ]
+    for g in checks {
+        assert std.json.format_pretty(g)?.len() > 0
+        assert pgt_all_links_resolve(g)
+    }
+}
+
+test "PodGraph LTX 2.5 I2V and FLF2V guide wiring matches ltx.js" {
+    let empty_l: Vec<PodGraphLora> = Vec.new()
+    let gi = build_ltx25_video_graph("First frame animates", "", 672, 384, 49, 11, "flicklong/first.png", "", empty_l.view_of(), false)
+    assert std.json.format_pretty(gi)?.len() > 0
+    assert pgt_class_count(gi, "LoadImage") == 1
+    assert pgt_class_count(gi, "LTXVImgToVideoInplace") == 1
+    assert pgt_class_count(gi, "LTXVAddGuide") == 0
+    assert pgt_node(gi, "first_672").contains("\"upscale_method\":\"lanczos\",\"width\":672,\"height\":384,\"crop\":\"center\"")
+    assert pgt_node(gi, "first_672_pre").contains("\"img_compression\":18")
+    assert pgt_node(gi, "t1_i2v").contains("\"image\":[\"first_672_pre\",0],\"latent\":[\"emptyV\",0],\"strength\":0.7,\"bypass\":false")
+    assert pgt_node(gi, "t1_av").contains("\"video_latent\":[\"t1_i2v\",0]")
+    assert pgt_node(gi, "t1_split").contains("\"av_latent\":[\"t1_sample\",0]")
+
+    let gif = build_ltx25_video_graph("First frame finish", "", 672, 384, 49, 11, "flicklong/first.png", "", empty_l.view_of(), true)
+    assert std.json.format_pretty(gif)?.len() > 0
+    assert pgt_class_count(gif, "LoadImage") == 1
+    assert pgt_class_count(gif, "LTXVImgToVideoInplace") == 2
+    assert pgt_node(gif, "first_1344").contains("\"width\":1344,\"height\":768")
+    assert pgt_node(gif, "f_i2v").contains("\"strength\":1.0,\"bypass\":false")
+    assert pgt_node(gif, "f_av").contains("\"video_latent\":[\"f_i2v\",0]")
+
+    let gfl = build_ltx25_video_graph("First and last", "neg", 672, 384, 49, 12, "flicklong/a.png", "flicklong/b.png", empty_l.view_of(), false)
+    assert std.json.format_pretty(gfl)?.len() > 0
+    assert pgt_class_count(gfl, "LoadImage") == 2
+    assert pgt_class_count(gfl, "LTXVAddGuide") == 2
+    assert pgt_class_count(gfl, "LTXVImgToVideoInplace") == 0
+    assert pgt_class_count(gfl, "LTXVCropGuides") == 1
+    assert pgt_node(gfl, "t1_g0").contains("\"positive\":[\"cond\",0],\"negative\":[\"cond\",1]")
+    assert pgt_node(gfl, "t1_g0").contains("\"frame_idx\":0,\"strength\":0.7")
+    assert pgt_node(gfl, "t1_g1").contains("\"positive\":[\"t1_g0\",0],\"negative\":[\"t1_g0\",1],\"vae\":[\"vae\",0],\"latent\":[\"t1_g0\",2]")
+    assert pgt_node(gfl, "t1_g1").contains("\"frame_idx\":-1,\"strength\":0.7")
+    assert pgt_node(gfl, "t1_crop").contains("\"positive\":[\"t1_g1\",0],\"negative\":[\"t1_g1\",1],\"latent\":[\"t1_split\",0]")
+    assert pgt_node(gfl, "save_dec").contains("\"samples\":[\"t1_crop\",2]")
+
+    let gflf = build_ltx25_video_graph("First and last finish", "neg", 672, 384, 49, 12, "flicklong/a.png", "flicklong/b.png", empty_l.view_of(), true)
+    assert std.json.format_pretty(gflf)?.len() > 0
+    assert pgt_class_count(gflf, "LoadImage") == 2
+    assert pgt_class_count(gflf, "LTXVAddGuide") == 4
+    assert pgt_class_count(gflf, "LTXVCropGuides") == 2
+    assert pgt_node(gflf, "f_g1").contains("\"frame_idx\":-1,\"strength\":1.0")
+    assert pgt_node(gflf, "save_dec").contains("\"samples\":[\"f_crop\",2]")
+
+    let glast = build_ltx25_video_graph("Last alone falls back to text mode like ltx.js", "", 672, 384, 49, 12, "", "flicklong/only_last.png", empty_l.view_of(), false)
+    assert std.json.format_pretty(glast)?.len() > 0
+    assert pgt_class_count(glast, "LoadImage") == 0
+    assert pgt_class_count(glast, "LTXVAddGuide") == 0
+}

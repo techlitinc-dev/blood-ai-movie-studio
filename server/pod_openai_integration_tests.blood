@@ -1,0 +1,250 @@
+namespace server
+
+priv fn w2_body(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn w2_mk_project_with_scene(heading: str) -> (ProjectRow, SceneRow) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let p = create_project_with_structure(CreateProjectBody { name: heading.clone(), act_mode: "preset3" })?
+    let _ = q_exec(sql"UPDATE projects SET approval_mode = 'manual' WHERE id = ${p.id}")?
+    let acts = list_acts(p.id)?
+    let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. HARBOR - DUSK" }, Vec.new())?
+    (p, sc)
+}
+
+test "Wave2Integ route and dispatcher wiring for pod loras files terms overview and fx refresh" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+
+        let r_loras = http.call(.Get, "/api/v1/runpod-pod/loras", "Content-Type: application/json", "")
+        assert r_loras.status == 200u16
+        assert w2_body(r_loras).trim() == "[]"
+        assert jdec<Vec<PodLoraRow>>(w2_body(r_loras))?.len() == 0
+
+        let r_tget = http.call(.Get, "/api/v1/runpod-pod/terms", "", "")
+        assert r_tget.status == 200u16
+        assert w2_body(r_tget).contains("\"h3_video_version\":\"2026-11-10\"")
+
+        let r_tpost = http.call(.Post, "/api/v1/runpod-pod/terms", "Content-Type: application/json", "{\"kind\":\"h3_video\"}")
+        assert r_tpost.status == 200u16
+        assert get_kv("h3_video_terms_version")? == "2026-11-10"
+
+        let r_ltx = http.call(.Post, "/api/v1/runpod-pod/terms", "Content-Type: application/json", "{\"kind\":\"ltx_hf\"}")
+        assert r_ltx.status == 400u16
+        let e_ltx = jdec<ApiError>(w2_body(r_ltx))?
+        assert e_ltx.code == "hf_token_missing"
+
+        let r_files = http.call(.Get, "/api/v1/runpod-pod/files?path=models%2Floras", "", "")
+        assert r_files.status == 400u16
+        let e_files = jdec<ApiError>(w2_body(r_files))?
+        assert e_files.code == "files_no_transport" || e_files.code == "gate_unavailable" || e_files.code == "s3_unavailable"
+
+        let r_imp = http.call(.Post, "/api/v1/runpod-pod/loras/import-url", "Content-Type: application/json", "{\"url\":\"https://civit.red/models/123\"}")
+        assert r_imp.status == 400u16
+        let e_imp = jdec<ApiError>(w2_body(r_imp))?
+        assert e_imp.code == "unsupported_civit_domain"
+        assert e_imp.detail.contains("civitai.red")
+
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let r_ov = http.call(.Get, "/api/v1/runpod-pod/overview", "", "")
+        assert r_ov.status == 200u16
+        assert w2_body(r_ov).contains("\"pod_cloud\"") && w2_body(r_ov).contains("\"pod_volume\"") && w2_body(r_ov).contains("\"fx_inr_milli\"")
+
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://open.er-api.com/v6/latest/USD" }, 200, "{\"result\":\"success\",\"time_last_update_utc\":\"Wed, 30 Dec 2026 00:02:32 +0000\",\"rates\":{\"INR\":93.5}}")
+        let r_fx = http.call(.Post, "/api/v1/settings/fx-refresh", "Content-Type: application/json", "")
+        assert r_fx.status == 200u16
+        let fxr = jdec<FxRefreshResult>(w2_body(r_fx))?
+        assert fxr.ok && fxr.inr_milli == 93500
+        assert get_fx_inr_milli()? == 93500
+
+        let r_ps = http.call(.Get, "/api/v1/settings", "", "")
+        assert r_ps.status == 200u16
+        let ps = jdec<PublicSettings>(w2_body(r_ps))?
+        assert ps.currency_display == "INR" && ps.usd_inr_milli == 93500
+
+        let r_manual = http.call(.Post, "/api/v1/settings", "Content-Type: application/json", "{\"usd_inr_milli\":90000}")
+        assert r_manual.status == 200u16
+        let ps_m = jdec<PublicSettings>(w2_body(r_manual))?
+        assert ps_m.usd_inr_milli == 90000 && !ps_m.fx_auto_update
+        assert get_fx_inr_milli()? == 90000
+        assert format_money_for_server(43470)? == format_inr_paise(usd_micros_to_inr_paise(43470, 90000))
+        assert format_money_for_server(43470)? == "₹3.91"
+    }
+}
+
+test "Wave2Integ OpenAI and pod staging gates quality cost negative and ref cap rules" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let _ = update_settings_patch(SettingsPatchBody { openai_key: "sk-wave2-test", runpod_key: "rk_wave2_test" })?
+        let (p, sc) = w2_mk_project_with_scene("Wave2 Gates Film")?
+
+        let oai_it = StageItemIn {
+            kind: "frame", scene_id: sc.id.clone(), model: "gpt-image-2.6-flare", provider: "openai",
+            prompt: "a cinematic ferry at dusk", quality: "low", negative_prompt: "blurry text", resolution: "1k",
+        }
+        let res_oai = stage_items_full(p.id, [oai_it], "")?
+        assert res_oai.staged == 1 && res_oai.gen_ids.len() == 1
+        let g_oai = get_gen(res_oai.gen_ids[0])?
+        assert g_oai.status == "staged" && g_oai.provider == "openai" && g_oai.model == "gpt-image-2.6-flare"
+        assert g_oai.negative_prompt == ""
+        assert g_oai.est_cost_cents > 0
+        let p_oai = jdec<StageItemIn>(g_oai.params_json)?
+        assert p_oai.quality == "low" && p_oai.complexity == "medium" && p_oai.background == "auto"
+        let want_mic_low = image_cost_micros_for_params("openai", "gpt-image-2.6-flare", g_oai.width, g_oai.height, "1k", "low", "a cinematic ferry at dusk".len().to_i64())
+        let want_mic_high = image_cost_micros_for_params("openai", "gpt-image-2.6-flare", g_oai.width, g_oai.height, "1k", "high", "a cinematic ferry at dusk".len().to_i64())
+        assert g_oai.est_cost_cents == cost_cents_ceil_micros(want_mic_low)
+        assert want_mic_high > want_mic_low
+        assert image_cost_micros_for("openai", "gpt-image-2.6-flare", 1360, 768, "1k") > 0
+        assert image_cost_micros_for("runpod_pod", "h3-pod-image", 1024, 1024, "1k") == pod_est_cost_micros("h3-pod-image", 1024, 1024, 60000)
+
+        let gem_ret = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "frame", model: "gemini-2.5-flash-image", provider: "gemini", prompt: "x" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "image_provider_retired" }
+        assert gem_ret
+        let bfl_ret = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "frame", model: "bfl-flux-pro", provider: "bfl", prompt: "x" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "image_provider_retired" }
+        assert bfl_ret
+        let oai_vid = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", model: "gpt-image-2.6-flare", provider: "openai", prompt: "x" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "model_kind_mismatch" }
+        assert oai_vid
+
+        let _ = q_exec(sql"UPDATE projects SET provider = 'openai' WHERE id = ${p.id}")?
+        let res_vfb = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), prompt: "waves roll slowly past the pier" }], "")?
+        let g_vfb = get_gen(res_vfb.gen_ids[0])?
+        assert g_vfb.provider != "openai" && g_vfb.provider == "local"
+
+        let loras_in: Vec<StageLoraIn> = [StageLoraIn { lora_id: "lora_wave2_a", strength: 0.75 }]
+        let pod_it = StageItemIn {
+            kind: "frame", scene_id: sc.id.clone(), model: "h3-pod-image", provider: "runpod_pod",
+            prompt: "mist over ferry wake", negative_prompt: "fog, blur", loras: loras_in, quality: "high",
+        }
+        let res_pod = stage_items_full(p.id, [pod_it], "")?
+        let g_pod = get_gen(res_pod.gen_ids[0])?
+        assert g_pod.provider == "runpod_pod" && g_pod.model == "h3-pod-image" && g_pod.status == "staged"
+        assert g_pod.negative_prompt == ""
+        assert g_pod.est_cost_cents == cost_cents_ceil_micros(pod_est_cost_micros("h3-pod-image", g_pod.width, g_pod.height, g_pod.duration_ms))
+        let p_pod = jdec<StageItemIn>(g_pod.params_json)?
+        assert p_pod.loras.len() == 1 && p_pod.loras[0].lora_id == "lora_wave2_a" && p_pod.loras[0].strength > 0.74
+        assert p_pod.quality == "high"
+
+        let cat = models_catalog()?
+        assert pcat_max_refs(cat.view_of(), "h3-pod-image") == 16
+        assert pcat_max_refs(cat.view_of(), "gpt-image-2.6-flare") == 16
+        assert pcat_max_refs(cat.view_of(), "minimax-h3-image") == 16
+        assert pcat_max_refs(cat.view_of(), "h3-pod-still") == 0
+
+        let ph_still = create_placeholder_full(PlaceholderBody {
+            project_id: p.id.clone(), scene_id: sc.id.clone(), model: "h3-pod-image", provider: "runpod_pod",
+        })?
+        let panel_still_err = try {
+            let _ = run_panel_full(ph_still.gen_id, PanelRunBody { prompt: "restyle", model: "h3-pod-still", edit_mode: "edit" })?
+            false
+        } catch { e => e.status == 400u16 && e.code == "model_not_editable" }
+        assert panel_still_err
+
+        let se_still_err = try {
+            let _ = stage_edit_full(StageEditBody {
+                project_id: p.id.clone(), model: "h3-pod-still", provider: "runpod_pod", edit_mode: "character_ref", prompt: "turnaround",
+                refs: [StageRefIn { path: "/media/nonexistent_ref.png", role: "character" }],
+            })?
+            false
+        } catch { e => e.status == 400u16 && e.code == "model_not_editable" }
+        assert se_still_err
+
+        let bad_oai_ph = try {
+            let _ = create_placeholder_full(PlaceholderBody {
+                project_id: p.id.clone(), scene_id: sc.id.clone(), model: "gpt-image-9-nonexistent", provider: "openai",
+            })?
+            false
+        } catch { e => e.status == 400u16 && (e.code == "unknown_image_model" || e.code == "model_provider_mismatch") }
+        assert bad_oai_ph
+
+        let gem_ph = try {
+            let _ = create_placeholder_full(PlaceholderBody {
+                project_id: p.id.clone(), scene_id: sc.id.clone(), model: "gemini-2.5-flash-image", provider: "gemini",
+            })?
+            false
+        } catch { e => e.status == 400u16 && e.code == "image_provider_retired" }
+        assert gem_ph
+
+        let pod_vid = stage_items_full(p.id, [StageItemIn {
+            kind: "video", scene_id: sc.id.clone(), model: "h3-pod-video", provider: "runpod_pod", prompt: "the ferry pulls away from the dock", quality: "high",
+        }], "")?
+        let g_pvid = get_gen(pod_vid.gen_ids[0])?
+        assert g_pvid.provider == "runpod_pod" && g_pvid.kind == "video" && g_pvid.est_cost_cents > 0
+
+        let c_pod = http.call(.Post, "/api/v1/generations/${g_pod.id}/cancel", "Content-Type: application/json", "{}")
+        assert c_pod.status == 200u16
+        let c_pod_g = jdec<GenRow>(w2_body(c_pod))?
+        assert c_pod_g.status == "cancelled" && get_take_by_id(c_pod_g.take_id)?.status == "cancelled"
+
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "Wave2Integ OpenAI placeholder panel run propagates quality background and cancel works offline" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let _ = update_settings_patch(SettingsPatchBody { openai_key: "sk-wave2-panel" })?
+        let (p, sc) = w2_mk_project_with_scene("Wave2 Panel Film")?
+
+        let ph_body = "{\"project_id\":\"${p.id}\",\"scene_id\":\"${sc.id}\",\"model\":\"gpt-image-2.6-flare\",\"provider\":\"openai\",\"title\":\"OpenAI Panel\",\"x\":120.0,\"y\":80.0,\"quality\":\"low\"}"
+        let ph_r = http.call(.Post, "/api/v1/generations/placeholder", "Content-Type: application/json", ph_body)
+        assert ph_r.status == 201u16
+        let ph = jdec<PlaceholderOut>(w2_body(ph_r))?
+        assert ph.gen.status == "staged" && ph.gen.model == "gpt-image-2.6-flare" && ph.gen.provider == "openai"
+        let ph_params = jdec<StageItemIn>(ph.gen.params_json)?
+        assert ph_params.quality == "low"
+
+        let run_body = "{\"prompt\":\"red ferry at dusk\",\"model\":\"gpt-image-2.6-flare\",\"quality\":\"high\",\"background\":\"transparent\",\"count\":1}"
+        let run_r = http.call(.Post, "/api/v1/generations/${ph.gen_id}/run-panel", "Content-Type: application/json", run_body)
+        assert run_r.status == 200u16
+        let res = jdec<StageBatchResult>(w2_body(run_r))?
+        assert res.staged == 1 && res.gen_ids.len() == 1
+        assert get_gen(ph.gen_id)?.status == "staged"
+
+        let child = get_gen(res.gen_ids[0])?
+        assert child.status == "staged" && child.provider == "openai" && child.model == "gpt-image-2.6-flare"
+        assert child.prompt == "red ferry at dusk"
+        let cp = jdec<StageItemIn>(child.params_json)?
+        assert cp.quality == "high" && cp.background == "transparent" && cp.complexity == "medium"
+        let want_high_mic = openai_image_est_micros("high", openai_size_for("", "1k", child.width, child.height), "red ferry at dusk".len().to_i64())
+        assert child.est_cost_cents == cost_cents_ceil_micros(want_high_mic)
+
+        let c_res = http.call(.Post, "/api/v1/generations/${child.id}/cancel", "Content-Type: application/json", "{}")
+        assert c_res.status == 200u16
+        assert jdec<GenRow>(w2_body(c_res))?.status == "cancelled"
+        assert get_take_by_id(child.take_id)?.status == "cancelled"
+
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "Wave2Integ idle pod advance workers succeed offline and make zero HTTP calls" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+
+        advance_runpod_pod()?
+        advance_pod_lora_downloads()?
+        advance_pod_uploads()?
+
+        assert http.ClientStubCtrl.request_count() == 0
+        assert http.ClientStubCtrl.requests().len() == 0
+        assert get_pod_cloud_row()?.status == "idle"
+        assert list_pod_lora_rows()?.len() == 0
+    }
+}

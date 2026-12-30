@@ -295,3 +295,201 @@ pub fn call_llm_chat(sys_prompt: str, user_prompt: str, keys: GenKeys) -> str ne
     if parsed.choices.len() > 0 { return parsed.choices[0].message.content.clone() }
     ""
 }
+
+
+priv fn ensure_period(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return "" }
+    if t.ends_with(".") || t.ends_with("!") || t.ends_with("?") { return t.clone() }
+    "${t}."
+}
+
+priv fn compose_structured_motion(subject: str, camera: str, keep: str) -> str {
+    let subj_raw = subject.trim()
+    let subj = if subj_raw.is_empty() { "The subject moves naturally in frame" } else { subj_raw }
+    let cam_raw = camera.trim()
+    let cam = if cam_raw.is_empty() { "Static camera, locked framing" } else { cam_raw }
+    let keep_raw = keep.trim()
+    let keep_t = if keep_raw.is_empty() { "The room, the lighting, and the framing stay the same." } else { keep_raw }
+    let s1 = ensure_period(subj)
+    let s2 = ensure_period(cam)
+    let s3 = ensure_period(keep_t)
+    "${s1} ${s2} ${s3}"
+}
+
+priv fn compose_action_stages(prep: str, attack: str, contact: str, reaction: str, recovery: str, camera: str, speed: str, keep: str) -> str {
+    let clauses: Vec<str> = Vec.new()
+    let used_first = false
+    let p = prep.trim()
+    if !p.is_empty() {
+        clauses.push(ensure_period("First, ${p}"))
+        used_first = true
+    }
+    let a = attack.trim()
+    if !a.is_empty() {
+        let lbl = if used_first { "Then," } else { "First," }
+        clauses.push(ensure_period("${lbl} ${a}"))
+        used_first = true
+    }
+    let c = contact.trim()
+    let contact_present = !c.is_empty()
+    if contact_present {
+        clauses.push(ensure_period("At contact, ${c}"))
+    }
+    let r = reaction.trim()
+    if !r.is_empty() {
+        let lbl = if contact_present { "Only after the impact," } else { "Only after that," }
+        clauses.push(ensure_period("${lbl} ${r}"))
+    }
+    let rec = recovery.trim()
+    if !rec.is_empty() {
+        clauses.push(ensure_period("During recovery, ${rec}"))
+    }
+    let clauses_str = std.text.join(clauses, " ")
+    let spd_raw = speed.trim()
+    let spd = if spd_raw.is_empty() { "Real-time speed" } else { spd_raw }
+    let cam_raw = camera.trim()
+    let cam = if cam_raw.is_empty() { "Locked medium-wide shot, continuous single shot" } else { cam_raw }
+    let keep_raw = keep.trim()
+    let keep_t = if keep_raw.is_empty() { "Keep character positions and lighting consistent" } else { keep_raw }
+    let parts: Vec<str> = Vec.new()
+    if !clauses_str.is_empty() { parts.push(clauses_str) }
+    parts.push(ensure_period(spd))
+    parts.push(ensure_period(cam))
+    parts.push(ensure_period(keep_t))
+    std.text.join(parts, " ")
+}
+
+priv fn compose_voice_direction(line: str, volume: str, pace: str, pause: str, breath: str, emphasis: str, delivery: str) -> str {
+    let base = "The character says, \"${line.trim()}\""
+    let dims: Vec<str> = Vec.new()
+    if !volume.trim().is_empty() { dims.push("volume ${volume.trim()}") }
+    if !pace.trim().is_empty() { dims.push("pace ${pace.trim()}") }
+    if !pause.trim().is_empty() { dims.push("pauses ${pause.trim()}") }
+    if !breath.trim().is_empty() { dims.push("breath ${breath.trim()}") }
+    if !emphasis.trim().is_empty() { dims.push("emphasis on ${emphasis.trim()}") }
+    if !delivery.trim().is_empty() { dims.push("delivery ${delivery.trim()}") }
+    if dims.is_empty() { return base }
+    let joined_dims = std.text.join(dims, ", ")
+    let dir_line = ensure_period("Voice direction: ${joined_dims}")
+    "${base}\n${dir_line}"
+}
+
+priv fn craft_sequential_verb_count(p: str) -> i64 {
+    let clean = p.replace(",", " ").replace(".", " ").replace(";", " ").replace(":", " ").replace("\n", " ")
+    let cnt: i64 = 0
+    for w in clean.split(" ") {
+        let word = w.trim()
+        if word.is_empty() { continue }
+        for v in ["walk", "run", "turn", "look", "smile", "open", "close", "reach", "lean", "sit", "stand", "move", "raise", "lower", "nod", "glance", "swing", "strike", "step", "cry", "laugh"] {
+            if word.starts_with(v) {
+                cnt += 1
+                break
+            }
+        }
+    }
+    cnt
+}
+
+pub fn lint_video_motion_prompt(prompt: str, duration_s: i64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let p = core.low(prompt)
+    let has_mood = p.contains("cinematic") || p.contains("epic") || p.contains("dramatic")
+    let has_action = p.contains("walk") || p.contains("run") || p.contains("turn") || p.contains("look") || p.contains("smile") || p.contains("open") || p.contains("close") || p.contains("reach") || p.contains("lean") || p.contains("sit") || p.contains("stand") || p.contains("move") || p.contains("raise") || p.contains("lower") || p.contains("nod") || p.contains("glance") || p.contains("swing") || p.contains("strike") || p.contains("step") || p.contains("crying") || p.contains("laugh")
+    if has_mood && !has_action {
+        out.push("Mood words like 'cinematic'/'epic' don't tell the model what moves — name a concrete action verb.")
+    }
+    let cam_push = p.contains("push in") || p.contains("pushing in")
+    let cam_pan = p.contains("pan ") || p.contains("pan,") || p.contains("pan.") || p.contains("panning") || p.ends_with(" pan")
+    let cam_orbit = p.contains("orbit")
+    let cam_track = p.contains("tracking")
+    let cam_crane = p.contains("crane")
+    let cam_hand = p.contains("handheld")
+    let cam_families: i64 = (if cam_push { 1 } else { 0 }) + (if cam_pan { 1 } else { 0 }) + (if cam_orbit { 1 } else { 0 }) + (if cam_track { 1 } else { 0 }) + (if cam_crane { 1 } else { 0 }) + (if cam_hand { 1 } else { 0 })
+    if cam_families > 1 {
+        out.push("Multiple camera moves detected — one camera job per shot is clearer (or test them separately).")
+    }
+    let has_static = p.contains("static") || p.contains("locked")
+    let has_moving = p.contains("handheld") || p.contains("tracking") || cam_pan || p.contains("push")
+    if has_static && has_moving {
+        out.push("Static camera contradicts a moving camera instruction in the same prompt.")
+    }
+    let has_pace = p.contains("slowly") || p.contains("gently") || p.contains("quickly") || p.contains("gradually") || p.contains("calmly") || p.contains("fast") || p.contains("slow") || p.contains("smoothly") || p.contains("suddenly")
+    if !p.trim().is_empty() && !has_pace {
+        out.push("Add a pace word (e.g. slowly, gently) to guide motion speed.")
+    }
+    if duration_s > 10 {
+        out.push("Clips over 10s often drift — consider 4–8s for one clear action or split into two shots.")
+    }
+    if craft_sequential_verb_count(p) >= 4 {
+        out.push("Several distinct actions stacked in one short shot — consider one primary beat or 'first … then …' pacing.")
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct VideoNodeAnchor {
+    pub shot_id: str = "",
+    pub source_take_id: str = "",
+    pub scene_id: str = "",
+    pub has_image_source: bool = false,
+}
+
+@derive(sql.Row)
+priv struct CraftAnchorTakeRow {
+    pub id: str,
+    pub shot_id: str,
+    pub kind: str,
+    pub asset_path: str,
+}
+
+@derive(sql.Row)
+priv struct CraftAnchorShotRow {
+    pub id: str,
+    pub scene_id: str,
+}
+
+pub fn resolve_video_node_anchor(node_id: str) -> VideoNodeAnchor needs { sql.Db } fails { ApiError } {
+    if node_id.is_empty() { return VideoNodeAnchor {} }
+    let n_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${node_id}")?
+    let n = match n_opt {
+        .Some(v) => v,
+        .None => {
+            return VideoNodeAnchor {}
+        },
+    }
+    let shot_id = ""
+    let take_id = ""
+    let sc_id = n.scene_id.clone()
+    let has_img = false
+    if !n.ref_id.is_empty() {
+        let tr = q_opt<CraftAnchorTakeRow>(sql"SELECT id, shot_id, kind, asset_path FROM takes WHERE id = ${n.ref_id}")?
+        match tr {
+            .Some(t) => {
+                if !t.shot_id.is_empty() { shot_id = t.shot_id.clone() }
+                if t.kind != "video" && !t.asset_path.is_empty() && !t.asset_path.ends_with(".mp4") {
+                    take_id = t.id.clone()
+                    has_img = true
+                }
+            },
+            .None => {
+                let sr = q_opt<CraftAnchorShotRow>(sql"SELECT id, scene_id FROM shots WHERE id = ${n.ref_id}")?
+                if sr is .Some(sv) {
+                    shot_id = sv.id.clone()
+                    if !sv.scene_id.is_empty() { sc_id = sv.scene_id.clone() }
+                }
+            },
+        }
+    }
+    if take_id.is_empty() && !shot_id.is_empty() {
+        let s = get_shot(shot_id)?
+        if !s.frame_take_id.is_empty() {
+            take_id = s.frame_take_id.clone()
+            has_img = true
+        }
+    }
+    if !has_img && (n.kind == "image_ref" || n.kind == "gen_frame" || n.kind == "gen_image" || n.kind == "sketch") {
+        has_img = true
+    }
+    VideoNodeAnchor { shot_id: shot_id.clone(), source_take_id: take_id.clone(), scene_id: sc_id.clone(), has_image_source: has_img }
+}

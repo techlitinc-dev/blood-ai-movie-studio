@@ -138,7 +138,7 @@ pub fn write_file_text(path: str, text: str) -> () needs { std.sys.Fs } fails { 
     try { std.sys.write_text(path, text)? } catch { e => fail api_err(500, "io", "Write text failed at ${path}: ${e}") }
 }
 
-pub fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { ApiError } {
+priv fn read_file_text(path: str) -> str needs { std.sys.Fs } fails { ApiError } {
     try { std.sys.Fs.read_text(path)? } catch { e => fail api_err(404, "not_found", "File missing: ${path}") }
 }
 

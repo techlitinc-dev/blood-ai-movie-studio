@@ -344,9 +344,7 @@ pub fn detach_take_from_shot(take_id: str) -> () needs { sql.Db, std.sys.Clock }
         let s = get_shot(t.shot_id)?
         steps.push(UndoStep { kind: "restore", table: "shots", id: s.id.clone(), data_json: jenc(s), target_rev: s.rev + 1 })
     }
-    qs.push(sql"UPDATE shots SET frame_take_id = '' WHERE frame_take_id = ${take_id}")
-    qs.push(sql"UPDATE shots SET video_take_id = '' WHERE video_take_id = ${take_id}")
-    qs.push(sql"UPDATE shots SET sketch_take_id = '' WHERE sketch_take_id = ${take_id}")
+    qs.push(sql"UPDATE shots SET frame_take_id = CASE WHEN frame_take_id = ${take_id} THEN '' ELSE frame_take_id END, video_take_id = CASE WHEN video_take_id = ${take_id} THEN '' ELSE video_take_id END, sketch_take_id = CASE WHEN sketch_take_id = ${take_id} THEN '' ELSE sketch_take_id END, rev = rev + 1 WHERE frame_take_id = ${take_id} OR video_take_id = ${take_id} OR sketch_take_id = ${take_id}")
     qs.push(sql"UPDATE takes SET shot_id = '', in_use = 0 WHERE id = ${take_id}")
     run_queries_tx(qs)?
     if steps.len() > 0 { let _ = save_undo_group(t.project_id, "Remove take from shot", steps)? }

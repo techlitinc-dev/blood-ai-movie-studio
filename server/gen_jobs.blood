@@ -5,6 +5,13 @@ pub struct StageRefIn {
     pub node_id: str = "",
     pub path: str = "",
     pub role: str = "reference",
+    pub kind: str = "",
+}
+
+@derive(std.Json)
+pub struct StageLoraIn {
+    pub lora_id: str = "",
+    pub strength: f64 = 1.0,
 }
 
 @derive(std.Json)
@@ -41,6 +48,29 @@ pub struct StageItemIn {
     pub tilt: i64 = 0,
     pub forward: f64 = 5.0,
     pub strength: f64 = 0.8,
+    pub quality: str = "medium",
+    pub complexity: str = "medium",
+    pub background: str = "auto",
+    pub loras: Vec<StageLoraIn> = [],
+    pub duration_s: i64 = 0,
+    pub end_take_id: str = "",
+    pub end_frame_node_id: str = "",
+    pub end_ref_path: str = "",
+    pub start_ref_path: str = "",
+    pub generate_audio: bool = true,
+    pub video_action: str = "",
+    pub param_overrides_json: str = "{}",
+    pub steps: i64 = 0,
+    pub extend_source_take_id: str = "",
+    pub extend_source_path: str = "",
+    pub extend_by_s: i64 = 0,
+    pub extend_direction: str = "after",
+    pub improve_prompt: bool = false,
+    pub keep_original_audio: bool = false,
+    pub keep_dialogue: bool = true,
+    pub variant_role: str = "",
+    pub mention_map_json: str = "",
+    pub ref_image_size: str = "match",
 }
 
 @derive(std.Json)
@@ -110,21 +140,181 @@ priv fn estimate_item_cost(provider: str, kind: str) -> i64 {
 }
 
 pub fn estimate_item_cost_for(provider: str, model: str, kind: str, dur_ms: i64) -> i64 {
-    if provider == "local" { return 0 }
+    if provider == "local" || model == "studio_animatic" { return 0 }
     if provider == "runpod" {
         if model == "minimax-h3-image" { return 6 }
-        if kind == "video" {
-            let m = dur_ms / 5000
-            let mult: i64 = if m < 1 { 1 } else { m }
-            return 45 * mult
-        }
+        if kind == "video" { return wan_video_cost_cents(dur_ms) }
         let mic = public_image_cost_micros(if model.is_empty() { "black-forest-labs-flux-1-schnell" } else { model }, 1024, 1024, "1k")
         return (mic + 9999) / 10000
     }
-    if provider == "openai" { return 6 }
+    if provider == "runpod_pod" {
+        if kind == "video" { return cost_cents_ceil_micros(pod_est_cost_micros(model, 864, 480, dur_ms)) }
+        return cost_cents_ceil_micros(pod_est_cost_micros(model, 1280, 536, 60000))
+    }
+    if provider == "openai" {
+        return cost_cents_ceil_micros(openai_image_est_micros("medium", openai_size_for("", "1k", 1360, 768), 200))
+    }
     if provider == "gemini" { return 4 }
     if provider == "bfl" { return 5 }
     4
+}
+
+pub fn wan_video_cost_cents(dur_ms: i64) -> i64 {
+    let frames = wan_frames_for_duration(dur_ms)
+    let c = (45 * frames + 80) / 81
+    if c < 10 { 10 } else { c }
+}
+
+pub fn fmt_sec_label(ms: i64) -> str {
+    let m = if ms < 0 { 0 } else { ms }
+    let tenths = (m + 50) / 100
+    let whole = tenths / 10
+    let rem = tenths % 10
+    if rem == 0 { "${whole}" } else { "${whole}.${rem}" }
+}
+
+fn prompt_mentions_seconds(lp: str) -> bool {
+    lp.contains("second") || lp.contains("sec") || lp.contains("s ") || lp.ends_with("s")
+}
+
+fn video_user_prompt_with_dur(p_user: str, dur_ms: i64) -> str {
+    let d_lbl = fmt_sec_label(dur_ms)
+    let lp = core.low(p_user)
+    let mut_out = p_user.clone()
+    if !prompt_mentions_seconds(lp) { mut_out = "${mut_out} ~${d_lbl}s continuous shot" }
+    if !(lp.contains("stay") || lp.contains("same") || lp.contains("unchanged") || lp.contains("keep") || lp.contains("consistent")) {
+        mut_out = "${mut_out} Keep the scene, lighting, and character design consistent."
+    }
+    mut_out
+}
+
+pub fn video_item_prompt(it: StageItemIn, s_opt: Option<ShotRow>) -> str {
+    let p_user: str = if !it.motion_prompt.trim().is_empty() { it.motion_prompt.trim().clone() } else { it.prompt.trim().clone() }
+    match s_opt {
+        .Some(s) => {
+            let ms_v = if it.duration_s > 0 { core.clamp_i64(it.duration_s, 1, 60) * 1000 } else if s.duration_ms > 0 { s.duration_ms } else { 5000 }
+            if !p_user.is_empty() { return video_user_prompt_with_dur(p_user, ms_v) }
+            let d_lbl = fmt_sec_label(ms_v)
+            let cam_m = core.parse_move(s.move_kind)
+            let mw = core.move_words(cam_m)
+            let spd = s.move_speed.trim()
+            let move_part = if cam_m == .Static || spd.is_empty() { mw } else { "${spd} ${mw}" }
+            let act = if !s.action.trim().is_empty() { s.action.trim() } else { s.description.trim() }
+            if act.is_empty() {
+                "${move_part}, ${d_lbl}s continuous shot. Keep subject identity, lighting, and scene continuity consistent."
+            } else {
+                "${move_part}, ${d_lbl}s continuous shot. Action: ${act}. Keep subject identity, lighting, and scene continuity consistent."
+            }
+        },
+        .None => {
+            if p_user.is_empty() { return "" }
+            let ms_none = if it.duration_s > 0 { core.clamp_i64(it.duration_s, 1, 60) * 1000 } else { 5000 }
+            video_user_prompt_with_dur(p_user, ms_none)
+        },
+    }
+}
+
+pub fn video_dims_resolve(model: str, ar: str, resolution: str, quality: str, w_in: i64, h_in: i64) -> (i64, i64) {
+    if w_in >= 32 && h_in >= 32 {
+        let wc = core.clamp_i64(w_in, 320, 1920)
+        let hc = core.clamp_i64(h_in, 320, 1920)
+        return (wc - (wc % 32), hc - (hc % 32))
+    }
+    let ar_s: str = if !ar.trim().is_empty() { ar.trim() } else { "16:9" }
+    if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "h3-pod-ref-video" {
+        let mp: f64 = if resolution == "standard" || quality == "high" { 0.6 } else { 0.4 }
+        return h3_dims_mp32(ar_s, mp)
+    }
+    if model == "ltx-pod-video" {
+        let tier = if resolution == "standard" { "standard" } else { "preview" }
+        return ltx_dims_mp32(ar_s, tier)
+    }
+    if model == "wan22-i2v" {
+        if ar_s == "9:16" { return (480, 832) }
+        if ar_s == "1:1" { return (640, 640) }
+        if ar_s == "21:9" || ar_s == "2.39:1" { return (960, 416) }
+        if ar_s == "4:3" { return (832, 640) }
+        if ar_s == "3:4" { return (640, 832) }
+        return (832, 480)
+    }
+    if ar_s == "9:16" { return (720, 1280) }
+    if ar_s == "1:1" { return (960, 960) }
+    if ar_s == "21:9" || ar_s == "2.39:1" { return (1280, 544) }
+    if ar_s == "4:3" { return (1024, 768) }
+    if ar_s == "3:4" { return (768, 1024) }
+    (1280, 720)
+}
+
+pub fn video_out_dur_ms_for(model: str, kind: str, req_dur_ms: i64) -> i64 {
+    if kind != "video" { return req_dur_ms }
+    if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "h3-pod-ref-video" {
+        let sec = core.clamp_i64((req_dur_ms + 500) / 1000, 4, 15)
+        return h3_frames_for_seconds(sec) * 1000 / 24
+    }
+    if model == "ltx-pod-video" {
+        let sec = core.clamp_i64((req_dur_ms + 500) / 1000, 2, 20)
+        return ltx_frames_for_seconds(sec) * 1000 / 24
+    }
+    if model == "wan22-i2v" {
+        return wan_frames_for_duration(req_dur_ms) * 1000 / 16
+    }
+    if model == "studio_animatic" { return core.clamp_i64(req_dur_ms, 1000, 30000) }
+    if req_dur_ms < 1000 { 1000 } else { req_dur_ms }
+}
+
+pub fn video_cost_micros_quote(provider: str, model: str, w: i64, h: i64, out_dur_ms: i64, generate_audio: bool, audio_mult_permille: i64) -> i64 {
+    if provider == "local" || model == "studio_animatic" { return 0 }
+    if provider == "runpod_pod" {
+        let base = pod_est_cost_micros(model, w, h, out_dur_ms)
+        if generate_audio && audio_mult_permille != 1000 && audio_mult_permille > 0 { return base * audio_mult_permille / 1000 }
+        return base
+    }
+    if provider == "runpod" { return wan_video_cost_cents(out_dur_ms) * 10000 }
+    0
+}
+
+fn model_audio_mult_permille(catalog: [ModelInfoView], model: str) -> i64 {
+    for m in catalog { if m.id == model { return m.video_audio_cost_mult_permille } }
+    1000
+}
+
+fn catalog_provider_of(catalog: [ModelInfoView], model: str) -> str {
+    for m in catalog { if m.id == model { return m.provider.clone() } }
+    ""
+}
+
+fn catalog_model_entry(catalog: [ModelInfoView], model: str) -> Option<ModelInfoView> {
+    for m in catalog { if m.id == model { return .Some(m.clone()) } }
+    .None
+}
+
+fn stage_validate_model_for_kind(model: str, provider: str, kind: str, catalog: [ModelInfoView], enforce_available: bool) -> ModelInfoView fails { ApiError } {
+    let m_opt = catalog_model_entry(catalog, model)
+    match m_opt {
+        .Some(m) => {
+            if kind == "video" {
+                if m.kind != "video" { fail api_err(400, "model_kind_mismatch", "Model ${model} cannot generate video") }
+                if provider != "local" && provider != "runpod" && provider != "runpod_pod" {
+                    fail api_err(400, "video_provider_invalid", "Video generation provider '${provider}' is not supported — choose local (Studio Motion Clip), runpod (Wan 2.2 I2V) or runpod_pod (MiniMax H3 / LTX pod video)")
+                }
+                if m.provider != provider { fail api_err(400, "model_provider_mismatch", "Model ${model} belongs to provider ${m.provider}, not ${provider}") }
+            } else {
+                if m.kind == "video" { fail api_err(400, "model_kind_mismatch", "Video model ${model} cannot generate still frames") }
+                if m.provider != provider { fail api_err(400, "model_provider_mismatch", "Model ${model} belongs to provider ${m.provider}, not ${provider}") }
+            }
+            if enforce_available && !m.available {
+                if m.id == "ltx-pod-video" { fail api_err(400, "model_unavailable", "Model ${m.label} needs your RunPod API key and a Hugging Face token with accepted Lightricks/LTX-2.5 license — save them in Settings") }
+                if m.provider == "openai" { fail api_err(400, "model_unavailable", "Model ${m.label} needs your OpenAI API key — save it in Settings → Providers & API Keys") }
+                if m.provider.starts_with("runpod") { fail api_err(400, "model_unavailable", "Model ${m.label} needs your RunPod API key${if m.provider == "runpod" && m.kind == "video" { " and video endpoint ID" } else { "" }} — save it in Settings") }
+                fail api_err(400, "model_unavailable", "Model ${m.label} is unavailable — save its API key in Settings")
+            }
+            m
+        },
+        .None => {
+            if kind == "video" { fail api_err(400, "unknown_video_model", "Unknown video model ${model} — choose a supported catalog video model (studio_animatic, wan22-i2v, h3-pod-video, h3-pod-video-fast, h3-pod-ref-video, ltx-pod-video or an imported podwf_ video workflow)") }
+            fail api_err(400, "unknown_image_model", "Unknown model ${model} for provider ${provider} — choose a supported catalog model")
+        },
+    }
 }
 
 fn default_model_for(provider: str, kind: str, model_in: str) -> str {
@@ -133,7 +323,11 @@ fn default_model_for(provider: str, kind: str, model_in: str) -> str {
         if kind == "video" { return "wan22-i2v" }
         return "black-forest-labs-flux-1-schnell"
     }
-    if provider == "openai" { return "gpt-image-1" }
+    if provider == "runpod_pod" {
+        if kind == "video" { return "h3-pod-video" }
+        return "h3-pod-image"
+    }
+    if provider == "openai" { return "gpt-image-2.6-flare" }
     if provider == "gemini" { return "gemini-2.5-flash-image" }
     if provider == "bfl" { return "bfl-flux-pro" }
     if kind == "video" { return "studio_animatic" }
@@ -238,34 +432,358 @@ priv fn stage_place_node(canvas_id: str, scene_id: str, take_id: str, kind: str,
 
 fn resolve_item_provider(it: StageItemIn, proj: ProjectRow, keys: GenKeys, catalog: [ModelInfoView]) -> str {
     if !it.provider.is_empty() { return core.low(it.provider) }
-    for m in catalog {
-        if !it.model.is_empty() && m.id == it.model { return m.provider.clone() }
+    if !it.model.is_empty() {
+        let mp = catalog_provider_of(catalog, it.model)
+        if !mp.is_empty() { return mp }
     }
-    if proj.provider != "local" { return proj.provider.clone() }
-    if !keys.default_provider.is_empty() && keys.default_provider != "local" { return keys.default_provider.clone() }
+    if it.kind == "video" && !proj.video_model.is_empty() {
+        let vp = catalog_provider_of(catalog, proj.video_model)
+        if !vp.is_empty() { return vp }
+    }
+    if proj.provider != "local" && !(it.kind == "video" && proj.provider != "local" && proj.provider != "runpod" && proj.provider != "runpod_pod") { return proj.provider.clone() }
+    if !keys.default_provider.is_empty() && keys.default_provider != "local" && !(it.kind == "video" && keys.default_provider != "local" && keys.default_provider != "runpod" && keys.default_provider != "runpod_pod") { return keys.default_provider.clone() }
     "local"
 }
 
-fn resolve_item_model(it: StageItemIn, provider: str, keys: GenKeys) -> str {
+fn resolve_item_model(it: StageItemIn, provider: str, keys: GenKeys, proj: ProjectRow, catalog: [ModelInfoView]) -> str {
     if !it.model.is_empty() { return it.model.clone() }
+    if it.kind == "video" && !proj.video_model.is_empty() {
+        let mp = catalog_provider_of(catalog, proj.video_model)
+        if mp == provider { return proj.video_model.clone() }
+    }
     if provider == "runpod" && it.kind != "video" {
         if it.edit_mode != "" || it.refs.len() > 0 || !it.source_take_id.is_empty() { return default_public_model_for(true) }
         return default_public_model_for(false)
     }
-    if provider == "openai" { return keys.openai_model.clone() }
+    if provider == "runpod_pod" {
+        if it.kind == "video" { return "h3-pod-video" }
+        return "h3-pod-image"
+    }
+    if provider == "openai" {
+        if keys.openai_model.starts_with("gpt-image-2.6") { return keys.openai_model.clone() }
+        return "gpt-image-2.6-flare"
+    }
     if provider == "gemini" { return keys.gemini_model.clone() }
     default_model_for(provider, if it.kind == "video" { "video" } else { "frame" }, "")
 }
 
-fn video_item_prompt(it: StageItemIn, s_opt: Option<ShotRow>) -> str {
-    let action_src = if !it.motion_prompt.is_empty() { it.motion_prompt.clone() } else if !it.prompt.is_empty() { it.prompt.clone() } else { match s_opt { .Some(s) => if s.action.is_empty() { s.description.clone() } else { s.action.clone() }, .None => "" } }
-    match s_opt {
-        .Some(s) => {
-            let cam = core.CameraSpec { size: core.parse_size(s.size), angle: core.parse_angle(s.angle), move_kind: core.parse_move(s.move_kind), focal_mm: s.focal_mm.to_u64(), aperture_tenths: s.aperture_tenths.to_u64(), camera_speed: s.move_speed.clone() }
-            core.compile_motion_prompt(action_src, cam, s.duration_ms.to_u64())
-        },
-        .None => action_src,
+fn stage_ref_is_valid_role(r: str) -> bool {
+    r == "identity" || r == "environment" || r == "style" || r == "composition" || r == "start_frame" || r == "end_frame" || r == "motion_ref" || r == "audio_ref" || r == "edit_target" || r == "lineage" || r == "pose" || r == "costume" || r == "lighting" || r == "prompt"
+}
+
+pub fn canvas_role_for_ref_role(role_in: str) -> str {
+    let r = core.low(role_in)
+    if r == "video_ref" { return "motion_ref" }
+    if r == "reference" || r == "character" || r == "base" || r == "image_ref" { return "identity" }
+    if r == "last_frame" { return "end_frame" }
+    if stage_ref_is_valid_role(r) { return r }
+    "identity"
+}
+
+fn take_asset_url_sql(take_id: str) -> str needs { sql.Db } fails { ApiError } {
+    if take_id.is_empty() { return "" }
+    let r = q_opt<AssetPathOnly>(sql"SELECT asset_path FROM takes WHERE id = ${take_id}")?
+    match r {
+        .Some(row) => row.asset_path.clone(),
+        .None => "",
     }
+}
+
+fn node_row_by_id_sql(node_id: str) -> Option<NodeRow> needs { sql.Db } fails { ApiError } {
+    if node_id.is_empty() { return .None }
+    q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${node_id}")?
+}
+
+fn is_media_path_str(s: str) -> bool {
+    s.starts_with("/media/") || s.starts_with("data/") || s.starts_with("/") || s.starts_with("./")
+}
+
+fn path_media_kind(path: str) -> str {
+    if path.is_empty() { return "" }
+    let pl = core.low(path)
+    let qpos = pl.find("?") ?? pl.len()
+    let fpos = pl.find("#") ?? pl.len()
+    let cut = if fpos < qpos { fpos } else { qpos }
+    let p = pl[0..cut].clone()
+    for ve in [".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi"] {
+        if p.ends_with(ve) { return "video" }
+    }
+    for ae in [".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".opus"] {
+        if p.ends_with(ae) { return "audio" }
+    }
+    for ie in [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff", ".gif"] {
+        if p.ends_with(ie) { return "image" }
+    }
+    ""
+}
+
+fn node_media_url_sql(n: NodeRow) -> str needs { sql.Db } fails { ApiError } {
+    if !n.ref_id.is_empty() {
+        let tu = take_asset_url_sql(n.ref_id)?
+        if !tu.is_empty() { return tu }
+        if is_media_path_str(n.ref_id) { return n.ref_id.clone() }
+        let ra = q_opt<AssetPathOnly>(sql"SELECT asset_path FROM reference_assets WHERE id = ${n.ref_id}")?
+        match ra {
+            .Some(ar) => { if !ar.asset_path.is_empty() { return ar.asset_path.clone() } },
+            .None => (),
+        }
+    }
+    if n.kind == "shot_card" && !n.ref_id.is_empty() {
+        let sh = q_opt<AssetPathOnly>(sql"SELECT t.asset_path AS asset_path FROM shots s JOIN takes t ON t.id = s.frame_take_id WHERE s.id = ${n.ref_id}")?
+        match sh {
+            .Some(sr) => { if !sr.asset_path.is_empty() { return sr.asset_path.clone() } },
+            .None => (),
+        }
+    }
+    if n.kind == "character_card" && !n.ref_id.is_empty() {
+        let ch = q_opt<AssetPathOnly>(sql"SELECT CASE WHEN face_path != '' THEN face_path ELSE sheet_path END AS asset_path FROM characters WHERE id = ${n.ref_id}")?
+        match ch {
+            .Some(cr) => { if !cr.asset_path.is_empty() { return cr.asset_path.clone() } },
+            .None => (),
+        }
+    }
+    if is_media_path_str(n.body) { return n.body.clone() }
+    ""
+}
+
+fn stage_ref_kind_of(sr: StageRefIn, node_kind: str, node_path: str) -> str {
+    let k = core.low(sr.kind.trim())
+    if k == "image" || k == "video" || k == "audio" { return k }
+    if k == "video_ref" || k == "motion_ref" { return "video" }
+    if k == "audio_ref" { return "audio" }
+    let pk = path_media_kind(sr.path)
+    if !pk.is_empty() { return pk }
+    if node_kind == "video_ref" || node_kind == "gen_video" { return "video" }
+    if node_kind == "audio_ref" || node_kind == "gen_audio" { return "audio" }
+    if node_kind == "image_ref" || node_kind == "gen_frame" || node_kind == "gen_image" { return "image" }
+    let npk = path_media_kind(node_path)
+    if !npk.is_empty() { return npk }
+    let r = core.low(sr.role)
+    if r == "motion_ref" || r == "video_ref" { return "video" }
+    if r == "audio_ref" { return "audio" }
+    "image"
+}
+
+fn stage_ref_info_sql(sr: StageRefIn) -> (str, str) needs { sql.Db } fails { ApiError } {
+    let n_opt = node_row_by_id_sql(sr.node_id)?
+    match n_opt {
+        .Some(n) => {
+            let np = node_media_url_sql(n)?
+            (stage_ref_kind_of(sr, n.kind.clone(), np.clone()), if !sr.path.is_empty() { sr.path.clone() } else { np })
+        },
+        .None => (stage_ref_kind_of(sr, "", ""), sr.path.clone()),
+    }
+}
+
+fn has_start_frame_hint_sql(it: StageItemIn, extra_node_id: str, shot_id_in: str) -> bool needs { sql.Db } fails { ApiError } {
+    if !it.source_take_id.is_empty() {
+        let tu = take_asset_url_sql(it.source_take_id)?
+        if !tu.is_empty() { return true }
+    }
+    if !it.start_ref_path.is_empty() { return true }
+    let node_cands = [it.source_node_id.clone(), it.place_anchor_id.clone(), extra_node_id.clone()].to_vec()
+    for nid in node_cands {
+        if nid.is_empty() { continue }
+        match node_row_by_id_sql(nid)? {
+            .Some(n) => {
+                let nu = node_media_url_sql(n)?
+                if !nu.is_empty() { return true }
+            },
+            .None => (),
+        }
+    }
+    for sr in it.refs {
+        if sr.role == "start_frame" || sr.role == "base" {
+            if !sr.path.is_empty() { return true }
+            if !sr.node_id.is_empty() {
+                match node_row_by_id_sql(sr.node_id)? {
+                    .Some(n) => {
+                        let nu = node_media_url_sql(n)?
+                        if !nu.is_empty() { return true }
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+    let shot_id = if !shot_id_in.is_empty() { shot_id_in.clone() } else { it.shot_id.clone() }
+    if !shot_id.is_empty() {
+        let ft = q_opt<AssetPathOnly>(sql"SELECT frame_take_id AS asset_path FROM shots WHERE id = ${shot_id} AND frame_take_id != ''")?
+        match ft {
+            .Some(fr) => { if !fr.asset_path.is_empty() { return true } },
+            .None => (),
+        }
+        let lt = q_opt<AssetPathOnly>(sql"SELECT asset_path FROM takes WHERE shot_id = ${shot_id} AND kind = 'frame' AND status = 'succeeded' AND asset_path != '' ORDER BY created_ns DESC, id DESC LIMIT 1")?
+        match lt {
+            .Some(lr) => { if !lr.asset_path.is_empty() { return true } },
+            .None => (),
+        }
+    }
+    for nid2 in node_cands {
+        if nid2.is_empty() { continue }
+        let es = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE role = 'start_frame' AND (dst_id = ${nid2} OR src_id = ${nid2}) LIMIT 8")?
+        for e in es {
+            let other = if e.dst_id == nid2 { e.src_id.clone() } else { e.dst_id.clone() }
+            match node_row_by_id_sql(other)? {
+                .Some(n) => {
+                    let nu = node_media_url_sql(n)?
+                    if !nu.is_empty() { return true }
+                },
+                .None => (),
+            }
+        }
+    }
+    false
+}
+
+fn video_end_frame_supplied_sql(it: StageItemIn, extra_node_id: str) -> bool needs { sql.Db } fails { ApiError } {
+    if !it.end_take_id.is_empty() || !it.end_ref_path.is_empty() || !it.end_frame_node_id.is_empty() { return true }
+    for sr in it.refs {
+        if sr.role == "end_frame" || sr.role == "last_frame" { return true }
+    }
+    if !extra_node_id.is_empty() {
+        let eo = q_opt<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${extra_node_id} AND role = 'end_frame' LIMIT 1")?
+        if eo.is_some() { return true }
+    }
+    false
+}
+
+fn video_default_action_sql(it: StageItemIn, extra_node_id: str, model: str) -> str needs { sql.Db } fails { ApiError } {
+    if !it.video_action.is_empty() { return it.video_action.clone() }
+    if model == "h3-pod-ref-video" { return "omni" }
+    if has_start_frame_hint_sql(it, extra_node_id, it.shot_id)? { return "frame_to_video" }
+    "text_to_video"
+}
+
+fn validate_video_item_rules_sql(it: StageItemIn, m: ModelInfoView, extra_node_id: str) -> () needs { sql.Db } fails { ApiError } {
+    if m.kind != "video" { return }
+    let model = m.id.clone()
+    if !m.supports_end_frame && !model.starts_with("podwf_") {
+        if video_end_frame_supplied_sql(it, extra_node_id)? {
+            fail api_err(400, "video_refs_unsupported", "End frame is not supported by ${model} — choose MiniMax H3 Video, LTX 2.5 Video or another model with End Frame support")
+        }
+    }
+    if model == "wan22-i2v" {
+        let bad_roles: Vec<str> = Vec.new()
+        for sr in it.refs {
+            if sr.role != "start_frame" && sr.role != "base" {
+                if !bad_roles.contains(sr.role.clone()) { bad_roles.push(sr.role.clone()) }
+            }
+        }
+        if bad_roles.len() > 0 {
+            fail api_err(400, "video_refs_unsupported", "${model} is single-image I2V and cannot consume reference inputs with role(s): ${std.text.join(bad_roles, ", ")} — only Start Frame is used. Use h3-pod-ref-video or a custom workflow for reference-guided video")
+        }
+        if !has_start_frame_hint_sql(it, extra_node_id, it.shot_id)? {
+            fail api_err(400, "no_start_frame", "Wan 2.2 I2V needs a Start Frame image (choose an image node/take or use MiniMax H3 / LTX for text-to-video)")
+        }
+        return
+    }
+    if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "ltx-pod-video" {
+        let bad_roles: Vec<str> = Vec.new()
+        for sr in it.refs {
+            let r = sr.role.clone()
+            if r != "start_frame" && r != "base" && r != "end_frame" && r != "last_frame" {
+                if !bad_roles.contains(sr.role.clone()) { bad_roles.push(sr.role.clone()) }
+            }
+        }
+        if bad_roles.len() > 0 {
+            fail api_err(400, "video_refs_unsupported", "${model} accepts only Start Frame / End Frame frame inputs and cannot consume refs with role(s): ${std.text.join(bad_roles, ", ")} — use h3-pod-ref-video (Omni Reference) or an imported custom pod workflow for reference-guided video")
+        }
+        return
+    }
+    if model == "h3-pod-ref-video" {
+        let ic = if m.max_image_refs > 0 { m.max_image_refs } else { 9 }
+        let vc = if m.max_video_refs > 0 { m.max_video_refs } else { 3 }
+        let ac = if m.max_audio_refs > 0 { m.max_audio_refs } else { 3 }
+        let img_n: i64 = 0
+        let vid_n: i64 = 0
+        let aud_n: i64 = 0
+        for sr in it.refs {
+            let info = stage_ref_info_sql(sr)?
+            if info.0 == "video" { vid_n += 1 } else if info.0 == "audio" { aud_n += 1 } else { img_n += 1 }
+        }
+        if img_n > ic { fail api_err(400, "video_refs_too_many", "${model} accepts at most ${ic} image references, but ${img_n} were provided — remove extra image references") }
+        if vid_n > vc { fail api_err(400, "video_refs_too_many", "${model} accepts at most ${vc} video references, but ${vid_n} were provided — remove extra video references") }
+        if aud_n > ac { fail api_err(400, "video_refs_too_many", "${model} accepts at most ${ac} audio references, but ${aud_n} were provided — remove extra audio references") }
+        let total_n = it.refs.len().to_i64()
+        if total_n == 0 && it.source_node_id.is_empty() && it.source_take_id.is_empty() && it.start_ref_path.is_empty() {
+            fail api_err(400, "video_refs_required", "Omni Reference needs at least one reference image, video or audio — attach refs or choose Frame to Video")
+        }
+        return
+    }
+    if model.starts_with("podwf_") {
+        match get_pod_workflow_by_model_id(model)? {
+            .Some(w) => {
+                let img_c: i64 = 0
+                let vid_c: i64 = 0
+                let aud_c: i64 = 0
+                for sr in it.refs {
+                    let info = stage_ref_info_sql(sr)?
+                    if info.0 == "video" { vid_c += 1 } else if info.0 == "audio" { aud_c += 1 } else { img_c += 1 }
+                }
+                let has_src_img_hint = !it.source_take_id.is_empty() || !it.source_node_id.is_empty() || !it.start_ref_path.is_empty()
+                let img_tot = if img_c == 0 && has_src_img_hint { img_c + 1 } else { img_c }
+                validate_pod_workflow_inputs(w, img_tot, vid_c, aud_c)?
+            },
+            .None => fail api_err(400, "unknown_video_model", "Custom pod workflow model ${model} was not found or is not enabled"),
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct TakeVideoMeta {
+    pub video_action: str = "",
+    pub compiled_prompt: str = "",
+    pub variant_role: str = "",
+    pub gen_time_ms: i64 = 0,
+    pub cost_source: str = "",
+    pub cost_micros: i64 = 0,
+    pub workflow: str = "",
+    pub model: str = "",
+    pub provider: str = "",
+}
+
+pub fn merge_take_video_meta(take_id: str, video_action: str, compiled_prompt: str, variant_role: str, gen_time_ms: i64, cost_source: str) -> () needs { sql.Db } fails { ApiError } {
+    let mr = q_opt<MetaRow>(sql"SELECT meta_json FROM takes WHERE id = ${take_id}")?
+    let old_j = match mr { .Some(r) => r.meta_json.clone(), .None => "" }
+    let m = if old_j.trim().is_empty() { TakeVideoMeta {} } else { jdec<TakeVideoMeta>(old_j) catch { _ => TakeVideoMeta {} } }
+    if !video_action.is_empty() { m.video_action = video_action.clone() }
+    if !compiled_prompt.is_empty() { m.compiled_prompt = compiled_prompt.clone() }
+    if !variant_role.is_empty() { m.variant_role = variant_role.clone() }
+    if gen_time_ms > 0 { m.gen_time_ms = gen_time_ms }
+    if !cost_source.is_empty() { m.cost_source = cost_source.clone() }
+    let mj = jenc(m)
+    let _ = q_exec(sql"UPDATE takes SET meta_json = ${mj} WHERE id = ${take_id}")?
+}
+
+fn stage_anchor_edge_role(src_kind: str, eff_anchor: str, it: StageItemIn, model: str, sup_start: bool) -> str {
+    if src_kind == "text_note" { return "prompt" }
+    if it.kind != "video" { return "lineage" }
+    if model == "h3-pod-ref-video" {
+        if eff_anchor != it.source_node_id && src_kind == "gen_video" { return "lineage" }
+        if src_kind == "audio_ref" { return "audio_ref" }
+        if src_kind == "gen_video" || src_kind == "video_ref" { return "motion_ref" }
+        return "identity"
+    }
+    if src_kind == "gen_video" || src_kind == "video_ref" || src_kind == "audio_ref" { return "lineage" }
+    if sup_start { "start_frame" } else { "lineage" }
+}
+
+fn nudge_free_xy(all: [NodeRow], x0: f64, y0: f64, w: f64, h: f64) -> (f64, f64) {
+    let nx = x0
+    let ny = y0
+    for _i in 0..12 {
+        let hit = false
+        for o in all {
+            if o.kind == "section" { continue }
+            if nx < o.x + o.w && nx + w > o.x && ny < o.y + o.h && ny + h > o.y {
+                nx = o.x + o.w + 60.0
+                hit = true
+            }
+        }
+        if !hit { break }
+    }
+    (nx, ny)
 }
 
 pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> StageBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -292,62 +810,59 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
 
     for idx in 0..expanded.len() {
         let it = expanded[idx].clone()
+        let lp = core.low(it.provider)
+        if lp == "gemini" || lp == "bfl" {
+            fail api_err(400, "image_provider_retired", "Gemini and Black Forest Labs direct image providers are retired — choose a RunPod Public model, OpenAI GPT Image model, RunPod Pod model or Studio Concept Art (Local preview)")
+        }
         if it.kind != "video" {
-            let lp = core.low(it.provider)
-            if lp == "openai" || lp == "gemini" || lp == "bfl" {
-                fail api_err(400, "image_provider_retired", "Cloud image generation uses RunPod Public Endpoints only — pick a RunPod Public model or Studio Concept Art (Local preview)")
-            }
             if it.provider.is_empty() && it.model.is_empty() && it.edit_mode != "" && keys.runpod_key.is_empty() {
                 fail api_err(400, "runpod_key_missing", "Image editing requires a RunPod API key (Public Endpoints) — save one in Settings")
             }
         }
         let provider = resolve_item_provider(it, proj, keys, catalog.view_of())
-        if it.kind != "video" && (provider == "openai" || provider == "gemini" || provider == "bfl") {
-            fail api_err(400, "image_provider_retired", "Image provider ${provider} is no longer used for image generation — use RunPod Public Endpoints (set a RunPod API key in Settings) or Local preview")
+        if provider == "gemini" || provider == "bfl" {
+            if it.kind == "video" { fail api_err(400, "image_provider_retired", "Image provider ${provider} is retired and cannot generate video — choose local, runpod or runpod_pod") }
+            fail api_err(400, "image_provider_retired", "Image provider ${provider} is retired — choose a RunPod Public, OpenAI, RunPod Pod model or Local preview")
         }
-        let model = resolve_item_model(it, provider, keys)
-        let mut_found_model: bool = false
-        for m in catalog {
-            if m.id == model {
-                mut_found_model = true
-                if m.provider != provider { fail api_err(400, "model_provider_mismatch", "Model ${model} belongs to provider ${m.provider}, not ${provider}") }
-                if !m.available {
-                    if m.provider == "runpod" { fail api_err(400, "model_unavailable", "Model ${m.label} needs your RunPod API key — save it in Settings → Providers & API Keys") }
-                    fail api_err(400, "model_unavailable", "Model ${m.label} is unavailable — save its API key in Settings")
-                }
-                if it.kind == "video" && m.kind != "video" { fail api_err(400, "model_kind_mismatch", "Model ${model} cannot generate video") }
-                if it.kind != "video" && m.kind == "video" { fail api_err(400, "model_kind_mismatch", "Video model ${model} cannot generate still frames") }
-            }
-        }
+        let model = resolve_item_model(it, provider, keys, proj, catalog.view_of())
+        let m_info = stage_validate_model_for_kind(model, provider, it.kind, catalog.view_of(), true)?
         if it.kind != "video" {
-            if !mut_found_model { fail api_err(400, "unknown_image_model", "Unknown image model ${model} — choose a RunPod Public Endpoint model or Studio Concept Art (Local preview)") }
             if provider == "runpod" && !is_public_image_slug(model) && model != "minimax-h3-image" {
                 fail api_err(400, "unknown_image_model", "Image model ${model} is not a RunPod Public Endpoint or MiniMax H3 Image — choose a supported image model")
             }
+            if provider == "runpod_pod" {
+                for m in catalog { if m.id == model && m.kind != "frame" { fail api_err(400, "model_kind_mismatch", "Model ${model} is not a Pod image model") } }
+            }
+        } else {
+            validate_video_item_rules_sql(it, m_info, "")?
         }
 
         let scene_id = resolve_item_scene_id(it)?
-        let dur_ms = shot_duration_or(it.shot_id, 5000)?
+        let ar_eff: str = if !it.aspect_ratio.is_empty() { it.aspect_ratio.clone() } else if !proj.aspect_ratio.is_empty() { proj.aspect_ratio.clone() } else { "16:9" }
+        let mut_dur_ms: i64 = shot_duration_or(it.shot_id, 5000)?
+        if it.kind == "video" {
+            let req_ms = if it.duration_s > 0 { core.clamp_i64(it.duration_s, 1, 60) * 1000 } else { mut_dur_ms }
+            mut_dur_ms = video_out_dur_ms_for(model, "video", req_ms)
+        }
+        let dur_ms = mut_dur_ms
         let wh_base = if it.kind == "video" {
-            let wv = if it.width > 0 { it.width } else { 1280 }
-            let hv = if it.height > 0 { it.height } else { 536 }
-            (wv, hv)
+            video_dims_resolve(model, ar_eff, it.resolution, it.quality, it.width, it.height)
         } else {
-            let ar_s = if !it.aspect_ratio.is_empty() { it.aspect_ratio.clone() } else { proj.aspect_ratio.clone() }
-            let rdims = public_dims_for_aspect(ar_s, it.resolution)
+            let rdims = public_dims_for_aspect(ar_eff, it.resolution)
             let wv = if it.width > 0 { it.width } else { rdims.0 }
             let hv = if it.height > 0 { it.height } else { rdims.1 }
             (wv, hv)
         }
         let (w, h) = if model == "minimax-h3-image" { h3_dims_for(it.aspect_ratio, wh_base.0, wh_base.1) } else { wh_base }
         let prompt = if it.kind == "video" {
-            if !it.prompt.is_empty() || !it.motion_prompt.is_empty() {
-                let s_opt: Option<ShotRow> = if !it.shot_id.is_empty() { .Some(get_shot(it.shot_id)?) } else { .None }
-                video_item_prompt(it, s_opt)
-            } else if !it.shot_id.is_empty() { shot_motion_text(get_shot(it.shot_id)?) } else { it.prompt.clone() }
+            let s_opt: Option<ShotRow> = if !it.shot_id.is_empty() { .Some(get_shot(it.shot_id)?) } else { .None }
+            video_item_prompt(it, s_opt)
         } else if !it.prompt.trim().is_empty() { it.prompt.trim().clone() } else if it.edit_mode != "" { "" } else { compile_item_prompt(it, project_id, proj.style_prompt)? }
-        let neg = if model == "minimax-h3-image" { "" } else if !it.negative_prompt.is_empty() { it.negative_prompt.clone() } else { proj.style_negative.clone() }
-        let cost_micros: i64 = if it.kind == "video" { estimate_item_cost_for(provider, model, it.kind, dur_ms) * 10000 } else { image_cost_micros_for(provider, model, w, h, it.resolution) }
+        let neg = if !model_supports_negative(catalog.view_of(), model) { "" } else if !it.negative_prompt.is_empty() { it.negative_prompt.clone() } else { proj.style_negative.clone() }
+        let q_eff = if it.quality.is_empty() { "medium" } else { it.quality.clone() }
+        let cost_micros: i64 = if it.kind == "video" {
+            video_cost_micros_quote(provider, model, w, h, dur_ms, it.generate_audio, model_audio_mult_permille(catalog.view_of(), model))
+        } else if provider == "runpod_pod" { pod_est_cost_micros(model, w, h, dur_ms) } else { image_cost_micros_for_params(provider, model, w, h, it.resolution, q_eff, prompt.len().to_i64()) }
         let cost = cost_cents_ceil_micros(cost_micros)
         let gid = new_id("gn")
         let tid = new_id("tk")
@@ -361,38 +876,74 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
             seed, model: model.clone(), provider: provider.clone(), cost_cents: 0, duration_ms: dur_ms, in_use: 0, error: "", created_ns: now,
         }
         let _ = q_exec(take_insert_q(trow))?
+        let it_store = it.clone()
+        it_store.model = model.clone()
+        it_store.provider = provider.clone()
+        it_store.negative_prompt = neg.clone()
+        it_store.width = w
+        it_store.height = h
+        it_store.aspect_ratio = ar_eff.clone()
+        if it_store.quality.is_empty() { it_store.quality = "medium" }
+        if it_store.complexity.is_empty() { it_store.complexity = "medium" }
+        if it_store.background.is_empty() { it_store.background = "auto" }
+        if model == "minimax-h3-image" || model == "h3-pod-image" {
+            if it_store.refs.len() > 16 { it_store.refs = it_store.refs.slice(0, 16) }
+        }
+        if it.kind == "video" {
+            it_store.video_action = video_default_action_sql(it, "", model)?
+        }
+        let params_json = jenc(it_store)
+        if it.kind == "video" || !it.variant_role.is_empty() {
+            merge_take_video_meta(tid.clone(), it_store.video_action.clone(), prompt.clone(), it.variant_role.clone(), 0, "")?
+        }
         let node_id: str = if it.place_node && !scene_id.is_empty() { stage_place_node(resolve_canvas_id(scene_id)?, scene_id.clone(), tid.clone(), it.kind.clone(), item_views_title(scene_num_label.clone(), model_short_label(catalog.view_of(), model)), prompt.clone())? } else { "" }
         let final_node_id = node_id.clone()
         let eff_anchor = if !it.place_anchor_id.is_empty() { it.place_anchor_id.clone() } else { it.source_node_id.clone() }
         if !node_id.is_empty() && !eff_anchor.is_empty() {
-            let src_nd_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${eff_anchor}")?
-            match src_nd_opt {
+            match node_row_by_id_sql(eff_anchor)? {
                 .Some(sn) => {
                     let col = (idx % 4).to_f64()
                     let row = (idx / 4).to_f64()
-                    let nx = sn.x + sn.w + 80.0 + col * 420.0
-                    let ny = sn.y + row * 320.0
+                    let nx0 = sn.x + sn.w + (if it.kind == "video" { 60.0 } else { 80.0 }) + col * 420.0
+                    let ny0 = sn.y + row * 320.0
+                    let all_nds = list_canvas_nodes(sn.canvas_id)?
+                    let (nx, ny) = nudge_free_xy(all_nds.view_of(), nx0, ny0, 390.0, 275.0)
                     let nparent = sn.parent_id.clone()
-                    let er = if sn.kind == "text_note" { "prompt" } else { "lineage" }
+                    let er = stage_anchor_edge_role(sn.kind.clone(), eff_anchor.clone(), it, model, m_info.supports_start_frame)
                     let src_id_c = sn.id.clone()
                     let ops2: Vec<CanvasOpItem> = Vec.new()
                     ops2.push(CanvasOpItem { op: "update", id: node_id.clone(), x: .Some(nx), y: .Some(ny) })
                     ops2.push(CanvasOpItem { op: "reparent", id: node_id.clone(), parent_id: nparent, node_ids: Vec.new() })
                     ops2.push(CanvasOpItem { op: "edge_add", src_id: src_id_c, dst_id: node_id.clone(), role: er, label: "" })
-                    let _ = apply_canvas_batch(sn.canvas_id, CanvasBatchBody { base_rev: -1, ops: ops2 })?
+                    if it.kind == "video" && !it.source_node_id.is_empty() && it.source_node_id != sn.id {
+                        let sr_role = if m_info.supports_start_frame { "start_frame" } else { "identity" }
+                        ops2.push(CanvasOpItem { op: "edge_add", src_id: it.source_node_id.clone(), dst_id: node_id.clone(), role: sr_role, label: "" })
+                    }
+                    if it.kind == "video" && m_info.supports_start_frame {
+                        let ph_sfe = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${sn.id} AND role = 'start_frame' LIMIT 4")?
+                        for pe in ph_sfe {
+                            ops2.push(CanvasOpItem { op: "edge_add", src_id: pe.src_id.clone(), dst_id: node_id.clone(), role: "start_frame", label: "" })
+                        }
+                    }
+                    if it.kind == "video" && !it.end_frame_node_id.is_empty() && it.end_frame_node_id != node_id && m_info.supports_end_frame {
+                        ops2.push(CanvasOpItem { op: "edge_add", src_id: it.end_frame_node_id.clone(), dst_id: node_id.clone(), role: "end_frame", label: "" })
+                    }
+                    if it.kind == "video" {
+                        let mut_rc: i64 = 0
+                        for sr in it.refs {
+                            if mut_rc >= 10 { break }
+                            if !sr.node_id.is_empty() && sr.node_id != node_id {
+                                ops2.push(CanvasOpItem { op: "edge_add", src_id: sr.node_id.clone(), dst_id: node_id.clone(), role: canvas_role_for_ref_role(sr.role.clone()), label: "" })
+                                mut_rc += 1
+                            }
+                        }
+                    }
+                    try { let _ = apply_canvas_batch(sn.canvas_id, CanvasBatchBody { base_rev: -1, ops: ops2 })? } catch { _ => {} }
                 },
                 .None => (),
             }
         }
         if !final_node_id.is_empty() { node_ids.push(final_node_id.clone()) }
-        let it_store = it.clone()
-        if model == "minimax-h3-image" {
-            it_store.width = w
-            it_store.height = h
-            it_store.negative_prompt = ""
-            if it_store.refs.len() > 16 { it_store.refs = it_store.refs.slice(0, 16) }
-        }
-        let params_json = jenc(it_store)
         let grow = GenRow {
             id: gid.clone(), project_id: project_id.clone(), scene_id: scene_id.clone(), shot_id: it.shot_id.clone(), node_id: final_node_id,
             kind: it.kind.clone(), provider: provider.clone(), model: model.clone(), status: "staged", prompt: prompt.clone(),
@@ -411,7 +962,8 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
 
     let over_cap = proj.daily_cap_cents > 0 && total_cost_n > 0 && proj.spent_cents + total_cost_n > proj.daily_cap_cents
     if over_cap && core.low(proj.approval_mode) == "autopilot" {
-        fail api_err(400, "budget_cap_exceeded", "Daily budget cap ($${proj.daily_cap_cents}cents) would be exceeded — lower batch or raise cap in Settings")
+        let cap_money = format_money_for_server(proj.daily_cap_cents * 10000)?
+        fail api_err(400, "budget_cap_exceeded", "Daily budget cap (${cap_money}) would be exceeded — lower batch or raise cap in Settings")
     }
     let threshold: i64 = 200
     let needs_approval = policy_requires_approval(proj.approval_mode, has_video_n, staged_n, total_cost_n, threshold) || over_cap
@@ -428,9 +980,25 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
 }
 
 pub fn image_cost_micros_for(provider: str, model: str, w: i64, h: i64, resolution: str) -> i64 {
+    image_cost_micros_for_params(provider, model, w, h, resolution, "medium", 200)
+}
+
+pub fn image_cost_micros_for_params(provider: str, model: str, w: i64, h: i64, resolution: str, quality: str, prompt_len: i64) -> i64 {
     if provider == "local" || model == "studio_concept" || model == "studio_animatic" { return 0 }
+    if provider == "runpod_pod" { return pod_est_cost_micros(model, w, h, 60000) }
+    if provider == "openai" {
+        let q = if quality.is_empty() { "medium" } else { quality }
+        return openai_image_est_micros(q, openai_size_for("", resolution, w, h), prompt_len)
+    }
     if model == "minimax-h3-image" { return 60000 }
     public_image_cost_micros(model, w, h, resolution)
+}
+
+pub fn model_supports_negative(catalog: [ModelInfoView], model: str) -> bool {
+    for m in catalog {
+        if m.id == model { return m.supports_negative }
+    }
+    true
 }
 
 fn model_short_label(catalog: [ModelInfoView], model: str) -> str {
@@ -509,6 +1077,15 @@ priv fn compile_item_prompt(it: StageItemIn, project_id: str, style_prompt: str)
 
 priv fn ref_paths_for(it: StageItemIn, project_id: str) -> str needs { sql.Db } fails { ApiError } {
     let paths: Vec<str> = Vec.new()
+    if it.kind == "video" {
+        if !it.start_ref_path.is_empty() { paths.push(it.start_ref_path.clone()) }
+        for sr in it.refs {
+            let info = stage_ref_info_sql(sr)?
+            let rp = info.1.clone()
+            if !rp.is_empty() && !paths.contains(rp.clone()) { paths.push(rp) }
+        }
+        return jenc(paths)
+    }
     if !it.shot_id.is_empty() {
         let s = get_shot(it.shot_id)?
         let scene = get_scene(s.scene_id)?
@@ -539,9 +1116,15 @@ priv fn item_label_for(shot_id: str, kind: str, idx: u64) -> str needs { sql.Db 
 
 pub fn enqueue_generation_ids(ids: [str]) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let sum_c: i64 = 0
+    let cat_enq = models_catalog()?
     for id in ids {
         let g0 = get_gen(id)?
         if g0.status == "staged" || g0.status == "failed" || g0.status == "cancelled" {
+            if g0.status == "staged" && g0.kind == "video" {
+                let m_chk = stage_validate_model_for_kind(g0.model, g0.provider, "video", cat_enq.view_of(), false)?
+                let p_chk = jdec<StageItemIn>(g0.params_json) catch { _ => StageItemIn {} }
+                validate_video_item_rules_sql(p_chk, m_chk, g0.node_id)?
+            }
             if g0.model == "minimax-h3-image" && !h3_image_terms_accepted()? {
                 fail api_err(400, "h3_image_terms_required", "Accept MiniMax H3 Image licence terms in the Image panel first")
             }
@@ -602,25 +1185,49 @@ pub fn decide_approval_full(id: str, body: ApprovalDecideBody) -> ApprovalView n
             let g = get_gen(d.gen_id)?
             let new_model = if !d.model.is_empty() { d.model.clone() } else { g.model.clone() }
             let chosen_prov = g.provider.clone()
-            let chosen_kind = g.kind.clone()
-            for m in catalog {
-                if m.id == new_model {
-                    if !m.available { fail api_err(400, "model_unavailable", "Selected model ${m.label} is unavailable — check Settings for API keys / endpoint IDs") }
-                    if g.kind == "video" && m.kind != "video" { fail api_err(400, "model_kind_mismatch", "Model ${new_model} cannot generate video") }
-                    if g.kind != "video" && m.kind == "video" { fail api_err(400, "model_kind_mismatch", "Video model ${new_model} cannot generate stills") }
-                    chosen_prov = m.provider.clone()
-                    let _ = chosen_kind
+            if !d.model.is_empty() {
+                let ov_prov = catalog_provider_of(catalog.view_of(), new_model)
+                if ov_prov.is_empty() {
+                    if g.kind == "video" { fail api_err(400, "unknown_video_model", "Unknown video model ${new_model} — choose a model from the catalog") }
+                    fail api_err(400, "unknown_image_model", "Unknown model ${new_model} — choose a model from the catalog")
+                }
+                let _m_ov = stage_validate_model_for_kind(new_model, ov_prov, g.kind, catalog.view_of(), true)?
+                chosen_prov = ov_prov
+            } else {
+                for m in catalog {
+                    if m.id == new_model {
+                        if !m.available { fail api_err(400, "model_unavailable", "Selected model ${m.label} is unavailable — check Settings for API keys / endpoint IDs") }
+                        if g.kind == "video" && m.kind != "video" { fail api_err(400, "model_kind_mismatch", "Model ${new_model} cannot generate video") }
+                        if g.kind != "video" && m.kind == "video" { fail api_err(400, "model_kind_mismatch", "Video model ${new_model} cannot generate stills") }
+                        chosen_prov = m.provider.clone()
+                    }
+                }
+                if g.provider == "local" && chosen_prov != "local" {
+                    chosen_prov = g.provider.clone()
                 }
             }
-            if g.provider == "local" && chosen_prov != "local" && d.model.is_empty() {
-                chosen_prov = g.provider.clone()
+            let p_ap = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
+            p_ap.model = new_model.clone()
+            p_ap.provider = chosen_prov.clone()
+            let final_cost = if g.kind == "video" {
+                let m_v = stage_validate_model_for_kind(new_model, chosen_prov, "video", catalog.view_of(), false)?
+                validate_video_item_rules_sql(p_ap, m_v, g.node_id)?
+                cost_cents_ceil_micros(video_cost_micros_quote(chosen_prov, new_model, g.width, g.height, g.duration_ms, p_ap.generate_audio, model_audio_mult_permille(catalog.view_of(), new_model)))
+            } else {
+                estimate_item_cost_for(chosen_prov, new_model, g.kind, g.duration_ms)
             }
-            let final_cost = estimate_item_cost_for(chosen_prov, new_model, g.kind, g.duration_ms)
             new_total_cost += final_cost
-            let nprompt = if !d.prompt.is_empty() { d.prompt.clone() } else { g.prompt.clone() }
+            let nprompt = if !d.prompt.is_empty() {
+                if g.kind == "video" {
+                    p_ap.prompt = d.prompt.clone()
+                    p_ap.motion_prompt = ""
+                    video_item_prompt(p_ap, .None)
+                } else { d.prompt.clone() }
+            } else { g.prompt.clone() }
+            let params_j_ap = jenc(p_ap)
             let gid_c = g.id.clone()
             let tid_c = g.take_id.clone()
-            qs.push(sql"UPDATE generations SET model = ${new_model}, provider = ${chosen_prov}, est_cost_cents = ${final_cost}, prompt = ${nprompt}, status = 'queued', error = '', progress = 2, updated_ns = ${now} WHERE id = ${gid_c} AND status = 'staged'")
+            qs.push(sql"UPDATE generations SET model = ${new_model}, provider = ${chosen_prov}, est_cost_cents = ${final_cost}, prompt = ${nprompt}, params_json = ${params_j_ap}, status = 'queued', error = '', progress = 2, updated_ns = ${now} WHERE id = ${gid_c} AND status = 'staged'")
             qs.push(sql"UPDATE takes SET prompt = ${nprompt}, model = ${new_model}, provider = ${chosen_prov}, status = 'queued', error = '' WHERE id = ${tid_c} AND status = 'staged'")
         }
     }
@@ -644,7 +1251,7 @@ pub fn mark_gen_failed_count(id: str, msg: str) -> i64 needs { sql.Db, std.sys.C
     n
 }
 
-pub fn advance_jobs(project_id: str, max_jobs: i64) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+pub fn advance_jobs(project_id: str, max_jobs: i64) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.sys.Env } fails { ApiError } {
     let lim = if max_jobs <= 0 { 4 } else { max_jobs }
     let rows = q_all<GenRow>(sql"SELECT id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns FROM generations WHERE status IN ('queued', 'running') AND (${project_id} = '' OR project_id = ${project_id}) ORDER BY updated_ns ASC LIMIT ${lim}")?
     let done: i64 = 0
@@ -663,6 +1270,9 @@ pub fn advance_jobs(project_id: str, max_jobs: i64) -> i64 needs { sql.Db, std.s
 }
 
 fn is_transient_gen_err(err: ApiError) -> bool {
+    if err.code == "runpod_moderation" { return false }
+    if err.code == "workflow_token_unresolved" || err.code == "workflow_models_unresolved" || err.code == "workflow_input_missing" || err.code == "workflow_graph_unresolved" || err.code == "workflow_graph_invalid_json" || err.code == "pod_render_timeout" || err.code == "pod_model_download_failed" { return false }
+    if err.code == "video_refs_unsupported" || err.code == "video_refs_required" || err.code == "video_refs_too_many" || err.code == "unknown_video_model" || err.code == "video_provider_invalid" { return false }
     if err.code == "h3_image_terms_required" { return false }
     if err.code == "model_unavailable" || err.code == "no_start_frame" || err.code == "no_ref_image" || err.code == "runpod_key_missing" || err.code == "runpod_ep_missing" || err.code == "openai_key_missing" || err.code == "gemini_key_missing" || err.code == "budget_cap_exceeded" { return false }
     if err.status == 400 || err.status == 401 || err.status == 403 || err.status == 404 || err.status == 422 { return false }
@@ -682,13 +1292,17 @@ fn handle_gen_step_error(gid: str, err: ApiError) -> i64 needs { sql.Db, std.sys
     mark_gen_failed_count(gid, err.detail)?
 }
 
-priv fn step_one_generation(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+priv fn step_one_generation(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.sys.Env } fails { ApiError } {
     ensure_dir("data")?
     ensure_dir("data/media")?
     if g.provider == "local" || g.provider == "" {
         step_local_gen(g)?
     } else if g.provider == "runpod" {
         step_runpod_gen(g)?
+    } else if g.provider == "runpod_pod" {
+        step_runpod_pod_gen(g)?
+    } else if g.provider == "openai" {
+        step_openai_gen(g)?
     } else {
         step_external_image_gen(g)?
     }
@@ -772,59 +1386,50 @@ priv fn get_prop_by_id(id: str) -> PropRow needs { sql.Db } fails { ApiError } {
 }
 
 priv fn prepare_local_video(g: GenRow) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
-    if g.shot_id.is_empty() { fail api_err(400, "video_needs_shot", "Video generation needs a target shot") }
-    let s = get_shot(g.shot_id)?
-    let params = jdec<StageItemIn>(g.params_json)?
-    let dur_ms = if params.kind == "video" && s.duration_ms > 500 { s.duration_ms } else { 5000 }
-    let frame_local = ""
-    let start_tid = if !params.source_take_id.is_empty() { params.source_take_id.clone() } else { s.frame_take_id.clone() }
-    if !start_tid.is_empty() {
-        let ft = get_take_by_id(start_tid)?
-        if !ft.asset_path.is_empty() {
-            let cand = local_path_from_url(ft.asset_path)
-            if file_exists_safe(cand) { frame_local = cand }
-        }
-    }
-    if frame_local.is_empty() {
+    ensure_dir("data/media")?
+    let s_opt: Option<ShotRow> = if g.shot_id.is_empty() { .None } else { q_opt<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${g.shot_id}")? }
+    let s_dur: i64 = match s_opt { .Some(s) => s.duration_ms, .None => 0 }
+    let s_mv: str = match s_opt { .Some(s) => s.move_kind.clone(), .None => "" }
+    let s_spd: str = match s_opt { .Some(s) => s.move_speed.clone(), .None => "" }
+    let params = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
+    let dur_req = if params.duration_s > 0 { core.clamp_i64(params.duration_s, 1, 60) * 1000 } else if s_dur > 500 { s_dur } else if g.duration_ms > 0 { g.duration_ms } else { 5000 }
+    let dur_ms = core.clamp_i64(dur_req, 1000, 30000)
+    let mut_frame_local = resolve_video_start_frame_disk(g, params)?
+    if mut_frame_local.is_empty() {
         let (full_url, _th) = render_local_still_paths(g)?
-        let p = local_path_from_url(full_url)
-        let tid = g.take_id.clone()
-        let _ = q_exec(sql"UPDATE takes SET asset_path = ${full_url}, thumb_path = ${full_url} WHERE id = ${tid}")?
-        frame_local = p
+        mut_frame_local = local_path_from_url(full_url)
+    }
+    if mut_frame_local.is_empty() || !file_exists_safe(mut_frame_local) {
+        fail api_err(400, "no_start_frame", "Local motion clip needs a start image or renderable shot context — connect a start_frame image node or choose a model with text-to-video")
     }
     let fname = "clip_${g.id}.mp4"
     let out_disk = "data/media/${fname}"
-    let frames = (dur_ms * 24 / 1000)
-    let fcount = if frames < 24 { 24 } else { frames }
+    let fcount = core.clamp_i64(dur_ms * 24 / 1000, 24, 720)
     let fstr = "${fcount}"
-    let vf = local_motion_vf_for_move(s.move_kind, fcount)
+    let w_in = if g.width >= 32 { g.width } else if params.width >= 32 { params.width } else { 1280 }
+    let h_in = if g.height >= 32 { g.height } else if params.height >= 32 { params.height } else { 720 }
+    let mk_eff = if !s_mv.is_empty() { s_mv } else if core.low(g.prompt).contains("static") { "static" } else { "push_in" }
+    let spd_eff = if !s_spd.is_empty() { s_spd } else { "medium" }
+    let vf = local_motion_vf_for_move_ex(mk_eff, fcount, w_in, h_in, spd_eff)
     let args: Vec<str> = Vec.new()
-    args.push("ffmpeg")
-    args.push("-y")
-    args.push("-loglevel")
-    args.push("error")
-    args.push("-i")
-    args.push(frame_local.clone())
-    args.push("-vf")
-    args.push(vf)
-    args.push("-frames:v")
-    args.push(fstr.clone())
-    args.push("-c:v")
-    args.push("libx264")
-    args.push("-preset")
-    args.push("ultrafast")
-    args.push("-crf")
-    args.push("23")
-    args.push("-movflags")
-    args.push("+faststart")
-    args.push(out_disk)
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", mut_frame_local.clone(), "-vf", vf, "-frames:v", fstr, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-an", "-movflags", "+faststart", out_disk.clone()] { args.push(a.clone()) }
+    let t0 = now_ns()
     run_cmd_args(args)?
+    let t1 = now_ns()
+    let gen_ms = if t1 > t0 { (t1 - t0) / 1000000 } else { 0 }
     let mp4_url = "/media/${fname}"
     let mp4_disk = local_path_from_url(mp4_url)
     if !file_exists_safe(mp4_disk) { fail api_err(500, "ffmpeg_no_out", "ffmpeg finished but MP4 file was not created") }
+    let pr = probe_media_info(out_disk)
+    let real_dur = if pr.2 > 0 { pr.2 } else { fcount * 1000 / 24 }
+    let th_disk = "data/media/clip_${g.id}_thumb.jpg"
+    let ok_th = extract_video_frame_jpg(out_disk, th_disk, "first", 0)
+    let th_url = if ok_th { "/media/clip_${g.id}_thumb.jpg".clone() } else { "" }
     let tid = g.take_id.clone()
-    let _ = q_exec(sql"UPDATE takes SET asset_path = ${mp4_url}, duration_ms = ${fcount * 1000 / 24} WHERE id = ${tid}")?
-    fcount * 1000 / 24
+    let _ = q_exec(sql"UPDATE takes SET asset_path = ${mp4_url}, thumb_path = ${th_url}, duration_ms = ${real_dur} WHERE id = ${tid}")?
+    let va = if !params.video_action.is_empty() { params.video_action.clone() } else { "local_motion" }
+    merge_take_video_meta(tid, va, g.prompt.clone(), params.variant_role.clone(), gen_ms, "local_ffmpeg")?
+    real_dur
 }
 
 pub fn local_path_from_url(url: str) -> str {
@@ -836,6 +1441,172 @@ priv fn file_exists_safe(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) ?? false
 }
 
+fn ref_disk_existing(src_in: str, fallback_node_id: str) -> str needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let mut_raw = src_in.trim().clone()
+    if mut_raw.starts_with("file://") { mut_raw = mut_raw[7..].clone() }
+    if !mut_raw.is_empty() {
+        let mut_path_s = mut_raw.clone()
+        if !is_media_path_str(mut_raw) && !mut_raw.contains("/") {
+            let ra = q_opt<AssetPathOnly>(sql"SELECT asset_path FROM reference_assets WHERE id = ${mut_raw}")?
+            match ra {
+                .Some(ar) => { if !ar.asset_path.is_empty() { mut_path_s = ar.asset_path.clone() } },
+                .None => (),
+            }
+        }
+        let lp = local_path_from_url(mut_path_s)
+        if std.sys.Fs.exists(lp) ?? false { return lp }
+    }
+    if !fallback_node_id.is_empty() {
+        match node_row_by_id_sql(fallback_node_id)? {
+            .Some(n) => {
+                let nu = node_media_url_sql(n)?
+                if !nu.is_empty() {
+                    let np = local_path_from_url(nu)
+                    if std.sys.Fs.exists(np) ?? false { return np }
+                }
+            },
+            .None => (),
+        }
+    }
+    ""
+}
+
+priv fn image_frame_disk(src_in: str, fallback_node_id: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let p0 = ref_disk_existing(src_in, fallback_node_id)?
+    if p0.is_empty() { return "" }
+    let pk = path_media_kind(p0)
+    if pk == "audio" { return "" }
+    if pk == "video" {
+        ensure_dir("data/media/ref_frames")?
+        let acc: u64 = 0
+        for i in 0..p0.len() { acc += (p0.byte(i).to_u64() + 1u64) * 131u64 }
+        let hs = core.hex_u64(hash_u64(acc ^ (p0.len() * 1000003u64)))
+        let dst = "data/media/ref_frames/f_${hs}.jpg"
+        if std.sys.Fs.exists(dst) ?? false { return dst }
+        let ok = extract_video_frame_jpg(p0, dst, "first", 0)
+        if ok && (std.sys.Fs.exists(dst) ?? false) { return dst }
+        return ""
+    }
+    p0
+}
+
+pub fn resolve_video_start_frame_disk(g: GenRow, p: StageItemIn) -> str needs { sql.Db, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if !p.source_take_id.is_empty() {
+        let u = take_asset_url_sql(p.source_take_id)?
+        let d = image_frame_disk(u, "")?
+        if !d.is_empty() { return d }
+    }
+    if !p.start_ref_path.is_empty() {
+        let d2 = image_frame_disk(p.start_ref_path, "")?
+        if !d2.is_empty() { return d2 }
+    }
+    if !g.node_id.is_empty() {
+        let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id} AND role = 'start_frame' ORDER BY id ASC")?
+        for e in edges {
+            match node_row_by_id_sql(e.src_id)? {
+                .Some(n) => {
+                    let nu = node_media_url_sql(n)?
+                    let d3 = image_frame_disk(nu, e.src_id.clone())?
+                    if !d3.is_empty() { return d3 }
+                },
+                .None => (),
+            }
+        }
+    }
+    if !p.source_node_id.is_empty() {
+        match node_row_by_id_sql(p.source_node_id)? {
+            .Some(n2) => {
+                let nu2 = node_media_url_sql(n2)?
+                let d4 = image_frame_disk(nu2, p.source_node_id.clone())?
+                if !d4.is_empty() { return d4 }
+            },
+            .None => (),
+        }
+    }
+    for sr in p.refs {
+        if sr.role == "start_frame" || sr.role == "base" {
+            let d5 = image_frame_disk(sr.path.clone(), sr.node_id.clone())?
+            if !d5.is_empty() { return d5 }
+        }
+    }
+    if !g.shot_id.is_empty() {
+        let s = get_shot(g.shot_id)?
+        if !s.frame_take_id.is_empty() {
+            let su = take_asset_url_sql(s.frame_take_id)?
+            let d6 = image_frame_disk(su, "")?
+            if !d6.is_empty() { return d6 }
+        }
+        let lt = q_opt<AssetPathOnly>(sql"SELECT asset_path FROM takes WHERE shot_id = ${g.shot_id} AND kind = 'frame' AND status = 'succeeded' AND asset_path != '' ORDER BY in_use DESC, created_ns DESC, id DESC LIMIT 1")?
+        match lt {
+            .Some(lr) => {
+                let d7 = image_frame_disk(lr.asset_path.clone(), "")?
+                if !d7.is_empty() { return d7 }
+            },
+            .None => (),
+        }
+    }
+    ""
+}
+
+pub fn resolve_video_end_frame_disk(g: GenRow, p: StageItemIn) -> str needs { sql.Db, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if !p.end_take_id.is_empty() {
+        let u = take_asset_url_sql(p.end_take_id)?
+        let d = image_frame_disk(u, "")?
+        if !d.is_empty() { return d }
+    }
+    if !p.end_ref_path.is_empty() {
+        let d2 = image_frame_disk(p.end_ref_path, "")?
+        if !d2.is_empty() { return d2 }
+    }
+    if !p.end_frame_node_id.is_empty() {
+        let d3 = image_frame_disk("", p.end_frame_node_id.clone())?
+        if !d3.is_empty() { return d3 }
+    }
+    if !g.node_id.is_empty() {
+        let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id} AND role = 'end_frame' ORDER BY id ASC")?
+        for e in edges {
+            let d4 = image_frame_disk("", e.src_id.clone())?
+            if !d4.is_empty() { return d4 }
+        }
+    }
+    for sr in p.refs {
+        if sr.role == "end_frame" || sr.role == "last_frame" {
+            let d5 = image_frame_disk(sr.path.clone(), sr.node_id.clone())?
+            if !d5.is_empty() { return d5 }
+        }
+    }
+    ""
+}
+
+pub fn resolve_video_media_refs(g: GenRow, p: StageItemIn, kind_want: str) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let _ = g
+    let kw = core.low(kind_want)
+    let out: Vec<str> = Vec.new()
+    for sr in p.refs {
+        let info = stage_ref_info_sql(sr)?
+        if info.0 != kw.clone() { continue }
+        let dp = ref_disk_existing(info.1, sr.node_id.clone())?
+        if !dp.is_empty() && !out.contains(dp.clone()) { out.push(dp) }
+    }
+    if kw == "video" && out.is_empty() && (p.video_action == "extend" || p.video_action == "edit") {
+        if !p.extend_source_path.is_empty() {
+            let ep = ref_disk_existing(p.extend_source_path.clone(), "")?
+            if !ep.is_empty() { out.push(ep) }
+        }
+        if out.is_empty() && !p.source_take_id.is_empty() {
+            let su = take_asset_url_sql(p.source_take_id)?
+            let sp = ref_disk_existing(su, "")?
+            if !sp.is_empty() { out.push(sp) }
+        }
+        if out.is_empty() && !p.extend_source_take_id.is_empty() {
+            let eu = take_asset_url_sql(p.extend_source_take_id)?
+            let ep2 = ref_disk_existing(eu, "")?
+            if !ep2.is_empty() { out.push(ep2) }
+        }
+    }
+    out
+}
+
 pub fn finalize_gen_success(gen_id: str, asset_path: str, thumb_path: str, dur_ms: i64, cost_cents: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Process } fails { ApiError } {
     let g = get_gen(gen_id)?
     let take_id = g.take_id.clone()
@@ -844,7 +1615,18 @@ pub fn finalize_gen_success(gen_id: str, asset_path: str, thumb_path: str, dur_m
     let cnt = succeeded_take_count(g.project_id, g.shot_id, tkind)?
     let letter = letter_for_index(cnt)
     let label = "${base_label} · ${letter}"
-    let _ = q_exec(sql"UPDATE takes SET status = 'succeeded', label = ${label}, asset_path = ${asset_path}, thumb_path = ${thumb_path}, cost_cents = ${cost_cents}, duration_ms = ${dur_ms}, error = '' WHERE id = ${take_id}")?
+    let mut_thumb = thumb_path.clone()
+    if tkind == "video" && mut_thumb.is_empty() {
+        let th_disk = "data/media/take_thumb_${take_id}.jpg"
+        let fargs: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", local_path_from_url(asset_path.clone()), "-an", "-frames:v", "1", "-update", "1", "-q:v", "2", th_disk.clone()] { fargs.push(a.clone()) }
+        let ok_th = try {
+            run_cmd_args(fargs)?
+            true
+        } catch { _ => false }
+        if ok_th { mut_thumb = "/media/take_thumb_${take_id}.jpg" }
+    }
+    let _ = q_exec(sql"UPDATE takes SET status = 'succeeded', label = ${label}, asset_path = ${asset_path}, thumb_path = ${mut_thumb}, cost_cents = ${cost_cents}, duration_ms = ${dur_ms}, error = '' WHERE id = ${take_id}")?
 
     let still_t = q_all<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE id = ${take_id}")?
     if still_t[0].n == 0 {
@@ -870,6 +1652,9 @@ pub fn finalize_gen_success(gen_id: str, asset_path: str, thumb_path: str, dur_m
     }
 
     let params = jdec<StageItemIn>(g.params_json)?
+    if tkind == "video" {
+        merge_take_video_meta(take_id.clone(), params.video_action.clone(), g.prompt.clone(), params.variant_role.clone(), 0, "")?
+    }
     if g.kind == "character_sheet" && !params.target_id.is_empty() {
         let c_sh = get_character(params.target_id)?
         let _ = add_character_ref_row(c_sh.id.clone(), "character_sheet", asset_path.clone(), take_id.clone(), "${c_sh.name} turnaround")?
@@ -936,22 +1721,65 @@ pub struct AssetPathOnly {
     pub asset_path: str,
 }
 
+fn url_from_media_path(p: str) -> str {
+    if p.is_empty() { return "" }
+    if p.starts_with("/media/") { return p.clone() }
+    let u = disk_path_to_media_url(local_path_from_url(p))
+    if !u.is_empty() { u } else { p.clone() }
+}
+
 fn start_frame_url_for_video(g: GenRow, params: StageItemIn) -> str needs { sql.Db } fails { ApiError } {
     if !params.source_take_id.is_empty() {
-        let t = get_take_by_id(params.source_take_id)?
-        if !t.asset_path.is_empty() { return t.asset_path.clone() }
+        let u = url_from_media_path(take_asset_url_sql(params.source_take_id)?)
+        if !u.is_empty() { return u }
+    }
+    if !params.start_ref_path.is_empty() {
+        let u2 = url_from_media_path(params.start_ref_path.clone())
+        if !u2.is_empty() { return u2 }
+    }
+    if !g.node_id.is_empty() {
+        let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id} AND role = 'start_frame' ORDER BY id ASC")?
+        for e in edges {
+            match node_row_by_id_sql(e.src_id)? {
+                .Some(n) => {
+                    let u3 = url_from_media_path(node_media_url_sql(n)?)
+                    if !u3.is_empty() { return u3 }
+                },
+                .None => (),
+            }
+        }
+    }
+    if !params.source_node_id.is_empty() {
+        match node_row_by_id_sql(params.source_node_id)? {
+            .Some(n2) => {
+                let u4 = url_from_media_path(node_media_url_sql(n2)?)
+                if !u4.is_empty() { return u4 }
+            },
+            .None => (),
+        }
+    }
+    for sr in params.refs {
+        if sr.role == "start_frame" || sr.role == "base" {
+            let rp = if !sr.path.is_empty() { sr.path.clone() } else {
+                match node_row_by_id_sql(sr.node_id)? { .Some(n3) => node_media_url_sql(n3)?, .None => "" }
+            }
+            let u5 = url_from_media_path(rp)
+            if !u5.is_empty() { return u5 }
+        }
     }
     if !g.shot_id.is_empty() {
         let s = get_shot(g.shot_id)?
         if !s.frame_take_id.is_empty() {
-            let t2 = get_take_by_id(s.frame_take_id)?
-            if !t2.asset_path.is_empty() { return t2.asset_path.clone() }
+            let u6 = url_from_media_path(take_asset_url_sql(s.frame_take_id)?)
+            if !u6.is_empty() { return u6 }
         }
-        let latest = q_all<AssetPathOnly>(sql"SELECT asset_path FROM takes WHERE shot_id = ${g.shot_id} AND kind = 'frame' AND status = 'succeeded' AND asset_path != '' ORDER BY created_ns DESC LIMIT 1")?
-        if latest.len() > 0 { return latest[0].asset_path.clone() }
+        let latest = q_opt<AssetPathOnly>(sql"SELECT asset_path FROM takes WHERE shot_id = ${g.shot_id} AND kind = 'frame' AND status = 'succeeded' AND asset_path != '' ORDER BY in_use DESC, created_ns DESC, id DESC LIMIT 1")?
+        match latest {
+            .Some(lr) => { return url_from_media_path(lr.asset_path.clone()) },
+            .None => (),
+        }
     }
     ""
-
 }
 
 fn push_runpod_ref_image(move imgs: Vec<RunPodInputImage>, name: str, disk_path: str, tag: str) -> Vec<RunPodInputImage> needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
@@ -977,76 +1805,48 @@ priv fn step_runpod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.
         fail api_err(400, "runpod_key_missing", "RunPod API key is not configured — open Settings → Providers & API Keys or switch provider to Local")
     }
     if g.status == "queued" {
-        let ep_id = if g.kind == "video" { keys.runpod_vid_ep.clone() } else { keys.runpod_img_ep.clone() }
+        let ep_id = keys.runpod_vid_ep.clone()
         if ep_id.is_empty() {
-            fail api_err(400, "runpod_ep_missing", "RunPod endpoint ID for this model pool is not configured in Settings")
+            fail api_err(400, "runpod_ep_missing", "RunPod video endpoint ID (runpod_vid_ep) is not configured in Settings — set it under Providers & API Keys")
         }
-        let params = jdec<StageItemIn>(g.params_json)?
-        let imgs: Vec<RunPodInputImage> = Vec.new()
-        let wf: str = if g.kind == "video" {
-            let w16_raw = (g.width / 16) * 16
-            let h16_raw = (g.height / 16) * 16
-            let w16 = if w16_raw < 320 { 832 } else { w16_raw }
-            let h16 = if h16_raw < 320 { 480 } else { h16_raw }
-            let frames = wan_frames_for_duration(g.duration_ms)
-            let su = start_frame_url_for_video(g, params)?
-            if su.is_empty() { fail api_err(400, "no_start_frame", "RunPod video requires a start frame image — select or render a frame take on the shot first") }
-            let sdisk = local_path_from_url(su)
-            let imgs2 = push_runpod_ref_image(move imgs, "start_frame.jpg", sdisk, "rpstart_${g.id}")?
-            imgs = imgs2
-            build_wan_api_workflow(g.prompt.clone(), g.negative_prompt.clone(), g.seed, w16, h16, frames, "start_frame.jpg", "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors")
-        } else {
-            let refs = resolve_refs_for_gen(g)?
-            let ref_names: Vec<str> = Vec.new()
-            if !keys.runpod_image_template.is_empty() {
-                let patched0 = patch_custom_template_safe(keys.runpod_image_template.clone(), g.prompt.clone(), g.negative_prompt.clone(), g.seed, g.width, g.height, [if refs.len() > 0 { "ref_image_1.jpg" } else { "" }])?
-                // Attach LoadImage inputs by discovered name in workflow, or __REF_IMAGE__ convention
-                let acc_imgs = imgs.clone()
-                if refs.len() > 0 {
-                    ref_names.push("ref_image_1.jpg")
-                    let has_placeholder = keys.runpod_image_template.contains("__REF_IMAGE__")
-                    if has_placeholder {
-                        acc_imgs = push_runpod_ref_image(move acc_imgs, "ref_image_1.jpg", refs[0].path.clone(), "rpr0_${g.id}")?
-                    } else {
-                        let load_names = extract_workflow_image_names(patched0)
-                        for j in 0..load_names.len() {
-                            if j < refs.len() {
-                                acc_imgs = push_runpod_ref_image(move acc_imgs, load_names[j].clone(), refs[j].path.clone(), "rprj_${g.id}_${j}")?
-                            }
-                        }
-                    }
-                }
-                imgs = acc_imgs
-                patched0
-            } else if refs.len() > 0 {
-                ref_names.push("ref_start.jpg")
-                let imgs3 = push_runpod_ref_image(move imgs, "ref_start.jpg", refs[0].path.clone(), "rpf_${g.id}")?
-                imgs = imgs3
-                let ckpt0 = if g.model.contains("schnell") { "flux1-schnell-fp8.safetensors" } else { "flux1-dev-fp8.safetensors" }
-                let steps0 = if g.model.contains("schnell") { 4 } else { 28 }
-                build_flux_ref_workflow(g.prompt.clone(), g.negative_prompt.clone(), g.seed, g.width, g.height, steps0, ckpt0, "ref_start.jpg")
-            } else {
-                let ckpt = if g.model.contains("schnell") { "flux1-schnell-fp8.safetensors" } else { "flux1-dev-fp8.safetensors" }
-                let steps = if g.model.contains("schnell") { 4 } else { 28 }
-                build_flux_api_workflow(g.prompt.clone(), g.negative_prompt.clone(), g.seed, g.width, g.height, steps, ckpt)
-            }
-        }
-        let reply = runpod_submit_with_images(ep_id, wf.clone(), imgs.clone(), keys.runpod_key)?
+        let params = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
+        let mut_imgs: Vec<RunPodInputImage> = Vec.new()
+        let w16_raw = (g.width / 16) * 16
+        let h16_raw = (g.height / 16) * 16
+        let w16 = if w16_raw < 320 { 832 } else { w16_raw }
+        let h16 = if h16_raw < 320 { 480 } else { h16_raw }
+        let frames = wan_frames_for_duration(g.duration_ms)
+        let sdisk = resolve_video_start_frame_disk(g, params)?
+        if sdisk.is_empty() { fail api_err(400, "no_start_frame", "Wan 2.2 I2V needs a Start Frame image on disk — choose an image node/take or use MiniMax H3 / LTX for text-to-video") }
+        mut_imgs = push_runpod_ref_image(move mut_imgs, "start_frame.jpg", sdisk, "rpstart_${g.id}")?
+        let wf = build_wan_api_workflow(g.prompt.clone(), g.negative_prompt.clone(), g.seed, w16, h16, frames, "start_frame.jpg", "wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors")
+        let reply = runpod_submit_with_images(ep_id, wf.clone(), mut_imgs, keys.runpod_key)?
         if reply.id.is_empty() { fail api_err(502, "runpod_no_id", "RunPod did not return a job ID") }
-        // Save workflow & input image names to take provenance metadata
-        let prov_json = jenc(GenProvMeta { workflow: wf.clone(), model: g.model.clone(), provider: "runpod" })
+        let prov_json = jenc(GenProvMeta { workflow: wf, model: g.model.clone(), provider: "runpod" })
         let _ = q_exec(sql"UPDATE takes SET meta_json = ${prov_json} WHERE id = ${g.take_id}")?
         let _ = q_exec(sql"UPDATE generations SET status = 'running', provider_job_id = ${reply.id}, progress = 12, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         return
     }
     if g.status == "running" {
-        let ep_id = if g.kind == "video" { keys.runpod_vid_ep.clone() } else { keys.runpod_img_ep.clone() }
+        let ep_id = keys.runpod_vid_ep.clone()
         let reply = runpod_poll(ep_id, g.provider_job_id.clone(), keys.runpod_key)?
         let st = reply.status.clone()
         if st == "COMPLETED" {
             ingest_runpod_completed(g, reply.output)?
         } else if st == "FAILED" || st == "CANCELLED" || st == "TIMED_OUT" {
-            fail api_err(502, "runpod_failed", "RunPod job ended with status ${st}")
+            let mut_det = reply.error.clone()
+            if mut_det.is_empty() {
+                match reply.output {
+                    .Some(ro) => { mut_det = ro.error.clone() },
+                    .None => (),
+                }
+            }
+            let msg = if mut_det.is_empty() { "RunPod video job ended with status ${st}" } else { "RunPod video job failed (${st}): ${mut_det}" }
+            let dlow = core.low(mut_det)
+            if dlow.contains("flag") || dlow.contains("moderat") || dlow.contains("safety") || dlow.contains("blocked") {
+                fail api_err(422, "runpod_moderation", msg)
+            }
+            fail api_err(502, "runpod_failed", msg)
         } else if st == "IN_PROGRESS" || st == "RUNNING" {
             let _ = q_exec(sql"UPDATE generations SET progress = 60, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         } else if st == "IN_QUEUE" || st == "QUEUED" || st == "THROTTLED" || st == "PENDING" {
@@ -1061,6 +1861,8 @@ priv fn ingest_runpod_completed(g: GenRow, out: Option<RunPodOutput>) -> () need
     if out.is_none() { fail api_err(502, "runpod_empty_out", "RunPod completed without output payload") }
     let o: RunPodOutput = (out ?? RunPodOutput {}).clone()
     if g.kind == "video" {
+        let actual_mic: i64 = match o.cost { .Some(c) => cost_micros_from_usd(c), .None => 0 }
+        let o_err_msg = o.error.clone()
         let cands: Vec<RunPodOutputImage> = Vec.new()
         for f in o.files { cands.push(f.clone()) }
         for gf in o.gifs { cands.push(gf.clone()) }
@@ -1085,10 +1887,19 @@ priv fn ingest_runpod_completed(g: GenRow, out: Option<RunPodOutput>) -> () need
             let th_url = if ok_th { "/media/rpvid_${g.id}_thumb.jpg".clone() } else { "" }
             let pr = probe_media_info(mp4_disk)
             let dur = if pr.2 > 0 { pr.2 } else { g.duration_ms }
-            finalize_gen_success(g.id, "/media/rpvid_${g.id}.mp4", th_url, dur, g.est_cost_cents)?
+            let cost_c = if actual_mic > 0 { cost_cents_ceil_micros(actual_mic) } else { g.est_cost_cents }
+            finalize_gen_success(g.id, "/media/rpvid_${g.id}.mp4", th_url, dur, cost_c)?
+            if actual_mic > 0 {
+                let _ = q_exec(sql"INSERT OR IGNORE INTO take_extras(take_id) VALUES (${g.take_id})")?
+                let _ = q_exec(sql"UPDATE take_extras SET cost_micros = ${actual_mic} WHERE take_id = ${g.take_id}")?
+            }
+            let p_v = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
+            let cs_src = if actual_mic > 0 { "runpod_actual_cost" } else { "estimate_fallback" }
+            merge_take_video_meta(g.take_id.clone(), p_v.video_action.clone(), g.prompt.clone(), p_v.variant_role.clone(), 0, cs_src)?
             return
         }
-        fail api_err(502, "runpod_no_video_file", "RunPod completed video job without downloadable MP4 output in files/gifs")
+        let extra_d = if o_err_msg.is_empty() { "" } else { ": ${o_err_msg}" }
+        fail api_err(502, "runpod_no_video_file", "RunPod completed video job without downloadable MP4 output in files/gifs${extra_d}")
     }
     if o.images.len() == 0 { fail api_err(502, "runpod_no_images", "RunPod output contained no images") }
     let item = o.images[0].clone()
@@ -1127,16 +1938,6 @@ pub fn convert_image_to_jpg(in_path: str, out_path: str, max_w: i64) -> () needs
     run_cmd_args(args)?
 }
 
-priv fn external_size_str(w: i64, h: i64) -> str {
-    if w > 0 && h > 0 {
-        if (w * 10) / h < 9 { return "1024x1536" }
-        if (w * 10) / h > 12 { return "1536x1024" }
-        if (w * 100) / h > 105 && (w * 100) / h < 95 { return "1024x1024" }
-        if w > h { return "1536x1024" }
-        if h > w { return "1024x1536" }
-    }
-    "1536x1024"
-}
 
 priv fn step_bfl_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let keys = load_gen_keys()?
@@ -1166,7 +1967,11 @@ priv fn step_bfl_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs,
     }
 }
 
-priv fn step_external_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+priv fn step_external_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.sys.Env } fails { ApiError } {
+    if g.provider == "openai" {
+        step_openai_gen(g)?
+        return
+    }
     if g.provider == "bfl" {
         step_bfl_gen(g)?
         return
@@ -1176,12 +1981,7 @@ priv fn step_external_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, 
     let refs = resolve_refs_for_gen(g)?
     let ref_paths: Vec<str> = Vec.new()
     for r in refs { ref_paths.push(r.path.clone()) }
-    let size_s = external_size_str(g.width, g.height)
-    let bytes = if g.provider == "openai" {
-        if keys.openai_key.is_empty() { fail api_err(400, "openai_key_missing", "OpenAI API key not configured — open Settings → Providers & API Keys") }
-        let oa_model = if !g.model.is_empty() && g.model != "openai-image" { g.model.clone() } else { keys.openai_model.clone() }
-        openai_gen_image_full(g.prompt.clone(), oa_model, keys.openai_key, g.negative_prompt.clone(), size_s, ref_paths.view_of(), g.id.clone())?
-    } else if g.provider == "gemini" {
+    let bytes = if g.provider == "gemini" {
         if keys.gemini_key.is_empty() { fail api_err(400, "gemini_key_missing", "Gemini API key not configured — open Settings → Providers & API Keys") }
         let gm_model = if !g.model.is_empty() && g.model != "gemini-image" { g.model.clone() } else { keys.gemini_model.clone() }
         gemini_gen_image_full(g.prompt.clone(), gm_model, keys.gemini_key, g.negative_prompt.clone(), ref_paths.view_of())?
@@ -1198,15 +1998,22 @@ priv fn step_external_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, 
     finalize_gen_success(g.id, "/media/ext_${g.id}.jpg", "/media/ext_${g.id}_thumb.jpg", g.duration_ms, g.est_cost_cents)?
 }
 
-pub fn cancel_generation_full(id: str) -> GenRow needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+pub fn cancel_generation_full(id: str) -> GenRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let g = get_gen(id)?
-    if g.provider == "runpod" && g.status == "running" && !g.provider_job_id.is_empty() {
-        let keys = load_gen_keys()?
-        let ep = if g.model == "minimax-h3-image" { h3_image_endpoint(keys) } else if g.kind == "video" { keys.runpod_vid_ep.clone() } else { g.model.clone() }
-        if !ep.is_empty() {
-            let cancel_ok = try { let _ = runpod_cancel(ep, g.provider_job_id, keys.runpod_key)?
-                true } catch { _ => false }
-            let _ = cancel_ok
+    if g.provider == "runpod_pod" {
+        cancel_runpod_pod_gen(g.clone())?
+    } else {
+        if g.provider == "openai" && (g.status == "queued" || g.status == "running") {
+            cancel_openai_gen(g.clone())?
+        }
+        if g.provider == "runpod" && g.status == "running" && !g.provider_job_id.is_empty() {
+            let keys = load_gen_keys()?
+            let ep = if g.model == "minimax-h3-image" { h3_image_endpoint(keys) } else if g.kind == "video" { keys.runpod_vid_ep.clone() } else { g.model.clone() }
+            if !ep.is_empty() {
+                let cancel_ok = try { let _ = runpod_cancel(ep, g.provider_job_id, keys.runpod_key)?
+                    true } catch { _ => false }
+                let _ = cancel_ok
+            }
         }
     }
     let _ = q_exec(sql"UPDATE generations SET status = 'cancelled', error = 'Cancelled by user', updated_ns = ${now_ns()} WHERE id = ${id}")?
@@ -1244,7 +2051,7 @@ pub fn render_local_take_now(shot_id: str, kind: str, seed: u64, custom_prompt: 
         let frames = dur_ms * 24 / 1000
         let fcount = if frames < 24 { 24 } else { frames }
         let fstr = "${fcount}"
-        let vf = local_motion_vf_for_move(s.move_kind, fcount)
+        let vf = local_motion_vf_for_move_ex(s.move_kind, fcount, 1280, 536, s.move_speed)
         let args: Vec<str> = Vec.new()
         args.push("ffmpeg")
         args.push("-y")
@@ -1394,40 +2201,103 @@ pub fn patch_staged_generation_full(gid: str, b: PatchGenBody) -> GenRow needs {
     let g = get_gen(gid)?
     if g.status != "staged" { fail api_err(409, "not_staged", "Only staged generations can be edited before Run — use Retry to create a new draft") }
     let catalog = models_catalog()?
-    let final_m: str = if b.model.is_some() { (b.model ?? g.model).clone() } else if b.provider.is_some() { default_model_for((b.provider ?? g.provider).clone(), if g.kind == "video" { "video" } else { "frame" }, "") } else { g.model.clone() }
-    let prov_final = resolve_provider_for_model(b, final_m, catalog.view_of(), g.provider)
-    for m in catalog {
-        if m.id == final_m {
-            if m.provider != prov_final { fail api_err(400, "model_provider_mismatch", "Model ${final_m} belongs to provider ${m.provider}, not ${prov_final}") }
-            if !m.available { fail api_err(400, "model_unavailable", "Model ${m.label} is unavailable — check Settings for API keys / endpoints") }
-            if g.kind == "video" && m.kind != "video" { fail api_err(400, "model_kind_mismatch", "Model ${final_m} cannot generate video") }
-            if g.kind != "video" && m.kind == "video" { fail api_err(400, "model_kind_mismatch", "Video model ${final_m} cannot generate stills") }
+    let prov_in: str = (b.provider ?? g.provider).clone()
+    let final_m: str = if b.model.is_some() { (b.model ?? g.model).clone() } else if b.provider.is_some() { default_model_for(prov_in, if g.kind == "video" { "video" } else { "frame" }, "") } else { g.model.clone() }
+    let prov_final = core.low(resolve_provider_for_model(b, final_m, catalog.view_of(), g.provider))
+    if g.kind == "video" {
+        let _ = stage_validate_model_for_kind(final_m, prov_final, "video", catalog.view_of(), true)?
+    }
+    if g.kind != "video" {
+        let mut_found_nm = false
+        for m in catalog {
+            if m.id == final_m {
+                mut_found_nm = true
+                if m.provider != prov_final { fail api_err(400, "model_provider_mismatch", "Model ${final_m} belongs to provider ${m.provider}, not ${prov_final}") }
+                if !m.available { fail api_err(400, "model_unavailable", "Model ${m.label} is unavailable — check Settings for API keys / endpoints") }
+                if m.kind == "video" { fail api_err(400, "model_kind_mismatch", "Video model ${final_m} cannot generate stills") }
+            }
+        }
+        if prov_final == "openai" || prov_final == "runpod_pod" {
+            if !mut_found_nm { fail api_err(400, "unknown_image_model", "Unknown image model ${final_m} for provider ${prov_final}") }
+        }
+        if prov_final == "runpod" && !is_public_image_slug(final_m) && final_m != "minimax-h3-image" {
+            fail api_err(400, "unknown_image_model", "Model ${final_m} is not a supported RunPod image model")
         }
     }
-    if g.kind != "video" && prov_final == "runpod" && !is_public_image_slug(final_m) && final_m != "minimax-h3-image" {
-        fail api_err(400, "unknown_image_model", "Model ${final_m} is not a supported RunPod image model")
-    }
-    let w = b.width ?? g.width
-    let h = b.height ?? g.height
     let p_old = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
-    let ar_new = (b.aspect_ratio ?? p_old.aspect_ratio).clone()
-    let res_new = (b.resolution ?? p_old.resolution).clone()
-    let fmt_new = (b.format ?? p_old.format).clone()
-    let cost_mic = if g.kind == "video" { estimate_item_cost_for(prov_final, final_m, g.kind, g.duration_ms) * 10000 } else { image_cost_micros_for(prov_final, final_m, w, h, res_new) }
-    let final_cost = cost_cents_ceil_micros(cost_mic)
-    let prompt = (b.prompt ?? g.prompt).clone()
-    let neg = (b.negative_prompt ?? g.negative_prompt).clone()
-    let sd = b.seed ?? g.seed
     let mut_p = p_old
-    mut_p.aspect_ratio = ar_new
-    mut_p.resolution = res_new
+    if b.prompt.is_some() { mut_p.prompt = (b.prompt ?? "").clone() }
+    if b.motion_prompt.is_some() { mut_p.motion_prompt = (b.motion_prompt ?? "").clone() }
+    if b.source_take_id.is_some() { mut_p.source_take_id = (b.source_take_id ?? "").clone() }
+    if b.duration_s.is_some() {
+        let d0 = b.duration_s ?? 0
+        mut_p.duration_s = if d0 > 0 { core.clamp_i64(d0, 1, 60) } else { 0 }
+    }
+    if b.end_take_id.is_some() { mut_p.end_take_id = (b.end_take_id ?? "").clone() }
+    if b.end_frame_node_id.is_some() { mut_p.end_frame_node_id = (b.end_frame_node_id ?? "").clone() }
+    if b.end_ref_path.is_some() { mut_p.end_ref_path = (b.end_ref_path ?? "").clone() }
+    if b.start_ref_path.is_some() { mut_p.start_ref_path = (b.start_ref_path ?? "").clone() }
+    if b.generate_audio.is_some() { mut_p.generate_audio = b.generate_audio ?? true }
+    if b.video_action.is_some() { mut_p.video_action = (b.video_action ?? "").clone() }
+    if b.param_overrides_json.is_some() { mut_p.param_overrides_json = (b.param_overrides_json ?? "{}").clone() }
+    if b.steps.is_some() { mut_p.steps = b.steps ?? 0 }
+    if b.loras.is_some() {
+        let lvc: Vec<StageLoraIn> = b.loras.clone() ?? []
+        mut_p.loras = lvc
+    }
+    if b.refs.is_some() {
+        let rvc: Vec<StageRefIn> = b.refs.clone() ?? []
+        mut_p.refs = rvc
+    }
+
+    let proj = get_project(g.project_id)?
+    let ar_raw = (b.aspect_ratio ?? mut_p.aspect_ratio).clone()
+    let ar_new: str = if !ar_raw.is_empty() { ar_raw } else if !proj.aspect_ratio.is_empty() { proj.aspect_ratio.clone() } else { "16:9" }
+    let res_new = (b.resolution ?? mut_p.resolution).clone()
+    let fmt_new = (b.format ?? mut_p.format).clone()
+    let mut_p_dim_model = if g.kind == "video" { b.model.is_some() || b.resolution.is_some() || b.aspect_ratio.is_some() } else { false }
+    let w_in_p = if mut_p_dim_model && b.width.is_none() { 0 } else { (b.width ?? g.width) }
+    let h_in_p = if mut_p_dim_model && b.height.is_none() { 0 } else { (b.height ?? g.height) }
+    let (w, h) = if g.kind == "video" { video_dims_resolve(final_m, ar_new.clone(), res_new.clone(), mut_p.quality.clone(), w_in_p, h_in_p) } else { ((b.width ?? g.width), (b.height ?? g.height)) }
+    let dur_ms_final = if g.kind == "video" {
+        let req_ms = if mut_p.duration_s > 0 { mut_p.duration_s * 1000 } else if b.duration_s.is_some() { shot_duration_or(g.shot_id, 5000)? } else if g.duration_ms > 0 { g.duration_ms } else { shot_duration_or(g.shot_id, 5000)? }
+        video_out_dur_ms_for(final_m, "video", req_ms)
+    } else { g.duration_ms }
+
+    let prompt = if g.kind == "video" {
+        if b.prompt.is_some() || b.motion_prompt.is_some() || b.duration_s.is_some() {
+            let s_opt: Option<ShotRow> = if !g.shot_id.is_empty() { .Some(get_shot(g.shot_id)?) } else { .None }
+            video_item_prompt(mut_p, s_opt)
+        } else { g.prompt.clone() }
+    } else { (b.prompt ?? g.prompt).clone() }
+    let neg = if !model_supports_negative(catalog.view_of(), final_m) { "" } else { (b.negative_prompt ?? g.negative_prompt).clone() }
+    let sd = b.seed ?? g.seed
+    mut_p.aspect_ratio = ar_new.clone()
+    mut_p.resolution = res_new.clone()
     mut_p.format = fmt_new
+    mut_p.model = final_m.clone()
+    mut_p.provider = prov_final.clone()
+    mut_p.width = w
+    mut_p.height = h
+    mut_p.negative_prompt = neg.clone()
+    mut_p.seed = sd
+    if mut_p.quality.is_empty() { mut_p.quality = "medium" }
+    if g.kind == "video" {
+        mut_p.video_action = video_default_action_sql(mut_p, g.node_id, final_m)?
+    }
+    let cost_mic = if g.kind == "video" {
+        video_cost_micros_quote(prov_final, final_m, w, h, dur_ms_final, mut_p.generate_audio, model_audio_mult_permille(catalog.view_of(), final_m))
+    } else if prov_final == "runpod_pod" { pod_est_cost_micros(final_m, w, h, dur_ms_final) } else { image_cost_micros_for_params(prov_final, final_m, w, h, res_new, mut_p.quality.clone(), prompt.len().to_i64()) }
+    let final_cost = cost_cents_ceil_micros(cost_mic)
     let params_j_new = jenc(mut_p)
     let now = now_ns()
     let qs: Vec<sql.Query> = Vec.new()
-    qs.push(sql"UPDATE generations SET prompt = ${prompt}, negative_prompt = ${neg}, model = ${final_m}, provider = ${prov_final}, est_cost_cents = ${final_cost}, width = ${w}, height = ${h}, seed = ${sd}, params_json = ${params_j_new}, updated_ns = ${now} WHERE id = ${gid}")
-    qs.push(sql"UPDATE takes SET prompt = ${prompt}, model = ${final_m}, provider = ${prov_final}, seed = ${sd} WHERE id = ${g.take_id}")
+    qs.push(sql"UPDATE generations SET prompt = ${prompt}, negative_prompt = ${neg}, model = ${final_m}, provider = ${prov_final}, est_cost_cents = ${final_cost}, width = ${w}, height = ${h}, duration_ms = ${dur_ms_final}, seed = ${sd}, params_json = ${params_j_new}, updated_ns = ${now} WHERE id = ${gid}")
+    qs.push(sql"UPDATE takes SET prompt = ${prompt}, negative_prompt = ${neg}, model = ${final_m}, provider = ${prov_final}, seed = ${sd}, duration_ms = ${dur_ms_final} WHERE id = ${g.take_id} AND status = 'staged'")
     run_queries_tx(qs)?
+    if g.kind == "video" {
+        merge_take_video_meta(g.take_id.clone(), mut_p.video_action.clone(), prompt.clone(), mut_p.variant_role.clone(), 0, "")?
+    }
     get_gen(gid)?
 }
 

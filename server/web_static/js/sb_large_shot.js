@@ -1,11 +1,24 @@
 import { api, esc, icon, toast, openModal, closeModal, mediaUrl, SIZE_OPTS, ANGLE_OPTS, MOVE_OPTS, STATUS_META, labelFrom, hideCtxMenu } from './api.js';
 import { S } from './state.js';
 import { showExtMenu, closeExtMenus, downloadUrl, downloadTextFile } from './ui_ext.js';
-import { stageItemsModal, submitStageBatch, loadAllGensCache, findGenForTake, defaultModelId, modelOptionsHtml, ensureModelsLoaded, modelKindForStageKind } from './sb_stage.js';
+import { stageItemsModal, submitStageBatch, loadAllGensCache, findGenForTake, defaultModelId, modelOptionsHtml, ensureModelsLoaded, modelKindForStageKind, stageVideoDurationsHtml } from './sb_stage.js';
 import { openVideoGuide } from './video_guide.js';
+import { modelCostRangeLabel, formatMoneyMicros, estimateModelCostMicros, videoDurationsFor, videoUnavailableReason } from './cv_image_studio.js';
 
 let ls = null;
 let hooks = { onClose: null, getOrderedShots: null, getScenes: null };
+const takeMetaCache = new Map();
+
+async function fetchTakeMetas(takeIds) {
+  const missing = Array.from(new Set((takeIds || []).filter(id => id && !takeMetaCache.has(id)))).slice(0, 100);
+  if (!missing.length) return;
+  try {
+    const res = await api(`/api/v1/takes/meta?take_ids=${encodeURIComponent(missing.join(','))}`);
+    for (const it of (res && res.items) || []) {
+      if (it && it.take_id) takeMetaCache.set(it.take_id, safeJsonObj(it.meta_json));
+    }
+  } catch {}
+}
 
 export function configureLargeShot(h) {
   hooks = Object.assign(hooks, h || {});
@@ -153,6 +166,17 @@ async function fetchCurrentData() {
   ls.takes = Array.isArray(takes) ? takes : [];
   syncSbShot(sv);
   ensureSelectedTake();
+  const sceneId = (sv && sv.row && sv.row.scene_id) || '';
+  if (sceneId) {
+    try {
+      const cp = await api(`/api/v1/canvases/by-scene/${encodeURIComponent(sceneId)}`);
+      if (ls && ls.shotId === id) {
+        ls.canvasId = (cp && cp.canvas && cp.canvas.id) || '';
+        ls.takeExtrasMap = new Map(((cp && cp.take_extras) || []).map(te => [te.take_id, te]));
+      }
+    } catch {}
+  }
+  await Promise.all([loadAllGensCache().catch(() => {}), fetchTakeMetas(ls.takes.filter(t => isVideoTake(t)).map(t => t.id))]);
 }
 
 export async function openLargeShot(shotId, tab = 'details', focusKind = '') {
@@ -465,7 +489,7 @@ function currentStageDescriptor() {
   }
   if (ls.picTab === 'video') {
     const vids = ls.takes.filter(t => selKindForTake(t) === 'video' && t.status === 'succeeded');
-    const chosen = vids.find(t => isTakeInUse(t, r)) || vids[0] || null;
+    const chosen = vids.find(t => r.video_take_id && t.id === r.video_take_id) || vids.find(t => isTakeInUse(t, r)) || vids[0] || null;
     if (chosen && chosen.asset_path) return { key: `vid:${chosen.id}:${chosen.asset_path}`, kind: 'video', src: mediaUrl(chosen.asset_path), poster: chosen.thumb_path ? mediaUrl(chosen.thumb_path) : '', inUse: isTakeInUse(chosen, r), take: chosen };
     return { key: `vid:none:${r.video_take_id}`, kind: 'empty', msg: 'No video take rendered yet. Click “Stage video” to generate one.', inUse: false };
   }
@@ -513,19 +537,68 @@ function updateStageMediaIfNeeded(prevKey, force = false) {
   renderUnderstage();
 }
 
+function safeJsonObj(s) {
+  if (!s || typeof s !== 'string') return {};
+  try { const v = JSON.parse(s); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; }
+}
+
+function fmtGenTimeMs(ms) {
+  const totalSec = Math.max(0, Math.round(Number(ms) / 1000));
+  const m = Math.floor(totalSec / 60), s = totalSec % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+function videoTakeMetaHtml(t) {
+  if (!t || !isVideoTake(t)) return '';
+  const meta = (t.meta_json ? safeJsonObj(t.meta_json) : null) || takeMetaCache.get(t.id) || safeJsonObj(t.meta_json);
+  const g = findGenForTake(t.id);
+  const params = g ? safeJsonObj(g.params_json) : {};
+  const te = (ls.takeExtrasMap && ls.takeExtrasMap.get(t.id)) || null;
+  const modelId = t.model || (g && g.model) || '';
+  const mInfo = (S.models || []).find(m => m.id === modelId);
+  const modelLbl = mInfo ? mInfo.label : (modelId || '—');
+  const durMs = Number(t.duration_ms || 0) || (Number(params.duration_s) > 0 ? Number(params.duration_s) * 1000 : 0);
+  const w = Number((te && te.width) || (g && g.width) || t.width || 0) || 0;
+  const h = Number((te && te.height) || (g && g.height) || t.height || 0) || 0;
+  const genMs = Number(meta.gen_time_ms || 0) || 0;
+  const costMic = Number(meta.cost_micros || 0) || Number((te && te.cost_micros) || 0) || (Number(t.cost_cents || 0) * 10000);
+  const costBasis = `${meta.cost_basis || ''} ${meta.cost_source || ''}`;
+  const isEst = /est/i.test(costBasis);
+  const costTxt = t.provider === 'local' ? 'Free' : (costMic > 0 ? formatMoneyMicros(costMic) + (isEst ? ' · GPU est.' : '') : '—');
+  const wirePrompt = meta.compiled_prompt || t.prompt || (g && g.prompt) || '';
+  const actionRole = [meta.variant_role || params.variant_role || '', meta.video_action || meta.action || params.video_action || ''].filter(Boolean).join(' · ');
+  const kv = (k, v) => `<div style="display:flex;justify-content:space-between;gap:12px;padding:2px 0"><span style="color:#6d6b66">${esc(k)}</span><b style="font-weight:600;color:#262524;text-align:right">${esc(v)}</b></div>`;
+  return `<div class="sb-ls-vidmeta" style="flex:1 1 100%;background:#ffffff;border:1px solid #e5e3de;border-radius:8px;padding:9px 12px;margin-top:4px;font-size:11.5px;max-width:640px">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 22px">
+      ${kv('Model', modelLbl)}
+      ${durMs > 0 ? kv('Duration', (durMs / 1000).toFixed(2) + 's') : ''}
+      ${w > 0 && h > 0 ? kv('Dimensions', `${w}×${h}px`) : ''}
+      ${genMs > 0 ? kv('Generation Time', fmtGenTimeMs(genMs)) : ''}
+      ${kv('Cost', costTxt)}
+    </div>
+    ${actionRole ? `<div style="color:#6d6b66;font-size:11px;margin-top:4px">${esc(actionRole)}</div>` : ''}
+    ${wirePrompt ? `<details style="margin-top:6px"><summary style="cursor:pointer;font-weight:600;color:#3f3e3b;font-size:11.5px">Wire prompt</summary><pre style="white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:1.45;background:#f7f6f9;border:1px solid #e7e5e0;border-radius:6px;padding:8px;margin:6px 0 0;max-height:210px;overflow:auto;color:#222">${esc(wirePrompt)}</pre></details>` : ''}
+  </div>`;
+}
+
 function renderUnderstage() {
   if (!ls) return;
   const el = ls.overlay.querySelector('#sb-ls-understage');
   if (!el) return;
   const r = ls.sv.row;
   const t = selectedTake();
+  const d = currentStageDescriptor();
+  const metaTake = (d && d.take && isVideoTake(d.take)) ? d.take : (t && isVideoTake(t) ? t : null);
   const showInUse = ls.tab === 'takes' ? (t && isTakeInUse(t, r)) : (r.video_take_id || r.frame_take_id || r.sketch_take_id || ls.takes.some(x => x.in_use === 1));
   el.innerHTML = `
-    <div style="display:flex;gap:6px;flex-wrap:wrap">
-      ${ls.tab === 'details' ? `<button type="button" class="sb-ls-btn" data-ls-under="animate">${icon('video', 12)} Animate to video</button>` : ''}
-      ${ls.tab === 'details' && t ? `<button type="button" class="sb-ls-btn" data-ls-under="details-to-takes">Open in Takes tab</button>` : ''}
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;width:100%">
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${ls.tab === 'details' ? `<button type="button" class="sb-ls-btn" data-ls-under="animate">${icon('video', 12)} Animate to video</button>` : ''}
+        ${ls.tab === 'details' && t ? `<button type="button" class="sb-ls-btn" data-ls-under="details-to-takes">Open in Takes tab</button>` : ''}
+      </div>
+      <span class="sb-ls-inuse-check">${showInUse ? `${icon('check', 14)} In use` : ''}</span>
     </div>
-    <span class="sb-ls-inuse-check">${showInUse ? `${icon('check', 14)} In use` : ''}</span>
+    ${metaTake ? videoTakeMetaHtml(metaTake) : ''}
   `;
   el.querySelectorAll('[data-ls-under]').forEach(b => {
     b.addEventListener('click', () => {
@@ -660,6 +733,7 @@ function renderTakeCardsSection() {
       <div class="sb-ls-takes-hdr"><span>TAKES ${ls.takes.length}</span><button type="button" class="sb-ls-takes-plus" id="sb-ls-add-take" title="Generate a new take">+</button></div>
       <div class="sb-ls-take-filters">
         ${[['', 'All'], ['frame', 'Frame'], ['video', 'Video'], ['sketch', 'Sketch']].map(([k, l]) => `<button type="button" class="sb-ls-tf ${activeFilterKey === k ? 'active' : ''}" data-ls-kf="${k}">${l}</button>`).join('')}
+        ${ls.takes.filter(x => isVideoTake(x) && x.status === 'succeeded' && x.asset_path).length >= 2 ? `<button type="button" class="sb-ls-tf" id="sb-ls-compare-vid" title="Sync-play and compare recent video takes side by side" style="margin-left:auto">Compare motion variants</button>` : ''}
       </div>
       <div class="sb-ls-takes-grid" id="sb-ls-takes-grid">
         ${cards.length ? cards.map(t => {
@@ -676,6 +750,7 @@ function renderTakeCardsSection() {
             </div>
             <div class="sb-ls-tcard-cap">
               <span class="sb-ls-tcard-lbl" title="${esc(t.model || '')}">${esc((t.label || t.kind || 'take').slice(0, 26))}</span>
+              ${canRun && isVideoTake(t) ? `<button type="button" class="sb-ls-tf" data-ls-vidset="${esc(g.id)}" title="Video generation settings">⚙</button>` : ''}
               ${canRun ? `<button type="button" class="sb-ls-tf" data-ls-run-gen="${esc(g.id)}" title="Run this staged generation now" style="color:#166c44;font-weight:600">Run</button>` : ''}
               <button type="button" class="sb-ls-tcard-more" data-ls-tmenu="${esc(t.id)}" title="Take actions">⋯</button>
             </div>
@@ -687,6 +762,29 @@ function renderTakeCardsSection() {
 
     sideTop.querySelectorAll('[data-ls-close]').forEach(b => b.addEventListener('click', closeLargeShot));
     sideTop.querySelector('#sb-ls-add-take').addEventListener('click', openAddTakeModal);
+    const cmpBtn = sideTop.querySelector('#sb-ls-compare-vid');
+    if (cmpBtn) cmpBtn.onclick = async () => {
+      const vids = ls.takes.filter(x => isVideoTake(x) && x.status === 'succeeded' && x.asset_path).slice().sort((a, b) => (b.created_ns || 0) - (a.created_ns || 0)).slice(0, 4);
+      const items = vids.map(t => {
+        const meta = safeJsonObj(t.meta_json);
+        return { url: mediaUrl(t.asset_path), label: meta.variant_role || t.label || 'Video take', poster: t.thumb_path ? mediaUrl(t.thumb_path) : '', nodeId: '', takeId: t.id };
+      });
+      try {
+        const mod = await import('./video_actions.js');
+        if (mod && typeof mod.openCompareVideosModal === 'function') mod.openCompareVideosModal(items);
+        else toast('Compare modal is unavailable', true);
+      } catch (e) { toast(e.message || 'Could not open video comparison', true, 5000); }
+    };
+    sideTop.querySelectorAll('[data-ls-vidset]').forEach(b => {
+      b.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          const mod = await import('./cv_video_panel.js');
+          if (mod && typeof mod.openVideoGenSettings === 'function') mod.openVideoGenSettings(b.dataset.lsVidset);
+          else toast('Video settings panel is unavailable', true);
+        } catch (err) { toast(err.message || 'Could not open video settings', true, 5000); }
+      });
+    });
     sideTop.querySelectorAll('[data-ls-kf]').forEach(b => {
       b.addEventListener('click', () => {
         ls.kindFilter = b.dataset.lsKf;
@@ -873,26 +971,48 @@ function downloadSelectedTake(t) {
 }
 
 async function showTakeOnCanvas(t) {
-  if (!ls || !ls.sv) return;
+  if (!ls || !ls.sv || !t) return;
   const r = ls.sv.row;
   const sceneId = r.scene_id;
   const shotId = ls.shotId;
   try {
-    const cv = await api(`/api/v1/canvases/by-scene/${sceneId}`);
+    const cv = await api(`/api/v1/canvases/by-scene/${encodeURIComponent(sceneId)}`);
     const nodes = (cv && cv.nodes) || [];
-    const node = (t && nodes.find(n => n.ref_id === t.id)) || nodes.find(n => n.kind === 'shot_card' && n.ref_id === shotId);
-    if (!node) { toast('This take is not placed on the scene canvas yet (use Show on canvas after staging with placement on)', true, 4200); return; }
+    const canvasId = (cv && cv.canvas && cv.canvas.id) || (cv && cv.id) || '';
+    let node = nodes.find(n => n.ref_id === t.id && n.kind !== 'shot_card') || nodes.find(n => n.ref_id === t.id) || null;
+    if (!node) {
+      if (!canvasId) { toast('Scene canvas id unavailable', true, 4200); return; }
+      const scNode = nodes.find(n => n.kind === 'shot_card' && n.ref_id === shotId);
+      let nx = scNode ? Number(scNode.x || 0) + Number(scNode.w || 390) + 70 : 80;
+      let ny = scNode ? Number(scNode.y || 0) : 80;
+      const overlaps = (x, y) => nodes.some(o => x < Number(o.x || 0) + Number(o.w || 390) + 16 && x + 390 + 16 > Number(o.x || 0) && y < Number(o.y || 0) + Number(o.h || 275) + 16 && y + 275 + 16 > Number(o.y || 0));
+      let guard = 0;
+      while (overlaps(nx, ny) && guard < 60) { ny += 300; guard++; }
+      if (guard >= 60) {
+        nx = Math.max(80, ...nodes.map(o => Number(o.x || 0) + Number(o.w || 390))) + 70;
+        ny = 80;
+      }
+      const nid = 'nd_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+      const kind = isVideoTake(t) ? 'gen_video' : 'gen_frame';
+      const res = await api(`/api/v1/canvases/${encodeURIComponent(canvasId)}/batches`, 'POST', {
+        base_rev: -1,
+        client_op_id: 'op_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8),
+        ops: [{ op: 'add', id: nid, kind, ref_id: t.id, title: t.label || (isVideoTake(t) ? 'Video take' : 'Frame take'), body: t.asset_path || '', x: nx, y: ny, w: 390, h: 275 }],
+      });
+      node = (res && res.nodes && res.nodes.find(n => n.id === nid)) || { id: nid, canvas_id: canvasId, scene_id: sceneId, kind, ref_id: t.id, x: nx, y: ny, w: 390, h: 275 };
+      toast('Take placed on scene canvas');
+    }
     closeLargeShot();
     S.activeSceneId = sceneId;
     S.canvasSel = new Set([node.id]);
     if (window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('canvas');
     S.canvasSel = new Set([node.id]);
-    const z = S.canvasCam.zoom || 0.78;
-    S.canvasCam.x = (Number(node.x) + Number(node.w || 390) / 2) - 330 / z;
-    S.canvasCam.y = (Number(node.y) + Number(node.h || 275) / 2) - 240 / z;
-    const m = await import('./views_canvas.js').catch(() => null);
-    if (m && m.requestCanvasDraw) m.requestCanvasDraw();
-  } catch (e) { toast(e.message, true, 4500); }
+    window.dispatchEvent(new CustomEvent('flick:locate-node', { detail: { nodeId: node.id, sceneId, canvasId: node.canvas_id || canvasId } }));
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('flick:locate-node', { detail: { nodeId: node.id, sceneId, canvasId: node.canvas_id || canvasId } }));
+      window.dispatchEvent(new CustomEvent('flick:refresh-canvas'));
+    }, 180);
+  } catch (e) { toast(e.message || 'Could not place take on canvas', true, 5000); }
 }
 
 async function retryTake(t, reuseSeed) {
@@ -923,6 +1043,39 @@ async function retryTake(t, reuseSeed) {
 }
 
 function openTrimModal(t) {
+  if (!t || (!isMp4Take(t) && !isVideoTake(t)) || !t.asset_path) { toast('Only rendered video takes can be trimmed', true); return; }
+  openVisualTrimModal(t).catch(() => openLegacyTrimModal(t));
+}
+
+async function openVisualTrimModal(t) {
+  const r = (ls && ls.sv && ls.sv.row) || {};
+  const sceneId = r.scene_id || '';
+  let canvasId = (ls && ls.canvasId) || '';
+  if (!canvasId && sceneId) {
+    try {
+      const cp = await api(`/api/v1/canvases/by-scene/${encodeURIComponent(sceneId)}`);
+      canvasId = (cp && cp.canvas && cp.canvas.id) || '';
+    } catch {}
+  }
+  const mod = await import('./video_trim.js');
+  if (!mod || typeof mod.openVideoTrimModal !== 'function') { openLegacyTrimModal(t); return; }
+  mod.openVideoTrimModal({
+    takeId: t.id,
+    assetPath: mediaUrl(t.asset_path),
+    durationMs: Number(t.duration_ms) || 0,
+    title: t.label || 'Video',
+    kind: 'video',
+    projectId: S.projectId || '',
+    canvasId: canvasId || '',
+    sceneId: sceneId || '',
+    nearNodeId: '',
+    onDone: () => {
+      if (ls) fetchCurrentData().then(() => { if (ls) { renderTakeCardsSection(); renderStageSection(); } }).catch(() => {});
+    },
+  });
+}
+
+function openLegacyTrimModal(t) {
   if (!isMp4Take(t)) { toast('Only MP4 video takes can be trimmed', true); return; }
   const maxSec = ((Number(t.duration_ms) || 5000) / 1000);
   openModal('Trim video take', `
@@ -976,6 +1129,10 @@ function openGenerateModal(initialKind, frameTake = null) {
       </div>
       <label class="field-label"><span>Model</span></label>
       <select class="sel" id="sb-gen-model" style="width:100%"></select>
+      <div id="sb-gen-dur-wrap" style="display:${kind === 'video' ? 'block' : 'none'};margin-top:8px">
+        <label class="field-label"><span>Duration</span></label>
+        <select class="sel" id="sb-gen-dur" style="width:180px"></select>
+      </div>
       <label class="field-label" style="margin-top:10px"><span id="sb-gen-prompt-lbl">Prompt</span></label>
       <textarea class="txt" id="sb-gen-prompt" style="width:100%;min-height:88px;font-size:12px"></textarea>
       <div id="sb-gen-src-wrap" style="display:${kind === 'video' ? 'block' : 'none'};margin-top:8px">
@@ -1000,12 +1157,30 @@ function openGenerateModal(initialKind, frameTake = null) {
     const pTa = root.querySelector('#sb-gen-prompt');
     const pLbl = root.querySelector('#sb-gen-prompt-lbl');
     const srcWrap = root.querySelector('#sb-gen-src-wrap');
+    const durWrap = root.querySelector('#sb-gen-dur-wrap');
+    const durEl = root.querySelector('#sb-gen-dur');
+    let durS = Number(r.duration_ms || 0) > 0 ? Math.round(Number(r.duration_ms) / 1000) : 5;
+
+    const syncDurSelect = (keepVal) => {
+      const m = (S.models || []).find(x => x.id === mSel.value);
+      const prev = keepVal && durEl.value ? parseInt(durEl.value, 10) : durS;
+      durEl.innerHTML = stageVideoDurationsHtml(m, prev);
+      durS = parseInt(durEl.value || '5', 10) || 5;
+    };
+    const refreshModelOptions = (keepCurrent) => {
+      const cur = keepCurrent && mSel.value ? mSel.value : defaultModelId(kind, kind === 'video' ? ((S.bundle && S.bundle.project && S.bundle.project.video_model) || '') : '');
+      mSel.innerHTML = modelOptionsHtml(kind, cur, { durationMs: durS * 1000 });
+      if (cur && Array.from(mSel.options).some(o => o.value === cur && !o.disabled)) mSel.value = cur;
+      syncDurSelect(true);
+    };
 
     const fillModelAndPrompt = () => {
-      mSel.innerHTML = modelOptionsHtml(kind, defaultModelId(kind));
+      syncDurSelect(false);
+      refreshModelOptions(false);
       pTa.value = kind === 'video' ? (ls.sv.motion_prompt || r.action || r.description || '') : (ls.sv.prompt_preview || r.description || '');
       pLbl.textContent = kind === 'video' ? 'Motion prompt' : 'Image prompt';
       srcWrap.style.display = kind === 'video' ? 'block' : 'none';
+      durWrap.style.display = kind === 'video' ? 'block' : 'none';
       const guideBtn = root.querySelector('#sb-gen-guide');
       if (guideBtn) guideBtn.style.display = kind === 'video' ? '' : 'none';
       root.querySelectorAll('#sb-gen-kind .seg-btn').forEach(b => {
@@ -1018,9 +1193,20 @@ function openGenerateModal(initialKind, frameTake = null) {
     const updCost = () => {
       const m = (S.models || []).find(x => x.id === mSel.value);
       const cEl = root.querySelector('#sb-gen-cost');
-      if (cEl) cEl.textContent = m ? (m.est_cost_cents ? `Est. ${m.est_cost_cents}¢` : 'Free · local') : '';
+      if (!cEl) return;
+      if (!m) { cEl.textContent = ''; return; }
+      if (m.provider === 'local') { cEl.textContent = 'Free · local'; return; }
+      const est = estimateModelCostMicros(m, (kind === 'video' ? durS : 5) * 1000);
+      if (m.kind === 'video') {
+        if (est <= 0) cEl.textContent = 'Quote unavailable';
+        else if (m.pricing_mode === 'hourly_pod') cEl.textContent = `${formatMoneyMicros(est)} GPU est. · ${formatMoneyMicros(Number(m.pod_hourly_rate_micros) || 1090000)}/hr pod`;
+        else cEl.textContent = `~${formatMoneyMicros(est)}`;
+      } else {
+        cEl.textContent = modelCostRangeLabel(m);
+      }
     };
-    mSel.addEventListener('change', updCost);
+    mSel.addEventListener('change', () => { syncDurSelect(true); updCost(); });
+    durEl.addEventListener('change', () => { durS = parseInt(durEl.value || '5', 10) || 5; refreshModelOptions(true); updCost(); });
     root.querySelectorAll('#sb-gen-kind .seg-btn').forEach(b => {
       b.addEventListener('click', () => { kind = b.dataset.gk; fillModelAndPrompt(); });
     });
@@ -1031,6 +1217,13 @@ function openGenerateModal(initialKind, frameTake = null) {
     root.querySelector('#sb-gen-go').onclick = async () => {
       const m = (S.models || []).find(x => x.id === mSel.value);
       if (!m) { toast('Choose an available model', true); return; }
+      if (!m.available) { toast(m.kind === 'video' ? (videoUnavailableReason(m) || m.label + ' unavailable') : (m.label + ' unavailable — check Settings'), true, 5000); return; }
+      if (m.provider === 'runpod_pod') {
+        try {
+          const prf = await import('./prompt_refine_ui.js');
+          if (prf && typeof prf.ensurePodTermsForModel === 'function' && !(await prf.ensurePodTermsForModel(m.id))) return;
+        } catch (e) { toast(e.message || 'Could not verify model terms', true, 5000); return; }
+      }
       const promptTxt = pTa.value.trim();
       const item = {
         kind, shot_id: ls.shotId, scene_id: r.scene_id, prompt: promptTxt,
@@ -1039,6 +1232,7 @@ function openGenerateModal(initialKind, frameTake = null) {
       if (kind === 'video') {
         const srcVal = root.querySelector('#sb-gen-src').value;
         if (srcVal) item.source_take_id = srcVal;
+        item.duration_s = durS || 5;
       }
       const curShotId = ls.shotId;
       closeModal();

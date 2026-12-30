@@ -104,7 +104,8 @@ pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.
     let out: Vec<RefInputItem> = Vec.new()
     if g.provider == "local" || g.provider.is_empty() { return out }
     let p = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
-    let max_refs: i64 = if is_public_image_slug(g.model) { public_model_max_refs(g.model) } else { 8 }
+    let cat_r = models_catalog()?
+    let max_refs: i64 = if is_public_image_slug(g.model) { public_model_max_refs(g.model) } else if g.provider == "openai" || g.provider == "runpod_pod" || g.model == "minimax-h3-image" { pcat_max_refs(cat_r.view_of(), g.model) } else { 8 }
     if max_refs <= 0 { return out }
 
     let cand: Vec<RefInputItem> = Vec.new()
@@ -199,11 +200,17 @@ fn local_ref_exists(path: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn prepare_ref_jpeg_bytes(src_path: str, tag: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
+    prepare_ref_jpeg_bytes_for(src_path, tag, 1024)?
+}
+
+pub fn prepare_ref_jpeg_bytes_for(disk_path: str, tag: str, max_px: i64) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
     ensure_dir("data/media/tmp")?
+    let mp = core.clamp_i64(max_px, 256, 2560)
+    let mps = "${mp}"
     let clean_tag = safe_filename(tag)
-    let out_disk = "data/media/tmp/ref_${clean_tag}.jpg"
+    let out_disk = "data/media/tmp/ref_${clean_tag}_${mp}.jpg"
     let args: Vec<str> = Vec.new()
-    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", src_path.clone(), "-frames:v", "1", "-vf", "scale='min(1024,iw)':-2", "-q:v", "3", out_disk.clone()] { args.push(a.clone()) }
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", disk_path.clone(), "-frames:v", "1", "-vf", "scale='min(${mps},iw)':-2", "-q:v", "2", out_disk.clone()] { args.push(a.clone()) }
     run_cmd_args(args)?
     let bytes = std.sys.Fs.read(out_disk) ?? Vec.new()
     let _ = remove_quiet(out_disk)
@@ -278,14 +285,74 @@ pub fn wan_frames_for_duration(dur_ms: i64) -> i64 {
 }
 
 pub fn local_motion_vf_for_move(move_kind: str, fcount: i64) -> str {
-    let fstr = "${fcount}"
-    let dur_s = (fcount * 1000 / 24)
-    let dsec = ms_to_secs_str(dur_s)
-    if move_kind == "push_in" { return "scale=2560:1072,zoompan=z='min(zoom+0.0009,1.15)':d=${fstr}:s=1280x536:fps=24,format=yuv420p" }
-    if move_kind == "pull_out" { return "scale=2560:1072,zoompan=z='if(lte(on,0),1.18,max(1.001,zoom-0.0012))':d=${fstr}:s=1280x536:fps=24,format=yuv420p" }
-    if move_kind == "pan_left" || move_kind == "truck_left" { return "scale=1536:644,crop=1280:536:x='(iw-ow)*(1-t/${dsec})':y='(ih-oh)/2',format=yuv420p" }
-    if move_kind == "pan_right" || move_kind == "truck_right" { return "scale=1536:644,crop=1280:536:x='(iw-ow)*t/${dsec}':y='(ih-oh)/2',format=yuv420p" }
-    if move_kind == "tilt_up" { return "scale=1536:644,crop=1280:536:x='(iw-ow)/2':y='(ih-oh)*(1-t/${dsec})',format=yuv420p" }
-    if move_kind == "tilt_down" { return "scale=1536:644,crop=1280:536:x='(iw-ow)/2':y='(ih-oh)*t/${dsec}',format=yuv420p" }
-    "scale=1280:536:force_original_aspect_ratio=increase,crop=1280:536,format=yuv420p"
+    local_motion_vf_for_move_ex(move_kind, fcount, 1280, 536, "")
+}
+
+pub fn local_motion_vf_for_move_ex(move_kind: str, fcount: i64, w: i64, h: i64, speed: str) -> str {
+    let w0 = core.clamp_i64(w, 320, 1920)
+    let h0 = core.clamp_i64(h, 320, 1920)
+    let ww = w0 - (w0 % 2)
+    let hh = h0 - (h0 % 2)
+    let pw = ww * 2
+    let ph = hh * 2
+    let f = if fcount < 2 { 2 } else { fcount }
+    let fstr = "${f}"
+    let wstr = "${ww}"
+    let hstr = "${hh}"
+    let sl = core.low(speed)
+    let sp: i64 = if sl.contains("slow") { 600 } else if sl.contains("fast") || sl.contains("quick") || sl.contains("rapid") { 1500 } else { 1000 }
+    let mk = core.move_code(core.parse_move(move_kind))
+    let pre = "scale=${pw}:${ph}:force_original_aspect_ratio=increase,crop=${pw}:${ph},zoompan="
+    let tail = ":d=${fstr}:s=${wstr}x${hstr}:fps=24,format=yuv420p"
+    let center_x = "x='(iw-iw/zoom)/2'"
+    let center_y = "y='(ih-ih/zoom)/2'"
+    if mk == "push_in" {
+        let a = core.clamp_i64(150 * sp / 1000, 40, 600)
+        return "${pre}z='min(1.6,1+${a}/1000*on/${fstr})':${center_x}:${center_y}${tail}"
+    }
+    if mk == "pull_out" {
+        let a = core.clamp_i64(150 * sp / 1000, 40, 600)
+        let z0 = 1000 + a
+        return "${pre}z='max(1.0,${z0}/1000-${a}/1000*on/${fstr})':${center_x}:${center_y}${tail}"
+    }
+    let span = core.clamp_i64(sp, 400, 1000)
+    let off = (1000 - span) / 2
+    if mk == "pan_left" || mk == "truck_left" {
+        return "${pre}z='1.25':x='(iw-iw/zoom)*(${off}+${span}*(1-on/${fstr}))/1000':${center_y}${tail}"
+    }
+    if mk == "pan_right" || mk == "truck_right" {
+        return "${pre}z='1.25':x='(iw-iw/zoom)*(${off}+${span}*on/${fstr})/1000':${center_y}${tail}"
+    }
+    if mk == "tilt_up" {
+        return "${pre}z='1.25':${center_x}:y='(ih-ih/zoom)*(${off}+${span}*(1-on/${fstr}))/1000'${tail}"
+    }
+    if mk == "tilt_down" {
+        return "${pre}z='1.25':${center_x}:y='(ih-ih/zoom)*(${off}+${span}*on/${fstr})/1000'${tail}"
+    }
+    if mk == "zoom_in" {
+        let a = core.clamp_i64(300 * sp / 1000, 80, 800)
+        return "${pre}z='min(2.0,1+${a}/1000*on/${fstr})':${center_x}:${center_y}${tail}"
+    }
+    if mk == "orbit" {
+        let ox = core.clamp_i64(350 * sp / 1000, 100, 420)
+        return "${pre}z='1.3+0.05*cos(6.28318*on/${fstr})':x='(iw-iw/zoom)/2+(iw-iw/zoom)*${ox}/1000*sin(6.28318*on/${fstr})':${center_y}${tail}"
+    }
+    if mk == "arc_cross" {
+        return "${pre}z='1.2+0.15*sin(3.14159*on/${fstr})':x='(iw-iw/zoom)*(${off}+${span}*on/${fstr})/1000':${center_y}${tail}"
+    }
+    if mk == "crane" {
+        let a = core.clamp_i64(80 * sp / 1000, 20, 300)
+        return "${pre}z='1.05+${a}/1000*on/${fstr}':${center_x}:y='(ih-ih/zoom)*(1-on/${fstr})'${tail}"
+    }
+    if mk == "follow" {
+        return "${pre}z='1.3':x='(iw-iw/zoom)*(${off}+${span}*on/${fstr})/1000':${center_y}${tail}"
+    }
+    if mk == "handheld" {
+        let jx = core.clamp_i64(8 * sp / 1000, 3, 30)
+        let jx2 = jx / 2
+        let jy = core.clamp_i64(6 * sp / 1000, 2, 24)
+        let jy2 = jy / 2
+        return "${pre}z='1.2':x='(iw-iw/zoom)/2+${jx}*sin(on*1.7)+${jx2}*cos(on*2.9)':y='(ih-ih/zoom)/2+${jy}*cos(on*2.3)+${jy2}*sin(on*3.7)'${tail}"
+    }
+    "scale=${ww}:${hh}:force_original_aspect_ratio=increase,crop=${ww}:${hh},fps=24,format=yuv420p"
 }

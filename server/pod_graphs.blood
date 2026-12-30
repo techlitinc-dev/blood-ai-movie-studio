@@ -1,0 +1,542 @@
+namespace server
+
+@derive(std.Json)
+pub struct PodGraphLora {
+    pub loader_name: str = "",
+    pub strength: f64 = 1.0,
+}
+
+pub fn h3_frames_for_seconds(seconds: i64) -> i64 {
+    let s = core.clamp_i64(seconds, 1, 15)
+    let f = core.clamp_i64(s * 24, 5, 360)
+    f + ((5 - (f % 17) + 34) % 17)
+}
+
+pub fn ltx_frames_for_seconds(seconds: i64) -> i64 {
+    let s = core.clamp_i64(seconds, 2, 20)
+    let raw = core.clamp_i64(s * 24, 9, 481)
+    raw + ((1 - (raw % 8) + 8) % 8)
+}
+
+priv fn pg_aspect_ratio(aspect: str) -> f64 {
+    if aspect == "16:9" { return 16.0 / 9.0 }
+    if aspect == "9:16" { return 9.0 / 16.0 }
+    if aspect == "1:1" { return 1.0 }
+    if aspect == "4:3" { return 4.0 / 3.0 }
+    if aspect == "3:4" { return 3.0 / 4.0 }
+    if aspect == "21:9" { return 21.0 / 9.0 }
+    if aspect == "3:2" { return 3.0 / 2.0 }
+    if aspect == "2:3" { return 2.0 / 3.0 }
+    let parts = aspect.split(":")
+    if parts.len() == 2 {
+        let w = std.num.parse_f64(parts[0].trim()) ?? 0.0
+        let h = std.num.parse_f64(parts[1].trim()) ?? 0.0
+        if w > 0.0 && h > 0.0 { return w / h }
+    }
+    16.0 / 9.0
+}
+
+priv fn pg_mp32_size(aspect: str, mp: f64) -> (i64, i64) {
+    let ar = pg_aspect_ratio(aspect)
+    let m = if mp < 0.25 { 0.25 } else if mp > 20.0 { 20.0 } else { mp }
+    let px = m * 1048576.0
+    let w = (((px * ar).sqrt() / 32.0).round().to_i64()) * 32
+    let h = (((px / ar).sqrt() / 32.0).round().to_i64()) * 32
+    (w, h)
+}
+
+pub fn h3_dims_mp32(aspect: str, mp: f64) -> (i64, i64) {
+    pg_mp32_size(aspect, mp)
+}
+
+/// Returns pass-1 take dimensions on the 32-grid: `standard` ~0.5 MP, `preview` and other tiers ~0.25 MP. In 2-pass finish mode pass 2 upscales the pass-1 video latent x2 via LTXVLatentUpsampler.
+pub fn ltx_dims_mp32(aspect: str, preset: str) -> (i64, i64) {
+    if preset == "standard" { return pg_mp32_size(aspect, 0.5) }
+    pg_mp32_size(aspect, 0.25)
+}
+
+pub fn h3_image_dims_4mp(aspect: str) -> (i64, i64) {
+    if aspect == "9:16" { return (1536, 2720) }
+    if aspect == "1:1" { return (2048, 2048) }
+    if aspect == "4:3" { return (2368, 1760) }
+    if aspect == "3:4" { return (1760, 2368) }
+    if aspect == "21:9" { return (3136, 1344) }
+    (2720, 1536)
+}
+
+priv fn pg_jnum(x: f64) -> str {
+    if x != x { return "1.0" }
+    let s = "${x}"
+    if s.contains("e") || s.contains("E") { return "1.0" }
+    s
+}
+
+priv fn pg_link(id: str, slot: i64) -> str {
+    "[\"${id}\",${slot}]"
+}
+
+priv fn pg_node(id: str, class_type: str, inputs: str) -> str {
+    "\"${id}\":{\"class_type\":\"${class_type}\",\"inputs\":${inputs}}"
+}
+
+priv fn pg_push(mut nodes: Vec<str>, id: str, class_type: str, inputs: str) {
+    nodes.push(pg_node(id, class_type, inputs))
+}
+
+priv fn pg_graph(nodes: Vec<str>) -> str {
+    let body = std.text.join(nodes, ",")
+    "{${body}}"
+}
+
+priv fn pg_lora_chain(mut nodes: Vec<str>, start_model: str, loras: [PodGraphLora]) -> str {
+    let model = start_model.clone()
+    for i in 0..loras.len() {
+        let l = loras[i]
+        if l.loader_name.is_empty() { continue }
+        let idx = i + 1
+        let id = "lora${idx}"
+        let ln = std.json.encode(l.loader_name)
+        let st = pg_jnum(l.strength)
+        pg_push(mut nodes, id, "LoraLoaderModelOnly", "{\"model\":${model},\"lora_name\":${ln},\"strength_model\":${st}}")
+        model = pg_link(id, 0)
+    }
+    model
+}
+
+pub fn build_h3_pod_image_graph(prompt: str, width: i64, height: i64, seed: i64, ref_names: [str], loras: [PodGraphLora]) -> str {
+    let nodes: Vec<str> = Vec.new()
+    pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"minimax_h3_image_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"}")
+    let model = pg_lora_chain(mut nodes, pg_link("unet", 0), loras)
+    pg_push(mut nodes, "clip", "CLIPLoader", "{\"clip_name\":\"qwen3vl_32b_minimax_h3_int4_convrot.safetensors\",\"type\":\"minimax\",\"device\":\"default\"}")
+    pg_push(mut nodes, "vae", "VAELoader", "{\"vae_name\":\"minimax_h3_image_vae_fp16.safetensors\"}")
+
+    let nrefs: u64 = if ref_names.len() > 16 { 16 } else { ref_names.len() }
+    let ref_extra: Vec<str> = Vec.new()
+    for i in 0..nrefs {
+        let idx = i + 1
+        let load_id = "load${idx}"
+        let scale_id = "scale${idx}"
+        pg_push(mut nodes, load_id, "LoadImage", "{\"image\":${std.json.encode(ref_names[i])}}")
+        pg_push(mut nodes, scale_id, "ImageScaleToTotalPixels", "{\"image\":${pg_link(load_id, 0)},\"upscale_method\":\"area\",\"megapixels\":4,\"resolution_steps\":32}")
+        ref_extra.push("\"images.image_${idx}\":${pg_link(scale_id, 0)}")
+    }
+    let extra_frag = if ref_extra.len() > 0 { ",${std.text.join(ref_extra, ",")}" } else { "" }
+    pg_push(mut nodes, "cond", "MiniMaxH3ImageConditioning", "{\"clip\":[\"clip\",0],\"vae\":[\"vae\",0],\"prompt\":${std.json.encode(prompt)},\"width\":${width},\"height\":${height}${extra_frag}}")
+    pg_push(mut nodes, "neg", "ConditioningZeroOut", "{\"conditioning\":[\"cond\",0]}")
+    pg_push(mut nodes, "ks", "KSampler", "{\"model\":${model},\"seed\":${seed},\"steps\":6,\"cfg\":1.0,\"sampler_name\":\"euler\",\"scheduler\":\"simple\",\"denoise\":1.0,\"positive\":[\"cond\",0],\"negative\":[\"neg\",0],\"latent_image\":[\"cond\",1]}")
+    pg_push(mut nodes, "decode", "VAEDecode", "{\"samples\":[\"ks\",0],\"vae\":[\"vae\",0]}")
+    pg_push(mut nodes, "save", "SaveImage", "{\"images\":[\"decode\",0],\"filename_prefix\":\"flicklong/podimg\"}")
+    pg_graph(nodes)
+}
+
+pub fn build_h3_pod_still_graph(prompt: str, width: i64, height: i64, seed: i64, loras: [PodGraphLora]) -> str {
+    let nodes: Vec<str> = Vec.new()
+    pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"Minimax H3/minimax_h3_fl2va_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"}")
+    pg_push(mut nodes, "lora", "LoraLoaderModelOnly", "{\"model\":[\"unet\",0],\"lora_name\":\"MiniMax H3/Turbo/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors\",\"strength_model\":1.0}")
+    let model = pg_lora_chain(mut nodes, pg_link("lora", 0), loras)
+    pg_push(mut nodes, "clip", "CLIPLoader", "{\"clip_name\":\"qwen3vl_32b_minimax_h3_int4_convrot.safetensors\",\"type\":\"minimax\",\"device\":\"default\"}")
+    pg_push(mut nodes, "vae", "VAELoader", "{\"vae_name\":\"minimax_h3_video_vae_int8_convrot.safetensors\"}")
+    pg_push(mut nodes, "cond", "MiniMaxH3ImageToVideo", "{\"clip\":[\"clip\",0],\"vae\":[\"vae\",0],\"prompt\":${std.json.encode(prompt)},\"width\":${width},\"height\":${height},\"length\":22}")
+    pg_push(mut nodes, "guider", "BasicGuider", "{\"model\":${model},\"conditioning\":[\"cond\",0]}")
+    pg_push(mut nodes, "sampler", "KSamplerSelect", "{\"sampler_name\":\"er_sde\"}")
+    pg_push(mut nodes, "sched", "BasicScheduler", "{\"model\":${model},\"scheduler\":\"beta\",\"steps\":8,\"denoise\":1.0}")
+    pg_push(mut nodes, "noise", "RandomNoise", "{\"noise_seed\":${seed}}")
+    pg_push(mut nodes, "samp", "SamplerCustomAdvanced", "{\"noise\":[\"noise\",0],\"guider\":[\"guider\",0],\"sampler\":[\"sampler\",0],\"sigmas\":[\"sched\",0],\"latent_image\":[\"cond\",1]}")
+    pg_push(mut nodes, "split", "LTXVSeparateAVLatent", "{\"av_latent\":[\"samp\",0]}")
+    pg_push(mut nodes, "decode", "VAEDecode", "{\"samples\":[\"split\",0],\"vae\":[\"vae\",0]}")
+    pg_push(mut nodes, "frame", "ImageFromBatch", "{\"image\":[\"decode\",0],\"batch_index\":11,\"length\":1}")
+    pg_push(mut nodes, "save", "SaveImage", "{\"images\":[\"frame\",0],\"filename_prefix\":\"flicklong/podstill\"}")
+    pg_graph(nodes)
+}
+
+priv fn build_h3_pod_video_graph(prompt: str, width: i64, height: i64, length: i64, seed: i64, first_frame_name: str, last_frame_name: str, loras: [PodGraphLora]) -> str {
+    build_h3_pod_video_graph_opts(prompt, width, height, length, seed, first_frame_name, last_frame_name, loras, 8)
+}
+
+/// last_frame_name non-empty is passed only after caller verified last_frame input in /object_info
+pub fn build_h3_pod_video_graph_opts(prompt: str, width: i64, height: i64, length: i64, seed: i64, first_frame_name: str, last_frame_name: str, loras: [PodGraphLora], steps: i64) -> str {
+    let nodes: Vec<str> = Vec.new()
+    pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"Minimax H3/minimax_h3_fl2va_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"}")
+    pg_push(mut nodes, "lora", "LoraLoaderModelOnly", "{\"model\":[\"unet\",0],\"lora_name\":\"MiniMax H3/Turbo/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors\",\"strength_model\":1.0}")
+    let model = pg_lora_chain(mut nodes, pg_link("lora", 0), loras)
+    pg_push(mut nodes, "clip", "CLIPLoader", "{\"clip_name\":\"qwen3vl_32b_minimax_h3_int4_convrot.safetensors\",\"type\":\"minimax\",\"device\":\"default\"}")
+    pg_push(mut nodes, "vae", "VAELoader", "{\"vae_name\":\"minimax_h3_video_vae_int8_convrot.safetensors\"}")
+    pg_push(mut nodes, "avae", "VAELoader", "{\"vae_name\":\"minimax_h3_audio_vae_fp32.safetensors\"}")
+
+    let frame_frag: Vec<str> = Vec.new()
+    if !first_frame_name.is_empty() {
+        pg_push(mut nodes, "start_load", "LoadImage", "{\"image\":${std.json.encode(first_frame_name)}}")
+        pg_push(mut nodes, "start_scale", "ImageScale", "{\"image\":[\"start_load\",0],\"upscale_method\":\"lanczos\",\"width\":${width},\"height\":${height},\"crop\":\"center\"}")
+        frame_frag.push("\"first_frame\":[\"start_scale\",0]")
+    }
+    if !last_frame_name.is_empty() {
+        pg_push(mut nodes, "end_load", "LoadImage", "{\"image\":${std.json.encode(last_frame_name)}}")
+        pg_push(mut nodes, "end_scale", "ImageScale", "{\"image\":[\"end_load\",0],\"upscale_method\":\"lanczos\",\"width\":${width},\"height\":${height},\"crop\":\"center\"}")
+        frame_frag.push("\"last_frame\":[\"end_scale\",0]")
+    }
+    let frame_extra = if frame_frag.len() > 0 { ",${std.text.join(frame_frag, ",")}" } else { "" }
+    let s_seed = core.clamp_i64(seed, 0, 9007199254740991)
+    let st = if steps <= 0 { 8 } else { steps }
+    pg_push(mut nodes, "cond", "MiniMaxH3ImageToVideo", "{\"clip\":[\"clip\",0],\"vae\":[\"vae\",0],\"prompt\":${std.json.encode(prompt)},\"width\":${width},\"height\":${height},\"length\":${length}${frame_extra}}")
+    pg_push(mut nodes, "guider", "BasicGuider", "{\"model\":${model},\"conditioning\":[\"cond\",0]}")
+    pg_push(mut nodes, "sampler", "KSamplerSelect", "{\"sampler_name\":\"er_sde\"}")
+    pg_push(mut nodes, "sched", "BasicScheduler", "{\"model\":${model},\"scheduler\":\"beta\",\"steps\":${st},\"denoise\":1.0}")
+    pg_push(mut nodes, "noise", "RandomNoise", "{\"noise_seed\":${s_seed}}")
+    pg_push(mut nodes, "samp", "SamplerCustomAdvanced", "{\"noise\":[\"noise\",0],\"guider\":[\"guider\",0],\"sampler\":[\"sampler\",0],\"sigmas\":[\"sched\",0],\"latent_image\":[\"cond\",1]}")
+    pg_push(mut nodes, "decode", "VAEDecode", "{\"samples\":[\"samp\",0],\"vae\":[\"vae\",0]}")
+    pg_push(mut nodes, "adecode", "VAEDecodeAudio", "{\"samples\":[\"samp\",0],\"vae\":[\"avae\",0]}")
+    pg_push(mut nodes, "save", "VHS_VideoCombine", "{\"images\":[\"decode\",0],\"audio\":[\"adecode\",0],\"filename_prefix\":\"flicklong/podvid\",\"frame_rate\":24.0,\"loop_count\":0,\"format\":\"video/h264-mp4\",\"pingpong\":false,\"save_output\":true,\"pix_fmt\":\"yuv420p\",\"crf\":17,\"save_metadata\":true,\"trim_to_audio\":false}")
+    pg_graph(nodes)
+}
+
+pub fn build_h3_ref_video_graph(prompt: str, width: i64, height: i64, length: i64, seed: i64, img_names: [str], vid_names: [str], vid_has_audio: [bool], aud_names: [str], loras: [PodGraphLora], steps: i64, ref_image_size: str) -> str {
+    let nodes: Vec<str> = Vec.new()
+    pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"Minimax H3/minimax_h3_ref2va_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"}")
+    pg_push(mut nodes, "rlora", "LoraLoaderModelOnly", "{\"model\":[\"unet\",0],\"lora_name\":\"minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors\",\"strength_model\":1.0}")
+    let model = pg_lora_chain(mut nodes, pg_link("rlora", 0), loras)
+    pg_push(mut nodes, "clip", "CLIPLoader", "{\"clip_name\":\"qwen3vl_32b_minimax_h3_int4_convrot.safetensors\",\"type\":\"minimax\",\"device\":\"default\"}")
+    pg_push(mut nodes, "vae", "VAELoader", "{\"vae_name\":\"minimax_h3_video_vae_int8_convrot.safetensors\"}")
+    pg_push(mut nodes, "avae", "VAELoader", "{\"vae_name\":\"minimax_h3_audio_vae_fp32.safetensors\"}")
+
+    let n_img = if img_names.len() > 9 { 9 } else { img_names.len() }
+    let n_vid = if vid_names.len() > 3 { 3 } else { vid_names.len() }
+    let n_aud = if aud_names.len() > 3 { 3 } else { aud_names.len() }
+
+    for i in 0..n_img {
+        let lid = "rimg${i}"
+        pg_push(mut nodes, lid, "LoadImage", "{\"image\":${std.json.encode(img_names[i])}}")
+    }
+    for k in 0..n_vid {
+        let vid_id = "rvid${k}"
+        let comp_id = "rgvc${k}"
+        pg_push(mut nodes, vid_id, "LoadVideo", "{\"file\":${std.json.encode(vid_names[k])}}")
+        pg_push(mut nodes, comp_id, "GetVideoComponents", "{\"video\":${pg_link(vid_id, 0)}}")
+    }
+    for j in 0..n_aud {
+        let aid = "raud${j}"
+        pg_push(mut nodes, aid, "LoadAudio", "{\"audio\":${std.json.encode(aud_names[j])}}")
+    }
+
+    let cond_frag: Vec<str> = Vec.new()
+    for i in 0..n_img {
+        cond_frag.push("\"ref_images.ref_image_${i}\":${pg_link("rimg${i}", 0)}")
+    }
+    for k in 0..n_vid {
+        cond_frag.push("\"ref_videos.ref_video_${k}\":${pg_link("rgvc${k}", 0)}")
+        let has_snd = if k < vid_has_audio.len() { vid_has_audio[k] } else { false }
+        if has_snd {
+            cond_frag.push("\"ref_video_audios.ref_video_audio_${k}\":${pg_link("rgvc${k}", 1)}")
+        }
+    }
+    for j in 0..n_aud {
+        cond_frag.push("\"ref_audios.ref_audio_${j}\":${pg_link("raud${j}", 0)}")
+    }
+
+    let cond_extra = if cond_frag.len() > 0 { ",${std.text.join(cond_frag, ",")}" } else { "" }
+    let ris = if ref_image_size == "max" { "max" } else { "match" }
+    let s_seed = core.clamp_i64(seed, 0, 9007199254740991)
+    let st = if steps <= 0 { 8 } else { steps }
+    pg_push(mut nodes, "cond", "MiniMaxH3ReferenceToVideo", "{\"clip\":[\"clip\",0],\"vae\":[\"vae\",0],\"audio_vae\":[\"avae\",0],\"prompt\":${std.json.encode(prompt)},\"width\":${width},\"height\":${height},\"length\":${length},\"ref_image_size\":${std.json.encode(ris)}${cond_extra}}")
+    pg_push(mut nodes, "guider", "BasicGuider", "{\"model\":${model},\"conditioning\":[\"cond\",0]}")
+    pg_push(mut nodes, "sampler", "KSamplerSelect", "{\"sampler_name\":\"res_multistep\"}")
+    pg_push(mut nodes, "sched", "BasicScheduler", "{\"model\":${model},\"scheduler\":\"simple\",\"steps\":${st},\"denoise\":1.0}")
+    pg_push(mut nodes, "noise", "RandomNoise", "{\"noise_seed\":${s_seed}}")
+    pg_push(mut nodes, "samp", "SamplerCustomAdvanced", "{\"noise\":[\"noise\",0],\"guider\":[\"guider\",0],\"sampler\":[\"sampler\",0],\"sigmas\":[\"sched\",0],\"latent_image\":[\"cond\",1]}")
+    pg_push(mut nodes, "decode", "VAEDecode", "{\"samples\":[\"samp\",0],\"vae\":[\"vae\",0]}")
+    pg_push(mut nodes, "adecode", "VAEDecodeAudio", "{\"samples\":[\"samp\",0],\"vae\":[\"avae\",0]}")
+    pg_push(mut nodes, "save", "VHS_VideoCombine", "{\"images\":[\"decode\",0],\"audio\":[\"adecode\",0],\"filename_prefix\":\"flicklong/podrefvid\",\"frame_rate\":24.0,\"loop_count\":0,\"format\":\"video/h264-mp4\",\"pingpong\":false,\"save_output\":true,\"pix_fmt\":\"yuv420p\",\"crf\":17,\"save_metadata\":true,\"trim_to_audio\":false}")
+    pg_graph(nodes)
+}
+
+/// Appends the `<Picture i>` / `<Video k>` / `<Audio j>` legend in MiniMaxH3ReferenceToVideo presentation order.
+/// Every video soundtrack emits an `<Audio j>` item before its `<Video k>` item, and standalone audios follow all videos.
+pub fn h3_ref_prompt_legend(prompt: str, n_images: i64, vid_has_audio: [bool], n_aud: i64) -> str {
+    let n_img: u64 = if n_images <= 0 { 0 } else if n_images > 9 { 9 } else { n_images.to_u64() }
+    let n_vid: u64 = if vid_has_audio.len() > 3 { 3 } else { vid_has_audio.len() }
+    let n_a: u64 = if n_aud <= 0 { 0 } else if n_aud > 3 { 3 } else { n_aud.to_u64() }
+    let segs: Vec<str> = Vec.new()
+    for i in 0..n_img {
+        segs.push("<Picture ${i + 1}> = image ref ${i + 1}")
+    }
+    let audio_ord: i64 = 0
+    for k in 0..n_vid {
+        let has_snd = vid_has_audio[k]
+        if has_snd {
+            audio_ord += 1
+            segs.push("<Audio ${audio_ord}> = soundtrack of <Video ${k + 1}>")
+        }
+        segs.push("<Video ${k + 1}> = video ref ${k + 1}")
+    }
+    for j in 0..n_a {
+        audio_ord += 1
+        segs.push("<Audio ${audio_ord}> = audio ref ${j + 1}")
+    }
+    if segs.is_empty() { return prompt.clone() }
+    let body = std.text.join(segs, "; ")
+    if prompt.trim().is_empty() { return "References: ${body}" }
+    "${prompt}\nReferences: ${body}"
+}
+
+@derive(std.Json)
+priv struct H3Mention {
+    pub token: str = "",
+    pub kind: str = "",
+    pub index: i64 = 0,
+    pub name: str = "",
+    pub label: str = "",
+    pub slot_index: i64 = -1,
+}
+
+priv fn pg_h3_mention_tag(m: H3Mention, n_vid_soundtracks: i64) -> str {
+    if m.index < 0 { return "" }
+    if m.kind == "image" { return "<Picture ${m.index + 1}>" }
+    if m.kind == "video" { return "<Video ${m.index + 1}>" }
+    if m.kind == "audio" {
+        let nvs = if n_vid_soundtracks > 0 { n_vid_soundtracks } else { 0 }
+        return "<Audio ${nvs + m.index + 1}>"
+    }
+    ""
+}
+
+priv fn pg_h3_mention_desc(m: H3Mention) -> str {
+    if m.kind == "image" { return "image ref ${m.index + 1}" }
+    if m.kind == "video" { return "video ref ${m.index + 1}" }
+    "audio ref ${m.index + 1}"
+}
+
+/// mention_map_json is a JSON array of {"token": "@Name", "kind": "image"|"video"|"audio", "index": 0}
+/// where `index` is the 0-based slot index of that kind (`slot_index`, `name`/`label` also accepted). Replaces each token with the exact model tag;
+/// standalone audio `index` i maps to `<Audio (n_vid_soundtracks + i + 1)>` since all video soundtracks precede standalone audios.
+priv fn pg_is_word_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn pg_replace_mention_bounded(text: str, tok: str, tag: str) -> str {
+    if tok.is_empty() { return text.clone() }
+    let tb = std.bytes.of_str(tok)
+    let tl = tb.len()
+    let src = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    let mut_p: u64 = 0
+    while mut_p < n {
+        let can = n - mut_p >= tl
+        let matched = if can {
+            let eq = true
+            for k in 0..tl {
+                if src[mut_p + k] != tb[k] { eq = false }
+            }
+            eq
+        } else { false }
+        if matched {
+            let after = mut_p + tl
+            let end_ok = if after >= n { true } else { !pg_is_word_byte(src[after]) }
+            if end_ok {
+                out.push_str(tag)
+                mut_p = after
+                continue
+            }
+        }
+        out.push_byte(src[mut_p])
+        mut_p += 1
+    }
+    let res = out.to_str() catch { _ => text.clone() }
+    res
+}
+
+pub fn map_mentions_to_h3_refs(user_prompt: str, mention_map_json: str, n_vid_soundtracks: i64) -> str {
+    let parsed: Vec<H3Mention> = if mention_map_json.trim().is_empty() { Vec.new() } else { std.json.decode<Vec<H3Mention>>(mention_map_json) catch { _ => Vec.new() } }
+    let sorted: Vec<H3Mention> = Vec.new()
+    for m in parsed {
+        let tok = if !m.token.is_empty() { m.token.clone() } else if !m.name.is_empty() { m.name.clone() } else { m.label.clone() }
+        let idx = if m.slot_index >= 0 { m.slot_index } else { m.index }
+        let kind_s = if m.kind == "picture" { "image" } else { m.kind.clone() }
+        if tok.is_empty() || idx < 0 { continue }
+        if kind_s != "image" && kind_s != "video" && kind_s != "audio" { continue }
+        let item = H3Mention { token: tok.clone(), kind: kind_s.clone(), index: idx }
+        let ins = sorted.len()
+        for j in 0..sorted.len() {
+            let sjt = sorted[j].token.len()
+            if sjt < item.token.len() {
+                ins = j
+                break
+            }
+        }
+        sorted.push(item.clone())
+        let k = sorted.len() - 1
+        while k > ins {
+            sorted[k] = sorted[k - 1].clone()
+            k -= 1
+        }
+        sorted[ins] = item
+    }
+
+    let out = user_prompt.clone()
+    for m in sorted {
+        let tag = pg_h3_mention_tag(m, n_vid_soundtracks)
+        if tag.is_empty() { continue }
+        out = pg_replace_mention_bounded(out, m.token, tag)
+    }
+
+    let segs: Vec<str> = Vec.new()
+    let seen_tags: Vec<str> = Vec.new()
+    for m in sorted {
+        let tag = pg_h3_mention_tag(m, n_vid_soundtracks)
+        if tag.is_empty() || seen_tags.contains(tag) { continue }
+        seen_tags.push(tag.clone())
+        segs.push("${tag} = ${pg_h3_mention_desc(m)}")
+    }
+    if segs.is_empty() { return out }
+    let body = std.text.join(segs, "; ")
+    if out.trim().is_empty() { return "References: ${body}" }
+    "${out}\nReferences: ${body}"
+}
+
+priv fn pg_ltx_sigmas_take() -> str {
+    "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+}
+
+priv fn pg_ltx_sigmas_refine() -> str {
+    "0.85, 0.7250, 0.4219, 0.0"
+}
+
+priv fn pg_ltx_frame_pre(mut nodes: Vec<str>, key: str, w: i64, h: i64) -> str {
+    let scale_id = "${key}_${w}"
+    let pre_id = "${scale_id}_pre"
+    pg_push(mut nodes, scale_id, "ImageScale", "{\"image\":[\"${key}_load\",0],\"upscale_method\":\"lanczos\",\"width\":${w},\"height\":${h},\"crop\":\"center\"}")
+    pg_push(mut nodes, pre_id, "LTXVPreprocess", "{\"image\":${pg_link(scale_id, 0)},\"img_compression\":18}")
+    pg_link(pre_id, 0)
+}
+
+struct PgLtxPassSpec {
+    latent: str,
+    audio: str,
+    w: i64,
+    h: i64,
+    sigmas: str,
+    seed: i64,
+    strength: f64,
+    has_first: bool,
+    has_last: bool,
+}
+
+struct PgLtxAV {
+    video: str,
+    audio: str,
+}
+
+priv fn pg_ltx_pass(mut nodes: Vec<str>, p: str, model: str, spec: PgLtxPassSpec) -> PgLtxAV {
+    let pos = pg_link("cond", 0)
+    let neg = pg_link("cond", 1)
+    let lat = spec.latent.clone()
+    let st = pg_jnum(spec.strength)
+    if spec.has_first && !spec.has_last {
+        let img = pg_ltx_frame_pre(mut nodes, "first", spec.w, spec.h)
+        pg_push(mut nodes, "${p}_i2v", "LTXVImgToVideoInplace", "{\"vae\":[\"vae\",0],\"image\":${img},\"latent\":${lat},\"strength\":${st},\"bypass\":false}")
+        lat = pg_link("${p}_i2v", 0)
+    } else if spec.has_first && spec.has_last {
+        let img0 = pg_ltx_frame_pre(mut nodes, "first", spec.w, spec.h)
+        let img1 = pg_ltx_frame_pre(mut nodes, "last", spec.w, spec.h)
+        pg_push(mut nodes, "${p}_g0", "LTXVAddGuide", "{\"positive\":${pos},\"negative\":${neg},\"vae\":[\"vae\",0],\"latent\":${lat},\"image\":${img0},\"frame_idx\":0,\"strength\":${st}}")
+        let g0 = "${p}_g0"
+        let g1 = "${p}_g1"
+        pg_push(mut nodes, g1, "LTXVAddGuide", "{\"positive\":${pg_link(g0, 0)},\"negative\":${pg_link(g0, 1)},\"vae\":[\"vae\",0],\"latent\":${pg_link(g0, 2)},\"image\":${img1},\"frame_idx\":-1,\"strength\":${st}}")
+        pos = pg_link(g1, 0)
+        neg = pg_link(g1, 1)
+        lat = pg_link(g1, 2)
+    }
+    pg_push(mut nodes, "${p}_guider", "LTXVDualCFGGuider", "{\"model\":${model},\"positive\":${pos},\"negative\":${neg},\"video_cfg\":1,\"audio_cfg\":1}")
+    pg_push(mut nodes, "${p}_noise", "RandomNoise", "{\"noise_seed\":${spec.seed}}")
+    pg_push(mut nodes, "${p}_av", "LTXVConcatAVLatent", "{\"video_latent\":${lat},\"audio_latent\":${spec.audio}}")
+    let noise_id = "${p}_noise"
+    let guider_id = "${p}_guider"
+    let av_id = "${p}_av"
+    pg_push(mut nodes, "${p}_sample", "SamplerCustomAdvanced", "{\"noise\":${pg_link(noise_id, 0)},\"guider\":${pg_link(guider_id, 0)},\"sampler\":[\"sampler\",0],\"sigmas\":${spec.sigmas},\"latent_image\":${pg_link(av_id, 0)}}")
+    let sample_id = "${p}_sample"
+    let split_id = "${p}_split"
+    pg_push(mut nodes, split_id, "LTXVSeparateAVLatent", "{\"av_latent\":${pg_link(sample_id, 0)}}")
+    let video = pg_link(split_id, 0)
+    if spec.has_first && spec.has_last {
+        pg_push(mut nodes, "${p}_crop", "LTXVCropGuides", "{\"positive\":${pos},\"negative\":${neg},\"latent\":${video}}")
+        video = pg_link("${p}_crop", 2)
+    }
+    PgLtxAV { video, audio: pg_link(split_id, 1) }
+}
+
+priv fn pg_ltx_save(mut nodes: Vec<str>, key: str, av: PgLtxAV, prefix: str, generate_audio: bool) {
+    let dec_id = "${key}_dec"
+    let snd_id = "${key}_snd"
+    pg_push(mut nodes, dec_id, "VAEDecodeTiled", "{\"samples\":${av.video},\"vae\":[\"vae\",0],\"tile_size\":512,\"overlap\":64,\"temporal_size\":64,\"temporal_overlap\":8}")
+    let audio_frag = if generate_audio {
+        pg_push(mut nodes, snd_id, "LTXVAudioVAEDecode", "{\"samples\":${av.audio},\"audio_vae\":[\"avae\",0]}")
+        ",\"audio\":${pg_link(snd_id, 0)}"
+    } else {
+        ""
+    }
+    pg_push(mut nodes, key, "VHS_VideoCombine", "{\"images\":${pg_link(dec_id, 0)}${audio_frag},\"frame_rate\":24.0,\"loop_count\":0,\"filename_prefix\":${std.json.encode(prefix)},\"format\":\"video/h264-mp4\",\"pix_fmt\":\"yuv420p\",\"crf\":16,\"save_metadata\":true,\"trim_to_audio\":false,\"pingpong\":false,\"save_output\":true}")
+}
+
+priv fn build_ltx25_video_graph(prompt: str, negative: str, width: i64, height: i64, length: i64, seed: i64, first_frame_name: str, last_frame_name: str, loras: [PodGraphLora], finish_pass: bool) -> str {
+    build_ltx25_video_graph_opts(prompt, negative, width, height, length, seed, first_frame_name, last_frame_name, loras, finish_pass, true)
+}
+
+pub fn build_ltx25_video_graph_opts(prompt: str, negative: str, width: i64, height: i64, length: i64, seed: i64, first_frame_name: str, last_frame_name: str, loras: [PodGraphLora], finish_pass: bool, generate_audio: bool) -> str {
+    let s_seed = core.clamp_i64(seed, 0, 9007199254740991)
+    let nodes: Vec<str> = Vec.new()
+    pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors\",\"weight_dtype\":\"default\"}")
+    let model = pg_lora_chain(mut nodes, pg_link("unet", 0), loras)
+    pg_push(mut nodes, "clip", "CLIPLoader", "{\"clip_name\":\"gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors\",\"type\":\"ltxv\",\"device\":\"default\"}")
+    pg_push(mut nodes, "vae", "VAELoader", "{\"vae_name\":\"ltx-2.5-video-vae-bf16.safetensors\"}")
+    pg_push(mut nodes, "avae", "VAELoader", "{\"vae_name\":\"ltx-2.5-audio-vae-bf16.safetensors\"}")
+    pg_push(mut nodes, "pos", "CLIPTextEncode", "{\"clip\":[\"clip\",0],\"text\":${std.json.encode(prompt)}}")
+    pg_push(mut nodes, "neg", "CLIPTextEncode", "{\"clip\":[\"clip\",0],\"text\":${std.json.encode(negative)}}")
+    pg_push(mut nodes, "cond", "LTXVConditioning", "{\"positive\":[\"pos\",0],\"negative\":[\"neg\",0],\"frame_rate\":24}")
+    pg_push(mut nodes, "sampler", "KSamplerSelect", "{\"sampler_name\":\"euler_ancestral\"}")
+    pg_push(mut nodes, "sigmas1", "ManualSigmas", "{\"sigmas\":${std.json.encode(pg_ltx_sigmas_take())}}")
+    pg_push(mut nodes, "emptyV", "EmptyLTXVLatentVideo", "{\"width\":${width},\"height\":${height},\"length\":${length},\"batch_size\":1}")
+    pg_push(mut nodes, "emptyA", "LTXVEmptyLatentAudio", "{\"frames_number\":${length},\"frame_rate\":24,\"batch_size\":1,\"audio_vae\":[\"avae\",0]}")
+
+    let has_first = !first_frame_name.is_empty()
+    let has_last = has_first && !last_frame_name.is_empty()
+    if has_first {
+        pg_push(mut nodes, "first_load", "LoadImage", "{\"image\":${std.json.encode(first_frame_name)}}")
+    }
+    if has_last {
+        pg_push(mut nodes, "last_load", "LoadImage", "{\"image\":${std.json.encode(last_frame_name)}}")
+    }
+
+    let t_spec = PgLtxPassSpec {
+        latent: pg_link("emptyV", 0),
+        audio: pg_link("emptyA", 0),
+        w: width,
+        h: height,
+        sigmas: pg_link("sigmas1", 0),
+        seed: s_seed,
+        strength: 0.7,
+        has_first,
+        has_last,
+    }
+    let t = pg_ltx_pass(mut nodes, "t1", model, t_spec)
+    if !finish_pass {
+        pg_ltx_save(mut nodes, "save", t, "flicklong/podltx", generate_audio)
+        return pg_graph(nodes)
+    }
+
+    pg_push(mut nodes, "upModel", "LatentUpscaleModelLoader", "{\"model_name\":\"ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors\"}")
+    pg_push(mut nodes, "up", "LTXVLatentUpsampler", "{\"samples\":${t.video},\"upscale_model\":[\"upModel\",0],\"vae\":[\"vae\",0]}")
+    pg_push(mut nodes, "sigmas2", "ManualSigmas", "{\"sigmas\":${std.json.encode(pg_ltx_sigmas_refine())}}")
+    let f_spec = PgLtxPassSpec {
+        latent: pg_link("up", 0),
+        audio: t.audio.clone(),
+        w: width * 2,
+        h: height * 2,
+        sigmas: pg_link("sigmas2", 0),
+        seed: (s_seed + 1) % 9007199254740991,
+        strength: 1.0,
+        has_first,
+        has_last,
+    }
+    let f = pg_ltx_pass(mut nodes, "f", model, f_spec)
+    pg_ltx_save(mut nodes, "save", f, "flicklong/podltx", generate_audio)
+    pg_graph(nodes)
+}

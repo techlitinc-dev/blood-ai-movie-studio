@@ -1,0 +1,312 @@
+namespace server
+
+@derive(sql.Row)
+priv struct VjMetaRow {
+    pub meta_json: str,
+}
+
+priv fn vjt_mk_proj_scene(name: str) -> (ProjectRow, SceneRow) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let p = create_project_with_structure(CreateProjectBody { name: name.clone(), act_mode: "preset3" })?
+    let _ = q_exec(sql"UPDATE projects SET approval_mode = 'manual' WHERE id = ${p.id}")?
+    let acts = list_acts(p.id)?
+    let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. HARBOR - NIGHT" }, Vec.new())?
+    (p, sc)
+}
+
+priv fn vjt_insert_take(tid: str, pid: str, sid: str, kind: str, asset: str, thumb: str, dur_ms: i64) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = now_ns()
+    let t = TakeRow {
+        id: tid.clone(), project_id: pid.clone(), shot_id: sid.clone(), kind: kind.clone(), status: "succeeded",
+        label: "Test take", asset_path: asset.clone(), thumb_path: thumb.clone(), prompt: "", negative_prompt: "",
+        seed: 7, model: "studio_concept", provider: "local", cost_cents: 0, duration_ms: dur_ms, in_use: 1, error: "", created_ns: now,
+    }
+    let _ = q_exec(take_insert_q(t))?
+}
+
+test "Video catalog exposes H3 fast ref LTX and honest local Wan video flags" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let cat0 = models_catalog()?
+        let ltx_off = false
+        for m in cat0 {
+            if m.id == "ltx-pod-video" { ltx_off = !m.available && m.video_audio_mode == "toggle_default_on" }
+        }
+        assert ltx_off
+
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_vid_cat", runpod_vid_ep: "ep_vid_cat", hf_token: "hf_vid_cat" })?
+        let cat = models_catalog()?
+        let f_h3 = false
+        let f_fast = false
+        let f_ref = false
+        let f_ltx = false
+        let f_local = false
+        let f_wan = false
+        for m in cat {
+            if m.id == "h3-pod-video" {
+                f_h3 = m.provider == "runpod_pod" && m.kind == "video" && m.pricing_mode == "hourly_pod" && m.formats == "mp4" && m.label.contains("MiniMax H3") && m.video_audio_mode == "always" && m.supports_end_frame && m.supports_start_frame && m.supports_t2v && m.supports_t2i && m.supports_seed && !m.supports_negative && m.ref_token_style == "none" && m.max_image_refs == 0 && m.pod_hourly_rate_micros == 1090000 && m.available && m.video_durations_s.contains("15") && m.video_resolutions.contains("standard")
+            }
+            if m.id == "h3-pod-video-fast" {
+                f_fast = m.label.contains("MiniMax H3") && m.video_audio_mode == "always" && m.est_job_gpu_seconds == 75 && m.cost_usd_micros > 0
+            }
+            if m.id == "h3-pod-ref-video" {
+                f_ref = m.label.contains("MiniMax H3") && !m.supports_start_frame && !m.supports_end_frame && !m.supports_t2v && m.max_image_refs == 9 && m.max_video_refs == 3 && m.max_audio_refs == 3 && m.max_identity_refs == 9 && m.ref_token_style == "h3_typed" && m.supports_video_ref && m.supports_motion_ref && m.supports_video_edit && m.supports_dialogue_lipsync && m.video_ref_max_s == 15 && m.audio_ref_max_s == 15 && m.video_audio_mode == "always"
+            }
+            if m.id == "ltx-pod-video" {
+                f_ltx = m.provider == "runpod_pod" && m.video_audio_mode == "toggle_default_on" && m.supports_negative && m.supports_finish_pass && m.supports_t2v && m.video_durations_s.contains("20") && m.available
+            }
+            if m.id == "studio_animatic" {
+                f_local = m.label == "Studio Motion Clip (Local MP4)" && !m.supports_seed && m.max_identity_refs == 0 && m.video_audio_mode == "none" && !m.supports_end_frame && m.supports_t2v && m.video_durations_s == "[2,3,4,5,8,10]" && m.cost_usd_micros == 0 && m.note.contains("2D")
+            }
+            if m.id == "wan22-i2v" {
+                f_wan = m.supports_start_frame && !m.supports_end_frame && !m.supports_t2v && m.video_audio_mode == "none" && m.max_image_refs == 1 && m.supports_negative && m.supports_seed && m.video_durations_s == "[2,3,4,5]" && m.note.contains("81 frames") && m.est_cost_cents == 45
+            }
+        }
+        assert f_h3 && f_fast && f_ref && f_ltx && f_local && f_wan
+        assert pcat_max_refs(cat.view_of(), "h3-pod-ref-video") == 9
+        assert pcat_max_refs(cat.view_of(), "h3-pod-video") == 0
+        assert pcat_max_refs(cat.view_of(), "h3-pod-image") == 16
+
+        let w1 = estimate_item_cost_for("runpod", "wan22-i2v", "video", 1000)
+        let w5 = estimate_item_cost_for("runpod", "wan22-i2v", "video", 5000)
+        let w9 = estimate_item_cost_for("runpod", "wan22-i2v", "video", 9000)
+        assert w1 >= 10 && w1 < w5
+        assert w5 == 45 && w9 == w5
+
+        let (dw, dh) = video_dims_resolve("h3-pod-video", "16:9", "preview", "medium", 0, 0)
+        assert dw != 1280 || dh != 536
+        assert dw % 32 == 0 && dh % 32 == 0
+        assert video_out_dur_ms_for("h3-pod-video", "video", 8000) == 8000
+    }
+}
+
+test "Video prompt keeps custom motion text without shot move prefix and formats fractional seconds" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        assert fmt_sec_label(500) == "0.5"
+        assert fmt_sec_label(5000) == "5"
+        assert fmt_sec_label(5200) == "5.2"
+        let (_p, sc) = vjt_mk_proj_scene("Prompt Motion Film")?
+        let sv = create_manual_shot_full(sc.id, ShotInput { description: "Ferry departs slowly", move_kind: "push_in", move_speed: "slow", duration_ms: 500 }, "")?
+        let _ = q_exec(sql"UPDATE shots SET duration_ms = 500, move_kind = 'push_in', move_speed = 'slow' WHERE id = ${sv.row.id}")?
+        let s = get_shot(sv.row.id)?
+
+        let it1 = StageItemIn { kind: "video", motion_prompt: "Static camera, locked framing" }
+        let out1 = video_item_prompt(it1, .Some(s.clone()))
+        assert out1.starts_with("Static camera, locked framing")
+        assert !core.low(out1).contains("dolly") && !core.low(out1).contains("push in")
+        assert out1.contains("0.5s") && !out1.contains("0s continuous")
+
+        let it2 = StageItemIn { kind: "video", motion_prompt: "Maya looks up. Keep the same lighting, unchanged mood." }
+        let out2 = video_item_prompt(it2, .Some(s.clone()))
+        assert out2.starts_with("Maya looks up.")
+        assert !out2.contains("character design consistent")
+
+        let it3 = StageItemIn { kind: "video" }
+        let out3 = video_item_prompt(it3, .Some(s))
+        assert out3.contains("0.5s")
+    }
+}
+
+test "Video staging rejects unknown model kind mismatch provider and unsupported refs before insert" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_stage", runpod_vid_ep: "ep_vid_stage", hf_token: "hf_stage" })?
+        let (p, sc) = vjt_mk_proj_scene("Video Validation Film")?
+
+        let bad_unknown = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "not-a-video-model", provider: "local" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "unknown_video_model" }
+        assert bad_unknown
+
+        let bad_kind = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "studio_concept", provider: "local" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "model_kind_mismatch" }
+        assert bad_kind
+
+        let bad_openai = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "h3-pod-video", provider: "openai" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "video_provider_invalid" }
+        assert bad_openai
+
+        let bad_openai_img = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", model: "gpt-image-2.6-flare", provider: "openai" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "model_kind_mismatch" }
+        assert bad_openai_img
+
+        let frame_as_vid = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "frame", model: "ltx-pod-video", provider: "runpod_pod" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "model_kind_mismatch" }
+        assert frame_as_vid
+
+        let c_before = q_one<CountRow>(sql"SELECT count(*) AS n FROM generations WHERE project_id = ${p.id}")?.n
+        let bad_mref = try {
+            let refs_bad: Vec<StageRefIn> = [StageRefIn { path: "/tmp/motion_ref_x.mp4", role: "motion_ref", kind: "video" }]
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "h3-pod-video", provider: "runpod_pod", prompt: "push in", refs: refs_bad }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "video_refs_unsupported" }
+        assert bad_mref
+
+        let bad_end_local = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "studio_animatic", provider: "local", end_ref_path: "/tmp/end_not_ok.jpg" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "video_refs_unsupported" && e.detail.contains("End frame is not supported") }
+        assert bad_end_local
+
+        let bad_wan_nostart = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "wan22-i2v", provider: "runpod", prompt: "waves move" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "no_start_frame" }
+        assert bad_wan_nostart
+
+        let bad_omni_empty = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "h3-pod-ref-video", provider: "runpod_pod", prompt: "hello" }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "video_refs_required" }
+        assert bad_omni_empty
+
+        let too_many: Vec<StageRefIn> = Vec.new()
+        for i in 0..10 {
+            too_many.push(StageRefIn { path: "/tmp/ref_img_${i}.png", role: "identity", kind: "image" })
+        }
+        let bad_omni_cap = try {
+            let _ = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "h3-pod-ref-video", provider: "runpod_pod", prompt: "refs", refs: too_many }], "")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "video_refs_too_many" }
+        assert bad_omni_cap
+
+        let c_after = q_one<CountRow>(sql"SELECT count(*) AS n FROM generations WHERE project_id = ${p.id}")?.n
+        assert c_before == c_after
+    }
+}
+
+test "Video local duration cost params roundtrip and patch_staged_generation_full update fields" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_patch", runpod_pod_enabled: .Some(true) })?
+        let (p, sc) = vjt_mk_proj_scene("Video Patch Film")?
+
+        let loc_it = StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "studio_animatic", provider: "local", duration_s: 2, motion_prompt: "Slow push in on ferry", place_node: true, variant_role: "draft_preview" }
+        let loc_res = stage_items_full(p.id, [loc_it], "")?
+        let g_loc = get_gen(loc_res.gen_ids[0])?
+        assert g_loc.status == "staged" && g_loc.duration_ms == 2000 && g_loc.est_cost_cents == 0
+        assert g_loc.width > 0 && g_loc.height > 0
+        let t_loc = get_take_by_id(g_loc.take_id)?
+        assert t_loc.kind == "video" && t_loc.duration_ms == 2000 && t_loc.status == "staged"
+        let mrow_loc = q_one<VjMetaRow>(sql"SELECT meta_json FROM takes WHERE id = ${g_loc.take_id}")?
+        let meta_loc = jdec<TakeVideoMeta>(mrow_loc.meta_json)?
+        assert meta_loc.variant_role == "draft_preview" && meta_loc.video_action != ""
+
+        let p_loc = jdec<StageItemIn>(g_loc.params_json)?
+        assert p_loc.video_action != "" && p_loc.duration_s == 2
+
+        let g_loc2 = patch_staged_generation_full(g_loc.id, PatchGenBody { duration_s: .Some(3), motion_prompt: .Some("Static camera, boat sways gently"), seed: .Some(4242) })?
+        assert g_loc2.duration_ms == 3000 && g_loc2.est_cost_cents == 0 && g_loc2.seed == 4242
+        assert get_take_by_id(g_loc2.take_id)?.duration_ms == 3000
+        assert g_loc2.prompt.contains("Static camera, boat sways gently")
+        let p_loc2 = jdec<StageItemIn>(g_loc2.params_json)?
+        assert p_loc2.duration_s == 3 && p_loc2.motion_prompt == "Static camera, boat sways gently"
+
+        let bad_p_model = try {
+            let _ = patch_staged_generation_full(g_loc2.id, PatchGenBody { model: .Some("studio_concept") })?
+            false
+        } catch { e => e.status == 400u16 && e.code == "model_kind_mismatch" }
+        assert bad_p_model
+        let bad_p_unknown = try {
+            let _ = patch_staged_generation_full(g_loc2.id, PatchGenBody { model: .Some("ghost-video") })?
+            false
+        } catch { e => e.status == 400u16 && e.code == "unknown_video_model" }
+        assert bad_p_unknown
+
+        let h3_res = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "h3-pod-video", provider: "runpod_pod", prompt: "ferry horn sounds as boat pulls away", duration_s: 6, aspect_ratio: "16:9", resolution: "preview", steps: 6, param_overrides_json: "{\"cfg\":1}" }], "")?
+        let g_h3 = get_gen(h3_res.gen_ids[0])?
+        let exp_dh = h3_dims_mp32("16:9", 0.4)
+        assert g_h3.width == exp_dh.0 && g_h3.height == exp_dh.1
+        assert g_h3.duration_ms == h3_frames_for_seconds(6) * 1000 / 24
+        assert g_h3.est_cost_cents == cost_cents_ceil_micros(pod_est_cost_micros("h3-pod-video", g_h3.width, g_h3.height, g_h3.duration_ms))
+        let p_h3 = jdec<StageItemIn>(g_h3.params_json)?
+        assert p_h3.steps == 6 && p_h3.param_overrides_json.contains("cfg") && p_h3.video_action == "text_to_video"
+
+        let omni_refs: Vec<StageRefIn> = [
+            StageRefIn { path: "/tmp/omni_face.jpg", role: "identity", kind: "image" },
+            StageRefIn { path: "/tmp/omni_move.mp4", role: "motion_ref", kind: "video" },
+        ]
+        let omni_res = stage_items_full(p.id, [StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "h3-pod-ref-video", provider: "runpod_pod", prompt: "Use <Picture 1> and <Video 1>", refs: omni_refs }], "")?
+        let g_omni = get_gen(omni_res.gen_ids[0])?
+        let p_omni = jdec<StageItemIn>(g_omni.params_json)?
+        assert p_omni.video_action == "omni" && p_omni.refs.len() == 2
+        assert p_omni.refs[1].path == "/tmp/omni_move.mp4"
+    }
+}
+
+test "Start end and media resolvers honor start_frame edge priority and ShotView exposes video URL" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let (p, sc) = vjt_mk_proj_scene("Resolver Film")?
+        let cv = get_canvas_by_scene(sc.id)?
+        let sv = create_manual_shot_full(sc.id, ShotInput { description: "Harbor wide", move_kind: "static", duration_ms: 4000 }, "")?
+        let shot_id = sv.row.id.clone()
+        let uid = new_id("res")
+        let edge_jpg = "/tmp/vjt_edge_${uid}.jpg"
+        let shot_jpg = "/tmp/vjt_shot_${uid}.jpg"
+        let end_jpg = "/tmp/vjt_end_${uid}.jpg"
+        let vid_mp4 = "/tmp/vjt_ref_${uid}.mp4"
+        let aud_wav = "/tmp/vjt_ref_${uid}.wav"
+        write_file_text(edge_jpg, "edge-image-bytes")?
+        write_file_text(shot_jpg, "shot-image-bytes")?
+        write_file_text(end_jpg, "end-image-bytes")?
+        write_file_text(vid_mp4, "fake-mp4-bytes")?
+        write_file_text(aud_wav, "fake-wav-bytes")?
+
+        let t_shot_id = "tk_${uid}_shot"
+        vjt_insert_take(t_shot_id, p.id, shot_id, "frame", shot_jpg, "", 4000)?
+        let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${t_shot_id} WHERE id = ${shot_id}")?
+
+        let src_node = node_seed_row(cv.id, sc.id, NodeSeed { kind: "image_ref", title: "Wired start", ref_id: edge_jpg.clone(), x: 80.0, y: 80.0, w: 360.0, h: 240.0 })
+        let _ = q_exec(node_insert_q(src_node))?
+
+        let st = stage_items_full(p.id, [StageItemIn { kind: "video", shot_id: shot_id.clone(), scene_id: sc.id.clone(), model: "studio_animatic", provider: "local", place_node: true }], "")?
+        let g0 = get_gen(st.gen_ids[0])?
+        assert !g0.node_id.is_empty()
+
+        let p0 = jdec<StageItemIn>(g0.params_json)?
+        let pre_edge_disk = resolve_video_start_frame_disk(g0, p0)?
+        assert pre_edge_disk == shot_jpg
+
+        let e_row = EdgeRow { id: new_id("ed"), canvas_id: cv.id.clone(), src_id: src_node.id.clone(), dst_id: g0.node_id.clone(), role: "start_frame", label: "" }
+        let _ = q_exec(edge_insert_q(e_row))?
+        let edge_disk = resolve_video_start_frame_disk(g0, p0)?
+        assert edge_disk == edge_jpg
+        assert !edge_disk.ends_with(".mp4")
+
+        let mut_p2 = p0
+        mut_p2.end_ref_path = end_jpg.clone()
+        let end_disk = resolve_video_end_frame_disk(g0, mut_p2)?
+        assert end_disk == end_jpg
+
+        let mut_p3 = p0
+        mut_p3.refs = [StageRefIn { path: vid_mp4.clone(), role: "motion_ref", kind: "video" }, StageRefIn { path: aud_wav.clone(), role: "audio_ref", kind: "audio" }, StageRefIn { path: edge_jpg.clone(), role: "identity", kind: "image" }].to_vec()
+        let vrefs = resolve_video_media_refs(g0, mut_p3, "video")?
+        let arefs = resolve_video_media_refs(g0, mut_p3, "audio")?
+        assert vrefs.len() == 1 && vrefs[0] == vid_mp4
+        assert arefs.len() == 1 && arefs[0] == aud_wav
+
+        let vid_take_id = "tk_${uid}_vid"
+        vjt_insert_take(vid_take_id, p.id, shot_id, "video", "/media/selected_real.mp4", "/media/selected_real_thumb.jpg", 4321)?
+        let _ = q_exec(sql"UPDATE shots SET video_take_id = ${vid_take_id} WHERE id = ${shot_id}")?
+        let s_view = build_shot_view(get_shot(shot_id)?)?
+        assert s_view.video_url == "/media/selected_real.mp4"
+        assert s_view.video_thumb == "/media/selected_real_thumb.jpg"
+        assert s_view.video_duration_ms == 4321
+
+        let _ = remove_quiet(edge_jpg)
+        let _ = remove_quiet(shot_jpg)
+        let _ = remove_quiet(end_jpg)
+        let _ = remove_quiet(vid_mp4)
+        let _ = remove_quiet(aud_wav)
+    }
+}

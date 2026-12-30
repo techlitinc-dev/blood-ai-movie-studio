@@ -1,0 +1,584 @@
+namespace server
+
+priv fn pl_call_api(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    runpod_loras_api(rid, mut req)?
+}
+
+priv fn pl_resp_txt(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn pl_req_txt(rq: http.ClientRequest) -> str {
+    match rq.body.clone() {
+        http.ClientBody.Json { data } => data,
+        http.ClientBody.Text { data } => data,
+        _ => "",
+    }
+}
+
+priv fn pl_mk_req(method: http.Method, target: str, body: str) -> http.Request {
+    let b = std.bytes.Bytes.new()
+    b.push_str(target)
+    b.push_str(body)
+    let t_len: u32 = target.len().to_u32()
+    let b_off: u32 = target.len().to_u32()
+    let b_len: u32 = body.len().to_u32()
+    let qpos = target.find("?") ?? target.len()
+    let head = http.RequestHead {
+        method, target: std.bytes.Span { off: 0, len: t_len }, path_len: qpos.to_u32(),
+        minor: 1, headers: std.bytes.Span { off: 0, len: 0 }, header_count: 0,
+        content_length: body.len(), chunked: false, keep_alive: false,
+    }
+    let wire = http.WireRequest {
+        head,
+        body: std.bytes.Span { off: b_off, len: b_len },
+        trailers: std.bytes.Span { off: 0, len: 0 },
+    }
+    http.Request.from_wire(wire, move b)
+}
+
+priv fn pl_set_pod_gate(status: str, url: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"UPDATE pod_cloud SET status = ${status}, gate_url = ${url}, pod_token = 'gate_test_token' WHERE id = 'default'")?
+}
+
+priv fn pl_insert_test_row(id: str, family: str, status: str, on_volume: i64, triggers: str, strength: f64, auto_trg: i64, rel_path: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = now_ns()
+    let _ = q_exec(sql"INSERT INTO pod_lora_library(id, family, rel_path, file_name, trigger_words_json, default_strength, auto_trigger, status, on_volume, created_ns, updated_ns) VALUES(${id}, ${family}, ${rel_path}, ${rel_path}, ${triggers}, ${strength}, ${auto_trg}, ${status}, ${on_volume}, ${now}, ${now})")?
+}
+
+test "PodLora family classifier and multi-version selection" {
+    assert classify_lora_family("MiniMax H3", "x") == "h3"
+    assert classify_lora_family("MiniMax H3 Image", "x") == "h3image"
+    assert classify_lora_family("LTXV 2.5", "x") == "ltx"
+    assert classify_lora_family("Flux.1 D", "minimax h3 lora") == "unknown"
+    assert classify_lora_family("Pony", "mmh3") == "unknown"
+    assert classify_lora_family("Krea 2", "") == "unknown"
+    assert classify_lora_family("SDXL 1.0", "") == "unknown"
+    assert classify_lora_family("LTXV 2.3", "") == "unknown"
+    assert classify_lora_family("LTXV", "") == "unknown"
+    assert classify_lora_family("Wan Video 2.2", "") == "unknown"
+    assert classify_lora_family("", "my_minimax_h3_image_v1.safetensors") == "h3image"
+    assert classify_lora_family("", "H3-Image-detail") == "h3image"
+    assert classify_lora_family("", "minimax_h3_lora") == "h3"
+    assert classify_lora_family("", "mmh3.safetensors") == "h3"
+    assert classify_lora_family("", "ltx-video-2.5-lora") == "ltx"
+    assert classify_lora_family("", "ltxv_2_5_char") == "ltx"
+    assert classify_lora_family("", "flux_lora_2.5") == "unknown"
+
+    assert cv_url_encode("MiniMax H3") == "MiniMax%20H3"
+    assert cv_url_encode("MiniMax H3 Image") == "MiniMax%20H3%20Image"
+    assert cv_url_encode("LTXV 2.5") == "LTXV%202.5"
+    assert cv_url_encode("a/b c") == "a%2Fb%20c"
+    assert slugify_name("My Cool LoRA! 2.0 — v1") == "my-cool-lora-2-0-v1"
+    assert slugify_name("中文!!!") == "lora"
+    assert slugify_name("Very Long Name That Goes Over Forty Characters Easily For Sure").len() <= 40
+
+    let versions = jdec<Vec<CvLoraVersion>>(r#"[
+      {"id":501,"name":"pony-v1","baseModel":"Pony","files":[{"name":"pony.safetensors","type":"Model","primary":true,"sizeKB":100}]},
+      {"id":502,"name":"flux-v","baseModel":"Flux.1 D","files":[]},
+      {"id":602,"name":"v2","baseModel":"MiniMax H3","trainedWords":["h3hero","glow"],"files":[{"name":"bad.ckpt","type":"Model","sizeKB":10},{"name":"h3_hero.safetensors","type":"Model","primary":true,"sizeKB":2048.5,"hashes":{"SHA256":"ABCDEF1234567890"}}]},
+      {"id":444,"name":"sdxl","baseModel":"SDXL 1.0","files":[{"name":"sdxl.safetensors","type":"Model"}]}
+    ]"#)?
+
+    let picked = select_lora_version(versions, 0, "h3", false, "My LoRA")?
+    assert picked.id == 602 && picked.base_model == "MiniMax H3"
+
+    let wrong_explicit = try {
+        let _ = select_lora_version(versions, 444, "h3", false, "My LoRA")?
+        false
+    } catch { e => e.status == 400u16 && e.code == "lora_family_mismatch" }
+    assert wrong_explicit
+
+    let no_match = try {
+        let _ = select_lora_version(versions, 0, "ltx", false, "My LoRA")?
+        false
+    } catch { e => e.status == 400u16 && e.code == "lora_family_mismatch" }
+    assert no_match
+
+    let override_v = select_lora_version(versions, 444, "h3", true, "My LoRA")?
+    assert override_v.id == 444
+
+    let f = pick_lora_file(picked.files)?
+    assert f.name == "h3_hero.safetensors"
+    assert f.size_kb == 2048.5
+    assert std.text.ascii_lower_str(f.hashes.sha256) == "abcdef1234567890"
+
+    let ckpt_only = jdec<Vec<CvLoraFile>>(r#"[{"name":"only.ckpt","type":"Model","primary":true}]"#)?
+    let ckpt_bad = try {
+        let _ = pick_lora_file(ckpt_only)?
+        false
+    } catch { e => e.status == 400u16 && e.code == "unsupported_lora_format" }
+    assert ckpt_bad
+}
+
+test "PodLora URL parser and token redaction" {
+    let u1 = parse_civitai_url("https://civitai.red/models/12345/my-name?modelVersionId=67890")?
+    assert u1.model_id == 12345 && u1.version_id == 67890 && !u1.is_download_url
+
+    let u2 = parse_civitai_url("https://civitai.com/models/999#modelVersionId=888")?
+    assert u2.model_id == 999 && u2.version_id == 888
+
+    let u3 = parse_civitai_url("https://civitai.com/api/download/models/3416236?type=Model")?
+    assert u3.is_download_url && u3.version_id == 3416236 && u3.model_id == 0
+
+    let u4 = parse_civitai_url("http://www.civitai.com/models/777/slug?x=1#modelVersionId=321")?
+    assert u4.model_id == 777 && u4.version_id == 321
+
+    let evil = try {
+        let _ = parse_civitai_url("https://evil.example.com/models/1")?
+        false
+    } catch { e => e.status == 400u16 && e.code == "invalid_civitai_url" }
+    assert evil
+
+    let bad_scheme = try {
+        let _ = parse_civitai_url("ftp://civitai.com/models/1")?
+        false
+    } catch { e => e.status == 400u16 && e.code == "invalid_civitai_url" }
+    assert bad_scheme
+
+    for bad_url in ["https://civit.red/models/123", "https://www.civit.red/models/9?modelVersionId=2"] {
+        let bad_dom = try {
+            let _ = parse_civitai_url(bad_url)?
+            false
+        } catch { e => e.status == 400u16 && e.code == "unsupported_civit_domain" && e.detail.contains("civitai.red") }
+        assert bad_dom
+    }
+
+    let tok = "cv_tok_SECRET_98765"
+    let r1 = redact_civitai_token("GET https://civitai.com/api/download/models/1?token=${tok}&type=Model failed", tok)
+    assert !r1.contains(tok) && r1.contains("REDACTED")
+
+    let r2 = redact_civitai_token(r#"{"message":"bad token=cv_tok_SECRET_98765 rejected"} plain cv_tok_SECRET_98765 here"#, tok)
+    assert !r2.contains(tok) && r2.contains("REDACTED")
+
+    let r3 = redact_civitai_token("token=firstsecret then token=secondsecret&x=1 end", "")
+    assert !r3.contains("firstsecret") && !r3.contains("secondsecret")
+    assert r3.split("REDACTED").len() == 3
+}
+
+test "PodLora append_lora_triggers pure behavior" {
+    let items: [ResolvedJobLora] = [
+        ResolvedJobLora { id: "a", loader_name: "a", rel_path: "a", strength: 0.8, triggers: ["tokA", " tokB ", "", "   "] },
+        ResolvedJobLora { id: "b", loader_name: "b", rel_path: "b", strength: 1.0, triggers: ["TOKA", "tokC"] },
+        ResolvedJobLora { id: "c", loader_name: "c", rel_path: "c", strength: 1.0, triggers: [] },
+    ]
+    let out = append_lora_triggers("A hero <Picture 1> at dusk.", items)
+    assert out == "A hero <Picture 1> at dusk., tokA, tokB, tokC"
+
+    let already = append_lora_triggers("A tokA scene with TOKB already", items)
+    assert already == "A tokA scene with TOKB already, tokC"
+
+    let empty_p = append_lora_triggers("", [ResolvedJobLora { triggers: ["one", "two"] }])
+    assert empty_p == "one, two"
+
+    let comma_p = append_lora_triggers("cinematic,", [ResolvedJobLora { triggers: ["sharp"] }])
+    assert comma_p == "cinematic, sharp"
+
+    let exact = append_lora_triggers("Keep  spacing & symbols—ok ✓", [ResolvedJobLora { triggers: [] }])
+    assert exact == "Keep  spacing & symbols—ok ✓"
+}
+
+test "PodLora list route, job resolver, update and forget routes" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+
+        let empty_r = pl_call_api(495, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras", ""))?
+        assert empty_r.status == 200u16
+        assert pl_resp_txt(empty_r).trim() == "[]"
+
+        pl_insert_test_row("l1", "h3", "ready", 1, r#"["herotok","glow"]"#, 0.85, 1, "Civitai/MiniMax H3/test-m1/a.safetensors")?
+        pl_insert_test_row("l2", "h3", "ready", 1, r#"["ignored"]"#, 1.1, 0, "Civitai/MiniMax H3/test-m1/b.safetensors")?
+        pl_insert_test_row("lu", "unknown", "ready", 1, "[]", 1.0, 1, "u.safetensors")?
+
+        let none_res = resolve_loras_for_job([], "h3")?
+        assert none_res.len() == 0 && http.ClientStubCtrl.request_count() == 0
+
+        let res = resolve_loras_for_job([
+            StageLoraIn { lora_id: "l1", strength: 0.0 },
+            StageLoraIn { lora_id: "l2", strength: -1.0 },
+        ], "h3")?
+        assert res.len() == 2
+        assert res[0].strength == 0.0 && res[0].loader_name == "Civitai/MiniMax H3/test-m1/a.safetensors"
+        assert res[0].triggers.len() == 2 && res[0].triggers[0] == "herotok"
+        assert res[1].strength == 1.1 && res[1].triggers.len() == 0
+
+        let fam_bad = try {
+            let _ = resolve_loras_for_job([StageLoraIn { lora_id: "l1", strength: 1.0 }], "ltx")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "lora_family_mismatch" }
+        assert fam_bad
+
+        let unk_bad = try {
+            let _ = resolve_loras_for_job([StageLoraIn { lora_id: "lu", strength: 1.0 }], "h3")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "lora_family_mismatch" }
+        assert unk_bad
+
+        let missing_bad = try {
+            let _ = resolve_loras_for_job([StageLoraIn { lora_id: "nope", strength: 1.0 }], "h3")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "lora_not_found" }
+        assert missing_bad
+
+        let many_bad = try {
+            let _ = resolve_loras_for_job([
+                StageLoraIn { lora_id: "l1", strength: 1.0 }, StageLoraIn { lora_id: "l1", strength: 1.0 },
+                StageLoraIn { lora_id: "l1", strength: 1.0 }, StageLoraIn { lora_id: "l1", strength: 1.0 },
+                StageLoraIn { lora_id: "l1", strength: 1.0 }, StageLoraIn { lora_id: "l1", strength: 1.0 },
+                StageLoraIn { lora_id: "l1", strength: 1.0 },
+            ], "h3")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "too_many_loras" }
+        assert many_bad
+
+        // on_volume == 0 while row ready triggers volume sync and transient 503 lora_syncing
+        pl_insert_test_row("lv", "h3", "ready", 0, "[]", 0.8, 1, "v/v.safetensors")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 55 WHERE id = 'lv'")?
+        pl_set_pod_gate("ready", "https://pod-sync-8189.proxy.runpod.net")?
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://pod-sync-8189.proxy.runpod.net/flk/lora/fetch" }, 202, r#"{"state":"running","job_key":"lv"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://pod-sync-8189.proxy.runpod.net/flk/lora/fetch" }, 200, r#"{"state":"idle","job_key":""}"#)
+        let _ = update_settings_patch(SettingsPatchBody { civitai_key: "sync_civ_key" })?
+        let syncing = try {
+            let _ = resolve_loras_for_job([StageLoraIn { lora_id: "lv", strength: 1.0 }], "h3")?
+            false
+        } catch { e => e.status == 503u16 && e.code == "lora_syncing" }
+        assert syncing
+        assert get_pod_lora_row("lv")?.status == "downloading"
+
+        let f_h3 = pl_call_api(495, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras?family=h3", ""))?
+        assert jdec<Vec<PodLoraRow>>(pl_resp_txt(f_h3))?.len() == 3
+        let f_ltx = pl_call_api(495, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras?family=ltx", ""))?
+        assert jdec<Vec<PodLoraRow>>(pl_resp_txt(f_ltx))?.len() == 0
+
+        let up_r = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/l1/update", r#"{"default_strength":9.5,"auto_trigger":false,"trigger_words":[" edited ","two"]}"#))?
+        assert up_r.status == 200u16
+        let up_row = jdec<PodLoraRow>(pl_resp_txt(up_r))?
+        assert up_row.default_strength == 2.0 && up_row.auto_trigger == 0
+        let tw = jdec<Vec<str>>(up_row.trigger_words_json)?
+        assert tw.len() == 2 && tw[0] == "edited" && tw[1] == "two"
+
+        let qid_up = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/update?id=l2", r#"{"default_strength":1.4}"#))?
+        assert jdec<PodLoraRow>(pl_resp_txt(qid_up))?.default_strength == 1.4
+
+        let fg = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/l2/update", r#"{"action":"forget"}"#))?
+        assert jdec<LoraOkView>(pl_resp_txt(fg))?.ok
+        let not_found_forget = try {
+            let _ = get_pod_lora_row("l2")?
+            false
+        } catch { e => e.status == 404u16 }
+        assert not_found_forget
+    }
+}
+
+test "PodLora search route and mature gate rules" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+
+        let search_url = "https://civitai.com/api/v1/models?types=LORA&limit=1&page=1&nsfw=false&query=hero&baseModels=MiniMax%20H3"
+        let model_json = r#"{"items":[
+          {"id":42,"name":"Hero LoRA","nsfw":false,"creator":{"username":"alice"},"modelVersions":[
+            {"id":9000,"name":"pony","baseModel":"Pony","files":[{"name":"p.safetensors","type":"Model"}]},
+            {"id":9001,"name":"h3v","baseModel":"MiniMax H3","trainedWords":["hero_tok"],"images":[{"url":"https://img.test/h3.jpg","nsfwLevel":1,"poi":false}],"files":[{"name":"hero.safetensors","type":"Model","primary":true,"sizeKB":512,"hashes":{"SHA256":"CAFE"}}]}
+          ]},
+          {"id":43,"name":"NSFW LoRA","nsfw":true,"modelVersions":[{"id":9002,"name":"h3nsfw","baseModel":"MiniMax H3"}]}
+        ]}"#
+        http.ClientStubCtrl.on(.Get, .Url { url: search_url }, 200, model_json)
+
+        let sr = pl_call_api(494, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras/search?q=hero&family=h3&limit=1", ""))?
+        assert sr.status == 200u16
+        let sv = jdec<LoraSearchView>(pl_resp_txt(sr))?
+        assert sv.site == "safe" && sv.items.len() == 1 && sv.next_cursor == "2"
+        let it0 = sv.items[0]
+        assert it0.model_id == 42 && it0.version_id == 9001 && it0.family == "h3" && it0.compatible
+        assert it0.creator == "alice" && it0.preview_url == "https://img.test/h3.jpg" && it0.file_name == "hero.safetensors"
+        assert it0.sha256 == "cafe" && it0.size_bytes == 512 * 1024
+        assert it0.trained_words.len() == 1 && it0.trained_words[0] == "hero_tok"
+        assert !pl_resp_txt(sr).contains("9002")
+
+        // General query with family="" includes compatible H3 versions and one greyed-out summary for Pony-only models
+        let general_url = "https://civitai.com/api/v1/models?types=LORA&limit=20&page=1&nsfw=false"
+        http.ClientStubCtrl.on(.Get, .Url { url: general_url }, 200, r#"{"items":[
+          {"id":50,"name":"Mixed","nsfw":false,"modelVersions":[{"id":1,"baseModel":"Pony"},{"id":2,"baseModel":"MiniMax H3","files":[{"name":"ok.safetensors"}]}]},
+          {"id":51,"name":"PonyOnly","nsfw":false,"modelVersions":[{"id":3,"baseModel":"Pony"}]}
+        ]}"#)
+        let gr = pl_call_api(494, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras/search", ""))?
+        let gv = jdec<LoraSearchView>(pl_resp_txt(gr))?
+        let has_compat_h3 = false
+        let has_incompat_pony = false
+        for item in gv.items {
+            if item.compatible && item.family == "h3" { has_compat_h3 = true }
+            if !item.compatible && item.family == "unknown" { has_incompat_pony = true }
+        }
+        assert has_compat_h3 && has_incompat_pony
+
+        // Mature search blocked when mature toggle off and makes zero HTTP requests
+        let before_cnt = http.ClientStubCtrl.request_count()
+        let mature_blocked = try {
+            let _ = pl_call_api(494, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras/search?site=mature", ""))?
+            false
+        } catch { e => e.status == 400u16 && e.code == "mature_mode_off" }
+        assert mature_blocked && http.ClientStubCtrl.request_count() == before_cnt
+
+        // Unknown family rejected
+        let bad_fam = try {
+            let _ = pl_call_api(494, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras/search?family=flux", ""))?
+            false
+        } catch { e => e.status == 400u16 && e.code == "invalid_lora_family" }
+        assert bad_fam
+
+        // Enable mature in GenKeys and confirm via mature_confirm=true query param
+        let k = load_gen_keys()?
+        k.civitai_mature = true
+        save_gen_keys(k)?
+        let mature_url = "https://civitai.red/api/v1/models?types=LORA&limit=20&page=1&nsfw=true"
+        http.ClientStubCtrl.on(.Get, .Url { url: mature_url }, 200, r#"{"items":[]}"#)
+        let mr = pl_call_api(494, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras/search?site=mature&mature_confirm=true", ""))?
+        assert mr.status == 200u16
+        assert jdec<LoraSearchView>(pl_resp_txt(mr))?.site == "mature"
+        assert !get_kv("civitai_mature_confirmed")?.is_empty()
+        assert http.ClientStubCtrl.request_count() == before_cnt + 1
+    }
+}
+
+test "PodLora download route pod-off wake intent and gate lifecycle via advance" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let k = load_gen_keys()?
+        k.civitai_key = "cv_super_secret_999"
+        save_gen_keys(k)?
+
+        let model_body = r#"{"id":12345,"name":"My LoRA","modelVersions":[
+          {"id":501,"name":"pony","baseModel":"Pony","files":[{"name":"pony.safetensors","type":"Model","sizeKB":10,"hashes":{"SHA256":"11"}}]},
+          {"id":602,"name":"v2","baseModel":"MiniMax H3","trainedWords":["h3hero"],"files":[{"name":"hero_model.safetensors","type":"Model","primary":true,"sizeKB":1024,"hashes":{"SHA256":"DEADBEEFCAFE"}}]}
+        ]}"#
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/models/12345" }, 200, model_body)
+
+        // Pod off: creates waiting_pod row without wake intent when auto_start_pod=false
+        let r1 = pl_call_api(496, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/download", r#"{"model_id":12345,"auto_start_pod":false}"#))?
+        assert r1.status == 200u16
+        let row1 = jdec<PodLoraRow>(pl_resp_txt(r1))?
+        assert row1.status == "waiting_pod" && row1.version_id == 602 && row1.family == "h3"
+        assert row1.rel_path == "Civitai/MiniMax H3/my-lora-m12345/hero_model.safetensors"
+        assert row1.size_bytes == 1048576 && row1.sha256 == "deadbeefcafe" && row1.on_volume == 0
+        assert !jenc(row1).contains("cv_super_secret_999")
+        assert get_kv("pod_wake_request_ns")?.is_empty()
+
+        // auto_start_pod=true writes wake intent kv keys
+        let r2 = pl_call_api(496, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/download", r#"{"model_id":12345,"auto_start_pod":true}"#))?
+        assert jdec<PodLoraRow>(pl_resp_txt(r2))?.status == "waiting_pod"
+        assert !get_kv("pod_wake_request_ns")?.is_empty() && !get_kv("pod_wake_for_lora")?.is_empty()
+
+        // Wrong explicit version (Pony) rejected with 400 lora_family_mismatch and no key leak
+        let wrong_ver = try {
+            let resp = pl_call_api(496, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/download", r#"{"model_id":12345,"version_id":501}"#))?
+            let _ = pl_resp_txt(resp)
+            false
+        } catch { e => e.status == 400u16 && e.code == "lora_family_mismatch" && !jenc(e).contains("cv_super_secret_999") }
+        assert wrong_ver
+
+        let bad_site = try {
+            let _ = pl_call_api(496, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/download", r#"{"model_id":12345,"site":"evil"}"#))?
+            false
+        } catch { e => e.status == 400u16 && e.code == "invalid_civitai_site" }
+        assert bad_site
+
+        // import-url with pasted civitai.com link works on existing row
+        let iu = pl_call_api(497, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/import-url", r#"{"url":"https://civitai.com/models/12345?modelVersionId=602","auto_start_pod":false}"#))?
+        assert iu.status == 200u16 && jdec<PodLoraRow>(pl_resp_txt(iu))?.version_id == 602
+
+        // civit.red URL rejected with helpful message and never fetched
+        let civit_red_bad = try {
+            let _ = pl_call_api(497, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/import-url", r#"{"url":"https://civit.red/models/123"}"#))?
+            false
+        } catch { e => e.status == 400u16 && e.code == "unsupported_civit_domain" && e.detail.contains("civitai.red") }
+        assert civit_red_bad
+        for rq in http.ClientStubCtrl.requests() {
+            assert !rq.url.contains("https://civit.red") && !rq.url.contains("https://www.civit.red")
+        }
+
+        // Turn pod gate ready; advance starts waiting_pod -> downloading -> ready
+        let gate = "https://pod-life-8189.proxy.runpod.net"
+        pl_set_pod_gate("ready", gate)?
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/fetch" }, 202, r#"{"state":"running","job_key":"cv_safe_602"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"idle","job_key":""}"#)
+
+        advance_pod_lora_downloads()?
+        let after_start = get_pod_lora_row(row1.id)?
+        assert after_start.status == "downloading" && after_start.on_volume == 0
+        assert !jenc(after_start).contains("cv_super_secret_999") && !jenc(after_start).contains("gate_test_token")
+
+        let saw_gate_post = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Post && rq.url == "${gate}/flk/lora/fetch" {
+                let btxt = pl_req_txt(rq)
+                assert btxt.contains("\"version_id\":602") && btxt.contains("\"job_key\":\"${row1.id}\"")
+                assert btxt.contains("\"token\":\"cv_super_secret_999\"")
+                assert btxt.contains("\"rel_folder\":\"Civitai/MiniMax H3/my-lora-m12345\"")
+                assert (rq.headers.get("Authorization") ?? "") == "Bearer gate_test_token"
+                saw_gate_post = true
+            }
+        }
+        assert saw_gate_post
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"running","job_key":"cv_safe_602","percent":42}"#)
+        advance_pod_lora_downloads()?
+        let prog_row = get_pod_lora_row(row1.id)?
+        assert prog_row.status == "downloading" && prog_row.progress == 42
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"done","job_key":"cv_safe_602","percent":100,"rel_path":"Civitai/MiniMax H3/my-lora-m12345/hero_model.safetensors","sha256":"DEADBEEFCAFE"}"#)
+        advance_pod_lora_downloads()?
+        let done_row = get_pod_lora_row(row1.id)?
+        assert done_row.status == "ready" && done_row.on_volume == 1 && done_row.progress == 100 && done_row.error.is_empty()
+        assert !jenc(done_row).contains("cv_super_secret_999")
+
+        // resolve_loras_for_job now resolves ready+on_volume LoRA without HTTP
+        let req_before = http.ClientStubCtrl.request_count()
+        let job_l = resolve_loras_for_job([StageLoraIn { lora_id: done_row.id.clone(), strength: 0.9 }], "h3")?
+        assert job_l.len() == 1 && job_l[0].triggers.len() == 1 && job_l[0].triggers[0] == "h3hero"
+        assert http.ClientStubCtrl.request_count() == req_before
+    }
+}
+
+test "PodLora import-url download link and volume import flows" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let k = load_gen_keys()?
+        k.civitai_key = "cv_imp_key_777"
+        save_gen_keys(k)?
+        let gate = "https://pod-imp-8189.proxy.runpod.net"
+        pl_set_pod_gate("ready", gate)?
+
+        // Rid 497 download URL resolves modelId via /api/v1/model-versions/{id}
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/model-versions/7002" }, 200, r#"{"id":7002,"modelId":600,"baseModel":"MiniMax H3"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/models/600" }, 200, r#"{"id":600,"name":"Ver Link LoRA","modelVersions":[{"id":7002,"name":"h3v","baseModel":"MiniMax H3","trainedWords":["vlt"],"files":[{"name":"vl.safetensors","type":"Model","primary":true,"sizeKB":10,"hashes":{"SHA256":"AB12"}}]}]}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/fetch" }, 202, r#"{"state":"running","job_key":"cv_safe_7002"}"#)
+        let ir = pl_call_api(497, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/import-url", r#"{"url":"https://civitai.com/api/download/models/7002?type=Model"}"#))?
+        let irow = jdec<PodLoraRow>(pl_resp_txt(ir))?
+        assert irow.model_id == 600 && irow.version_id == 7002 && irow.family == "h3" && irow.status == "downloading"
+        assert irow.rel_path.starts_with("Civitai/MiniMax H3/ver-link-lora-m600/")
+
+        // Volume import A: Civitai by-hash 200 auto-fills family, triggers and IDs after background verify
+        let p1 = "models/loras/manual/selfchar.safetensors"
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/verify" }, 202, r#"{"state":"running"}"#)
+        let r_a = import_volume_lora(LoraImportBody { path: p1.clone(), auto_civitai: true })?
+        assert r_a.ok && r_a.status == "importing"
+        assert get_pod_lora_row(r_a.id)?.status == "importing"
+
+        let vurl1 = "${gate}/flk/verify?path=${cv_url_encode(p1)}"
+        http.ClientStubCtrl.on(.Get, .Url { url: vurl1 }, 200, r#"{"state":"done","sha256":"FEED1234"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/model-versions/by-hash/feed1234" }, 200, r#"{"id":4321,"modelId":876,"name":"Hero Character v3","baseModel":"MiniMax H3","trainedWords":["herotok","sharp"],"model":{"name":"Hero Character"}}"#)
+        advance_pod_lora_downloads()?
+        let row_a = get_pod_lora_row(r_a.id)?
+        assert row_a.status == "ready" && row_a.on_volume == 1 && row_a.family == "h3"
+        assert row_a.sha256 == "feed1234" && row_a.name == "Hero Character" && row_a.version_id == 4321 && row_a.model_id == 876
+        assert row_a.trigger_words_json.contains("herotok")
+
+        // Volume import B: Civitai 404 + manual family and triggers -> ready manual LoRA usable on ltx only
+        let p2 = "models/loras/myown_ltx.safetensors"
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/verify?path=${cv_url_encode(p2)}" }, 200, r#"{"state":"done","sha256":"ABCD9999"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/model-versions/by-hash/abcd9999" }, 404, r#"{"message":"Not found"}"#)
+        let r_b = import_volume_lora(LoraImportBody { path: p2.clone(), family: "ltx", name: "My Own LTX", trigger_words: ["ltxtok"], auto_civitai: true })?
+        assert r_b.ok && r_b.status == "importing"
+        advance_pod_lora_downloads()?
+        let row_b = get_pod_lora_row(r_b.id)?
+        assert row_b.status == "ready" && row_b.family == "ltx" && row_b.name == "My Own LTX" && row_b.trigger_words_json.contains("ltxtok")
+        assert row_b.id == r_b.id
+        let jb = resolve_loras_for_job([StageLoraIn { lora_id: row_b.id.clone(), strength: 1.0 }], "ltx")?
+        assert jb.len() == 1 && jb[0].triggers[0] == "ltxtok"
+
+        // Volume import C: Civitai says Flux.1 D -> saved with family="unknown" (never treated as h3 compatible)
+        let p3 = "models/loras/flux_only.safetensors"
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/verify?path=${cv_url_encode(p3)}" }, 200, r#"{"state":"done","sha256":"BEEF55"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/model-versions/by-hash/beef55" }, 200, r#"{"id":50,"modelId":5,"name":"Flux Style","baseModel":"Flux.1 D","trainedWords":["flxt"]}"#)
+        let r_c = import_volume_lora(LoraImportBody { path: p3.clone(), auto_civitai: true })?
+        assert r_c.status == "importing"
+        advance_pod_lora_downloads()?
+        let row_c = get_pod_lora_row(r_c.id)?
+        assert row_c.status == "ready" && row_c.family == "unknown" && row_c.on_volume == 1
+        let c_bad = try {
+            let _ = resolve_loras_for_job([StageLoraIn { lora_id: row_c.id.clone(), strength: 1.0 }], "h3")?
+            false
+        } catch { e => e.status == 400u16 && e.code == "lora_family_mismatch" }
+        assert c_bad
+        // Manual family re-tag on same path reuses row id
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/verify?path=${cv_url_encode(p3)}" }, 200, r#"{"state":"done","sha256":"BEEF55"}"#)
+        let r_c2 = import_volume_lora(LoraImportBody { path: p3.clone(), family: "h3", auto_civitai: false })?
+        assert r_c2.id == row_c.id && get_pod_lora_row(row_c.id)?.family == "h3"
+        advance_pod_lora_downloads()?
+        assert get_pod_lora_row(row_c.id)?.family == "h3"
+
+        // Gate off paths: invalid path/format rejected, manual family imports immediately
+        pl_set_pod_gate("idle", "")?
+        let non_lora_dir = try {
+            let _ = import_volume_lora(LoraImportBody { path: "models/vae/foo.safetensors", family: "h3" })?
+            false
+        } catch { e => e.status == 400u16 && e.code == "not_a_lora_path" }
+        assert non_lora_dir
+        let traversal = try {
+            let _ = import_volume_lora(LoraImportBody { path: "models/loras/../vae/evil.safetensors", family: "h3" })?
+            false
+        } catch { e => e.status == 400u16 }
+        assert traversal
+        let not_st = try {
+            let _ = import_volume_lora(LoraImportBody { path: "models/loras/foo.ckpt", family: "h3" })?
+            false
+        } catch { e => e.status == 400u16 && e.code == "unsupported_lora_format" }
+        assert not_st
+
+        let off_manual = import_volume_lora(LoraImportBody { path: "models/loras/offline_h3.safetensors", family: "h3", trigger_words: ["off_tok"] })?
+        assert off_manual.ok && off_manual.status == "ready"
+        assert get_pod_lora_row(off_manual.id)?.on_volume == 1 && get_pod_lora_row(off_manual.id)?.family == "h3"
+
+        let off_nofam = import_volume_lora(LoraImportBody { path: "models/loras/offline_unknown.safetensors" })?
+        assert !off_nofam.ok && off_nofam.message.contains("family")
+
+        // sync-volume rid 499 basic smoke when gate off
+        let sync_r = pl_call_api(499, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/sync-volume", "{}"))?
+        assert sync_r.status == 200u16
+    }
+}
+
+test "PodLora gate 409 busy queue, error redaction and missing key guard" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let gate = "https://pod-queue-8189.proxy.runpod.net"
+        pl_set_pod_gate("ready", gate)?
+
+        let k = load_gen_keys()?
+        k.civitai_key = ""
+        save_gen_keys(k)?
+        pl_insert_test_row("q_nk", "h3", "waiting_pod", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/q-m1/a.safetensors")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 901 WHERE id = 'q_nk'")?
+        advance_pod_lora_downloads()?
+        let nk_row = get_pod_lora_row("q_nk")?
+        assert nk_row.status == "error" && nk_row.error.contains("Civitai API key required")
+        for rq in http.ClientStubCtrl.requests() {
+            assert !(rq.method == .Post && rq.url == "${gate}/flk/lora/fetch")
+        }
+
+        // Restore key and test gate 409 busy with different job_key keeps row waiting_pod
+        let _ = q_exec(sql"UPDATE pod_lora_library SET status = 'waiting_pod', error = '' WHERE id = 'q_nk'")?
+        k.civitai_key = "cv_queue_secret_444"
+        save_gen_keys(k)?
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"idle","job_key":""}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/fetch" }, 409, r#"{"state":"running","job_key":"other_job_99"}"#)
+        advance_pod_lora_downloads()?
+        assert get_pod_lora_row("q_nk")?.status == "waiting_pod"
+
+        // Gate 400 detail containing token gets redacted before storing in row.error
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"idle","job_key":""}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/fetch" }, 400, r#"{"detail":"rejected token=cv_queue_secret_444 bad auth cv_queue_secret_444"}"#)
+        advance_pod_lora_downloads()?
+        let err_row = get_pod_lora_row("q_nk")?
+        assert err_row.status == "error" && err_row.error.contains("REDACTED")
+        assert !err_row.error.contains("cv_queue_secret_444") && !jenc(err_row).contains("cv_queue_secret_444")
+    }
+}

@@ -48,6 +48,12 @@ export const S = {
   approvals: [],
   models: [],
   settings: null,
+  currencyDisplay: 'INR',
+  usdInrMilli: 93631,
+  fxAutoUpdate: true,
+  fxSourceTime: '',
+  podOverview: null,
+  podHourlyRateMicros: 1090000,
   continuityReport: null,
 
   chatOpen: true,
@@ -64,6 +70,15 @@ export const S = {
   genStatusMap: {},
   suppressAutoRefresh: false,
 };
+
+export function applySettingsToState(st) {
+  if (!st || typeof st !== 'object') return;
+  S.settings = st;
+  S.currencyDisplay = st.currency_display === 'USD' ? 'USD' : (st.currency_display || 'INR');
+  S.usdInrMilli = Number(st.usd_inr_milli) > 0 ? Number(st.usd_inr_milli) : 93631;
+  S.fxAutoUpdate = st.fx_auto_update !== false;
+  if (st.fx_source_time !== undefined) S.fxSourceTime = st.fx_source_time || '';
+}
 
 export function isInputFocused() {
   const a = document.activeElement;

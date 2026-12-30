@@ -1,0 +1,25 @@
+flicklong_volume:
+  base_path: /workspace
+  checkpoints: models/checkpoints
+  diffusion_models: |
+    models/diffusion_models
+    models/unet
+  unet: |
+    models/diffusion_models
+    models/unet
+  text_encoders: |
+    models/text_encoders
+    models/clip
+  clip: |
+    models/clip
+    models/text_encoders
+  vae: models/vae
+  loras: models/loras
+  clip_vision: models/clip_vision
+  controlnet: models/controlnet
+  embeddings: models/embeddings
+  latent_upscale_models: models/latent_upscale_models
+  upscale_models: models/upscale_models
+  vae_approx: models/vae_approx
+  model_patches: models/model_patches
+  audio_encoders: models/audio_encoders

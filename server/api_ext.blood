@@ -11,6 +11,21 @@ pub fn route_ext(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
     if rid >= 466 && rid < 478 {
         return dispatch_studio_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
     }
+    if rid >= 410 && rid < 430 {
+        return dispatch_video_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid >= 510 && rid < 520 {
+        return pod_workflows_api(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid >= 480 && rid < 494 {
+        return runpod_pod_core_api(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid >= 494 && rid < 500 {
+        return runpod_loras_api(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
+    if rid >= 500 && rid < 510 {
+        return runpod_pod_files_api(rid, mut req) catch { e => http.Response.json(e.status, e) }
+    }
     if rid >= 440 {
         return dispatch_images_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
     }
