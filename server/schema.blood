@@ -273,6 +273,28 @@ updated_ns INTEGER NOT NULL DEFAULT 0
 CREATE INDEX IF NOT EXISTS stage_scenes_proj_idx ON stage_scenes(project_id);
 CREATE INDEX IF NOT EXISTS stage_scenes_canvas_node_idx ON stage_scenes(canvas_node_id);"
     out.push(sql.Migration { version: 12, name: "stage_scenes", up: v12 })
+    let v13 = "CREATE TABLE IF NOT EXISTS boards(
+id TEXT PRIMARY KEY,
+project_id TEXT NOT NULL,
+kind TEXT NOT NULL DEFAULT 'moodboard',
+category TEXT NOT NULL DEFAULT '',
+title TEXT NOT NULL DEFAULT 'Board',
+canvas_id TEXT NOT NULL UNIQUE,
+linked_entity_id TEXT NOT NULL DEFAULT '',
+created_ns INTEGER NOT NULL DEFAULT 0,
+updated_ns INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS boards_proj_idx ON boards(project_id, kind);
+CREATE TABLE IF NOT EXISTS board_item_meta(
+node_id TEXT PRIMARY KEY,
+board_id TEXT NOT NULL,
+tags_json TEXT NOT NULL DEFAULT '[]',
+link_kind TEXT NOT NULL DEFAULT '',
+link_id TEXT NOT NULL DEFAULT '',
+link_label TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS board_item_meta_board_idx ON board_item_meta(board_id);"
+    out.push(sql.Migration { version: 13, name: "design_mood_boards", up: v13 })
     out
 }
 

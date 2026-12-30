@@ -3,6 +3,7 @@ import { S, isInputFocused, applySettingsToState } from './state.js';
 import { renderStoryView, toggleFloatingStory, refreshFloatingStory, loadStoryData } from './views_story.js';
 import { renderStoryboardView, loadStoryboardData, openTakesModal, openPlanModal, stageItemsModal } from './views_storyboard.js';
 import { renderSceneCanvasView, updateCanvasFromServer } from './views_canvas.js';
+import { renderBoardsView } from './views_boards.js';
 import { renderBiblesView, openImageToPromptModal } from './views_bibles.js';
 import { renderAudioView, openAudioStudio } from './views_audio.js';
 import { renderEditorView, openExportModal, autoEditTimeline } from './views_editor.js';
@@ -17,12 +18,12 @@ window.__appCtxMenu = showCtxMenu;
 
 const TABS = [
   ['studio', 'Studio'], ['story', 'Story'], ['storyboard', 'Storyboard'], ['canvas', 'Scene Canvas'],
-  ['acts', 'Act Board'], ['bibles', 'World & Cast'], ['audio', 'Audio'], ['editor', 'Video Editor'],
+  ['design', 'Design & Mood'], ['acts', 'Act Board'], ['bibles', 'World & Cast'], ['audio', 'Audio'], ['editor', 'Video Editor'],
 ];
 
 const RAIL_ITEMS = [
   ['studio', 'studio', 'Studio Home'], ['story', 'story', 'Screenplay'], ['storyboard', 'board', 'Storyboard'],
-  ['canvas', 'canvas', 'Scene Canvas'], ['acts', 'acts', 'Act Board'], ['bibles', 'cast', 'Cast & World Bibles'],
+  ['canvas', 'canvas', 'Scene Canvas'], ['design', 'grid', 'Design & Mood Boards'], ['acts', 'acts', 'Act Board'], ['bibles', 'cast', 'Cast & World Bibles'],
   ['library', 'library', 'Reference Library'], ['audio', 'audio', 'Audio Studio'], ['editor', 'film', 'Video Editor'],
 ];
 
@@ -106,6 +107,7 @@ export async function renderCurrentView(force = false) {
     else if (S.tab === 'story') { await loadStoryData().catch(() => {}); await renderStoryView(); }
     else if (S.tab === 'storyboard') { if (force) { S.sbLoadedOnce = false; } await renderStoryboardView(); }
     else if (S.tab === 'canvas') await renderSceneCanvasView();
+    else if (S.tab === 'design') await renderBoardsView();
     else if (S.tab === 'acts') await renderActBoard();
     else if (S.tab === 'bibles' || S.tab === 'library') await renderBiblesView();
     else if (S.tab === 'audio') await renderAudioView();
@@ -245,7 +247,7 @@ async function refreshStyleStateLocal() {
 
 function renderScopebar() {
   const sb = document.getElementById('scopebar');
-  if (S.tab === 'studio' || S.tab === 'library' || S.tab === 'canvas') { sb.style.display = 'none'; return; }
+  if (S.tab === 'studio' || S.tab === 'library' || S.tab === 'canvas' || S.tab === 'design') { sb.style.display = 'none'; return; }
   sb.style.display = 'flex';
   const acts = (S.bundle && S.bundle.acts) || [];
   const locs = Array.from(new Set(S.sceneTiles.map(t => (t.row || t).location_name).filter(Boolean)));

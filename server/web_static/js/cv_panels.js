@@ -1060,6 +1060,7 @@ function renderSettingsPopover() {
     <div class="cv-set-title">Canvas settings</div>
     <div class="cv-set-row"><span>Appearance</span><span class="muted" style="font-size:11.5px">Light</span></div>
     <div class="cv-set-row"><span>Lines</span>${segHtml('lines', linesCur, [['all', 'All'], ['selected', 'Selected'], ['none', 'Off']])}</div>
+    <div class="cv-set-row"><span>Connectors</span>${segHtml('wireStyle', p.wireStyle || 'spline', [['spline', 'Curved'], ['straight', 'Straight'], ['pipeline', 'Pipeline']])}</div>
     <div class="cv-set-row"><span>Minimap</span><button type="button" class="cv-switch ${p.minimap ? 'on' : ''}" data-set-tog="minimap"><span></span></button></div>
     <div class="cv-set-row"><span>Play on hover</span><button type="button" class="cv-switch ${p.playHover ? 'on' : ''}" data-set-tog="playHover"><span></span></button></div>
     <div class="cv-set-row"><span>Scroll to zoom</span><button type="button" class="cv-switch ${p.scrollZoom ? 'on' : ''}" data-set-tog="scrollZoom"><span></span></button></div>
@@ -1084,6 +1085,9 @@ export function bindSettingsPopover(pop) {
       if (key === 'theme') {
         setPref('theme', val);
         if (CV.actions.applyTheme) CV.actions.applyTheme();
+      } else if (key === 'wireStyle') {
+        setPref('wireStyle', val);
+        if (CV.hooks.draw) CV.hooks.draw();
       } else if (key === 'lines') {
         S.linesMode = val;
         if (CV.hooks.draw) CV.hooks.draw();

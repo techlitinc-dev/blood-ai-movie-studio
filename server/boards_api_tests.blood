@@ -1,0 +1,54 @@
+namespace server
+
+test "design and mood boards CRUD, starter sections, item meta, batch placement and prop asset_path patch" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Boards Film", act_mode: "preset3" })?
+
+        let kinds = ["character", "props", "environment", "moodboard"]
+        let ids: Vec<str> = Vec.new()
+        for k in kinds {
+            let body = "{\"kind\":\"${k}\",\"title\":\"Board ${k}\",\"category\":\"Lighting Mood\"}"
+            let r = http.call(.Post, "/api/v1/projects/${p.id}/boards", "Content-Type: application/json", body)
+            assert r.status == 201u16
+            let bp = jdec<BoardPayload>(t_body_str(r))?
+            assert bp.board.kind == k && bp.canvas.scene_id.starts_with("board:")
+            assert bp.nodes.len() >= 1
+            ids.push(bp.board.id.clone())
+        }
+
+        let list = http.call(.Get, "/api/v1/projects/${p.id}/boards", "", "")
+        assert list.status == 200u16
+        assert jdec<BoardListOut>(t_body_str(list))?.items.len() == 4
+
+        let bid = ids.pop()?
+        let pr = http.call(.Patch, "/api/v1/boards/${bid}", "Content-Type: application/json", "{\"title\":\"Golden Mood\",\"category\":\"Warm Dusk\",\"cam_x\":120,\"cam_y\":80,\"cam_zoom\":1.2}")
+        assert pr.status == 200u16
+        let bp2 = jdec<BoardRow>(t_body_str(pr))?
+        assert bp2.title == "Golden Mood" && bp2.category == "Warm Dusk"
+
+        let full = jdec<BoardPayload>(t_body_str(http.call(.Get, "/api/v1/boards/${bid}", "", "")))?
+        let cid = full.canvas.id.clone()
+        let nodeId = new_id("ndb")
+        let addOps: Vec<CanvasOpItem> = [CanvasOpItem { op: "add", id: nodeId.clone(), kind: "image_ref", ref_id: .Some("/media/board_ref_test.png"), title: .Some("Ref 1"), body: .Some("/media/board_ref_test.png"), x: .Some(50.0), y: .Some(50.0), w: .Some(360.0), h: .Some(250.0) }]
+        let br = apply_canvas_batch(cid, CanvasBatchBody { base_rev: -1, ops: addOps })?
+        assert br.applied == 1
+
+        let mr = http.call(.Put, "/api/v1/boards/${bid}/items/${nodeId}/meta", "Content-Type: application/json", "{\"tags_json\":\"[\\\"warm\\\",\\\"mood\\\"]\",\"link_kind\":\"character\",\"link_id\":\"ch_test_1\",\"link_label\":\"Maya\"}")
+        assert mr.status == 200u16
+        let afterM = jdec<BoardPayload>(t_body_str(http.call(.Get, "/api/v1/boards/${bid}", "", "")))?
+        let foundM = afterM.metas.len() == 1 && afterM.metas[0].link_label == "Maya" && afterM.metas[0].tags_json.contains("warm")
+        assert foundM
+
+        let del = http.call(.Delete, "/api/v1/boards/${bid}", "", "")
+        assert del.status == 200u16
+        assert list_boards_for_project(p.id)?.len() == 3
+
+        // Prop asset_path patch via official route updates prop bible image
+        let propId = new_id("prp")
+        q_exec(sql"INSERT INTO props(id, project_id, name, description, asset_path) VALUES(${propId}, ${p.id}, 'Brass Compass', '', '')")?
+        let pr2 = http.call(.Patch, "/api/v1/props/${propId}", "Content-Type: application/json", "{\"asset_path\":\"/media/prop_design_board_1.png\"}")
+        assert pr2.status == 200u16
+        assert jdec<PropRow>(t_body_str(pr2))?.asset_path == "/media/prop_design_board_1.png"
+    }
+}

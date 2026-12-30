@@ -88,3 +88,28 @@ test "stage export-still route writes PNG take, gen_frame node, lineage wire and
         let _ = remove_quiet(local_path_from_url(th_out.thumb_path))
     }
 }
+
+test "save_take_as_asset_full saves existing take media into Assets library idempotently without file copy" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Save Take Asset Film", act_mode: "preset3" })?
+        let tk = make_persist_test_take(p.id, "", "frame", "succeeded", "/media/rpub_existing_take_file.png")
+        q_exec(take_insert_q(tk.clone()))?
+
+        let r1 = http.call(.Post, "/api/v1/takes/${tk.id}/save-to-assets", "Content-Type: application/json", "{}")
+        assert r1.status == 200u16
+        let a1 = jdec<AssetRow>(t_body_str(r1))?
+        assert a1.asset_path == tk.asset_path && a1.kind == "image" && a1.project_id == p.id
+
+        let r2 = http.call(.Post, "/api/v1/takes/${tk.id}/save-to-assets", "Content-Type: application/json", "{}")
+        let a2 = jdec<AssetRow>(t_body_str(r2))?
+        assert a2.id == a1.id
+
+        let cnt = q_all<CountRow>(sql"SELECT count(*) AS n FROM reference_assets WHERE project_id = ${p.id}")?
+        assert cnt[0].n == 1
+
+        let lr = http.call(.Get, "/api/v1/assets?project_id=${p.id}", "", "")
+        assert lr.status == 200u16
+        assert t_body_str(lr).contains(tk.id) || t_body_str(lr).contains(a1.id)
+    }
+}

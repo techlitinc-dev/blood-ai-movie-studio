@@ -1,0 +1,220 @@
+namespace server
+
+@derive(sql.Row, std.Json)
+pub struct BoardRow {
+    pub id: str,
+    pub project_id: str,
+    pub kind: str,
+    pub category: str,
+    pub title: str,
+    pub canvas_id: str,
+    pub linked_entity_id: str,
+    pub created_ns: i64,
+    pub updated_ns: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct BoardItemMetaRow {
+    pub node_id: str,
+    pub board_id: str,
+    pub tags_json: str,
+    pub link_kind: str,
+    pub link_id: str,
+    pub link_label: str,
+}
+
+@derive(std.Json)
+pub struct BoardListOut {
+    pub items: Vec<BoardRow> = [],
+}
+
+@derive(std.Json)
+pub struct BoardCreateBody {
+    pub kind: str = "moodboard",
+    pub title: str = "Board",
+    pub category: str = "",
+    pub linked_entity_id: str = "",
+    pub template: str = "starter",
+}
+
+@derive(std.Json)
+pub struct BoardPatchBody {
+    pub title: Option<str> = .None,
+    pub category: Option<str> = .None,
+    pub linked_entity_id: Option<str> = .None,
+    pub cam_x: Option<f64> = .None,
+    pub cam_y: Option<f64> = .None,
+    pub cam_zoom: Option<f64> = .None,
+}
+
+@derive(std.Json)
+pub struct BoardItemMetaBody {
+    pub tags_json: str = "[]",
+    pub link_kind: str = "",
+    pub link_id: str = "",
+    pub link_label: str = "",
+}
+
+@derive(std.Json)
+pub struct BoardMetaBatchItem {
+    pub node_id: str = "",
+    pub tags_json: str = "[]",
+    pub link_kind: str = "",
+    pub link_id: str = "",
+    pub link_label: str = "",
+}
+
+@derive(std.Json)
+pub struct BoardMetaBatchBody {
+    pub items: Vec<BoardMetaBatchItem> = [],
+}
+
+@derive(std.Json)
+pub struct BoardPayload {
+    pub board: BoardRow,
+    pub canvas: CanvasRow,
+    pub nodes: Vec<NodeRow>,
+    pub edges: Vec<EdgeRow>,
+    pub extras: Vec<NodeExtraRow> = [],
+    pub takes: Vec<TakeRow> = [],
+    pub metas: Vec<BoardItemMetaRow> = [],
+}
+
+priv fn board_kind_valid(k: str) -> bool {
+    k == "character" || k == "props" || k == "environment" || k == "moodboard"
+}
+
+pub fn get_board_row(id: str) -> BoardRow needs { sql.Db } fails { ApiError } {
+    q_one<BoardRow>(sql"SELECT id, project_id, kind, category, title, canvas_id, linked_entity_id, created_ns, updated_ns FROM boards WHERE id = ${id}")?
+}
+
+pub fn list_boards_for_project(project_id: str) -> Vec<BoardRow> needs { sql.Db } fails { ApiError } {
+    q_all<BoardRow>(sql"SELECT id, project_id, kind, category, title, canvas_id, linked_entity_id, created_ns, updated_ns FROM boards WHERE project_id = ${project_id} ORDER BY CASE kind WHEN 'character' THEN 1 WHEN 'props' THEN 2 WHEN 'environment' THEN 3 ELSE 4 END, created_ns ASC, id ASC")?
+}
+
+pub fn board_payload_full(board_id: str) -> BoardPayload needs { sql.Db } fails { ApiError } {
+    let b = get_board_row(board_id)?
+    let cv = get_canvas_by_id(b.canvas_id)?
+    let nodes = list_canvas_nodes(cv.id)?
+    let edges = list_canvas_edges(cv.id)?
+    let extras = list_canvas_node_extras(cv.id)?
+    let cid = cv.id.clone()
+    let takes = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE id IN (SELECT ref_id FROM canvas_nodes WHERE canvas_id = ${cid} AND ref_id != '')")?
+    let metas = q_all<BoardItemMetaRow>(sql"SELECT node_id, board_id, tags_json, link_kind, link_id, link_label FROM board_item_meta WHERE board_id = ${board_id}")?
+    BoardPayload { board: b, canvas: cv, nodes, edges, extras, takes, metas }
+}
+
+pub fn create_board_full(project_id: str, b: BoardCreateBody) -> BoardPayload needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _proj = get_project(project_id)?
+    if !board_kind_valid(b.kind) { fail api_err(400, "bad_board_kind", "Board kind must be character, props, environment or moodboard") }
+    let id = new_id("brd")
+    let cid = new_id("cv")
+    let scene_key = "board:${id}"
+    let now = now_ns()
+    let title = if b.title.trim().is_empty() { "Board" } else { b.title.trim().clone() }
+    q_exec(sql"INSERT INTO canvases(id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom) VALUES(${cid}, ${scene_key}, ${project_id}, 1, 0.0, 0.0, 1.0)")?
+    q_exec(sql"INSERT INTO boards(id, project_id, kind, category, title, canvas_id, linked_entity_id, created_ns, updated_ns) VALUES(${id}, ${project_id}, ${b.kind}, ${b.category}, ${title}, ${cid}, ${b.linked_entity_id}, ${now}, ${now})")?
+
+    if b.template != "blank" {
+        let titles: Vec<str> = Vec.new()
+        if b.kind == "character" {
+            for t in ["Turnaround & Sheet", "Expressions", "Costume & Details"] { titles.push(t.clone()) }
+        } else if b.kind == "props" {
+            for t in ["Design Views", "Materials & Details", "States & Variations"] { titles.push(t.clone()) }
+        } else if b.kind == "environment" {
+            for t in ["Wide & Establishing", "Angles & Plates", "Palette & Light"] { titles.push(t.clone()) }
+        } else if !b.category.trim().is_empty() {
+            titles.push(b.category.trim())
+        } else {
+            for t in ["Mood & Atmosphere", "Color & Light", "Texture & Detail"] { titles.push(t.clone()) }
+        }
+        let cols = ["#efe9f8", "#fde7df", "#e3f1e8", "#e6eefb"]
+        let ops: Vec<CanvasOpItem> = Vec.new()
+        let i: i64 = 0
+        for t in titles {
+            let x = (i % 4).to_f64() * 530.0
+            let y = (i / 4).to_f64() * 490.0
+            ops.push(CanvasOpItem { op: "add", id: new_id("sec"), kind: "section", title: .Some(t.clone()), body: .Some(""), color: .Some(cols[(i % 4).to_u64()].clone()), x: .Some(x), y: .Some(y), w: .Some(490.0), h: .Some(450.0) })
+            i += 1
+        }
+        if ops.len() > 0 { let _ = apply_canvas_batch(cid.clone(), CanvasBatchBody { base_rev: -1, ops })? }
+    }
+    board_payload_full(id)?
+}
+
+pub fn patch_board_full(id: str, b: BoardPatchBody) -> BoardRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let cur = get_board_row(id)?
+    let title = (b.title ?? cur.title).clone()
+    let cat = (b.category ?? cur.category).clone()
+    let le = (b.linked_entity_id ?? cur.linked_entity_id).clone()
+    let now = now_ns()
+    q_exec(sql"UPDATE boards SET title = ${title}, category = ${cat}, linked_entity_id = ${le}, updated_ns = ${now} WHERE id = ${id}")?
+    let cv = get_canvas_by_id(cur.canvas_id)?
+    let cx = b.cam_x ?? cv.cam_x
+    let cy = b.cam_y ?? cv.cam_y
+    let cz = b.cam_zoom ?? cv.cam_zoom
+    q_exec(sql"UPDATE canvases SET cam_x = ${cx}, cam_y = ${cy}, cam_zoom = ${cz} WHERE id = ${cv.id}")?
+    get_board_row(id)?
+}
+
+pub fn delete_board_full(id: str) -> BoolOk needs { sql.Db } fails { ApiError } {
+    let b = get_board_row(id)?
+    let cid = b.canvas_id.clone()
+    let qs: Vec<sql.Query> = Vec.new()
+    qs.push(sql"DELETE FROM board_item_meta WHERE board_id = ${id}")
+    qs.push(sql"DELETE FROM node_extras WHERE node_id IN (SELECT id FROM canvas_nodes WHERE canvas_id = ${cid})")
+    qs.push(sql"DELETE FROM canvas_edges WHERE canvas_id = ${cid}")
+    qs.push(sql"DELETE FROM canvas_nodes WHERE canvas_id = ${cid}")
+    qs.push(sql"DELETE FROM canvases WHERE id = ${cid}")
+    qs.push(sql"DELETE FROM boards WHERE id = ${id}")
+    run_queries_tx(qs)?
+    BoolOk { ok: true }
+}
+
+priv fn upsert_board_meta_q(board_id: str, node_id: str, b: BoardItemMetaBody) -> sql.Query {
+    let tj = if b.tags_json.trim().is_empty() { "[]" } else { b.tags_json }
+    sql"INSERT INTO board_item_meta(node_id, board_id, tags_json, link_kind, link_id, link_label) VALUES(${node_id}, ${board_id}, ${tj}, ${b.link_kind}, ${b.link_id}, ${b.link_label}) ON CONFLICT(node_id) DO UPDATE SET tags_json = excluded.tags_json, link_kind = excluded.link_kind, link_id = excluded.link_id, link_label = excluded.link_label"
+}
+
+priv fn get_meta_row(node_id: str) -> BoardItemMetaRow needs { sql.Db } fails { ApiError } {
+    q_one<BoardItemMetaRow>(sql"SELECT node_id, board_id, tags_json, link_kind, link_id, link_label FROM board_item_meta WHERE node_id = ${node_id}")?
+}
+
+pub fn put_board_item_meta_full(board_id: str, node_id: str, b: BoardItemMetaBody) -> BoardItemMetaRow needs { sql.Db } fails { ApiError } {
+    let brd = get_board_row(board_id)?
+    let cnt = q_one<CountRow>(sql"SELECT count(*) AS n FROM canvas_nodes WHERE id = ${node_id} AND canvas_id = ${brd.canvas_id}")?
+    if cnt.n == 0 { fail api_err(400, "node_not_on_board", "Node does not belong to this board") }
+    q_exec(upsert_board_meta_q(board_id.clone(), node_id.clone(), b))?
+    get_meta_row(node_id)?
+}
+
+pub fn put_board_meta_batch_full(board_id: str, body: BoardMetaBatchBody) -> CountOnly needs { sql.Db } fails { ApiError } {
+    let brd = get_board_row(board_id)?
+    let qs: Vec<sql.Query> = Vec.new()
+    for it in body.items {
+        if it.node_id.is_empty() { continue }
+        let cnt = q_one<CountRow>(sql"SELECT count(*) AS n FROM canvas_nodes WHERE id = ${it.node_id} AND canvas_id = ${brd.canvas_id}")?
+        if cnt.n == 0 { continue }
+        let b1 = BoardItemMetaBody { tags_json: it.tags_json.clone(), link_kind: it.link_kind.clone(), link_id: it.link_id.clone(), link_label: it.link_label.clone() }
+        qs.push(upsert_board_meta_q(board_id.clone(), it.node_id.clone(), b1))
+    }
+    if qs.len() > 0 { run_queries_tx(qs)? }
+    CountOnly { n: qs.len().to_i64() }
+}
+
+pub fn dispatch_boards_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if rid == 535 { return ok_json(BoardListOut { items: list_boards_for_project(param_or(req, 0))? }) }
+    if rid == 536 { return created_json(create_board_full(param_or(req, 0), req_json<BoardCreateBody>(req)?)?) }
+    if rid == 537 { return ok_json(board_payload_full(param_or(req, 0))?) }
+    if rid == 538 { return ok_json(patch_board_full(param_or(req, 0), req_json<BoardPatchBody>(req)?)?) }
+    if rid == 539 { return ok_json(delete_board_full(param_or(req, 0))?) }
+    if rid == 540 {
+        let b = req_json<BoardItemMetaBody>(req)?
+        return ok_json(put_board_item_meta_full(param_or(req, 0), param_or(req, 1), b)?)
+    }
+    if rid == 541 {
+        let b = req_json<BoardMetaBatchBody>(req)?
+        return ok_json(put_board_meta_batch_full(param_or(req, 0), b)?)
+    }
+    http.Response.text(404, "unknown boards ext route")
+}

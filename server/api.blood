@@ -123,6 +123,14 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Post, "/api/v1/assets/place-on-canvas", 339)?
         b.add(.Post, "/api/v1/takes/{id}/detach", 340)?
         b.add(.Get, "/api/v1/assets/{id}", 341)?
+        b.add(.Post, "/api/v1/takes/{id}/save-to-assets", 342)?
+        b.add(.Get, "/api/v1/projects/{id}/boards", 535)?
+        b.add(.Post, "/api/v1/projects/{id}/boards", 536)?
+        b.add(.Get, "/api/v1/boards/{id}", 537)?
+        b.add(.Patch, "/api/v1/boards/{id}", 538)?
+        b.add(.Delete, "/api/v1/boards/{id}", 539)?
+        b.add(.Put, "/api/v1/boards/{id}/items/{nodeId}/meta", 540)?
+        b.add(.Post, "/api/v1/boards/{id}/meta-batch", 541)?
 
         b.add(.Get, "/api/v1/projects/{id}/story-doc", 370)?
         b.add(.Post, "/api/v1/projects/{id}/story-blocks", 371)?

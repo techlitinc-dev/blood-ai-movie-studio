@@ -483,3 +483,47 @@ pub fn delete_project_cascade_full(pid: str) -> () needs { sql.Db } fails { ApiE
     qs.push(sql"DELETE FROM projects WHERE id = ${pid}")
     run_queries_tx(qs)?
 }
+
+@derive(std.Json)
+pub struct SaveTakeAssetBody {
+    pub name: str = "",
+    pub folder_id: str = "",
+}
+
+pub fn save_take_as_asset_full(take_id: str, b: SaveTakeAssetBody) -> AssetRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let t = get_take_by_id(take_id)?
+    if t.asset_path.trim().is_empty() { fail api_err(400, "take_no_media", "This take has no media file yet — wait for generation to finish") }
+    let ap = t.asset_path.clone()
+    let pid = t.project_id.clone()
+
+    let existing = q_opt<AssetRow>(sql"SELECT id, project_id, kind, name, asset_path, thumb_path, mime, width, height, duration_ms, size_bytes, sha256, folder_id, favorite, archived, saved, peaks_json, created_ns FROM reference_assets WHERE project_id = ${pid} AND asset_path = ${ap} AND archived = 0 ORDER BY created_ns DESC LIMIT 1")?
+    match existing {
+        .Some(row) => return row,
+        .None => (),
+    }
+
+    let lp = core.low(ap)
+    let kind: str = if t.kind == "video" || lp.ends_with(".mp4") || lp.ends_with(".webm") || lp.ends_with(".mov") { "video" } else if t.kind == "audio" || lp.ends_with(".wav") || lp.ends_with(".mp3") || lp.ends_with(".m4a") { "audio" } else { "image" }
+
+    let path_parts = ap.split("/")
+    let fname = if path_parts.len() > 0 { path_parts[path_parts.len() - 1].clone() } else { "generated" }
+    let name = if !b.name.trim().is_empty() { b.name.trim().clone() } else if !t.label.trim().is_empty() { t.label.clone() } else { fname }
+
+    let te = q_opt<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id, cost_micros FROM take_extras WHERE take_id = ${take_id}")?
+    let w: i64 = 0
+    let h: i64 = 0
+    match te {
+        .Some(x) => { w = x.width; h = x.height },
+        .None => (),
+    }
+    let thumb = if !t.thumb_path.is_empty() { t.thumb_path.clone() } else if kind == "image" { ap.clone() } else { "" }
+    let id = new_id("as")
+    let row = AssetRow {
+        id: id.clone(), project_id: pid, kind: kind.clone(), name: name.clone(),
+        asset_path: ap.clone(), thumb_path: thumb, mime: mime_for_path(ap), width: w, height: h,
+        duration_ms: t.duration_ms, size_bytes: 0, sha256: "", folder_id: b.folder_id.clone(),
+        favorite: 0, archived: 0, saved: 1, peaks_json: "[]", created_ns: now_ns(),
+    }
+    insert_asset_row(row)?
+    asset_select_by_id(id)?
+}

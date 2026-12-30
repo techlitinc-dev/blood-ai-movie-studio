@@ -129,12 +129,13 @@ export function getPrefs() {
     playHover: lsGet('cvPlayHover', '1') !== '0',
     scrollZoom: lsGet('cvScrollZoom', '0') === '1',
     tidyMode: lsGet('cvTidyMode', 'grid') || 'grid',
+    wireStyle: ['spline', 'straight', 'pipeline'].includes(lsGet('cvWireStyle', 'spline')) ? lsGet('cvWireStyle', 'spline') : 'spline',
   };
 }
 
 export function setPref(key, val) {
   if (key === 'theme') val = 'light';
-  const map = { theme: 'cvTheme', minimap: 'cvMinimap', playHover: 'cvPlayHover', scrollZoom: 'cvScrollZoom', tidyMode: 'cvTidyMode' };
+  const map = { theme: 'cvTheme', minimap: 'cvMinimap', playHover: 'cvPlayHover', scrollZoom: 'cvScrollZoom', tidyMode: 'cvTidyMode', wireStyle: 'cvWireStyle' };
   const k = map[key] || key;
   const v = typeof val === 'boolean' ? (val ? '1' : '0') : String(val);
   try { localStorage.setItem(k, v); } catch {}

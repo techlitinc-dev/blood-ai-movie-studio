@@ -21,6 +21,7 @@ import {
 } from './cv_imgpanel.js';
 import { openVideoGuide } from './video_guide.js';
 import { openStageSceneEditor, createStageSceneOnCanvas } from './stage3d_overlay.js';
+import { openSendToSceneModal, buildReusePayloadsFromNodes, saveTakeIdToProjectAssets } from './scene_reuse.js';
 import { openVideoPanelForNode, openVideoGenSettings, openVideoPromptModal, isVideoPanelOpen, closeVideoPanel, retryVideoGenNoAudio, openCompareForVariants, findAbcVariantGroup, estimateVideoUnitMicros } from './cv_video_panel.js';
 import { formatMoneyMicros } from './cv_image_studio.js';
 import { openOverlay } from './pod_common.js';
@@ -442,6 +443,91 @@ function bezPoint(t, p) {
   };
 }
 
+function wireStyleMode() {
+  const s = getPrefs().wireStyle;
+  return s === 'straight' || s === 'pipeline' ? s : 'spline';
+}
+
+function polylineMidpoint(pts) {
+  if (!pts || !pts.length) return { x: 0, y: 0 };
+  if (pts.length === 1) return { x: pts[0].x, y: pts[0].y };
+  let total = 0;
+  const segs = [];
+  for (let i = 1; i < pts.length; i++) {
+    const len = Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    segs.push(len);
+    total += len;
+  }
+  let target = total / 2;
+  for (let i = 1; i < pts.length; i++) {
+    if (segs[i - 1] >= target && segs[i - 1] > 0) {
+      const t = target / segs[i - 1];
+      return { x: pts[i - 1].x + (pts[i].x - pts[i - 1].x) * t, y: pts[i - 1].y + (pts[i].y - pts[i - 1].y) * t };
+    }
+    target -= segs[i - 1];
+  }
+  return { x: pts[pts.length - 1].x, y: pts[pts.length - 1].y };
+}
+
+// Traces wire path on ctx (call after ctx.beginPath()) and returns { pts, mid } for hit-test & label/dot placement.
+function traceWirePath(ctx, p, style) {
+  const pts = [{ x: p.x1, y: p.y1 }];
+  ctx.moveTo(p.x1, p.y1);
+  if (style === 'straight') {
+    ctx.lineTo(p.x2, p.y2);
+    pts.push({ x: p.x2, y: p.y2 });
+    return { pts, mid: { x: (p.x1 + p.x2) / 2, y: (p.y1 + p.y2) / 2 } };
+  }
+  if (style === 'pipeline') {
+    const midX = (p.x1 + p.x2) / 2 + (p.midOffset || 0);
+    const corners = [{ x: midX, y: p.y1 }, { x: midX, y: p.y2 }];
+    const anchors = [{ x: p.x1, y: p.y1 }, ...corners, { x: p.x2, y: p.y2 }];
+    for (let i = 0; i < corners.length; i++) {
+      const prev = anchors[i], c = corners[i], next = anchors[i + 2];
+      const dx1 = prev.x - c.x, dy1 = prev.y - c.y, l1 = Math.hypot(dx1, dy1);
+      const dx2 = next.x - c.x, dy2 = next.y - c.y, l2 = Math.hypot(dx2, dy2);
+      const r = Math.min(8, l1 / 2, l2 / 2);
+      if (r < 0.8 || l1 < 0.01 || l2 < 0.01) {
+        ctx.lineTo(c.x, c.y);
+        pts.push({ x: c.x, y: c.y });
+      } else {
+        const a = { x: c.x + (dx1 / l1) * r, y: c.y + (dy1 / l1) * r };
+        const b = { x: c.x + (dx2 / l2) * r, y: c.y + (dy2 / l2) * r };
+        ctx.lineTo(a.x, a.y);
+        pts.push(a);
+        ctx.quadraticCurveTo(c.x, c.y, b.x, b.y);
+        for (let k = 1; k <= 5; k++) {
+          const t = k / 5, mt = 1 - t;
+          pts.push({ x: mt * mt * a.x + 2 * mt * t * c.x + t * t * b.x, y: mt * mt * a.y + 2 * mt * t * c.y + t * t * b.y });
+        }
+      }
+    }
+    ctx.lineTo(p.x2, p.y2);
+    pts.push({ x: p.x2, y: p.y2 });
+    return { pts, mid: polylineMidpoint(pts) };
+  }
+  ctx.bezierCurveTo(p.cp1x, p.cp1y, p.cp2x, p.cp2y, p.x2, p.y2);
+  for (let i = 1; i <= 20; i++) pts.push(bezPoint(i / 20, p));
+  return { pts, mid: polylineMidpoint(pts) };
+}
+
+function setWireStyle(style) {
+  if (!['spline', 'straight', 'pipeline'].includes(style)) return;
+  setPref('wireStyle', style);
+  requestCanvasDraw();
+  const names = { spline: 'Curved (spline)', straight: 'Straight line', pipeline: 'Pipeline (right-angle)' };
+  toast(`Connector style: ${names[style]}`);
+}
+
+function wireStyleMenuItems() {
+  const cur = wireStyleMode();
+  return [
+    { label: 'Straight line', subtitle: 'Direct straight connector between ports', icon: 'link', active: cur === 'straight', right: cur === 'straight' ? '✓' : '', action: () => setWireStyle('straight') },
+    { label: 'Pipeline (right-angle)', subtitle: '90° horizontal-vertical pipeline with clean elbows', icon: 'grid', active: cur === 'pipeline', right: cur === 'pipeline' ? '✓' : '', action: () => setWireStyle('pipeline') },
+    { label: 'Spline (curved)', subtitle: 'Smooth ComfyUI default bezier wires', icon: 'link', active: cur === 'spline', right: cur === 'spline' ? '✓' : '', action: () => setWireStyle('spline') },
+  ];
+}
+
 function drawBoard() {
   const shell = document.getElementById('canvas-shell');
   const cvs = document.getElementById('scene-canvas-el');
@@ -495,25 +581,18 @@ function drawBoard() {
       const col = isSel ? '#7c3aed' : (WIRE_COLORS[e.role] || (dark ? '#7d7d7d' : '#a6a39c'));
       ctx.save();
       ctx.beginPath();
-      ctx.moveTo(sx1, sy1);
-      ctx.bezierCurveTo(scp1x, scp1y, scp2x, scp2y, sx2, sy2);
+      const midOffset = ((CV._wireHits.length % 7) - 3) * 10;
+      const traced = traceWirePath(ctx, { x1: sx1, y1: sy1, cp1x: scp1x, cp1y: scp1y, cp2x: scp2x, cp2y: scp2y, x2: sx2, y2: sy2, midOffset }, wireStyleMode());
       if (isSel) { ctx.strokeStyle = dark ? '#1b1b1b' : '#ffffff'; ctx.lineWidth = 6; ctx.stroke(); }
       ctx.strokeStyle = col;
       ctx.lineWidth = isSel ? 2.6 : (e.role === 'prompt' ? 2.0 : 1.5);
       if (isHover && !isSel) ctx.lineWidth += 0.8;
-      if (e.role === 'prompt') ctx.setLineDash([]);
+      ctx.setLineDash([]);
       ctx.stroke();
       ctx.restore();
 
-      const pts = [];
-      for (let i = 0; i <= 20; i++) {
-        const q = bezPoint(i / 20, { x1: sx1, y1: sy1, cp1x: scp1x, cp1y: scp1y, cp2x: scp2x, cp2y: scp2y, x2: sx2, y2: sy2 });
-        pts.push(q);
-      }
-      CV._wireHits.push({ id: e.id, pts });
-
-      // Midpoint dot & label for prompt or hovered/selected wires
-      const mid = bezPoint(0.5, { x1: sx1, y1: sy1, cp1x: scp1x, cp1y: scp1y, cp2x: scp2x, cp2y: scp2y, x2: sx2, y2: sy2 });
+      CV._wireHits.push({ id: e.id, pts: traced.pts });
+      const mid = traced.mid;
       if (e.role === 'prompt' || isSel || isHover || z > 0.75) {
         ctx.beginPath(); ctx.arc(mid.x, mid.y, isSel ? 5 : 3.2, 0, Math.PI * 2);
         ctx.fillStyle = col; ctx.fill();
@@ -557,8 +636,8 @@ function drawBoard() {
       const c = Math.max(40, Math.abs(x2 - x1) * 0.45);
       ctx.save();
       ctx.strokeStyle = '#7c3aed'; ctx.lineWidth = 2.2; ctx.setLineDash([6, 4]);
-      ctx.beginPath(); ctx.moveTo(x1, y1);
-      ctx.bezierCurveTo(x1 + (forward ? c : -c), y1, x2 - (forward ? c : -c), y2, x2, y2);
+      ctx.beginPath();
+      traceWirePath(ctx, { x1, y1, cp1x: x1 + (forward ? c : -c), cp1y: y1, cp2x: x2 - (forward ? c : -c), cp2y: y2, x2, y2 }, wireStyleMode());
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.beginPath(); ctx.arc(x2, y2, 5, 0, Math.PI * 2); ctx.fillStyle = '#7c3aed'; ctx.fill();
@@ -2043,6 +2122,20 @@ function openNodeContextMenu(x, y, n) {
     items.push({ label: 'Open in 3D Stage', icon: 'grid', action: () => openStageSceneEditor(n.ref_id) });
     items.push({ divider: true });
   }
+  if (['image_ref', 'gen_frame', 'gen_image', 'video_ref', 'gen_video', 'audio_ref', 'gen_audio'].includes(n.kind)) {
+    const mediaTargets = (targets || [n]).filter(x => x && ['image_ref', 'gen_frame', 'gen_image', 'video_ref', 'gen_video', 'audio_ref', 'gen_audio'].includes(x.kind));
+    items.push({ label: mediaTargets.length > 1 ? `Send ${mediaTargets.length} items to board…` : 'Send to board (Character / Props / Mood)…', icon: 'layers',
+      action: () => { const list = mediaTargets.length ? mediaTargets : [n]; import('./views_boards.js').then(m => m.openSendToBoardModalFromSceneNodes(list)).catch(e => toast(e.message || 'Could not open board picker', true)); } });
+    items.push({
+      label: mediaTargets.length > 1 ? `Send / Copy ${mediaTargets.length} items to scene…` : 'Send / Copy to another scene…',
+      icon: 'layers', subtitle: 'Reuse same media file on another scene canvas — $0',
+      action: () => openSendToSceneModal(buildReusePayloadsFromNodes(mediaTargets)),
+    });
+    const nodeTake = takeForNode(n);
+    if (nodeTake && nodeTake.asset_path) {
+      items.push({ label: 'Save to Project Assets', icon: 'folder', subtitle: 'Reuse from Assets library in any scene', action: () => saveTakeIdToProjectAssets(nodeTake.id).catch(e => toast(e.message || 'Could not save to Assets', true, 4800)) });
+    }
+  }
   const t = takeForNode(n), g = genForNode(n);
   const isVid = n.kind === 'gen_video' || n.kind === 'video_ref';
 
@@ -2123,6 +2216,13 @@ function openNodeContextMenu(x, y, n) {
       label: 'Video', icon: 'video', children: imageNodeVideoMenuItems(n),
     });
     items.push({ label: 'Wire as identity reference', icon: 'link', action: () => armWireWithRole(n.id, 'identity') });
+    items.push({ label: 'Sketch / annotate over this…', icon: 'pen', action: () => {
+      const u = imageUrlForNode(n) || resolveImageSrc(n) || '';
+      import('./sketch_studio.js').then(m => m.openSketchStudio({
+        projectId: S.projectId, sceneId: n.scene_id || S.activeSceneId, referenceUrl: u, referenceTitle: n.title || 'Scene frame',
+        prompt: '',
+      })).catch(e => toast(e.message || 'Could not open Sketch Studio', true));
+    } });
     items.push({ label: 'Add as reference to open image panel', icon: 'plus', action: () => addRefsToImagePanel([n.id], { wire: true }) });
     items.push({
       label: S.canvasSel && S.canvasSel.size > 1 ? 'Generate Image with selected image refs' : 'Generate Image with this as reference',
@@ -2312,6 +2412,7 @@ function openWireContextMenu(x, y, edgeId) {
     { label: `Wire: ${ROLE_LABELS[e.role] || e.role}`, disabled: true },
     { label: 'Disconnect wire', icon: 'x', danger: true, action: () => deletePromptEdgeById(e.id) },
     { label: 'Change role', icon: 'link', children: roleItems },
+    { label: 'Connector style', icon: 'link', children: wireStyleMenuItems() },
   ]);
 }
 
@@ -2788,6 +2889,8 @@ function selectAllVisible() {
 function openLinesMenu(x, y) {
   const cur = S.linesMode || 'all';
   showExtMenu(x, y, [
+    { label: 'Connector style', icon: 'link', children: wireStyleMenuItems() },
+    { divider: true },
     { label: 'All lines', subtitle: 'Show all reference & prompt wires', icon: 'link', active: cur === 'all', right: cur === 'all' ? '✓' : '', action: () => { S.linesMode = 'all'; syncWiresLabel(); requestCanvasDraw(); } },
     { label: 'Selected only', subtitle: 'Only wires touching selected nodes', icon: 'link', active: cur === 'selected', right: cur === 'selected' ? '✓' : '', action: () => { S.linesMode = 'selected'; syncWiresLabel(); requestCanvasDraw(); } },
     { label: 'Off (hide wires)', icon: 'x', active: cur === 'none', right: cur === 'none' ? '✓' : '', action: () => { S.linesMode = 'none'; syncWiresLabel(); requestCanvasDraw(); } },

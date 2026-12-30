@@ -47,6 +47,7 @@ pub struct PropStateBody {
 pub struct PatchPropBody {
     pub name: Option<str> = .None,
     pub description: Option<str> = .None,
+    pub asset_path: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -152,7 +153,8 @@ pub fn patch_prop_full(id: str, body: PatchPropBody) -> PropRow needs { sql.Db }
     let cur = get_prop_row_local(id)?
     let nm = (body.name ?? cur.name).clone()
     let ds = (body.description ?? cur.description).clone()
-    let _ = q_exec(sql"UPDATE props SET name = ${nm}, description = ${ds} WHERE id = ${id}")?
+    let ap = (body.asset_path ?? cur.asset_path).clone()
+    let _ = q_exec(sql"UPDATE props SET name = ${nm}, description = ${ds}, asset_path = ${ap} WHERE id = ${id}")?
     get_prop_row_local(id)?
 }
 

@@ -64,5 +64,6 @@ pub fn dispatch_assets_ext(rid: i64, mut req: http.Request) -> http.Response nee
         return ok_json(BoolOk { ok: true })
     }
     if rid == 341 { return ok_json(asset_select_by_id(param_or(req, 0))?) }
+    if rid == 342 { return ok_json(save_take_as_asset_full(param_or(req, 0), req_json<SaveTakeAssetBody>(req)?)?) }
     http.Response.text(404, "unknown assets ext route")
 }

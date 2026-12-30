@@ -1,6 +1,8 @@
 import { api, esc, icon, toast, openModal, closeModal, mediaUrl, debounce, readFileAsB64 } from './api.js';
 import { S } from './state.js';
+import { CV } from './cv_util.js';
 import { showExtMenu, downloadUrl } from './ui_ext.js';
+import { openSendToSceneModal, payloadsFromDrawerAssets, saveTakeIdToProjectAssets } from './scene_reuse.js';
 
 let drawerOpen = false;
 let drawerEl = null;
@@ -21,6 +23,7 @@ let uploadStatusText = '';
 let loadingList = false;
 let drawerProjectId = '';
 let uploadTargetFolderId = '';
+let placeTargetSceneId = '';
 let drawerKeepTimer = null;
 let loadSeq = 0;
 
@@ -41,6 +44,7 @@ function resetForProjectIfNeeded() {
     searchQuery = '';
     newFolderOpen = false;
     uploadTargetFolderId = '';
+    placeTargetSceneId = '';
     const inp = document.getElementById('as-search-inp');
     if (inp) inp.value = '';
   }
@@ -140,7 +144,8 @@ function mountDrawerInRightHost() {
 function renderFiltersRow() {
   const el = document.getElementById('as-filter-pills');
   if (!el) return;
-  const pills = [['all', 'All'], ['favorites', 'Favorites'], ['saved', 'Saved'], ['archived', 'Archived']];
+  const isGen = folderSel === '__generated__';
+  const pills = isGen ? [['all', 'All generated']] : [['all', 'All'], ['favorites', 'Favorites'], ['saved', 'Saved'], ['archived', 'Archived']];
   el.innerHTML = `${pills.map(([k, lbl]) => `<button type="button" class="as-pill ${filter === k ? 'active' : ''}" data-as-filter="${k}">${lbl}</button>`).join('')}
     <select class="as-sel" id="as-kind-sel" title="Filter by asset kind">
       <option value="" ${kindFilter === '' ? 'selected' : ''}>All kinds</option>
@@ -156,6 +161,40 @@ async function loadAssets(opts = {}) {
   loadingList = true;
   if (!opts.keepScroll) renderStatus('Loading…');
   try {
+    if (folderSel === '__generated__') {
+      const raw = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/assets`);
+      if (seq !== loadSeq) return;
+      const rawList = Array.isArray(raw) ? raw : [];
+      if (!folders.length) {
+        const fl = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/folders`).catch(() => []);
+        folders = Array.isArray(fl) ? fl : ((fl && fl.items) || []);
+      }
+      const qLow = String(searchQuery || '').toLowerCase();
+      const mapped = [];
+      for (const t of rawList) {
+        if (!t || !t.asset_path) continue;
+        const kind = (t.kind === 'video' || /\.(mp4|webm|mov)$/i.test(t.asset_path)) ? 'video' : (t.kind === 'audio' || /\.(wav|mp3|m4a)$/i.test(t.asset_path)) ? 'audio' : 'image';
+        if (kindFilter && kind !== kindFilter) continue;
+        let label = String(t.label || '').trim();
+        if (!label || label.startsWith('tk_')) label = String(t.prompt || '').trim().slice(0, 56) || `Generated ${kind}`;
+        if (qLow && !(label.toLowerCase().includes(qLow) || String(t.prompt || '').toLowerCase().includes(qLow) || String(t.model || '').toLowerCase().includes(qLow))) continue;
+        const te = CV.takeExtras && CV.takeExtras.get ? CV.takeExtras.get(t.id) : null;
+        mapped.push({
+          isTake: true, takeId: t.id, id: t.id,
+          nodeKind: kind === 'video' ? 'gen_video' : kind === 'audio' ? 'gen_audio' : 'gen_frame',
+          kind, name: label, asset_path: t.asset_path, thumb_path: t.thumb_path || '',
+          width: te ? te.width : 0, height: te ? te.height : 0, duration_ms: t.duration_ms || 0,
+          model: t.model || '', size_bytes: 0, peaks_json: '[]',
+          folder_id: '', favorite: 0, saved: 0, archived: 0,
+        });
+      }
+      items = mapped;
+      const visible = new Set(items.map(a => a.id));
+      selectedIds = new Set(Array.from(selectedIds).filter(id => visible.has(id)));
+      renderDrawerLists();
+      renderStatus(uploadStatusText || '');
+      return;
+    }
     const res = await api(`/api/v1/assets?${currentQueryParams()}`);
     if (seq !== loadSeq) return;
     items = Array.isArray(res?.items) ? res.items : [];
@@ -189,6 +228,9 @@ function renderFoldersCol() {
     <button type="button" class="as-folder-row ${folderSel === '__all__' ? 'active' : ''}" data-as-folder="__all__">
       <span class="as-f-ic">${icon('grid', 12)}</span><span class="as-f-name">All assets</span>
     </button>
+    <button type="button" class="as-folder-row ${folderSel === '__generated__' ? 'active' : ''}" data-as-folder="__generated__" title="All images, videos & audio generated in this project (from every scene)">
+      <span class="as-f-ic">${icon('spark', 12)}</span><span class="as-f-name">Generated</span>
+    </button>
     <button type="button" class="as-folder-row ${folderSel === '__ungrouped__' ? 'active' : ''}" data-as-folder="__ungrouped__">
       <span class="as-f-ic">${folderIcon}</span><span class="as-f-name">Ungrouped</span>
     </button>
@@ -218,7 +260,11 @@ function renderToolbar() {
   tb.innerHTML = `
     <span class="as-count">${loadingList ? 'Loading…' : `${items.length} item${items.length === 1 ? '' : 's'}`}</span>
     <div class="as-toolbar-btns">
-      ${selectedIds.size ? `<button type="button" class="as-btn as-btn-accent as-btn-xs" id="as-add-sel-btn" title="Place selected assets on canvas">+ Add (${selectedIds.size})</button>` : ''}
+      <select class="as-sel" id="as-place-target-sel" title="Target scene canvas where + / double-click places items" style="max-width:130px;font-size:11px">
+        <option value="">Place: Current scene</option>
+        ${scenesList().slice().sort((a, b) => (a.ord || 0) - (b.ord || 0)).map(s => `<option value="${esc(s.id)}" ${placeTargetSceneId === s.id ? 'selected' : ''}>To: Sc ${esc(String(s.scene_num || ''))}</option>`).join('')}
+      </select>
+      ${selectedIds.size ? `<button type="button" class="as-btn as-btn-accent as-btn-xs" id="as-add-sel-btn" title="Place selected items on target scene canvas">+ Add (${selectedIds.size})</button>` : ''}
       <button type="button" class="as-view-btn ${viewMode === 'gallery' ? 'active' : ''}" data-as-view="gallery" title="Gallery view">${icon('grid', 13)}</button>
       <button type="button" class="as-view-btn ${viewMode === 'list' ? 'active' : ''}" data-as-view="list" title="List view">${icon('layers', 13)}</button>
     </div>`;
@@ -283,8 +329,8 @@ function renderGrid() {
   if (!items.length) {
     wrap.innerHTML = `<div class="as-empty">
       <div style="margin-bottom:8px">${icon('image', 28)}</div>
-      <div>${loadingList ? 'Loading assets…' : filter === 'archived' ? 'No archived assets' : 'No assets here yet'}</div>
-      <div style="font-size:11px;opacity:0.7;margin-top:6px">Upload reference images, video or audio to reuse them across scenes.</div>
+      <div>${loadingList ? 'Loading assets…' : folderSel === '__generated__' ? 'No generated media matches this view' : filter === 'archived' ? 'No archived assets' : 'No assets here yet'}</div>
+      <div style="font-size:11px;opacity:0.7;margin-top:6px">${folderSel === '__generated__' ? 'Images, videos and audio generated on any scene canvas appear here automatically. Use + or drag onto a canvas to reuse.' : 'Upload reference images, video or audio — or open Generated to reuse takes from any scene.'}</div>
     </div>`;
     return;
   }
@@ -293,7 +339,7 @@ function renderGrid() {
     wrap.innerHTML = items.map(a => `<div class="as-row ${selectedIds.has(a.id) ? 'selected' : ''}" data-asset-card="${esc(a.id)}" draggable="true" title="${esc(a.name)}">
       <span class="as-row-thumb">${assetThumbInner(a)}</span>
       <span class="as-row-main"><span class="as-card-name">${esc(a.name || 'Untitled')}</span><span class="as-row-meta">${esc(assetMetaLine(a))}</span></span>
-      <button type="button" class="as-star ${a.favorite ? 'on' : ''}" data-as-fav="${esc(a.id)}" title="${a.favorite ? 'Unfavorite' : 'Favorite'}">${a.favorite ? '★' : '☆'}</button>
+      ${a.isTake ? '' : `<button type="button" class="as-star ${a.favorite ? 'on' : ''}" data-as-fav="${esc(a.id)}" title="${a.favorite ? 'Unfavorite' : 'Favorite'}">${a.favorite ? '★' : '☆'}</button>`}
       <button type="button" class="as-mini-btn" data-as-place="${esc(a.id)}" title="Add to canvas">+</button>
       <button type="button" class="as-mini-btn" data-as-more="${esc(a.id)}" title="More options">⋯</button>
     </div>`).join('');
@@ -306,8 +352,8 @@ function renderGrid() {
           ${assetThumbInner(a)}
           ${kind === 'video' && a.duration_ms ? `<span class="as-dur-badge">▷ ${esc(fmtDurShort(a.duration_ms))}</span>` : ''}
           ${kind === 'audio' && a.duration_ms ? `<span class="as-dur-badge">${esc(fmtDurShort(a.duration_ms))}</span>` : ''}
-          ${a.saved ? `<span class="as-saved-tag" title="Saved asset">Saved</span>` : ''}
-          <button type="button" class="as-fav-btn ${a.favorite ? 'on' : ''}" data-as-fav="${esc(a.id)}" title="${a.favorite ? 'Unfavorite' : 'Add to favorites'}">${a.favorite ? '★' : '☆'}</button>
+          ${a.saved && !a.isTake ? `<span class="as-saved-tag" title="Saved asset">Saved</span>` : ''}
+          ${a.isTake ? `<span class="as-saved-tag" title="Generated take">Gen</span>` : `<button type="button" class="as-fav-btn ${a.favorite ? 'on' : ''}" data-as-fav="${esc(a.id)}" title="${a.favorite ? 'Unfavorite' : 'Add to favorites'}">${a.favorite ? '★' : '☆'}</button>`}
         </div>
         <div class="as-card-foot">
           <div class="as-card-name" title="${esc(a.name)}">${esc(a.name || 'Untitled')}</div>
@@ -330,7 +376,8 @@ function renderSelectionBar() {
   bar.innerHTML = `
     <span class="as-sel-count">${selectedIds.size} selected</span>
     <button type="button" class="as-btn as-btn-light as-btn-xs" data-as-add-canvas="1">${icon('plus', 11)} Add to canvas</button>
-    <button type="button" class="as-btn as-btn-dark as-btn-xs" data-as-mv-folder="1">Move to folder</button>
+    <button type="button" class="as-btn as-btn-light as-btn-xs" data-as-send-sel="1">Send to scene…</button>
+    ${folderSel === '__generated__' ? '' : '<button type="button" class="as-btn as-btn-dark as-btn-xs" data-as-mv-folder="1">Move to folder</button>'}
     <button type="button" class="as-icon-btn" data-as-clear-sel="1" title="Clear selection">×</button>`;
 }
 
@@ -350,6 +397,10 @@ function bindDrawerShellEvents() {
   }, 250));
 
   drawerEl.addEventListener('change', e => {
+    if (e.target && e.target.id === 'as-place-target-sel') {
+      placeTargetSceneId = e.target.value || '';
+      return;
+    }
     if (e.target && e.target.id === 'as-kind-sel') {
       kindFilter = e.target.value;
       loadAssets({ keepScroll: true });
@@ -399,7 +450,7 @@ function bindDrawerShellEvents() {
     const frow = e.target.closest('[data-as-folder]');
     if (frow) {
       folderSel = frow.dataset.asFolder;
-      if (folderSel === '__ungrouped__') filter = 'all';
+      if (folderSel === '__ungrouped__' || folderSel === '__generated__') filter = 'all';
       else if (filter === 'ungrouped') filter = 'all';
       selectedIds.clear();
       renderFiltersRow();
@@ -463,6 +514,11 @@ function bindDrawerShellEvents() {
     if (e.target.closest('#as-add-sel-btn') || e.target.closest('[data-as-add-canvas]')) {
       const list = items.filter(a => selectedIds.has(a.id));
       if (list.length) await placeAssetsOnCanvas(list);
+      return;
+    }
+    if (e.target.closest('[data-as-send-sel]')) {
+      const list = items.filter(a => selectedIds.has(a.id));
+      if (list.length) openSendToSceneModal(payloadsFromDrawerAssets(list));
       return;
     }
     if (e.target.closest('[data-as-mv-folder]')) {
@@ -589,6 +645,17 @@ function moveToFolderMenuItems(ids) {
 }
 
 function openAssetMenu(a, x, y) {
+  if (a && a.isTake) {
+    showExtMenu(x, y, [
+      { label: 'Add to target canvas', icon: 'plus', action: () => placeAssetsOnCanvas([a]) },
+      { label: 'Add to another scene…', icon: 'layers', action: () => openSendToSceneModal(payloadsFromDrawerAssets([a])) },
+      { label: 'Save to Project Assets', icon: 'folder', subtitle: 'Add to reusable Assets library (no file copy)', action: async () => {
+        try { await saveTakeIdToProjectAssets(a.takeId); } catch (err) { toast(err.message || 'Could not save to Assets', true); }
+      } },
+      { label: 'Download', icon: 'download', action: () => downloadUrl(mediaUrl(a.asset_path), a.name) },
+    ]);
+    return;
+  }
   showExtMenu(x, y, [
     { label: 'Add to canvas', icon: 'plus', action: () => placeAssetsOnCanvas([a]) },
     { label: 'Rename', icon: 'pen', action: () => renameAssetModal(a) },
@@ -688,7 +755,7 @@ async function handleAssetFilesSelected(fileInp) {
 /* ---------- Placement on canvas ---------- */
 
 async function resolveTargetCanvas() {
-  if (S.tab === 'canvas' && S.canvasData && S.canvasData.canvas && S.canvasData.canvas.id) {
+  if (!placeTargetSceneId && S.tab === 'canvas' && S.canvasData && S.canvasData.canvas && S.canvasData.canvas.id) {
     const cv = S.canvasData.canvas;
     return {
       canvasId: cv.id,
@@ -697,7 +764,7 @@ async function resolveTargetCanvas() {
       onScreen: true,
     };
   }
-  let sid = S.activeSceneId || '';
+  let sid = placeTargetSceneId || S.activeSceneId || '';
   if (!sid) {
     const first = scenesList()[0];
     sid = first ? first.id : '';
@@ -735,10 +802,23 @@ async function placeAssetsOnCanvas(assetList, originOverride = null, forceCanvas
   for (let i = 0; i < assetList.length; i++) {
     const a = assetList[i];
     try {
-      const node = await api('/api/v1/assets/place-on-canvas', 'POST', {
-        canvas_id: target.canvasId, asset_id: a.id,
-        x: Math.round(baseX + i * 28), y: Math.round(baseY + i * 24), title: a.name || '',
-      });
+      let node;
+      if (a.isTake) {
+        const nid = `nd_tk_${Math.random().toString(36).slice(2, 10)}_${i}`;
+        const nh = a.kind === 'audio' ? 145 : 280;
+        const nkind = a.nodeKind || (a.kind === 'video' ? 'gen_video' : a.kind === 'audio' ? 'gen_audio' : 'gen_frame');
+        const br = await api(`/api/v1/canvases/${encodeURIComponent(target.canvasId)}/batch`, 'POST', {
+          base_rev: -1,
+          ops: [{ op: 'add', id: nid, kind: nkind, ref_id: a.takeId || a.id, title: a.name || 'Generated media', body: '', x: Math.round(baseX + i * 28), y: Math.round(baseY + i * 24), w: 360, h: nh }],
+        });
+        node = (br.nodes || []).find(n => n.id === nid) || null;
+        if (!node) throw new Error('Node placement failed');
+      } else {
+        node = await api('/api/v1/assets/place-on-canvas', 'POST', {
+          canvas_id: target.canvasId, asset_id: a.id,
+          x: Math.round(baseX + i * 28), y: Math.round(baseY + i * 24), title: a.name || '',
+        });
+      }
       placed.push(node);
       if (a.kind === 'image') placedImages.push(node);
     } catch (err) {
@@ -785,7 +865,12 @@ async function placeAssetsOnCanvas(assetList, originOverride = null, forceCanvas
       toast(`Added to Scene Canvas (${placed.length} item${placed.length === 1 ? '' : 's'})`);
       if (window.__appActions?.switchTab) await window.__appActions.switchTab('canvas');
     } else {
-      toast(`Added ${placed.length} asset(s) to canvas`);
+      if (target.sceneId && target.sceneId !== S.activeSceneId) {
+        const scRow = scenesList().find(s => s.id === target.sceneId);
+        toast(`Added ${placed.length} item(s) to Scene ${scRow ? scRow.scene_num : ''} canvas`);
+      } else {
+        toast(`Added ${placed.length} item(s) to canvas`);
+      }
     }
   } else if (failures && !placed.length) {
     toast('No assets could be placed on canvas', true);
