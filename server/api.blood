@@ -136,6 +136,11 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Get, "/api/v1/gnm/jobs/{jobId}", 562)?
         b.add(.Post, "/api/v1/gnm/jobs/{jobId}/cancel", 563)?
         b.add(.Put, "/api/v1/gnm/identities/{charId}", 564)?
+        b.add(.Get, "/api/v1/gnm/rigs/{charId}", 565)?
+        b.add(.Put, "/api/v1/gnm/rigs/{charId}", 566)?
+        b.add(.Post, "/api/v1/gnm/captures", 567)?
+        b.add(.Post, "/api/v1/gnm/stage-models", 568)?
+        b.add(.Get, "/api/v1/gnm/stage-models/{projectId}", 569)?
 
         b.add(.Get, "/api/v1/projects/{id}/story-doc", 370)?
         b.add(.Post, "/api/v1/projects/{id}/story-blocks", 371)?

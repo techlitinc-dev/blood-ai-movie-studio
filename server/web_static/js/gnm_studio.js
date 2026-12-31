@@ -2,6 +2,7 @@ import { api, esc, icon, toast, mediaUrl } from './api.js';
 import { S } from './state.js';
 import { openOverlay } from './pod_common.js';
 import { CV, modelsForKind } from './cv_util.js';
+import { createGnmLiveLabs } from './gnm_live_labs.js';
 
 const PRESETS = [
   { key: 'neutral', label: 'Neutral', code: 'neutral', group: 'Core emotions', phrase: 'neutral relaxed face, calm neutral expression' },
@@ -48,10 +49,10 @@ function defaultIdentityFor(charId) {
 
 export function openGnmStudio(opts = {}) {
   const ov = openOverlay({
-    title: 'GNM 3D Expression Studio',
-    subtitle: 'Google Generative aNthropometric Model (GNM Head v3) · parametric 3D facial expressions · local CPU · Apache-2.0',
-    width: 'min(1260px, 96vw)',
-    maxWidth: '96vw',
+    title: 'GNM Parametric Studio — Head & Body',
+    subtitle: 'Google Generative aNthropometric Model · live real-time 3D Head (GNM Head) & full-body (GNM Body v4) WebGL labs + AI expression sheets · Apache-2.0',
+    width: 'min(1460px, 98vw)',
+    maxWidth: '98vw',
     zIndex: 1160,
     onClose: (reason) => { cleanup(); if (typeof opts.onClose === 'function') opts.onClose(reason); },
   });
@@ -74,6 +75,7 @@ export function openGnmStudio(opts = {}) {
   function cleanup() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     running = false;
+    if (liveLabs) { try { liveLabs.dispose(); } catch {} }
   }
 
   async function loadStatus() {
@@ -479,7 +481,52 @@ export function openGnmStudio(opts = {}) {
       </div>`;
   }
 
-  body.innerHTML = shellHtml();
+  let liveLabs = null;
+  body.innerHTML = `
+    <div class="gnm-studio-modebar" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:11px;background:#f1f5fb;padding:5px;border-radius:11px;border:1px solid #dde5f2">
+      <button type="button" class="gnm-mtab btn" data-gnm-mode="head">GNM Head 3D Lab</button>
+      <button type="button" class="gnm-mtab btn ghost" data-gnm-mode="body">GNM Body 3D Lab</button>
+      <button type="button" class="gnm-mtab btn ghost" data-gnm-mode="sheets">Expression Sheets (AI Ref Tiles)</button>
+      <span style="flex:1"></span>
+      <span style="font-size:11.5px;color:#526077;padding-right:8px;font-weight:600">Real-time WebGL · per-character rig auto-save · Apache-2.0</span>
+    </div>
+    <div id="gnm-live-head-pane" style="display:none"></div>
+    <div id="gnm-live-body-pane" style="display:none"></div>
+    <div id="gnm-sheets-pane" style="display:none">${shellHtml()}</div>
+    <style>
+      .gnm-mtab { border-radius: 8px; font-size: 12.5px; }
+      .gnm-mtab.is-on { background: #2563eb; color: #fff; border-color: #2563eb; }
+      .gnm-mtab.is-on:hover { background: #1d4ed8; }
+    </style>`;
+
+  function setStudioMode(m) {
+    body.querySelectorAll('.gnm-mtab').forEach(b => {
+      const on = b.dataset.gnmMode === m;
+      b.classList.toggle('is-on', on);
+      b.classList.toggle('ghost', !on);
+    });
+    body.querySelector('#gnm-live-head-pane').style.display = m === 'head' ? 'block' : 'none';
+    body.querySelector('#gnm-live-body-pane').style.display = m === 'body' ? 'block' : 'none';
+    body.querySelector('#gnm-sheets-pane').style.display = m === 'sheets' ? 'block' : 'none';
+    if (m === 'head' || m === 'body') liveLabs.activate(m).catch(e => toast(e.message || 'Could not load GNM 3D lab', true, 5000));
+  }
+
+  liveLabs = createGnmLiveLabs({
+    getCharId: () => charId,
+    setCharId: (id) => {
+      charId = id;
+      applySavedIdentity();
+      bindIdentityInputs();
+      const s = body.querySelector('#gnm-char-sel');
+      if (s) s.value = id;
+    },
+    getChars: () => chars(),
+    getHost: (v) => body.querySelector(v === 'head' ? '#gnm-live-head-pane' : '#gnm-live-body-pane'),
+    targetCanvasId: () => targetCanvasId(),
+    closeOverlay: (reason) => ov.close(reason),
+    onSyncSheetsChar: (cid) => { const s = body.querySelector('#gnm-char-sel'); if (s) s.value = cid; },
+  });
+  body.querySelectorAll('[data-gnm-mode]').forEach(b => { b.onclick = () => setStudioMode(b.dataset.gnmMode); });
 
   function bindIdentityInputs() {
     const setVal = (id, v) => { const el = body.querySelector('#' + id); if (el) el.value = String(v); };
@@ -517,6 +564,7 @@ export function openGnmStudio(opts = {}) {
     charId = e.target.value;
     applySavedIdentity();
     bindIdentityInputs();
+    if (liveLabs) liveLabs.onCharChanged(charId);
   };
 
   body.querySelector('#gnm-preset-core').onclick = () => {
@@ -570,6 +618,7 @@ export function openGnmStudio(opts = {}) {
   bindIdentityInputs();
   updateRenderCount();
   loadStatus().then(() => { bindIdentityInputs(); });
+  setStudioMode(opts.tab === 'body' || opts.tab === 'sheets' ? opts.tab : 'head');
 
   return { close: () => ov.close('api') };
 }

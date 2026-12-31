@@ -215,11 +215,168 @@ pub fn gnm_save_identity_full(char_id: str, body: GnmIdentitySaveBody) -> BoolOk
     BoolOk { ok: true }
 }
 
+@derive(std.Json)
+pub struct GnmRigPairOut {
+    pub head_json: str = "{}",
+    pub body_json: str = "{}",
+}
+
+@derive(std.Json)
+pub struct GnmRigSaveBody {
+    pub head_json: str = "",
+    pub body_json: str = "",
+}
+
+@derive(std.Json)
+pub struct GnmCaptureBody {
+    pub character_id: str = "",
+    pub kind: str = "expression",
+    pub label: str = "GNM Reference",
+    pub data_b64: str = "",
+    pub save_ref: bool = true,
+}
+
+@derive(std.Json)
+pub struct GnmCaptureOut {
+    pub id: str = "",
+    pub image_url: str = "",
+    pub ref_id: str = "",
+}
+
+@derive(std.Json)
+pub struct GnmStageModelItem {
+    pub name: str = "GNM Model",
+    pub model_url: str = "",
+    pub cover_url: str = "",
+    pub created_ns: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct GnmStageModelBody {
+    pub project_id: str = "",
+    pub name: str = "GNM Model",
+    pub data_b64: str = "",
+    pub cover_url: str = "",
+}
+
+@derive(std.Json)
+pub struct GnmStageModelsOut {
+    pub items: Vec<GnmStageModelItem> = [],
+}
+
+priv fn gnm_check_owner_id(id: str) -> () fails { ApiError } {
+    if id.trim().is_empty() || id.len() > 100 { fail api_err(400, "bad_owner_id", "Invalid character/project id") }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok { fail api_err(400, "bad_owner_id", "Invalid character/project id") }
+    }
+}
+
+priv fn gnm_check_rig_json(s: str) -> () fails { ApiError } {
+    let t = s.trim()
+    if t.len() < 2 || t.len() > 200000 { fail api_err(400, "bad_rig_json", "Rig state JSON is empty or too large") }
+    if !t.starts_with("{") || !t.ends_with("}") { fail api_err(400, "bad_rig_json", "Rig state must be a JSON object") }
+}
+
+pub fn gnm_get_rigs_full(char_id: str) -> GnmRigPairOut needs { sql.Db } fails { ApiError } {
+    gnm_check_owner_id(char_id)?
+    if char_id != "_default" { let _ch = get_character(char_id)? }
+    let h = get_kv("gnm_rig_head_${char_id}")?
+    let b = get_kv("gnm_rig_body_${char_id}")?
+    GnmRigPairOut {
+        head_json: if h.trim().is_empty() { "{}" } else { h },
+        body_json: if b.trim().is_empty() { "{}" } else { b },
+    }
+}
+
+pub fn gnm_save_rigs_full(char_id: str, body: GnmRigSaveBody) -> BoolOk needs { sql.Db } fails { ApiError } {
+    gnm_check_owner_id(char_id)?
+    if char_id != "_default" { let _ch = get_character(char_id)? }
+    if !body.head_json.trim().is_empty() {
+        gnm_check_rig_json(body.head_json)?
+        put_kv("gnm_rig_head_${char_id}", body.head_json.trim().clone())?
+    }
+    if !body.body_json.trim().is_empty() {
+        gnm_check_rig_json(body.body_json)?
+        put_kv("gnm_rig_body_${char_id}", body.body_json.trim().clone())?
+    }
+    BoolOk { ok: true }
+}
+
+pub fn gnm_save_capture_full(body: GnmCaptureBody) -> GnmCaptureOut needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    if body.data_b64.len() < 50 || body.data_b64.len() > 25000000 { fail api_err(400, "bad_capture_size", "Capture image payload missing or too large") }
+    let bytes = b64_decode(body.data_b64)?
+    if bytes.len() < 24 || !(bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8) {
+        fail api_err(400, "bad_capture_png", "Capture must be a valid PNG image")
+    }
+    ensure_dir("data/media/gnm_captures")?
+    let id = new_id("gnmcap")
+    let disk = "data/media/gnm_captures/${id}.png"
+    write_file_bytes(disk, bytes)?
+    let url = "/media/gnm_captures/${id}.png"
+    let mut_ref = ""
+    let kind0 = body.kind.trim().clone()
+    let kind = if kind0 == "expression" || kind0 == "expression_sheet" || kind0 == "character_sheet" || kind0 == "face_closeup" || kind0 == "body" { kind0 } else { "expression" }
+    if !(kind == "expression" || kind == "expression_sheet" || kind == "character_sheet" || kind == "face_closeup" || kind == "body") {
+        kind = "expression"
+    }
+    if body.save_ref && !body.character_id.trim().is_empty() {
+        let ch = get_character(body.character_id.clone())?
+        let lbl = if body.label.trim().is_empty() { "GNM 3D Reference" } else { body.label.trim().clone() }
+        let r = add_character_ref_row(ch.id.clone(), kind, url.clone(), "", lbl)?
+        mut_ref = r.id.clone()
+    }
+    GnmCaptureOut { id: id, image_url: url, ref_id: mut_ref }
+}
+
+pub fn gnm_list_stage_models_full(project_id: str) -> GnmStageModelsOut needs { sql.Db } fails { ApiError } {
+    gnm_check_owner_id(project_id)?
+    let raw = get_kv("gnm_stage_models_${project_id}")?
+    if raw.trim().is_empty() { return GnmStageModelsOut {} }
+    let items: Vec<GnmStageModelItem> = try { jdec<Vec<GnmStageModelItem>>(raw)? } catch { _ => Vec.new() }
+    GnmStageModelsOut { items: items }
+}
+
+pub fn gnm_save_stage_model_full(body: GnmStageModelBody) -> GnmStageModelsOut needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    if body.project_id.trim().is_empty() { fail api_err(400, "project_required", "project_id is required") }
+    let _p = get_project(body.project_id.clone())?
+    if body.data_b64.len() < 20 || body.data_b64.len() > 45000000 { fail api_err(400, "bad_glb_size", "GLB mesh payload missing or too large") }
+    let bytes = b64_decode(body.data_b64)?
+    if bytes.len() < 20 || !(bytes[0] == 103u8 && bytes[1] == 108u8 && bytes[2] == 84u8 && bytes[3] == 70u8) {
+        fail api_err(400, "bad_glb_magic", "Mesh payload is not a glTF binary (.glb) file")
+    }
+    ensure_dir("data/media/stage_models")?
+    let id = new_id("gm")
+    let disk = "data/media/stage_models/${id}.glb"
+    write_file_bytes(disk, bytes)?
+    let item = GnmStageModelItem {
+        name: if body.name.trim().is_empty() { "GNM Model" } else { body.name.trim().clone() },
+        model_url: "/media/stage_models/${id}.glb",
+        cover_url: body.cover_url.clone(),
+        created_ns: now_ns(),
+    }
+    let prev = gnm_list_stage_models_full(body.project_id.clone())?
+    let out_items = Vec.new()
+    out_items.push(item)
+    for it in prev.items {
+        if out_items.len() >= 100u64 { break }
+        out_items.push(it.clone())
+    }
+    put_kv("gnm_stage_models_${body.project_id}", jenc(out_items))?
+    GnmStageModelsOut { items: out_items }
+}
+
 pub fn dispatch_gnm_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
     if rid == 560 { return ok_json(gnm_status_full()?) }
     if rid == 561 { return created_json(gnm_render_start_full(req_json<GnmRenderBody>(req)?)?) }
     if rid == 562 { return ok_json(gnm_job_status_full(param_or(req, 0))?) }
     if rid == 563 { return ok_json(gnm_job_cancel_full(param_or(req, 0))?) }
     if rid == 564 { return ok_json(gnm_save_identity_full(param_or(req, 0), req_json<GnmIdentitySaveBody>(req)?)?) }
+    if rid == 565 { return ok_json(gnm_get_rigs_full(param_or(req, 0))?) }
+    if rid == 566 { return ok_json(gnm_save_rigs_full(param_or(req, 0), req_json<GnmRigSaveBody>(req)?)?) }
+    if rid == 567 { return created_json(gnm_save_capture_full(req_json<GnmCaptureBody>(req)?)?) }
+    if rid == 568 { return created_json(gnm_save_stage_model_full(req_json<GnmStageModelBody>(req)?)?) }
+    if rid == 569 { return ok_json(gnm_list_stage_models_full(param_or(req, 0))?) }
     fail api_err(404, "not_found", "Unknown GNM route")
 }

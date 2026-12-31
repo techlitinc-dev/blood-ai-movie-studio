@@ -53,5 +53,37 @@ test "GNM status, identity save and render route validation without launching jo
         let gs = jdec<GnmJobStatus>(t_body_str(got))?
         assert gs.state == "done" && gs.completed_tiles.len() == 1 && gs.completed_tiles[0].label == "Happy"
         let _ = remove_quiet("${jdir}/status.json")
+
+        let rigs0 = http.call(.Get, "/api/v1/gnm/rigs/${cid}", "", "")
+        assert rigs0.status == 200u16
+        let r0 = jdec<GnmRigPairOut>(t_body_str(rigs0))?
+        assert r0.head_json == "{}"
+
+        let rs = http.call(.Put, "/api/v1/gnm/rigs/${cid}", "Content-Type: application/json", "{\"head_json\":\"{\\\"identity\\\":[0.5,-1.2]}\"}")
+        assert rs.status == 200u16
+        let r1 = jdec<GnmRigPairOut>(t_body_str(http.call(.Get, "/api/v1/gnm/rigs/${cid}", "", "")))?
+        assert r1.head_json.contains("0.5") && r1.body_json == "{}"
+
+        let bad_rig = http.call(.Put, "/api/v1/gnm/rigs/${cid}", "Content-Type: application/json", "{\"head_json\":\"[1,2]\"}")
+        assert bad_rig.status == 400u16
+
+        let cap = http.call(.Post, "/api/v1/gnm/captures", "Content-Type: application/json", "{\"character_id\":\"${cid}\",\"kind\":\"face_closeup\",\"label\":\"Live GNM\",\"data_b64\":\"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=\",\"save_ref\":true}")
+        assert cap.status == 201u16
+        let co = jdec<GnmCaptureOut>(t_body_str(cap))?
+        assert !co.ref_id.is_empty() && co.image_url.starts_with("/media/gnm_captures/")
+        let rel_cap = co.image_url.replace("/media/", "data/media/")
+        let _ = remove_quiet(rel_cap)
+        let _ = q_exec(sql"DELETE FROM character_refs WHERE id = ${co.ref_id}")?
+
+        let bad_glb = http.call(.Post, "/api/v1/gnm/stage-models", "Content-Type: application/json", "{\"project_id\":\"${pid}\",\"name\":\"Bad\",\"data_b64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}")
+        assert bad_glb.status == 400u16
+        let glb_b64 = "Z2xURgIAAAAyAAAAHgAAAEpTT057ImFzc2V0Ijp7InZlcnNpb24iOiIyLjAifX0gICA="
+        let gs = http.call(.Post, "/api/v1/gnm/stage-models", "Content-Type: application/json", "{\"project_id\":\"${pid}\",\"name\":\"Hero Body\",\"data_b64\":\"${glb_b64}\"}")
+        assert gs.status == 201u16
+        let gso = jdec<GnmStageModelsOut>(t_body_str(gs))?
+        assert gso.items.len() == 1 && gso.items[0].name == "Hero Body"
+        let glb_rel = gso.items[0].model_url.replace("/media/", "data/media/")
+        let _ = remove_quiet(glb_rel)
+        let _ = q_exec(sql"DELETE FROM settings_kv WHERE k LIKE 'gnm_rig_%' OR k LIKE 'gnm_stage_models_%'")?
     }
 }

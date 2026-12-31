@@ -129,7 +129,7 @@ The system keeps one source of truth (SQLite `canvases` / `canvas_nodes` / `take
 
 ### GNM 3D Expression Studio UI (`server/web_static/js/gnm_studio.js`) and entry points
 Open it from any of four places:
-1. **Character Bible detail modal** → **`GNM 3D expressions`** button (next to `Expression sheet`). Closing Studio refreshes the character's reference gallery automatically.
+1. **Character Bible detail modal** → **`GNM 3D Head Lab`** and **`GNM 3D Body Lab`** buttons (next to `Expression sheet`). Closing Studio refreshes the character's reference gallery automatically.
 2. **Character Design board (node canvas)** → top-bar **`GNM Expressions`** button (uses the board's character card by default and targets that board canvas).
 3. **Character card right-click** → **`GNM 3D expressions for this character…`** (opens Studio preselected to that character).
 4. **Any image card right-click** → **`GNM 3D expressions…`** (on Scene Canvas or Design boards).
@@ -146,7 +146,7 @@ Inside Studio (unified light theme, stack-safe nested overlay):
 - **Use in Image Generator:** creates an image placeholder on the current canvas preselected to an available multi-ref edit model (`max_identity_refs > 0`), attaches selected GNM expression renders as `character` reference chips, wires source cards to the generator, and writes a matching `Facial expression: …` phrase into the generator's prompt textarea — ready to refine and run on RunPod / OpenAI / pod models so your character's real likeness adopts the exact 3D-blocked expression. (Without cloud API keys configured, `openImagePanel` keeps its existing offline local-model fallback.)
 - **Downloads:** `Download Sheet PNG` (labeled sheet with character name, angle and Google GNM attribution) and per-tile `.obj` 3D mesh download.
 
-### Backend routes (rids 560–564, `server/gnm_api.blood`, `dispatch_gnm_ext`)
+### Backend routes (rids 560–564 batch/identity; rids 565–569 added for the live labs below — `server/gnm_api.blood`, `dispatch_gnm_ext`)
 - `GET /api/v1/gnm/status` (560) → `{sdk_present, model_cached, model_url, model_dir, saved_identities}`
 - `POST /api/v1/gnm/render` (561) → validated job creation (`201 {job_id}`; 400 on empty items, >24 items, unknown expression codes, bad intensity/angle/blend, character-project mismatch)
 - `GET /api/v1/gnm/jobs/{jobId}` (562) → job status struct (strict job-id sanitization against path traversal; 400 bad id, 404 missing)
@@ -157,6 +157,49 @@ Inside Studio (unified light theme, stack-safe nested overlay):
 - GNM 3D renders are **clean parametric 3D head sculptures** (skin + eyes + teeth + tongue geometry, no hair or photographic skin texture). They are designed as **3D expression/blocking references** for AI image models and layout/acting reference, not photoreal final portraits on their own.
 - Character facial identity in GNM is controlled by parametric seed + class rather than reconstructed from a character's uploaded photo: GNM's monocular photo-fitting package (`gnm.prediction`, requiring LiteRT/JAX/optimization checkpoints) is **not** bundled because of its heavy dependencies and this machine's 8 GB RAM constraint. Pair GNM expression refs with your character's identity/face references in the Image Generator to transfer the expression onto your character's likeness.
 - `ExpressionSampler` / `IdentitySampler` CVAE decoders are trained for GNM **v3** (`gnm/shape/semantic_sampler.py` `_EXPRESSION_DECODER_PATHS` keyed `V3`), which is why the integration pins **GNM Head v3** weights.
+- The live WebGL labs use Google's interactive browser bundles which expose the leading interactive PCs/offsets (Head: 10 identity / 21 expression PCs; Body v4: 8 bone-scale groups + 8 skeletal PCA + build/face/hand modes and 16 expression modes) for 60 fps browser interaction, not the full 253/383 or 291 linear bases. Per Google's GNM specification, **GNM Head and GNM Body identity bases are independent** (they share facial expression semantics, not identity coefficients), so Head Lab and Body Lab keep separate identity sliders per character. GNM meshes are clean geometric mannequins without hair/clothing; pair them with character face/style references in Image Generator for final dressed likeness.
+
+---
+
+---
+
+## GNM Parametric Studio — Real-Time 3D Head & Body Labs (Head sec5 + Body sec4)
+
+Implemented from `ref/ss/face.png` (`https://google.github.io/GNM/head/index.html#sec5`) and `ref/ss/body.png` (`https://google.github.io/GNM/body/index.html#sec4`), using Google's official **Apache-2.0** interactive WebGL solvers and model data vendored **locally** under `server/web_static/vendor/gnm/` (zero external CDN calls; works offline). Opening `GNM 3D expressions` (or the new `GNM 3D Head Lab` / `GNM 3D Body Lab` buttons in the Character Bible) now opens **GNM Parametric Studio — Head & Body** with three modes in a unified light theme:
+1. **GNM Head 3D Lab** (default) — exact official `sec5` real-time 3D explorer:
+   - Shading/internal HUD: **Edgeflow / Wireframe** and **Solid / X-Ray / Cutaway**, blue edgeflow-textured 17,821-vertex GNM Head with eyeballs, teeth and tongue.
+   - **Identity (10 PCs):** Skin/Head 5 PCs (`Head PC 1–5`), Teeth 3 PCs, Eyeballs 2 PCs, `Reset Identity` (linear basis β in σ units).
+   - **Expression (21 PCs):** Left Eye Region 5 PCs with `Mirror Eyes`, Right Eye Region 5 PCs, Lower Face Region 5 PCs, Tongue Mean + 4 PCs, Pupil Dilation (blendshapes φ in σ units).
+   - **Pose (10 DoF):** Neck Pitch/Yaw/Roll, Head Pitch/Yaw/Roll, Left/Right Eye Pitch/Yaw with `Couple Eye Gaze` (axis-angle LBS joint rotations).
+   - **Double-click any slider resets to zero**; mouse orbit/zoom/pan; `Reset View` / `Reset All`.
+   - FLICKLONG camera chips: `Front`, `3/4 L`, `3/4 R`, `Profile L`, `Profile R`, plus `Randomize Identity` and `Reset All`.
+2. **GNM Body 3D Lab** — exact official `sec4` real-time full-body explorer (GNM Body v4.0, 37,105-vertex topology, 64 control joints + 24 twist helpers = 88 LBS joints):
+   - Part & shading pills: **Full Body / Head / Left Hand**, **Edgeflow / Smooth / Wireframe**, `Focus Body` / `Focus Head` / `Focus Hand` buttons.
+   - Tabs `Skel`, `Body`, `Head`, `Hand`, `Expr`, `Pose`:
+     - **Bone-Scale Offsets (`skel_*`)** 8 groups (`Spine Length`, `Neck Length`, `Shoulder Width`, `Upper Arm Length`, `Forearm Length`, `Hip Width`, `Thigh Length`, `Shin Length`) + **Skeletal PCA** Top 8 mapped additively over the same 61 bones.
+     - **Residual Body Deltas** (`body_000..007`), **Head/Face Identity Deltas** (`face_000..009`), **Hand Identity Deltas** (`hand_000..007`).
+     - **Expr:** Left/Right Eye Expression PCs with `Mirror Left & Right Eye Expressions`, Lower Face, Tongue Mean/PC, Pupil Dilation.
+     - **Pose:** Torso Twist/Bend, Head Yaw/Pitch/Tilt, L/R Arm Raise/Forward/Elbow Flex/Forearm Twist (swing-twist rig), L/R Finger Curl, Hip/Knee Flex, with `A-Pose`, `T-Pose`, `Wave`, `Stride` presets (also surfaced in the FLICKLONG bar) and `Randomize Build` / `Reset All`.
+3. **Expression Sheets (AI Ref Tiles)** — the existing Python GNM v3 batch expression renderer, 25 presets, blend builder and cached v3 CVAE pipeline, fully preserved as the third tab.
+
+### Per-character rig persistence, character consistency & downstream flow
+- **Per-character auto-save & restore:** Both Head and Body slider/pose states auto-save per character on the server (`settings_kv` keys `gnm_rig_head_<charId>` and `gnm_rig_body_<charId>` via `PUT /api/v1/gnm/rigs/{charId}`), debounced after slider changes. Switching characters loads that character's own Head and Body rigs (or resets to neutral if never saved), so two characters never share slider drift. Closing and reopening the project or refreshing the browser restores exact sliders, modes and toggles. Character selection is synced across all tabs and with the Expression Sheets tab.
+- **Capture to Character Refs:** Renders a clean high-resolution white-background PNG offscreen at 1000×1050 (head) or 900×1200 (body) without disturbing the interactive camera, stores it persistently on disk in `data/media/gnm_captures/` and adds a `character_refs` row (`kind: 'face_closeup'` for head — also fills canonical `face_path` when empty — or `'body'` for body). Files live under gitignored `data/media/` so they survive project reopen.
+- **Turnaround Sheet (6 views):** Renders 6 canonical angles from the live morphed mesh and composites a labeled white studio sheet in-browser:
+  - Head: 3×2 grid (`Front`, `3/4 Left`, `Profile Left`, `Back`, `Profile Right`, `3/4 Right`) at `1680×1370` PNG, saved as `expression_sheet` ref.
+  - Body: 6-column full-body strip at `2520×824` PNG, saved as `character_sheet` ref (fills canonical `sheet_path` if empty).
+- **Recent Captures tray:** Every capture and turnaround sheet appears with a thumbnail in the lab's session tray — click to preview full-size, download PNG, send to Image Generator, or place on canvas.
+- **Use in Image Generator / Place on Canvas:**
+  - Places `image_ref` cards on the active Scene Canvas or Design node canvas (deduped by URL), creates an image placeholder on an available edit-capable model (`max_identity_refs > 0`), wires `identity` edges from the reference cards into the generator, and opens the inline `#cv-imgpanel` with `initialRefs` and a prompt describing the active parametric settings (`describeRig` translates non-zero PCs, bone scales, pose angles and head yaw/pitch/gaze into natural language directions plus σ values). Off-canvas use still places the wired reference and generator cards on the target canvas.
+- **3D mesh export (.glb / .obj):** Pure-browser exporters build the currently morphed & LBS-posed mesh (`getMeshData()`), with smooth vertex normals and vertex colors (head skin blue + anatomy, body GNM blue) into a valid binary glTF 2.0 `.glb` or Wavefront `.obj` download — usable in Blender or any DCC.
+- **Send to 3D Stage (seamless Topview integration):** Uploads the exported `.glb` and a rendered cover thumbnail to the project via `POST /api/v1/gnm/stage-models` (`data/media/stage_models/`), refreshes the 3D Stage prop provider cache, and opens a new 3D Stage scene on the canvas with the Stage editor. In Topview's left rail **Props** browser, a native **`GNM Studio`** category tab now lists all saved GNM models with their thumbnails (powered by `searchAssets({kind:'prop'})` and `listAssetFacets` merging in `stage3d_overlay.js`); clicking a model loads the `.glb` into the 3D scene graph with transform gizmos and Material/Transform inspector.
+
+### New backend routes (rids 565–569, same `dispatch_gnm_ext` band `560–569`)
+- `GET /api/v1/gnm/rigs/{charId}` (565) → `{ head_json, body_json }` (`"{}"` defaults; `_default` owner allowed when project has no characters).
+- `PUT /api/v1/gnm/rigs/{charId}` (566) → validates character/id and JSON object shape/size (≤200 KB each) and stores to KV.
+- `POST /api/v1/gnm/captures` (567) → validates PNG magic and size (≤25 MB b64), writes `data/media/gnm_captures/gnmcap_*.png`, optionally inserts `character_refs` row (whitelisted kinds), returns `{ id, image_url, ref_id }` (`201`).
+- `POST /api/v1/gnm/stage-models` (568) → validates glTF `glTF` magic bytes and project, writes `data/media/stage_models/gm_*.glb`, prepends `{ name, model_url, cover_url, created_ns }` to KV list (capped at 100), returns updated list (`201`).
+- `GET /api/v1/gnm/stage-models/{projectId}` (569) → returns saved stage model list `{ items }`.
 
 ---
 
@@ -208,6 +251,15 @@ Browser E2E runs (headless Chromium via Playwright, isolated server on port `809
   - Offline Python render verified visually (front, 3/4-left and profile-left sheets; 6- and 9-tile composites — crisp iris/pupil/catchlight eyes, teeth/tongue, distinct expressions, deterministic identity).
   - Full browser E2E on isolated server passed (`GNM FULL E2E PASS`): Character Bible `#cd-gnm-expr` entry, cached-model badge, default 9-expression render via UI with 9 HTTP-200 images, `Save to Character Refs` (9 `expression` + 1 `expression_sheet` rows verified via API), identity seed `777` persisted in server KV and restored after close/reopen, job `Cancel` reaching `cancelled`, `.obj` mesh export valid and HTTP 200, Design board `GNM Expressions` button, `Place on Canvas` adding native `image_ref` cards to board canvas, `Use in Image Generator` opening `#cv-imgpanel` with expression refs and `Facial expression:` prompt phrase, and character-card context menu entry with preselected character — 0 page errors.
   - Live server `http://127.0.0.1:8080` API render job tested directly: 2-tile render completed `done` 100% in ~5s via detached worker and both tile PNGs + composite `sheet.png` returned HTTP 200 on `/media/gnm/…` (test job files then removed without touching character refs).
+  - **GNM Live Head & Body Labs E2E (`GNM HEAD+BODY LIVE LABS FULL E2E PASS`, isolated server port 8098 + fresh temp DB, Playwright Chromium SwiftShader WebGL, 0 page errors):**
+    - Real Character Bible `#cd-gnm-expr` entry loaded local vendor bundles offline and mounted `.gnm-s5-root` WebGL canvas with Edgeflow/Wireframe, Solid/X-Ray/Cutaway, Identity 10 / Expression 21 / Pose 10 tabs and all expected slider cards.
+    - Moving `Head PC 1` to `1.25` auto-saved to `GET /rigs/{charId}` `identity[0] = 1.25`; double-click on `Head PC 2` reset it to `0`.
+    - `Capture to Character Refs` added a `face_closeup` row and served a 670 KB PNG HTTP 200; 6-view head turnaround produced a `1680×1370` PNG.
+    - Body Lab `.gb4-root` mounted with Bone-Scale Offsets 8 groups and Skeletal PCA; `Spine Length` `1.4` + `Wave` preset persisted (`identity[8] = 1.4`, `poseVals.l_arm_lift = 74`).
+    - `.glb` (2.2 MB, `glTF` magic) and `.obj` (4.88 MB) downloaded via browser downloads and validated.
+    - Full browser `page.reload()` restored `Head PC 1 = 1.25` and Body `Spine Length = 1.4` from server KV; switching to character 2 reset to neutral `0` and switching back restored `1.25`.
+    - `Send to 3D Stage` saved GLB + cover (`201`, both served HTTP 200) and opened Topview 3D Stage editor. Separate follow-up browser check confirmed `GNM Studio` category tab in Topview Props browser listing `Ada Voss (Body)`, and clicking it fetched the GLB (`200`), placed the posed GNM mesh in the viewport with transform gizmos and saved the stage doc at `rev 2` with 0 page errors.
+    - Visual screenshots compared against `ref/ss/face.png` and `ref/ss/body.png` — matching geometry, edgeflow texture, shading HUD and slider panels, plus FLICKLONG character/export bars.
 
 - **JS module graph check:** `vm.SourceTextModule` + `link()` from `js/app.js` links **41 ES modules** cleanly with all named imports/exports resolved.
 
@@ -219,6 +271,9 @@ Browser E2E runs (headless Chromium via Playwright, isolated server on port `809
   - Code bundled under **Apache-2.0** (`server/web_static/stage3d/LICENSE` and `NOTICE` included).
   - Built-in 3D assets, mannequins, pose covers and bundled fonts carry their own licenses in `server/web_static/stage3d/builtin/` — built-in assets credited as `Scene3D built-in assets © Topview, CC BY 4.0`; fonts under **SIL Open Font License**; Mediabunny muxer under **MPL-2.0** (bundled unmodified as part of the Apache-2.0 build).
   - Full analysis, upstream commit pin and rebuild instructions: `topview-3d-integration.md` and `scripts/build_stage3d.mjs`.
+- **Google GNM WebGL Head & Body explorers & model data (`https://github.com/google/GNM`):**
+  - `server/web_static/vendor/gnm/` contains Google's Apache-2.0 GNM Head/Body interactive WebGL model bundles (`gnm_head_data.js`, `gnm_body_data.js`, `edgeflow_body_4k.png`) and widget solvers derived from `sec5_widget.js` / `sec4_widget.js`, with `LICENSE` (Apache-2.0), `NOTICE` and modification notices included. FLICKLONG extensions only add state export/import, camera preset/capture helpers and mesh-data access for export.
+  - Three.js `r134` (`three.min.js`, `OrbitControls.js`) vendored locally under **MIT License** (`LICENSE-three.txt` included).
 - **Wonder Unit Storyboarder (`https://github.com/wonderunit/storyboarder`):**
   - Referenced for product/workflow concepts and `.storyboarder` JSON file-format interoperability only.
   - **No Storyboarder source code, styles or icons are copied or redistributed.** Sketch Studio is an original clean-room implementation in FLICKLONG's own UI. Users import `.storyboarder` folders they already own locally at runtime. Storyboarder remains a project of Wonder Unit; see its repository and Wonder Unit's licensing statement for its terms.
@@ -228,7 +283,7 @@ Browser E2E runs (headless Chromium via Playwright, isolated server on port `809
 ## 5. Known limitations & next steps (honest list)
 
 - **3D Stage (Phase 1):**
-  - Only Topview's 5 procedural primitives and 4 built-in mannequins are bundled by default; custom `.glb` prop upload into `searchAssets({kind:'prop'})` is a clean Phase-2 hook (engine supports `metadata.modelUrl`).
+  - Topview's 5 procedural primitives and 4 built-in mannequins are bundled by default; GNM Studio exports custom `.glb` prop models into `searchAssets({kind:'prop'})` under the native `GNM Studio` category. A general-purpose arbitrary `.glb` file upload button (non-GNM models) into that prop library remains a clean future hook.
   - Built-in mannequins ship **121 static poses** and 0 walk/run animation clips; motion comes from root FCurve keyframes or host-supplied Mixamo-rig FBX clips (FBX ingest UI is Phase 2).
   - Lighting is Topview's fixed 3-light rig + solid sky color (no HDRI/time-of-day dial in stock package).
   - `Convert to 3D scene` currently creates a blockout scene beside the source image with lineage (manual blocking); an automated VLM image→3D-operations compiler (using the server's Kimi LLM key so it never touches browser JS) is Phase 2.

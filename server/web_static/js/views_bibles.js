@@ -114,7 +114,8 @@ export async function openCharacterDetailModal(charId) {
           <button class="btn sm primary" id="cd-gen-sheet">Generate turnaround</button>
           <button class="btn sm" id="cd-gen-face">Face close-up</button>
           <button class="btn sm" id="cd-gen-expr">Expression sheet</button>
-          <button class="btn sm" id="cd-gnm-expr">GNM 3D expressions</button>
+          <button class="btn sm" id="cd-gnm-expr">GNM 3D Head Lab</button>
+          <button class="btn sm" id="cd-gnm-body">GNM 3D Body Lab</button>
           <label class="btn sm ghost" style="cursor:pointer">Upload portrait<input type="file" id="cd-upload" accept="image/*" style="display:none"></label>
           <label class="btn sm ghost" style="cursor:pointer">Upload sheet<input type="file" id="cd-upload-sheet" accept="image/*" style="display:none"></label>
         </div>
@@ -198,13 +199,16 @@ export async function openCharacterDetailModal(charId) {
       closeModal();
       await stageItemsModal([{ kind: 'expression_sheet', target_id: c.id, prompt: '' }], 'Generate expression sheet');
     };
-    const gnmBtn = document.getElementById('cd-gnm-expr');
-    if (gnmBtn) gnmBtn.onclick = () => {
+    const gnmOpen = (tab) => {
       import('./gnm_studio.js').then(m => m.openGnmStudio({
-        characterId: c.id, characterName: c.name,
+        characterId: c.id, characterName: c.name, tab,
         onClose: () => { if (document.getElementById('cd-save')) openCharacterDetailModal(charId); },
       })).catch(e => toast(e.message || 'Could not open GNM Studio', true));
     };
+    const gnmBtn = document.getElementById('cd-gnm-expr');
+    if (gnmBtn) gnmBtn.onclick = () => gnmOpen('head');
+    const gnmBodyBtn = document.getElementById('cd-gnm-body');
+    if (gnmBodyBtn) gnmBodyBtn.onclick = () => gnmOpen('body');
     document.getElementById('cd-upload').onchange = async (e) => {
       const f = e.target.files[0];
       if (!f) return;

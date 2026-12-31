@@ -61,15 +61,50 @@ function assetUrlFor(key, byKey) {
   return '/stage3d/builtin/' + clean;
 }
 
+let gnmPropsCache = { projectId: '', items: null, inflight: null };
+
+async function loadGnmStageProps(force = false) {
+  const pid = S.projectId || '';
+  if (!pid) return [];
+  if (!force && gnmPropsCache.items && gnmPropsCache.projectId === pid) return gnmPropsCache.items;
+  if (!force && gnmPropsCache.inflight && gnmPropsCache.projectId === pid) return gnmPropsCache.inflight;
+  const p = (async () => {
+    try {
+      const d = await api(`/api/v1/gnm/stage-models/${encodeURIComponent(pid)}`);
+      const items = (d.items || []).map(it => ({
+        id: 'gnm_' + String(it.model_url || '').replace(/[^a-zA-Z0-9]/g, ''),
+        key: it.model_url,
+        file: it.model_url,
+        modelUrl: it.model_url,
+        name: it.name || 'GNM Model',
+        cover: '',
+        coverUrl: it.cover_url || '',
+        kind: 'prop',
+        category: 'GNM Studio',
+        tags: ['gnm', 'character'],
+      }));
+      gnmPropsCache = { projectId: pid, items, inflight: null };
+      return items;
+    } catch { return (gnmPropsCache.items || []); }
+  })();
+  gnmPropsCache.inflight = p;
+  gnmPropsCache.projectId = pid;
+  return p;
+}
+
+export function refreshGnmStageProps() {
+  return loadGnmStageProps(true);
+}
+
 function makeAssetProvider(byKey, manifestAssets) {
   function entryFor(q, it) {
-    const coverUrl = it.cover ? '/stage3d/builtin/' + it.cover : '';
+    const coverUrl = it.coverUrl || (it.cover ? '/stage3d/builtin/' + it.cover : '');
     return {
       id: it.id,
       name: it.name,
       nameZh: it.name,
       file: it.key || it.file,
-      modelUrl: '/stage3d/builtin/' + it.file,
+      modelUrl: it.modelUrl || ('/stage3d/builtin/' + it.file),
       cover: it.cover || '',
       coverUrl,
       category: it.category || '',
@@ -90,6 +125,7 @@ function makeAssetProvider(byKey, manifestAssets) {
     async searchAssets(q) {
       const kind = q.kind || 'character';
       let list = (manifestAssets || []).filter(it => it.kind === kind);
+      if (kind === 'prop') list = (await loadGnmStageProps(false)).concat(list);
       if (kind === 'motion' || kind === 'primitive') list = [];
       if (q.keyword) {
         const kw = String(q.keyword).toLowerCase();
@@ -107,7 +143,8 @@ function makeAssetProvider(byKey, manifestAssets) {
     async listAssetFacets(kind) {
       if (kind === 'motion') return { categories: [], tags: [] };
       const cats = new Map(), tags = new Map();
-      for (const it of (manifestAssets || [])) {
+      const src = kind === 'prop' ? (await loadGnmStageProps(false)).concat(manifestAssets || []) : (manifestAssets || []);
+      for (const it of src) {
         if (it.kind !== kind) continue;
         const c = it.category || '';
         cats.set(c, (cats.get(c) || 0) + 1);
