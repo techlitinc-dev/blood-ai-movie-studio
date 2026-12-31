@@ -324,7 +324,7 @@ pub fn gnm_save_capture_full(body: GnmCaptureBody) -> GnmCaptureOut needs { sql.
     if body.save_ref && !body.character_id.trim().is_empty() {
         let ch = get_character(body.character_id.clone())?
         let lbl = if body.label.trim().is_empty() { "GNM 3D Reference" } else { body.label.trim().clone() }
-        let r = add_character_ref_row(ch.id.clone(), kind, url.clone(), "", lbl)?
+        let r = add_character_ref_full(ch.id.clone(), CharRefCreateBody { kind: kind, asset_path: url.clone(), label: lbl })?
         mut_ref = r.id.clone()
     }
     GnmCaptureOut { id: id, image_url: url, ref_id: mut_ref }

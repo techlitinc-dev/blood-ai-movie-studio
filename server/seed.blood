@@ -250,11 +250,16 @@ fn seed_demo_character(project_id: str, spec: DemoCharSpec) -> CharacterRow need
 
 fn seed_staged_video_approval(project_id: str, scene_id: str, shots: [ShotRow]) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
     if shots.len() < 4 { return }
+    let saved_prefs = load_director_prefs(project_id)?
+    let seed_prefs = saved_prefs.clone()
+    seed_prefs.approve_free_local = false
+    save_director_prefs(project_id, seed_prefs)?
     let _ = q_exec(sql"UPDATE projects SET approval_mode = 'manual' WHERE id = ${project_id}")?
     let batch: Vec<StageItemIn> = Vec.new()
     batch.push(StageItemIn { kind: "video", shot_id: shots[1].id.clone(), scene_id: scene_id.clone(), model: "studio_animatic", provider: "local" })
     batch.push(StageItemIn { kind: "video", shot_id: shots[3].id.clone(), scene_id: scene_id.clone(), model: "studio_animatic", provider: "local" })
     let staged = stage_items_full(project_id, batch, "")?
+    save_director_prefs(project_id, saved_prefs)?
     let _ = q_exec(sql"UPDATE projects SET approval_mode = 'auto' WHERE id = ${project_id}")?
 
     let th = ensure_default_thread(project_id)?

@@ -1,0 +1,112 @@
+namespace server
+
+priv fn three_panel_sheet_preset_id() -> str {
+    "three_panel_ghost"
+}
+
+priv fn is_three_panel_sheet(p: StageItemIn) -> bool {
+    p.sheet_preset == three_panel_sheet_preset_id()
+}
+
+priv fn three_panel_sheet_prompt() -> str {
+    r#"A character reference sheet made of THREE SEPARATE PANELS placed side by side in one wide horizontal image, divided by thin vertical lines into three equal columns. The left column shows the character's full body from the front with no head, the middle column shows the character's full body from directly behind with the head attached, and the right column shows a tight close-up of the character's face from the collarbones up. The same character, body, face and outfit appear consistently in all three columns. No text, no labels, no letters, no numbers, no logos and no watermarks anywhere in the image.
+
+Reference 1 (Image 1) is the BODY reference: it gives the character's body shape, build, height and proportions. When clothing, shoes and body accessories are shown in Reference 1, the outfit, shoes and those accessories come from Reference 1; when Reference 1 shows no clothing, the outfit and shoes come from Reference 2. If Reference 1 is a 3D body model, mannequin, mesh, turnaround diagram or app screenshot, copy ONLY its body shape and proportions — never copy blue or colored mannequin skin, 3D render surfaces, wireframe or mesh lines, background screens, buttons, sliders or labels. Reference 2 (Image 2) is the FACE AND HEAD reference: apply this exact face onto the body from Reference 1 in every panel where the head is present, matching facial structure, forehead, eyes, eyebrows, nose, cheeks, lips, jawline, chin, ears and true natural skin tone from Reference 2. Hair color, hairstyle, hair length and earrings also come from Reference 2. Never invent a different hairstyle, hair color, face or body shape, and never add accessories that are not in the references. Any eyeglasses or reading glasses are NEVER worn on the face in any column; if a glasses chain is present in the references, the folded glasses hang on the chain at mid-chest.
+
+LEFT COLUMN — full body front, headless, dead-on to camera from the shoulders down to the shoes, shoulders and hips square and level, arms relaxed at the sides, feet parallel, weight even, no turn, no hand on the hip. There is no head, no neck, and no hair: the collar and neckline of the outfit hold their own natural shape and the neck opening is an empty dark hollow, like an invisible ghost mannequin, with no stump, no skin, no blur. If a glasses chain or hanging glasses are present in the references, they loop naturally around the empty collar with the folded glasses resting at mid-chest. Full empty headroom above the shoulders.
+
+MIDDLE COLUMN — full body from directly behind, head attached, dead-on, shoulders square, spine centered, arms relaxed, feet parallel, no turn, no glance back. Show the back of the character's own hairstyle, hair color and hair length from Reference 2 falling naturally at the nape, the outfit falling naturally over the back and hips, and the hem or trouser legs breaking naturally over the shoes, with both shoes fully visible.
+
+RIGHT COLUMN — tight close-up from just above the crown down to the collarbones, the face from Reference 2 filling the column, dead-on to camera, both ears equally visible with any earrings from Reference 2, eyes directly into the lens with a slightly narrowed knowing look, lips closed and pursed slightly to one side, teeth hidden. The outfit collar and neckline and any reference chain enter at the bottom of the column; any folded glasses remain below the frame on their chain and never on the face.
+
+Skin renders at the same true natural tone from Reference 2 in every column. Every column has the same single flat 18% neutral gray background field, one uniform value everywhere, no gradient, no vignette, no floor, no surface. Completely flat shadowless frontal lighting identical across all three columns, both sides of the face and body equally bright, no shadow side, no rim light. Absolutely zero shadow outside the figure: no floor shadow beneath the shoes, no contact shadow, no halo, no light spill onto the background. Matte natural skin with fine even pore texture, real hair strands, real knit and fabric texture and natural drape, and real metal on any earrings, glasses, chains and watches present in the references, never plastic or waxy. Even sharpness edge to edge, no blur, no bokeh, no vignette. Photographed on a 50mm prime, soft natural film grain. Photographed not generated."#
+}
+
+priv fn three_panel_sheet_negative_prompt() -> str {
+    "text, labels, captions, typography, letters, numbers, logo, watermark, head on left figure, neck on left figure, hair on left figure, neck stump, skin filling collar hollow, glasses worn on face, extra panels, fourth panel, merged panels, overlapping figures, unequal columns, angled body, turned shoulders, hand on hip, side profile back view, glance back, blue mannequin skin, 3d mesh lines, wireframe, ui buttons, sliders, screenshot interface, gradient background, vignette, floor line, floor shadow, contact shadow, cast shadow, drop shadow, halo, light spill, shadow side, rim light, hard directional shadow, plastic skin, waxy skin, airbrushed skin, bokeh, shallow depth of field, blur, illustration, 3d render, cartoon"
+}
+
+priv fn three_panel_ref_token(i: u64, h3_tokens: bool) -> str {
+    if h3_tokens { return "<Picture ${i + 1}>" }
+    "Image ${i + 1}"
+}
+
+priv fn three_panel_prop_label(p: StageItemIn, idx: u64, prop_num: u64) -> str {
+    if idx < p.refs.len() {
+        let l = p.refs[idx].label.trim()
+        if !l.is_empty() { return l.clone() }
+    }
+    "Prop ${prop_num}"
+}
+
+priv fn three_panel_extra_blocks(costume_toks: [str], prop_items: [str]) -> str {
+    let parts: Vec<str> = Vec.new()
+    if costume_toks.len() > 0 {
+        let toks = std.text.join(costume_toks.to_vec(), ", ")
+        parts.push("COSTUME REFERENCE — ${toks} is the outfit and costume source. Dress the body from Reference 1 in the exact outfit, garments, layering, neckline, sleeves, colors, fabric patterns, hem length and shoes from ${toks}, overriding any clothing mentioned from Reference 1 or Reference 2. Keep the exact body shape, build and height proportions of Reference 1 and the exact face, hair and skin tone of Reference 2; do not take face identity, body proportions or mannequin color from the costume image. The headless collar opening, garment drape and shoes in all panels follow this costume.")
+    }
+    if prop_items.len() > 0 {
+        let plist = std.text.join(prop_items.to_vec(), "; ")
+        parts.push("PROPS REFERENCE — ${plist}. Include these exact prop items on or with the character: worn on their natural body part (such as wrist, neck, finger or ear) or held or carried naturally in the hands or at the side, matching each prop's exact shape, size, color, material and metal detail. Show each prop consistently in every panel where that part of the body or item is inside the frame. Do not force large handheld props into the tight face close-up, never cover or alter the face, never turn props into extra panels, and never add floating props, display stands, labels or shadows on the background.")
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn three_panel_build_prompt(base_prompt: str, roles: [str], p: StageItemIn, h3_tokens: bool) -> str {
+    let body = if base_prompt.trim().is_empty() { three_panel_sheet_prompt() } else { base_prompt.trim().clone() }
+    if roles.len() == 0 { return body }
+    let entries: Vec<str> = Vec.new()
+    let costume_toks: Vec<str> = Vec.new()
+    let prop_items: Vec<str> = Vec.new()
+    let mut_prop_n: u64 = 0
+    for i in 0..roles.len() {
+        let t = three_panel_ref_token(i, h3_tokens)
+        if i == 0 {
+            entries.push("${t} = Reference 1, the BODY reference (body shape, build and proportions).")
+        } else if i == 1 {
+            entries.push("${t} = Reference 2, the FACE AND HEAD reference (apply this exact face, hair and skin tone onto the body).")
+        } else if roles[i] == "costume" {
+            costume_toks.push(t.clone())
+            entries.push("${t} = COSTUME reference (outfit, garments and shoes — overrides clothing in other references).")
+        } else {
+            mut_prop_n += 1
+            let lbl = three_panel_prop_label(p, i, mut_prop_n)
+            prop_items.push("${t} = ${lbl}")
+            entries.push("${t} = PROP ${mut_prop_n} reference (${lbl}).")
+        }
+    }
+    let legend = "Reference images in exact attached order: ${std.text.join(entries, " ")} Use each reference image only for its assigned role."
+    let extra = three_panel_extra_blocks(costume_toks.view_of(), prop_items.view_of())
+    if extra.is_empty() { return "${legend}\n\n${body}" }
+    "${legend}\n\n${body}\n\n${extra}"
+}
+
+priv fn three_panel_public_prompt(base_prompt: str, roles: [str], p: StageItemIn) -> str {
+    three_panel_build_prompt(base_prompt, roles, p, false)
+}
+
+priv fn three_panel_h3_prompt(base_prompt: str, roles: [str], p: StageItemIn) -> str {
+    three_panel_build_prompt(base_prompt, roles, p, true)
+}
+
+priv fn validate_three_panel_item_sql(it: StageItemIn, m_info: ModelInfoView) -> () needs { sql.Db } fails { ApiError } {
+    if !is_three_panel_sheet(it) { return }
+    if it.refs.len() < 2 {
+        fail api_err(400, "three_panel_refs_required", "3-panel sheet requires at least two references: Reference 1 body and Reference 2 face")
+    }
+    if it.refs.len().to_i64() > m_info.max_identity_refs || m_info.max_identity_refs < 2 {
+        fail api_err(400, "three_panel_model_refs", "Model ${m_info.id} accepts at most ${m_info.max_identity_refs} reference image(s), but this sheet has ${it.refs.len()} — remove costume/prop images or choose a model with more reference slots")
+    }
+    let seen: Vec<str> = Vec.new()
+    for sr in it.refs {
+        if sr.node_id.is_empty() && sr.path.trim().is_empty() {
+            fail api_err(400, "three_panel_ref_invalid", "A reference slot in the 3-panel sheet is empty — choose an image or remove that optional slot")
+        }
+        let k: str = if !sr.node_id.is_empty() { "node:${sr.node_id}" } else { "path:${sr.path}" }
+        if seen.contains(k.clone()) {
+            fail api_err(400, "three_panel_refs_duplicate", "Reference images in the 3-panel sheet must be different images — duplicate reference found")
+        }
+        seen.push(k)
+    }
+    if !it.target_id.is_empty() { let _ = get_character(it.target_id)? }
+}

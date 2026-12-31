@@ -298,14 +298,13 @@ priv fn newest_project_opt() -> Option<ProjectRow> needs { sql.Db } {
     q_opt<ProjectRow>(sql"SELECT id, name, logline, genre, aspect_ratio, fps, style_name, style_prompt, style_negative, lens_kit, world_summary, palette, memory_text, approval_mode, daily_cap_cents, spent_cents, active_act_id, active_scene_id, provider, image_model, video_model, rev, created_ns FROM projects ORDER BY created_ns DESC, id DESC LIMIT 1") catch { _ => .None }
 }
 
-priv fn model_max_refs_for(model: str) -> i64 {
-    if model == "minimax-h3-image" || model == "h3-pod-image" || model.starts_with("gpt-image") { return 16 }
-    if model == "h3-pod-still" || model == "h3-pod-video" || model == "ltx-pod-video" { return 0 }
-    if is_public_image_slug(model) {
-        let pm = public_model_max_refs(model)
-        if pm > 0 { return pm }
+priv fn model_max_refs_for(model: str, kind: str) -> i64 needs { sql.Db } fails { ApiError } {
+    let want_kind = if kind == "video" { "video" } else { "frame" }
+    let cat = models_catalog()?
+    for m in cat {
+        if m.id == model && m.kind == want_kind { return m.max_identity_refs }
     }
-    10
+    8
 }
 
 priv fn refine_model_supports_negative(model: str) -> bool {
@@ -371,6 +370,8 @@ priv struct PromptCtx {
     pub time_of_day: str,
     pub weather: str,
     pub mood: str,
+    pub canon_blocks: Vec<str> = [],
+    pub costume_text: str = "",
 }
 
 priv fn assemble_prompt_ctx(body: PromptRefineBody) -> PromptCtx needs { sql.Db } fails { ApiError } {
@@ -423,6 +424,7 @@ priv fn assemble_prompt_ctx(body: PromptRefineBody) -> PromptCtx needs { sql.Db 
     let mood = ""
     let location_name = ""
     let synopsis = ""
+    let scene_act_id = ""
     let scene_lines: Vec<ScriptLineRow> = Vec.new()
     match sc {
         .Some(s) => {
@@ -432,6 +434,7 @@ priv fn assemble_prompt_ctx(body: PromptRefineBody) -> PromptCtx needs { sql.Db 
             mood = s.mood.clone()
             location_name = s.location_name.clone()
             synopsis = s.synopsis.clone()
+            scene_act_id = s.act_id.clone()
             scene_lines = list_scene_lines(s.id)?
         }
         .None => (),
@@ -455,6 +458,8 @@ priv fn assemble_prompt_ctx(body: PromptRefineBody) -> PromptCtx needs { sql.Db 
     let chars = if !mut_pid.is_empty() { list_characters(mut_pid)? } else { Vec.new() }
     let char_lines: Vec<str> = Vec.new()
     let used_characters: Vec<str> = Vec.new()
+    let canon_blocks: Vec<str> = Vec.new()
+    let costume_parts: Vec<str> = Vec.new()
     for c in chars {
         if char_lines.len() >= 8 { break }
         let nm = c.name.trim()
@@ -464,11 +469,17 @@ priv fn assemble_prompt_ctx(body: PromptRefineBody) -> PromptCtx needs { sql.Db 
         let in_scene = speaker_names.contains(nm.clone()) || speaker_names.contains(core.up(nm).clone()) || low_scene_txt.contains(low_nm)
         if in_prompt || in_scene {
             let canon = clip_txt(c.canonical_block, 300)
-            let app = clip_txt(c.appearance, 200)
-            char_lines.push("- ${nm} (role ${c.role_tier}): appearance=${app}; canon=${canon}")
+            let app = clip_txt(c.appearance, 240)
+            let c_cost_raw: str = try { effective_costume_prompt_for_scene(mut_scene_id.clone(), c.id.clone(), scene_act_id.clone())? } catch { _ => "" }
+            let c_cost = clip_txt(c_cost_raw, 300)
+            let cost_part = if c_cost.is_empty() || app.contains(c_cost) { "" } else { "; wearing ${c_cost}" }
+            char_lines.push("- ${nm} (role ${c.role_tier}): appearance=${app}; canon=${canon}${cost_part}")
+            if !c.canonical_block.trim().is_empty() { canon_blocks.push(c.canonical_block.trim().clone()) }
+            if !c_cost_raw.trim().is_empty() { costume_parts.push(c_cost_raw.trim().clone()) }
             if !used_characters.contains(nm.clone()) { used_characters.push(nm.clone()) }
         }
     }
+    let costume_text = std.text.join(costume_parts, "; ")
 
     let locs = if !mut_pid.is_empty() { list_locations(mut_pid)? } else { Vec.new() }
     let loc_lines: Vec<str> = Vec.new()
@@ -485,22 +496,24 @@ priv fn assemble_prompt_ctx(body: PromptRefineBody) -> PromptCtx needs { sql.Db 
     let merged_refs: Vec<RefineRefIn> = Vec.new()
     let seen_node_ids: Vec<str> = Vec.new()
     for r in body.refs {
+        if r.role == "prompt" || r.role == "lineage" { continue }
         merged_refs.push(r.clone())
         if !r.node_id.is_empty() { seen_node_ids.push(r.node_id.clone()) }
     }
     if !body.source_node_id.is_empty() {
         let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${body.source_node_id} ORDER BY id ASC")?
         for e in edges {
+            if e.role == "prompt" || e.role == "lineage" { continue }
             if e.src_id.is_empty() || str_in_list(seen_node_ids.view_of(), e.src_id) { continue }
             seen_node_ids.push(e.src_id.clone())
             let rl = if e.role.trim().is_empty() { "reference" } else { e.role.trim() }
             merged_refs.push(RefineRefIn { node_id: e.src_id.clone(), path: "", role: rl.clone() })
         }
     }
-    let max_refs = model_max_refs_for(body.model)
+    let max_refs = model_max_refs_for(body.model, body.kind)?
     let ref_items: Vec<RefCtxItem> = Vec.new()
     let ref_ctx_lines: Vec<str> = Vec.new()
-    let ref_limit = if merged_refs.len().to_i64() < max_refs { merged_refs.len() } else { max_refs.to_u64() }
+    let ref_limit: u64 = if max_refs <= 0 { 0 } else if merged_refs.len().to_i64() < max_refs { merged_refs.len() } else { max_refs.to_u64() }
     for i in 0..ref_limit {
         let r = merged_refs[i]
         let title = ""
@@ -570,6 +583,8 @@ priv fn assemble_prompt_ctx(body: PromptRefineBody) -> PromptCtx needs { sql.Db 
         time_of_day,
         weather,
         mood,
+        canon_blocks,
+        costume_text,
     }
 }
 
@@ -581,12 +596,13 @@ priv fn h3_ref_appendix(refs: [RefCtxItem], edit_mode: str) -> str {
         let n = i.to_i64() + 1
         let tag = "<Picture ${n}>"
         let tn = if r.title.is_empty() { "reference ${n}" } else { r.title.clone() }
+        let desc = if r.role.trim().is_empty() { tn } else { "${r.role.trim()} of ${tn}" }
         if i == 0 && !edit_mode.trim().is_empty() {
-            parts.push("${tag} is the base edit target (${tn}); <Picture 1>'s composition, pose and unmentioned details are preserved.")
+            parts.push("${tag} is the base edit target (${desc}); <Picture 1>'s composition, pose and unmentioned details are preserved.")
         } else if i == 0 {
-            parts.push("${tag} provides the primary ${r.role} anchor ('${tn}').")
+            parts.push("${tag} provides the primary ${desc} anchor.")
         } else {
-            parts.push("${tag} supplies the ${r.role} reference ('${tn}'), integrated consistently with its role.")
+            parts.push("${tag} supplies the ${desc} reference, integrated consistently with its role.")
         }
     }
     "Reference mapping: ${std.text.join(parts, " ")}"
@@ -627,6 +643,9 @@ priv fn refine_prompt_ai(body: PromptRefineBody, ctx: PromptCtx, keys: GenKeys) 
         prompt_out = raw_trim.clone()
         note = "LLM returned plain-text output instead of JSON; used trimmed LLM text as prompt."
         changes = ["Used direct LLM text output (JSON envelope absent)"]
+    }
+    if ctx.used_characters.len() > 0 && !body.prompt.contains("THREE SEPARATE PANELS") && !prompt_out.contains("THREE SEPARATE PANELS") {
+        prompt_out = ensure_canon_blocks_in_prompt(prompt_out, ctx.canon_blocks.view_of(), ctx.costume_text.clone())
     }
     if is_h3 {
         neg_out = ""

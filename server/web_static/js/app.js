@@ -33,6 +33,25 @@ function setBodyClasses() {
   document.body.classList.add('tab-' + S.tab);
   document.body.classList.toggle('design-node-canvas', S.tab === 'design' && !!S.designBoardCtx);
   document.body.classList.toggle('insp-open', !!(isCanvasSurfaceTab() && S.inspectorOpen));
+  document.body.classList.toggle('flk-simple-shell', !!(S.directorPrefs && S.directorPrefs.view_mode === 'simple'));
+}
+
+let directorPrefsPid = '';
+
+export async function loadDirectorPrefs(force = false) {
+  if (!S.projectId) { S.directorPrefs = null; directorPrefsPid = ''; setBodyClasses(); return null; }
+  const pid = S.projectId;
+  if (!force && S.directorPrefs && directorPrefsPid === pid) return S.directorPrefs;
+  try {
+    const p = await api(`/api/v1/projects/${pid}/director-prefs`);
+    if (S.projectId !== pid) return null;
+    S.directorPrefs = p && typeof p === 'object' ? p : null;
+    directorPrefsPid = S.directorPrefs ? pid : '';
+  } catch {
+    if (S.projectId === pid && directorPrefsPid !== pid) S.directorPrefs = null;
+  }
+  setBodyClasses();
+  return S.directorPrefs;
 }
 
 export async function loadBundleAndScenes() {
@@ -72,10 +91,16 @@ export async function switchProject(pid) {
   S.activeSceneId = null;
   S.canvasData = null; S.storyData = null; S.sbLoadedOnce = false; S.sbShots = [];
   S.gens = [];
+  S.directorPrefs = null; directorPrefsPid = '';
   S.cvFilters = { actId: '', sceneMode: 'active', customSceneIds: [], shotStatus: '', sizeFilter: '', query: '' };
   S.timelineKey = ''; S.timeline = null; S.tlPlayhead = 0; S.tlSelectedClip = null;
   S.activeChatId = null; S.chatMessages = []; S.locPlatesCache = {}; S.platesByLoc = {}; S.canvasSel = new Set();
-  await loadBundleAndScenes();
+  await Promise.all([
+    loadBundleAndScenes(),
+    api(`/api/v1/projects/${pid}/director-prefs`).then(p => {
+      if (S.projectId === pid) { S.directorPrefs = p; directorPrefsPid = pid; }
+    }).catch(() => {}),
+  ]);
   await initChatsForProject();
   renderChrome();
   renderChatDock();
@@ -91,7 +116,9 @@ export async function switchTab(tab) {
     if (CV.hooks.rebuildIndex) CV.hooks.rebuildIndex();
   }
   S.tab = tab;
-  S.chatCollapsed = true;
+  if (!(S.directorPrefs && S.directorPrefs.keep_chat_open !== false)) {
+    S.chatCollapsed = true;
+  }
   renderChatDock();
   S.sbLoadedOnce = S.sbLoadedOnce && tab === 'storyboard' ? true : S.sbLoadedOnce;
   if (tab === 'library') S.bibleTab = 'library';
@@ -201,7 +228,8 @@ function renderTopbar() {
     <button class="btn ghost sm" id="tb-undo" title="Undo last change (Ctrl+Z)" style="flex-shrink:0">${icon('undo', 14)}</button>
     <button class="btn ghost sm" id="tb-search" title="Command palette (Ctrl+K)" style="flex-shrink:0">${icon('search', 14)}</button>
     <button class="btn ghost sm" id="tb-settings" title="Settings & API Keys (RunPod, LLM brain, models)" style="flex-shrink:0">${icon('settings', 14)}<span>Settings</span></button>
-    <button class="btn primary sm" id="tb-export" style="flex-shrink:0">${icon('export', 12)} Export</button>`;
+    <button class="btn primary sm" id="tb-export" style="flex-shrink:0">${icon('export', 12)} Export</button>
+    <button class="btn ghost sm" id="tb-logout" title="Sign out (signed in as TechLIT)" aria-label="Sign out" style="flex-shrink:0">${icon('logout', 14)}</button>`;
 
   document.getElementById('proj-switcher').onclick = (e) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -243,6 +271,12 @@ function renderTopbar() {
   document.getElementById('tb-undo').onclick = () => window.__appActions.undoProject();
   document.getElementById('tb-search').onclick = openCommandPalette;
   document.getElementById('tb-export').onclick = openExportModal;
+  const tbLogout = document.getElementById('tb-logout');
+  if (tbLogout) tbLogout.onclick = async () => {
+    tbLogout.disabled = true;
+    try { await fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' }); } catch {}
+    window.location.assign('/');
+  };
 }
 
 async function refreshStyleStateLocal() {
@@ -297,16 +331,63 @@ function renderScopebar() {
     b.onclick = () => { S.statusFilter = S.statusFilter === b.dataset.stf ? '' : b.dataset.stf; S.storyData = null; renderScopebar(); renderCurrentView(true); };
   });
   document.getElementById('sc-loc-filter').onchange = (e) => { S.locFilter = e.target.value; renderCurrentView(true); };
-  document.getElementById('sc-scene-jump').onchange = (e) => { S.activeSceneId = e.target.value; S.canvasSel.clear(); openScene(e.target.value); };
+  document.getElementById('sc-scene-jump').onchange = (e) => { switchActiveSceneInPlace(e.target.value).catch(err => toast(err.message || 'Could not switch scene', true)); };
   document.getElementById('sc-prev').onclick = () => stepScene(-1);
   document.getElementById('sc-next').onclick = () => stepScene(1);
+}
+
+async function switchActiveSceneInPlace(sceneId) {
+  if (!sceneId || !S.projectId) return;
+  const allScenes = S.sceneTiles.map(t => t.row || t);
+  const target = allScenes.find(s => s.id === sceneId);
+  S.activeSceneId = sceneId;
+  S.canvasSel.clear();
+  try { localStorage.setItem('flick:lastScene:' + S.projectId, sceneId); } catch {}
+  let filterChanged = false;
+  if (target && target.act_id && S.activeActFilter && S.activeActFilter !== target.act_id) {
+    S.activeActFilter = target.act_id;
+    S.storyData = null;
+    filterChanged = true;
+  }
+  if (sceneId) api(`/api/v1/projects/${S.projectId}`, 'PATCH', { active_scene_id: sceneId }).catch(() => {});
+  renderScopebar();
+
+  if (S.tab === 'story') {
+    const payload = { sceneId: String(sceneId), lineId: '', ts: Date.now() };
+    try { sessionStorage.setItem('flick:story-jump-pending', JSON.stringify(payload)); } catch {}
+    window.dispatchEvent(new CustomEvent('flick:story-jump', { detail: payload }));
+    setTimeout(() => renderScopebar(), 250);
+    return;
+  }
+  if (S.tab === 'storyboard') {
+    const payload = { sceneId: String(sceneId), shotId: '', ts: Date.now() };
+    try { sessionStorage.setItem('flick:sb-jump-pending', JSON.stringify(payload)); } catch {}
+    window.dispatchEvent(new CustomEvent('flick:sb-jump', { detail: payload }));
+    setTimeout(() => { renderScopebar(); }, 250);
+    return;
+  }
+  if (S.tab === 'editor') {
+    const m = await import('./views_editor.js');
+    if (typeof m.openEditorWithTimelineKey === 'function') {
+      await m.openEditorWithTimelineKey('scene:' + sceneId, 'scene', sceneId);
+    } else {
+      S.timelineKey = 'scene:' + sceneId;
+      if (typeof m.loadTimeline === 'function') await m.loadTimeline(S.timelineKey);
+      await m.renderEditorView();
+    }
+    renderScopebar();
+    return;
+  }
+  if (filterChanged) S.storyData = null;
+  await renderCurrentView(true);
+  renderScopebar();
 }
 
 function stepScene(dir) {
   const list = S.sceneTiles.map(t => t.row || t).filter(s => !S.activeActFilter || s.act_id === S.activeActFilter);
   const idx = list.findIndex(s => s.id === S.activeSceneId);
   const next = list[idx + dir];
-  if (next) openScene(next.id);
+  if (next) switchActiveSceneInPlace(next.id).catch(e => toast(e.message || 'Could not switch scene', true));
 }
 
 function renderChrome() {
@@ -403,6 +484,68 @@ async function openContinuityModal() {
   };
 }
 
+async function openDirectorPrefsModal() {
+  if (!S.projectId) { toast('Open a project first', true); return; }
+  const p = await loadDirectorPrefs(true) || S.directorPrefs || {};
+  const ck = (v) => (v !== false ? 'checked' : '');
+  const inrLabel = (cents) => `₹${((Number(cents) || 0) * 0.01 * ((Number(S.usdInrMilli) || 93631) / 1000)).toFixed(2)}`;
+  openModal('Director Preferences — Approvals & Workspace', `
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+      <div style="border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--bg-1)">
+        <b style="color:var(--teal)">Workspace & chat</b>
+        <label class="field-label">Workspace view mode</label>
+        <select class="sel" id="dp-view-mode" style="width:100%">
+          <option value="full" ${p.view_mode !== 'simple' ? 'selected' : ''}>Full — all tools and icon rail</option>
+          <option value="simple" ${p.view_mode === 'simple' ? 'selected' : ''}>Simple — top tabs only (hide left icon rail outside Canvas)</option>
+        </select>
+        <label style="display:flex;gap:8px;margin-top:12px;font-size:12.5px;align-items:center"><input type="checkbox" id="dp-keep-chat" ${ck(p.keep_chat_open)}> Keep AI Director chat open when switching tabs</label>
+        <label style="display:flex;gap:8px;margin-top:8px;font-size:12.5px;align-items:center"><input type="checkbox" id="dp-char-lock" ${ck(p.character_lock)}> Lock character canon references</label>
+        <label style="display:flex;gap:8px;margin-top:8px;font-size:12.5px;align-items:center"><input type="checkbox" id="dp-auto-select" ${p.auto_select_new_takes ? 'checked' : ''}> Auto-select newly finished takes into shot</label>
+      </div>
+      <div style="border:1px solid var(--line);border-radius:10px;padding:12px;background:var(--bg-1)">
+        <b style="color:var(--teal)">Approvals & auto-batch</b>
+        <label style="display:flex;gap:8px;margin-top:10px;font-size:12.5px;align-items:center"><input type="checkbox" id="dp-free-local" ${ck(p.approve_free_local)}> Auto-run free local renders without approval</label>
+        <label style="display:flex;gap:8px;margin-top:8px;font-size:12.5px;align-items:center"><input type="checkbox" id="dp-auto-refine" ${p.auto_refine_before_generate ? 'checked' : ''}> Auto-refine prompts before generation</label>
+        <label style="display:flex;gap:8px;margin-top:8px;font-size:12.5px;align-items:center"><input type="checkbox" id="dp-ask-videos" ${ck(p.ask_for_videos)}> Ask approval for video generations</label>
+        <label style="display:flex;gap:8px;margin-top:8px;font-size:12.5px;align-items:center"><input type="checkbox" id="dp-overcap" ${ck(p.overcap_to_approval)}> Over-cap batches go to approval instead of failing</label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
+          <div><label class="field-label">Max auto batch</label><input type="number" class="inp" id="dp-max-batch" min="1" max="100" value="${Number(p.max_auto_batch) || 4}"></div>
+          <div><label class="field-label">Max autopilot batch</label><input type="number" class="inp" id="dp-max-auto" min="1" max="200" value="${Number(p.max_autopilot_batch) || 12}"></div>
+        </div>
+        <label class="field-label">Auto-run cost cap (USD cents) · <span id="dp-cost-inr">${inrLabel(Number(p.max_auto_cost_cents) || 200)}</span></label>
+        <input type="number" class="inp" id="dp-cost-cap" min="0" max="100000" value="${Number(p.max_auto_cost_cents ?? 200)}" style="width:100%">
+      </div>
+    </div>
+  `, `<button class="btn ghost" id="dp-cancel">Cancel</button><button class="btn primary" id="dp-save">Save preferences</button>`, 'wide');
+  document.getElementById('dp-cost-cap').oninput = (e) => { document.getElementById('dp-cost-inr').textContent = inrLabel(Number(e.target.value)); };
+  document.getElementById('dp-cancel').onclick = closeModal;
+  document.getElementById('dp-save').onclick = async () => {
+    const patch = {
+      view_mode: document.getElementById('dp-view-mode').value === 'simple' ? 'simple' : 'full',
+      keep_chat_open: document.getElementById('dp-keep-chat').checked,
+      character_lock: document.getElementById('dp-char-lock').checked,
+      auto_select_new_takes: document.getElementById('dp-auto-select').checked,
+      approve_free_local: document.getElementById('dp-free-local').checked,
+      auto_refine_before_generate: document.getElementById('dp-auto-refine').checked,
+      ask_for_videos: document.getElementById('dp-ask-videos').checked,
+      overcap_to_approval: document.getElementById('dp-overcap').checked,
+      max_auto_batch: Math.max(1, Number(document.getElementById('dp-max-batch').value) || 4),
+      max_autopilot_batch: Math.max(1, Number(document.getElementById('dp-max-auto').value) || 12),
+      max_auto_cost_cents: Math.max(0, Number(document.getElementById('dp-cost-cap').value) || 0),
+    };
+    try {
+      const body = Object.assign({}, p || {}, patch);
+      delete body.__pid;
+      const saved = await api(`/api/v1/projects/${S.projectId}/director-prefs`, 'POST', body);
+      S.directorPrefs = saved;
+      directorPrefsPid = S.projectId;
+      setBodyClasses();
+      closeModal();
+      toast('Director preferences saved');
+    } catch (e) { toast(e.message || 'Could not save preferences', true, 5000); }
+  };
+}
+
 function openSettingsModal() {
   const st = S.settings || {};
   const defProv = st.default_provider === 'local' || st.default_provider === 'runpod'
@@ -488,6 +631,7 @@ function openSettingsModal() {
         <select class="sel" id="set-def-prov" style="width:100%">
           ${[['local', 'Studio Local (offline preview, $0)'], ['runpod', 'RunPod Public Endpoints (AI images)']].map(([v, l]) => `<option value="${v}" ${defProv === v ? 'selected' : ''}>${l}</option>`).join('')}
         </select>
+        <div style="margin-top:10px"><button type="button" class="btn sm" id="set-open-director-prefs">Director preferences & view mode…</button></div>
         <label class="field-label" style="margin-top:12px">Price display currency</label>
         <select class="sel" id="set-currency" style="width:100%">
           <option value="INR" ${(st.currency_display || 'INR') === 'INR' ? 'selected' : ''}>₹ INR — Indian Rupees (converted at ₹${((Number(st.usd_inr_milli) || 93631) / 1000).toFixed(2)}/$)</option>
@@ -500,6 +644,8 @@ function openSettingsModal() {
   `, `<button class="btn ghost" id="set-cancel">Cancel</button><button class="btn primary" id="set-save">Save settings</button>`, 'wide');
 
   document.getElementById('set-cancel').onclick = closeModal;
+  const dpBtn = document.getElementById('set-open-director-prefs');
+  if (dpBtn) dpBtn.onclick = () => { closeModal(); openDirectorPrefsModal().catch(e => toast(e.message, true)); };
   const podStudioBtn = document.getElementById('set-open-pod-studio');
   if (podStudioBtn) podStudioBtn.onclick = () => {
     try { openPodStudio({ zIndex: 1000 }); }
@@ -522,7 +668,7 @@ function openSettingsModal() {
   };
   const clearHfBtn = document.getElementById('set-clear-hf');
   if (clearHfBtn) clearHfBtn.onclick = async () => {
-    if (!confirm('Clear the saved Hugging Face token? LTX 2.5 pod weights cannot download until a new token is saved. Undo by re-entering your token in Settings.')) return;
+    if (!confirm('Clear the saved Hugging Face token and revoke LTX license acceptance? LTX 2.5 pod weights cannot download until a new token and license confirmation are saved.')) return;
     try {
       const saved = await api('/api/v1/settings', 'POST', { clear_hf_token: true });
       applySettingsToState(saved);
@@ -549,7 +695,9 @@ function openSettingsModal() {
         runpod_h3_ep: document.getElementById('set-rp-h3').value,
         clear_runpod_h3_ep: !document.getElementById('set-rp-h3').value.trim(),
         runpod_img_ep: document.getElementById('set-rp-img').value,
+        clear_runpod_img_ep: !document.getElementById('set-rp-img').value.trim(),
         runpod_vid_ep: document.getElementById('set-rp-vid').value,
+        clear_runpod_vid_ep: !document.getElementById('set-rp-vid').value.trim(),
         openai_key: document.getElementById('set-openai-key').value,
         openai_model: document.getElementById('set-openai-model').value,
         hf_token: document.getElementById('set-hf-token').value,
@@ -572,12 +720,22 @@ function openSettingsModal() {
     const out = document.getElementById('set-rp-test-out');
     out.textContent = 'Testing…';
     try {
-      const saved = await api('/api/v1/settings', 'POST', { runpod_key: document.getElementById('set-rp-key').value, runpod_vid_ep: document.getElementById('set-rp-vid').value });
+      const saved = await api('/api/v1/settings', 'POST', {
+        runpod_key: document.getElementById('set-rp-key').value,
+        runpod_h3_ep: document.getElementById('set-rp-h3').value,
+        clear_runpod_h3_ep: !document.getElementById('set-rp-h3').value.trim(),
+        runpod_img_ep: document.getElementById('set-rp-img').value,
+        clear_runpod_img_ep: !document.getElementById('set-rp-img').value.trim(),
+        runpod_vid_ep: document.getElementById('set-rp-vid').value,
+        clear_runpod_vid_ep: !document.getElementById('set-rp-vid').value.trim(),
+      });
       applySettingsToState(saved);
       S.models = await api('/api/v1/models').catch(() => S.models);
       const r = await api('/api/v1/runpod/test', 'POST', {});
       const isOk = !!(r && (r.ok !== false && (r.ok || r.jobs || r.workers || r.status || Object.keys(r).length)));
-      if (isOk) {
+      if (r && typeof r.detail_summary === 'string' && r.detail_summary.trim()) {
+        out.textContent = r.detail_summary.trim();
+      } else if (isOk) {
         const q = (r.jobs && (r.jobs.inQueue ?? r.jobs.inProgress)) ?? r.queue ?? null;
         out.textContent = q !== null && r.jobs ? `Connected · queue ${q}` : 'Connected to RunPod Public Endpoints';
       } else {
@@ -587,7 +745,7 @@ function openSettingsModal() {
     } catch (e) { out.textContent = e.message; out.style.color = 'var(--red)'; }
   };
   document.getElementById('set-clear-keys').onclick = async () => {
-    if (!confirm('Clear all saved API keys? Local models keep working.')) return;
+    if (!confirm('Clear ALL saved API keys and tokens? This clears RunPod (public & pod), OpenAI, Gemini, BFL, ElevenLabs, LLM, Hugging Face, Civitai and RunPod S3 keys/tokens, and revokes LTX license acceptance. Local models keep working.')) return;
     const saved = await api('/api/v1/settings', 'POST', { clear_keys: true });
     applySettingsToState(saved);
     S.models = await api('/api/v1/models').catch(() => S.models);
@@ -673,7 +831,15 @@ window.__appActions = {
   openContinuityModal,
   openHelp: openHelpModal,
   openImageToPrompt: openImageToPromptModal,
-  autoEditScene: (sid) => { S.activeSceneId = sid; switchTab('editor').then(() => setTimeout(() => autoEditTimeline(), 150)); },
+  autoEditScene: async (sid) => {
+    S.activeSceneId = sid;
+    const m = await import('./views_editor.js');
+    if (S.tab !== 'editor') await switchTab('editor');
+    if (typeof m.autoSyncEditorForScene === 'function') await m.autoSyncEditorForScene(sid);
+    else if (typeof autoEditTimeline === 'function') await autoEditTimeline();
+  },
+  openDirectorPrefs: () => openDirectorPrefsModal(),
+  loadDirectorPrefs,
   switchTab,
   switchProject,
   openSceneManager: openStudioSceneManager,

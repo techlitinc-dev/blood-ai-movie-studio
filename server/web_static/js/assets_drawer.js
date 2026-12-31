@@ -27,6 +27,117 @@ let placeTargetSceneId = '';
 let drawerKeepTimer = null;
 let loadSeq = 0;
 
+const STANDARD_FOLDER_NAMES = ['Uploads', 'Character Sheets', 'Faces & Character Refs', 'Costumes', 'Props', 'Audio', 'Exports'];
+
+function isSystemFolderRow(f) {
+  return !!f && (String(f.id || '').startsWith('afld_sys_') || STANDARD_FOLDER_NAMES.includes(f.name));
+}
+
+function stdFolderRank(name) {
+  const i = STANDARD_FOLDER_NAMES.indexOf(name);
+  return i >= 0 ? i : 100;
+}
+
+function sortedLibraryFolders() {
+  return (folders || []).slice().sort((a, b) => {
+    const as = isSystemFolderRow(a), bs = isSystemFolderRow(b);
+    if (as !== bs) return as ? -1 : 1;
+    if (as && bs) {
+      const ra = stdFolderRank(a.name), rb = stdFolderRank(b.name);
+      if (ra !== rb) return ra - rb;
+    }
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+}
+
+export function projectFolderPreview(projectName, projectId) {
+  const low = String(projectName || 'film').toLowerCase();
+  let slug = low.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32).replace(/-+$/g, '');
+  if (!slug) slug = 'item';
+  const cleanId = String(projectId || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const suffix = cleanId ? cleanId.slice(-4) : 'item';
+  return `${slug}_${suffix}`;
+}
+
+export async function uploadAssetToLibrary(file, opts = {}) {
+  if (!file) throw new Error('No file chosen');
+  const dataB64 = await readFileAsB64(file);
+  const asset = await api('/api/v1/assets/upload', 'POST', {
+    project_id: opts.projectId || S.projectId || '',
+    filename: file.name || 'upload.png',
+    data_b64: dataB64,
+    kind: 'auto',
+    folder_id: opts.folderId || '',
+  });
+  const assetPath = (asset && asset.asset_path) || (asset && asset.asset && asset.asset.asset_path) || '';
+  if (!assetPath) throw new Error('Upload returned no asset_path');
+  return { asset, id: asset && asset.id || '', assetPath, path: assetPath, url: assetPath };
+}
+
+function classifyAssetForStandardFolder(a) {
+  const k = String(a.kind || '').toLowerCase();
+  const mime = String(a.mime || '').toLowerCase();
+  const nm = String(a.name || '').toLowerCase();
+  const hay = `${nm} ${String(a.asset_path || '').toLowerCase()}`;
+  if (k === 'audio' || mime.startsWith('audio')) return 'Audio';
+  if (nm.includes('3-panel') || nm.includes('sheet') || nm.includes('turnaround')) return 'Character Sheets';
+  if (/face|headshot|expression|portrait/.test(hay)) return 'Faces & Character Refs';
+  if (/costume|outfit|wardrobe/.test(hay)) return 'Costumes';
+  if (k.includes('prop') || nm.includes('prop')) return 'Props';
+  return '';
+}
+
+async function autoOrganizeUnfiledAssets(btn) {
+  if (!S.projectId) return;
+  if (btn) { btn.disabled = true; btn.textContent = 'Organizing…'; }
+  try {
+    const res = await api(`/api/v1/assets?project_id=${encodeURIComponent(S.projectId)}&filter=all`);
+    const allAssets = Array.isArray(res) ? res : ((res && res.items) || []);
+    const freshFolders = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/folders`).catch(() => folders);
+    const folderList = Array.isArray(freshFolders) ? freshFolders : ((freshFolders && freshFolders.items) || folders || []);
+    const ensureFolder = async name => {
+      let f = folderList.find(x => x.name === name) || folders.find(x => x.name === name);
+      if (!f) {
+        f = await api(`/api/v1/projects/${S.projectId}/folders`, 'POST', { name });
+        folderList.push(f);
+      }
+      return f.id;
+    };
+    const unfiled = allAssets.filter(a => a && !a.isTake && !a.folder_id);
+    const moves = [];
+    for (const a of unfiled) {
+      const targetName = classifyAssetForStandardFolder(a);
+      if (targetName) moves.push({ asset: a, targetName });
+    }
+    const targetIds = new Map();
+    for (const name of STANDARD_FOLDER_NAMES) {
+      if (!moves.some(m => m.targetName === name)) continue;
+      targetIds.set(name, await ensureFolder(name));
+    }
+    let moved = 0;
+    for (let i = 0; i < moves.length; i += 4) {
+      const batch = moves.slice(i, i + 4);
+      const results = await Promise.all(batch.map(async m => {
+        const fid = targetIds.get(m.targetName);
+        if (!fid) return false;
+        try {
+          await api(`/api/v1/assets/${encodeURIComponent(m.asset.id)}`, 'PATCH', { folder_id: fid });
+          return true;
+        } catch (e) { return false; }
+      }));
+      moved += results.filter(Boolean).length;
+    }
+    const fl = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/folders`).catch(() => null);
+    if (Array.isArray(fl)) folders = fl;
+    await loadAssets({ keepScroll: true });
+    renderFoldersCol();
+    toast(`Organized ${moved} assets into film folders`);
+  } catch (e) {
+    toast(e.message || 'Could not organize folders', true);
+    renderFoldersCol();
+  }
+}
+
 function scenesList() {
   return (S.sceneTiles || []).map(t => (t && t.row) ? t.row : t).filter(Boolean);
 }
@@ -223,23 +334,32 @@ function renderFoldersCol() {
   const col = document.getElementById('as-folders-col');
   if (!col) return;
   const folderIcon = icon('folder', 13);
+  const projName = (S.bundle && S.bundle.project && S.bundle.project.name) || 'film';
+  const folderPath = `data/media/projects/${projectFolderPreview(projName, S.projectId)}/`;
+  const orderedFolders = sortedLibraryFolders();
+  const folderRowHtml = f => {
+    const sysOwned = String(f.id || '').startsWith('afld_sys_');
+    return `<div class="as-folder-wrap ${folderSel === f.id ? 'active' : ''}">
+      <button type="button" class="as-folder-row ${folderSel === f.id ? 'active' : ''}" data-as-folder="${esc(f.id)}" title="${esc(f.name)}${sysOwned ? ' (standard film folder)' : ''}">
+        <span class="as-f-ic">${folderIcon}</span><span class="as-f-name">${esc(f.name)}</span>
+      </button>
+      ${sysOwned ? '' : `<button type="button" class="as-f-more" data-as-folder-more="${esc(f.id)}" title="Folder options">⋯</button>`}
+    </div>`;
+  };
   col.innerHTML = `
     <div class="as-col-label">Library</div>
+    <div class="as-folder-path muted" title="${esc(folderPath)}" style="font-size:10px;line-height:1.35;padding:0 8px 6px;color:#6b7280;word-break:break-all">Film folder: ${esc(folderPath)}</div>
     <button type="button" class="as-folder-row ${folderSel === '__all__' ? 'active' : ''}" data-as-folder="__all__">
       <span class="as-f-ic">${icon('grid', 12)}</span><span class="as-f-name">All assets</span>
     </button>
     <button type="button" class="as-folder-row ${folderSel === '__generated__' ? 'active' : ''}" data-as-folder="__generated__" title="All images, videos & audio generated in this project (from every scene)">
       <span class="as-f-ic">${icon('spark', 12)}</span><span class="as-f-name">Generated</span>
     </button>
+    ${orderedFolders.map(folderRowHtml).join('')}
     <button type="button" class="as-folder-row ${folderSel === '__ungrouped__' ? 'active' : ''}" data-as-folder="__ungrouped__">
       <span class="as-f-ic">${folderIcon}</span><span class="as-f-name">Ungrouped</span>
     </button>
-    ${folders.map(f => `<div class="as-folder-wrap ${folderSel === f.id ? 'active' : ''}">
-      <button type="button" class="as-folder-row ${folderSel === f.id ? 'active' : ''}" data-as-folder="${esc(f.id)}" title="${esc(f.name)}">
-        <span class="as-f-ic">${folderIcon}</span><span class="as-f-name">${esc(f.name)}</span>
-      </button>
-      <button type="button" class="as-f-more" data-as-folder-more="${esc(f.id)}" title="Folder options">⋯</button>
-    </div>`).join('')}
+    <button type="button" class="as-btn as-btn-light as-btn-xs" id="as-auto-organize-btn" style="margin:8px 6px 4px;width:calc(100% - 12px);font-size:10.5px" title="File ungrouped library assets into Character Sheets, Faces, Costumes, Props and Audio folders">Auto-organize folders</button>
     ${newFolderOpen ? `<div class="as-new-folder-box">
       <input class="as-inp" id="as-new-folder-inp" placeholder="Folder name" maxlength="80">
       <div style="display:flex;gap:4px;margin-top:5px">
@@ -429,12 +549,17 @@ function bindDrawerShellEvents() {
       return;
     }
 
+    if (e.target.closest('#as-auto-organize-btn')) {
+      await autoOrganizeUnfiledAssets(document.getElementById('as-auto-organize-btn'));
+      return;
+    }
+
     const fmore = e.target.closest('[data-as-folder-more]');
     if (fmore) {
       e.stopPropagation();
       const fid = fmore.dataset.asFolderMore;
       const f = folders.find(x => x.id === fid);
-      if (!f) return;
+      if (!f || String(f.id).startsWith('afld_sys_')) return;
       const r = fmore.getBoundingClientRect();
       showExtMenu(r.right + 4, r.top, [
         { label: 'Upload into this folder', icon: 'download', action: () => {
@@ -595,6 +720,7 @@ async function createFolderFromInput() {
 }
 
 function openFolderNameModal(folder, isNew) {
+  if (!isNew && folder && String(folder.id).startsWith('afld_sys_')) { toast('Standard film folders cannot be renamed', true); return; }
   openModal(isNew ? 'New folder' : 'Rename folder', `
     <input class="inp" id="as-folder-name-inp" maxlength="80" value="${esc(folder ? folder.name : '')}" placeholder="Folder name" style="width:100%">
   `, `<button class="btn ghost" id="as-fn-cancel">Cancel</button><button class="btn primary sh-btn-dark" id="as-fn-ok">${isNew ? 'Create' : 'Save'}</button>`, 'sh-modal flick-light-modal sh-small-modal');
@@ -619,6 +745,7 @@ function openFolderNameModal(folder, isNew) {
 }
 
 async function deleteFolderAction(folder) {
+  if (folder && String(folder.id).startsWith('afld_sys_')) { toast('Standard film folders cannot be deleted', true); return; }
   if (!confirm(`Delete folder “${folder.name}”? Assets inside are kept and moved to Ungrouped.`)) return;
   try {
     await api(`/api/v1/folders/${folder.id}`, 'DELETE');
@@ -640,7 +767,7 @@ function moveToFolderMenuItems(ids) {
   };
   return [
     { label: 'Ungrouped', icon: 'folder', action: move('') },
-    ...folders.map(f => ({ label: f.name, icon: 'folder', action: move(f.id) })),
+    ...sortedLibraryFolders().map(f => ({ label: f.name, icon: 'folder', action: move(f.id) })),
   ];
 }
 

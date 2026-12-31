@@ -15,6 +15,7 @@ priv fn run_studio_server() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Pro
     let db_path = db_file_path()
     provide { sql.sqlite.Open(db_path, .{}) } {
         run_migrations()?
+        put_kv("auth_gate_enabled", "1")?
         let seeded = seed_demo_if_empty()?
         if seeded > 0 {
             std.sys.Stdio.eprintln("Seeded demo film: The Last Ferry")

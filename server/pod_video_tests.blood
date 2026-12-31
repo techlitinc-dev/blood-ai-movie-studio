@@ -128,7 +128,7 @@ test "PodVideo ref legend and mention mapping ordinals" {
 
 test "PodVideo LTX opts silent mux omits audio link and keeps seed deterministic" {
     let loras: Vec<PodGraphLora> = Vec.new()
-    let silent = build_ltx25_video_graph_opts("Silent shot", "bad, blur", 672, 384, 121, 100, "", "", loras.view_of(), false, false)
+    let silent = build_ltx25_video_graph_opts("Silent shot", "bad, blur", 672, 384, 121, 100, "", "", loras.view_of(), false, false, 8)
     assert std.json.format_pretty(silent)?.len() > 0
     let sv = pvt_node(silent, "save")
     assert sv.contains("\"class_type\":\"VHS_VideoCombine\"")
@@ -138,17 +138,17 @@ test "PodVideo LTX opts silent mux omits audio link and keeps seed deterministic
     assert silent.contains("\"class_type\":\"LTXVEmptyLatentAudio\"")
     assert pvt_node(silent, "t1_noise").contains("\"noise_seed\":100")
 
-    let loud = build_ltx25_video_graph_opts("Loud shot", "", 672, 384, 121, 100, "flicklong/s.png", "", loras.view_of(), false, true)
+    let loud = build_ltx25_video_graph_opts("Loud shot", "", 672, 384, 121, 100, "flicklong/s.png", "", loras.view_of(), false, true, 8)
     assert pvt_node(loud, "save").contains("\"audio\":[\"save_snd\",0]")
     assert loud.contains("LTXVAudioVAEDecode")
 
-    let fin = build_ltx25_video_graph_opts("Two pass", "", 672, 384, 121, 100, "flicklong/s.png", "flicklong/e.png", loras.view_of(), true, false)
+    let fin = build_ltx25_video_graph_opts("Two pass", "", 672, 384, 121, 100, "flicklong/s.png", "flicklong/e.png", loras.view_of(), true, false, 8)
     assert std.json.format_pretty(fin)?.len() > 0
     assert pvt_node(fin, "t1_noise").contains("\"noise_seed\":100")
     assert pvt_node(fin, "f_noise").contains("\"noise_seed\":101")
     assert !pvt_node(fin, "save").contains("\"audio\":")
     assert pvt_node(fin, "f_g0").contains("\"strength\":1.0")
-    let fin_one = build_ltx25_video_graph_opts("Two pass one", "", 672, 384, 121, 100, "flicklong/s.png", "", loras.view_of(), true, false)
+    let fin_one = build_ltx25_video_graph_opts("Two pass one", "", 672, 384, 121, 100, "flicklong/s.png", "", loras.view_of(), true, false, 8)
     assert pvt_node(fin_one, "f_i2v").contains("\"strength\":1.0")
 }
 

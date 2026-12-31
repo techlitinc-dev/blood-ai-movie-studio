@@ -74,6 +74,33 @@ pub fn run_continuity_full(project_id: str, scene_id: str, act_id: str) -> Conti
     run_continuity_filtered_full(project_id, scene_id, act_id, "", "")?
 }
 
+@derive(sql.Row)
+priv struct ContSuccTakeCntRow {
+    pub shot_id: str,
+    pub n: i64,
+}
+
+@derive(sql.Row)
+priv struct ContCostumeIdRow {
+    pub costume_id: str,
+}
+
+priv fn cont_has_explicit_costume(scene_id: str, character_id: str, act_id: str) -> bool needs { sql.Db } fails { ApiError } {
+    if !scene_id.is_empty() {
+        match q_opt<ContCostumeIdRow>(sql"SELECT costume_id FROM scene_wardrobe WHERE scene_id = ${scene_id} AND character_id = ${character_id}")? {
+            .Some(r) => { if !r.costume_id.is_empty() { return true } },
+            .None => (),
+        }
+    }
+    if !act_id.is_empty() {
+        match q_opt<ContCostumeIdRow>(sql"SELECT costume_id FROM wardrobe WHERE act_id = ${act_id} AND character_id = ${character_id}")? {
+            .Some(r) => { return !r.costume_id.is_empty() },
+            .None => (),
+        }
+    }
+    false
+}
+
 pub fn run_continuity_filtered_full(project_id: str, scene_id: str, act_id: str, episode_id: str, rule_kind: str) -> ContinuityReport needs { sql.Db } fails { ApiError } {
     let all_scenes = list_all_scenes(project_id)?
     let all_shots = list_project_shots(project_id)?
@@ -201,6 +228,161 @@ pub fn run_continuity_filtered_full(project_id: str, scene_id: str, act_id: str,
                         findings.push(ContFinding { id: "cf_${sc.id}_canon_loc", rule_kind: "canon_location", severity: "info", scene_id: sc.id.clone(), shot_id: "", message: "Scene location '${sc.location_name}' is not in project location canon", fix_kind: "", episode_id: sc_ep.clone(), category: "canon" })
                     }
                 },
+            }
+        }
+    }
+
+    let prefs = load_director_prefs(project_id)?
+    let run_mfl = (rule_kind.is_empty() || rule_kind == "missing_face_lock") && prefs.character_lock
+    let run_cc = rule_kind.is_empty() || rule_kind == "costume_change"
+    let run_um = rule_kind.is_empty() || rule_kind == "unselected_media"
+    let run_icr = rule_kind.is_empty() || rule_kind == "identity_cap_risk"
+    if run_mfl || run_cc || run_um || run_icr {
+        let proj = get_project(project_id)?
+        let cat = models_catalog()?
+        let def_model_max: i64 = 0
+        let def_model_nonlocal = false
+        for m in cat {
+            if m.id == proj.image_model {
+                def_model_max = m.max_identity_refs
+                def_model_nonlocal = m.provider != "local"
+                break
+            }
+        }
+        let need_icr = run_icr && def_model_nonlocal && def_model_max > 0
+        let succ_cnt_by_shot: Map<str, i64> = Map.new<str, i64>()
+        if run_um {
+            let succ_rows = q_all<ContSuccTakeCntRow>(sql"SELECT shot_id, COUNT(*) AS n FROM takes WHERE project_id = ${project_id} AND status = 'succeeded' AND kind IN ('frame', 'video') AND shot_id != '' GROUP BY shot_id")?
+            for r in succ_rows { succ_cnt_by_shot.insert(r.shot_id.clone(), r.n) }
+        }
+        let cast_cache: Map<str, Vec<CharacterRow>> = Map.new<str, Vec<CharacterRow>>()
+        let face_cache: Map<str, str> = Map.new<str, str>()
+        let lock_cache: Map<str, bool> = Map.new<str, bool>()
+        for i in 0..scenes.len() {
+            let sc = scenes[i]
+            let sc_ep = eff_ep_map.lookup(sc.id.clone()) ?? ""
+            let shots = shots_by_scene.lookup(sc.id.clone()) ?? Vec.new()
+
+            if run_um {
+                for s in shots {
+                    if !s.frame_take_id.is_empty() || !s.video_take_id.is_empty() { continue }
+                    let succ_n = succ_cnt_by_shot.lookup(s.id.clone()) ?? 0
+                    if succ_n > 0 {
+                        findings.push(ContFinding { id: "cf_${s.id}_unsel_media", rule_kind: "unselected_media", severity: "warn", scene_id: sc.id.clone(), shot_id: s.id.clone(), message: "Shot ${s.shot_number} has ${succ_n} succeeded take(s) but no frame or video take selected", fix_kind: "", episode_id: sc_ep.clone(), category: "continuity" })
+                    }
+                }
+            }
+
+            if run_mfl || need_icr {
+                let cast_counts: Map<str, i64> = Map.new<str, i64>()
+                let shot_lf: Map<str, i64> = Map.new<str, i64>()
+                for s in shots {
+                    let cast = match cast_cache.lookup(s.id.clone()) {
+                        .Some(v) => v,
+                        .None => {
+                            let r = resolve_shot_cast_characters(s)?
+                            cast_cache.insert(s.id.clone(), r.clone())
+                            r
+                        },
+                    }
+                    let shot_faces: i64 = 0
+                    for c in cast {
+                        if run_mfl { cast_counts.insert(c.id.clone(), (cast_counts.lookup(c.id.clone()) ?? 0) + 1) }
+                        let face_p = match face_cache.lookup(c.id.clone()) {
+                            .Some(fp) => fp,
+                            .None => {
+                                let f = canonical_face_for_character(c)?
+                                face_cache.insert(c.id.clone(), f.clone())
+                                f
+                            },
+                        }
+                        if !face_p.trim().is_empty() {
+                            if run_icr {
+                                let canon_l = match lock_cache.lookup(c.id.clone()) {
+                                    .Some(lv) => lv,
+                                    .None => {
+                                        let cl = character_canon_locked(c.id)?
+                                        lock_cache.insert(c.id.clone(), cl)
+                                        cl
+                                    },
+                                }
+                                if canon_l || !c.face_path.is_empty() { shot_faces += 1 }
+                            }
+                        }
+                    }
+                    if need_icr { shot_lf.insert(s.id.clone(), shot_faces) }
+                }
+                if run_mfl {
+                    for c in chars {
+                        let cnt = cast_counts.lookup(c.id.clone()) ?? 0
+                        if cnt <= 0 { continue }
+                        let fp = face_cache.lookup(c.id.clone()) ?? ""
+                        if fp.trim().is_empty() {
+                            findings.push(ContFinding { id: "cf_${sc.id}_${c.id}_noface", rule_kind: "missing_face_lock", severity: "warn", scene_id: sc.id.clone(), shot_id: "", message: "${c.name} is in ${cnt} shot(s) in this scene but has no locked face image", fix_kind: "", episode_id: sc_ep.clone(), category: "canon" })
+                        }
+                    }
+                }
+                if need_icr {
+                    for s in shots {
+                        let lf = shot_lf.lookup(s.id.clone()) ?? 0
+                        if lf > def_model_max {
+                            findings.push(ContFinding { id: "cf_${s.id}_icap", rule_kind: "identity_cap_risk", severity: "info", scene_id: sc.id.clone(), shot_id: s.id.clone(), message: "Shot ${s.shot_number} carries ${lf} locked character face(s) but default image model ${proj.image_model} accepts only ${def_model_max} reference(s) — switch to a higher-cap edit model or reduce face refs", fix_kind: "", episode_id: sc_ep.clone(), category: "continuity" })
+                        }
+                    }
+                }
+            }
+
+            if run_cc && i > 0 {
+                let prev_sc = scenes[i - 1]
+                if !core.low(sc.cont_note).contains("costume") {
+                    let prev_cast_ids: Map<str, bool> = Map.new<str, bool>()
+                    let cur_cast_ids: Map<str, bool> = Map.new<str, bool>()
+                    for s in shots {
+                        let cast = match cast_cache.lookup(s.id.clone()) {
+                            .Some(v) => v,
+                            .None => {
+                                let r = resolve_shot_cast_characters(s)?
+                                cast_cache.insert(s.id.clone(), r.clone())
+                                r
+                            },
+                        }
+                        for c in cast { cur_cast_ids.insert(c.id.clone(), true) }
+                    }
+                    let prev_shots = shots_by_scene.lookup(prev_sc.id.clone()) ?? Vec.new()
+                    for ps in prev_shots {
+                        let pcast = match cast_cache.lookup(ps.id.clone()) {
+                            .Some(v) => v,
+                            .None => {
+                                let r = resolve_shot_cast_characters(ps)?
+                                cast_cache.insert(ps.id.clone(), r.clone())
+                                r
+                            },
+                        }
+                        for c in pcast { prev_cast_ids.insert(c.id.clone(), true) }
+                    }
+                    for c in chars {
+                        if !cur_cast_ids.contains(c.id.clone()) || !prev_cast_ids.contains(c.id.clone()) { continue }
+                        let sw2 = q_opt<ContCostumeIdRow>(sql"SELECT costume_id FROM scene_wardrobe WHERE scene_id = ${sc.id} AND character_id = ${c.id}")?
+                        let has_sw2 = match sw2 { .Some(_) => true, .None => false }
+                        if has_sw2 { continue }
+                        if !cont_has_explicit_costume(prev_sc.id, c.id, prev_sc.act_id)? || !cont_has_explicit_costume(sc.id, c.id, sc.act_id)? { continue }
+                        let cos1 = effective_costume_for_scene(prev_sc.id, c.id, prev_sc.act_id)?
+                        let cos2 = effective_costume_for_scene(sc.id, c.id, sc.act_id)?
+                        match cos1 {
+                            .Some(a) => {
+                                match cos2 {
+                                    .Some(b) => {
+                                        if a.id != b.id {
+                                            findings.push(ContFinding { id: "cf_${sc.id}_${c.id}_cost", rule_kind: "costume_change", severity: "info", scene_id: sc.id.clone(), shot_id: "", message: "${c.name}'s costume changes from ${a.name} (Scene ${prev_sc.scene_num}) to ${b.name} (Scene ${sc.scene_num}) without a scene wardrobe override — set scene wardrobe or note 'costume' in cont_note if intentional", fix_kind: "", episode_id: sc_ep.clone(), category: "continuity" })
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                }
             }
         }
     }

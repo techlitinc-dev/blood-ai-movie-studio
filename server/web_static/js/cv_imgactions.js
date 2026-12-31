@@ -4,9 +4,10 @@ import {
   CV, modelInfo, modelsForKind, modelLabel, pickModel, takeForNode, genForNode,
   nodeDims, nodePrompt, nodeDisplayTitle, imageUrlForNode, imageNodeGroups,
   loadAssetImageItems, assetByPathOrId, reindexAssets, reindexGens, ASPECT_LIST, viewportCenterWorld,
-  runBatchAndSync,
+  runBatchAndSync, shotIdForNode, allSceneRows, sizeLabel, toLocalNodeXY,
 } from './cv_util.js';
 import { openImagePanel, openEditMergeImagePanel, scheduleGensSettle, addRefsToImagePanel } from './cv_imgpanel.js';
+import { openOverlay } from './pod_common.js';
 import { modelOptionsHtmlRich, modelCostRangeLabel, formatUsdMicros, estimateModelCostMicros } from './cv_image_studio.js';
 
 export async function reloadCanvas(opts = {}) {
@@ -43,6 +44,7 @@ function defaultCanvasIdForScene(sceneId) {
 
 export async function postStageEdit(body) {
   const res = await api('/api/v1/images/stage-edit', 'POST', body);
+  if (res && res.model_switch_notice) toast(res.model_switch_notice, false, 5600);
   triggerPollSoon();
   if (res && res.enqueued > 0) scheduleGensSettle(res.gen_ids);
   const newIds = (res && res.node_ids) || [];
@@ -76,6 +78,7 @@ export async function createImagePlaceholder(opts = {}) {
   const runpodFluxAvail = !!modelInfo('black-forest-labs-flux-1-schnell')?.available;
   const model = opts.model || (runpodFluxAvail ? 'black-forest-labs-flux-1-schnell' : 'studio_concept');
   const ratio = opts.aspectRatio || lsLastRatio() || (S.bundle && S.bundle.project && S.bundle.project.aspect_ratio) || '16:9';
+  const localCenter = toLocalNodeXY(canvasId, center.x, center.y);
   const body = {
     project_id: S.projectId,
     scene_id: sceneId,
@@ -85,9 +88,10 @@ export async function createImagePlaceholder(opts = {}) {
     title: opts.title || 'Image',
     edit_mode: opts.editMode || '',
     source_node_id: opts.sourceNodeId || '',
+    shot_id: opts.shotId || '',
     aspect_ratio: ratio,
-    x: center.x,
-    y: center.y,
+    x: localCenter.x,
+    y: localCenter.y,
   };
   const out = await api('/api/v1/generations/placeholder', 'POST', body);
   await reloadCanvas({ selectIds: [out.node_id] });
@@ -124,7 +128,7 @@ export async function createImagePlaceholderAndOpenPanel(opts = {}) {
   if (!opts.forceNew) {
     if (lastPhCreated.nodeId && now - lastPhCreated.at < 2200 && CV.nodes.has(lastPhCreated.nodeId)) {
       const n = CV.nodes.get(lastPhCreated.nodeId);
-      openImagePanel({ nodeId: n.id, genId: lastPhCreated.genId });
+      openImagePanel({ nodeId: n.id, genId: lastPhCreated.genId, shotId: opts.shotId || undefined });
       return { node_id: n.id, gen_id: lastPhCreated.genId, reused: true };
     }
     // Reuse a selected empty, never-run placeholder instead of stacking a duplicate on top of it
@@ -138,7 +142,7 @@ export async function createImagePlaceholderAndOpenPanel(opts = {}) {
     });
     if (selEmptyPh) {
       const sg = genForNode(selEmptyPh);
-      openImagePanel({ nodeId: selEmptyPh.id, genId: sg ? sg.id : '', initialRefs: selectedImgs.map(n => ({ node_id: n.id, role: 'reference', img: imageUrlForNode(n), title: nodeDisplayTitle(n) })) });
+      openImagePanel({ nodeId: selEmptyPh.id, genId: sg ? sg.id : '', shotId: opts.shotId || (selectedImgs[0] ? shotIdForNode(selectedImgs[0]) : '') || undefined, initialRefs: selectedImgs.map(n => ({ node_id: n.id, role: 'reference', img: imageUrlForNode(n), title: nodeDisplayTitle(n) })) });
       if (selectedImgs.length && selectedImgs[0].canvas_id === selEmptyPh.canvas_id) {
         const ops = selectedImgs.map(sn => ({ op: 'edge_add', src_id: sn.id, dst_id: selEmptyPh.id, role: 'identity' }));
         runBatchAndSync(selEmptyPh.canvas_id, ops, { silentSkip: true }).then(() => { if (addRefsToImagePanel) addRefsToImagePanel(selectedImgs.map(n => n.id)); }).catch(() => {});
@@ -149,9 +153,11 @@ export async function createImagePlaceholderAndOpenPanel(opts = {}) {
 
   createPhInFlight = true;
   try {
+    const contextShotId = opts.shotId || (selectedImgs[0] ? shotIdForNode(selectedImgs[0]) : '');
     const out = await createImagePlaceholder({
       title: 'Image',
       canvasId: opts.canvasId || '',
+      shotId: contextShotId,
       world: opts.world || { x: viewportCenterWorld().x, y: viewportCenterWorld().y - 120 },
       aspectRatio: opts.aspectRatio || lsLastRatio() || (S.bundle && S.bundle.project && S.bundle.project.aspect_ratio) || '16:9',
     });
@@ -171,6 +177,7 @@ export async function createImagePlaceholderAndOpenPanel(opts = {}) {
     openImagePanel({
       nodeId: node.id,
       genId: out.gen_id,
+      shotId: contextShotId || undefined,
       model: (out.gen && out.gen.model) || undefined,
       initialRefs: refsForOpen,
     });
@@ -214,7 +221,7 @@ export async function openSmartSettingsForNode(n) {
     try {
       const center = { x: n.x + n.w / 2, y: n.y + n.h / 2 };
       const out = await createImagePlaceholder({
-        title: 'Image', sourceNodeId: n.id,
+        title: 'Image', sourceNodeId: n.id, shotId: shotIdForNode(n),
         model: modelInfo(g.model)?.available ? g.model : undefined,
       });
       openImagePanel({
@@ -601,7 +608,250 @@ export function showFolderMenuForNode(n, anchorEl) {
 
 // ---------------- Add to storyboard & Add to Timeline ----------------
 
+async function fetchAllProjectShotsForPicker(maxPages = 20) {
+  const out = [];
+  let after = '';
+  const seenCursors = new Set();
+  for (let p = 0; p < maxPages; p++) {
+    const qs = `limit=200${after ? `&after_ord=${encodeURIComponent(after)}` : ''}`;
+    const r = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/shots?${qs}`);
+    const items = Array.isArray(r) ? r : ((r && (r.items || r.shots)) || []);
+    out.push(...items);
+    if (Array.isArray(r) || !r || !r.has_more || r.next_cursor === null || r.next_cursor === undefined || r.next_cursor === '') break;
+    const nextCur = String(r.next_cursor);
+    if (!nextCur || nextCur === after || seenCursors.has(nextCur)) break;
+    seenCursors.add(nextCur);
+    after = nextCur;
+  }
+  return out;
+}
+
+async function fetchPickerSceneRows() {
+  const map = new Map(allSceneRows().map(s => [s.id, s]));
+  for (const b of CV.bundles || []) if (b.scene && b.scene.id) map.set(b.scene.id, b.scene);
+  let after = '';
+  try {
+    for (let p = 0; p < 5; p++) {
+      const r = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/scenes?limit=200${after ? `&after_ord=${encodeURIComponent(after)}` : ''}`);
+      const items = Array.isArray(r) ? r : ((r && (r.items || r.scenes)) || []);
+      for (const it of items) { const row = it.row || it; if (row && row.id) map.set(row.id, row); }
+      if (Array.isArray(r) || !r || !r.has_more || r.next_cursor === null || r.next_cursor === undefined || r.next_cursor === '') break;
+      const nc = String(r.next_cursor);
+      if (!nc || nc === after) break;
+      after = nc;
+    }
+  } catch {}
+  return map;
+}
+
+export function pickShotForProject(onPick, opts = {}) {
+  const ov = openOverlay({
+    title: opts.title || 'Pick a shot',
+    subtitle: opts.subtitle || 'All project scenes and shots — search by scene, shot number, or description',
+    zIndex: opts.zIndex || 1150,
+    width: 'min(700px, 95vw)',
+    maxWidth: '700px',
+  });
+  const canCreateNew = opts.allowCreateNew !== false;
+  const sceneOptsHtml = allSceneRows().map(sc => {
+    const r = sc.row || sc;
+    return `<option value="${esc(r.id)}" ${r.id === (opts.defaultSceneId || S.activeSceneId) ? 'selected' : ''}>${esc(`Scene ${r.scene_num || ''} · ${r.heading || r.location_name || r.id}`.slice(0, 64))}</option>`;
+  }).join('');
+  ov.body.innerHTML = `
+    ${canCreateNew ? `<div style="border:1px solid #bfdbfe;background:#eff6ff;border-radius:8px;padding:8px 10px;margin-bottom:10px;display:flex;flex-direction:column;gap:6px">
+      <div style="font-size:12px;font-weight:600;color:#1e3a8a">${esc(opts.createBarLabel || 'Or turn this image into a NEW shot in Storyboard')}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <select class="sel" data-psp-new-scene style="min-width:170px;flex:1;background:#ffffff;color:#1f2937;border:1px solid #d1d5db">${sceneOptsHtml}</select>
+        <input type="text" data-psp-new-desc class="txt" placeholder="Shot description (optional)" style="flex:2;min-width:160px;background:#ffffff;color:#1f2937;border:1px solid #d1d5db;padding:5px 8px;border-radius:6px" />
+        <button type="button" class="btn primary sm" data-psp-new-btn style="white-space:nowrap">+ New shot</button>
+      </div>
+    </div>` : ''}
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
+      <input type="text" class="vp-select" data-psp-q placeholder="Search existing shots by scene, number, description…" style="flex:1;width:100%;background:#ffffff;color:#1f2937;border:1px solid #e5e7eb" />
+      <span class="vp-muted" data-psp-count style="font-size:11px;white-space:nowrap">Loading…</span>
+    </div>
+    <div data-psp-list style="max-height:58vh;overflow:auto;display:flex;flex-direction:column;gap:6px;background:#ffffff">
+      <div class="vp-muted" style="padding:16px;text-align:center">Loading project shots…</div>
+    </div>`;
+  const listEl = ov.body.querySelector('[data-psp-list]');
+  const countEl = ov.body.querySelector('[data-psp-count]');
+  const qInp = ov.body.querySelector('[data-psp-q]');
+  const shotById = new Map();
+  let shots = [], sceneMap = new Map(), busy = false, loaded = false;
+
+  const drawList = () => {
+    if (!loaded) return;
+    const q = String(qInp.value || '').trim().toLowerCase();
+    const matches = [];
+    for (const sv of shots) {
+      const r = sv.row || sv;
+      if (!r || !r.id) continue;
+      const sc = sceneMap.get(r.scene_id);
+      const scTitle = sc ? `Scene ${sc.scene_num} · ${sc.heading || ''}` : 'Scene';
+      const label = `${scTitle} · Shot ${r.shot_number ?? ''}`;
+      const desc = String(r.description || r.action || r.subject || '');
+      const hay = `${label} ${scTitle} ${r.shot_number ?? ''} ${desc} ${r.size || ''} ${r.label || ''} ${r.purpose || ''}`.toLowerCase();
+      if (!q || hay.includes(q)) matches.push({ sv, r, scTitle, label, desc });
+    }
+    const shown = matches.slice(0, 400);
+    countEl.textContent = matches.length > shown.length ? `${shown.length} of ${matches.length} shots` : `${matches.length} shot${matches.length === 1 ? '' : 's'}`;
+    listEl.innerHTML = shown.map(it => {
+      const thumbRaw = it.sv.frame_asset || it.sv.sketch_asset || it.r.frame_asset || it.r.sketch_asset || '';
+      const thumb = thumbRaw ? mediaUrl(thumbRaw) : '';
+      const isCur = !!(opts.currentTakeShotId && opts.currentTakeShotId === it.r.id) || !!(opts.currentShotId && opts.currentShotId === it.r.id);
+      return `<button type="button" data-psp-pick="${esc(it.r.id)}" style="display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:8px 10px;border:1px solid #e5e7eb;border-radius:7px;background:#ffffff;color:#1f2937;cursor:pointer">
+        <span style="width:72px;height:42px;flex:none;border-radius:5px;overflow:hidden;background:#f8fafc;border:1px solid #eef2f7;display:flex;align-items:center;justify-content:center;color:#6b7280">
+          ${thumb ? `<img src="${esc(thumb)}" alt="" style="width:100%;height:100%;object-fit:cover" />` : icon('film', 18)}
+        </span>
+        <span style="min-width:0;flex:1">
+          <span style="display:block;font-size:12px;font-weight:600;color:#111827">${esc(it.label)}${isCur ? ' <span style="color:#1d4ed8;font-weight:600">(Current)</span>' : ''}</span>
+          <span style="display:block;font-size:10.5px;color:#6b7280;margin-top:2px">${it.r.size ? `${esc(sizeLabel(it.r.size))} · ` : ''}${esc(it.desc.slice(0, 110) || 'No description')}</span>
+        </span>
+      </button>`;
+    }).join('') || '<div style="padding:18px;text-align:center;color:#6b7280;background:#f8fafc;border-radius:7px">No matching shots found</div>';
+  };
+
+  qInp.addEventListener('input', () => drawList());
+  const newBtn = ov.body.querySelector('[data-psp-new-btn]');
+  if (newBtn) newBtn.addEventListener('click', async () => {
+    if (busy) return;
+    const scSel = ov.body.querySelector('[data-psp-new-scene]');
+    const descInp = ov.body.querySelector('[data-psp-new-desc]');
+    const sceneId = (scSel && scSel.value) || S.activeSceneId || '';
+    if (!sceneId) { toast('Choose a scene for the new shot', true, 4000); return; }
+    const desc = ((descInp && descInp.value) || '').trim() || opts.defaultNewDesc || 'Shot from canvas';
+    busy = true;
+    newBtn.disabled = true;
+    try {
+      const created = await api(`/api/v1/scenes/${encodeURIComponent(sceneId)}/shots`, 'POST', { description: desc, size: opts.defaultNewSize || 'medium', duration_ms: 3000 });
+      const cr = (created && created.row) || created;
+      const wrapped = created && created.row ? created : { row: cr };
+      if (cr && cr.id) shotById.set(cr.id, wrapped);
+      if (!sceneMap.has(sceneId)) sceneMap.set(sceneId, { id: sceneId, scene_num: '', heading: '' });
+      const keepOpen = await onPick(wrapped);
+      if (keepOpen !== false && !ov.closed) ov.close('picked');
+      else if (!ov.closed) { newBtn.disabled = false; }
+    } catch (err) {
+      toast((err && err.message) || 'Could not create shot', true, 5200);
+      if (!ov.closed) newBtn.disabled = false;
+    } finally {
+      busy = false;
+    }
+  });
+  ov.body.addEventListener('click', async e => {
+    const b = e.target && e.target.closest ? e.target.closest('[data-psp-pick]') : null;
+    if (!b || busy) return;
+    const sv = shotById.get(b.dataset.pspPick);
+    if (!sv) return;
+    busy = true;
+    const prevText = b.style.opacity;
+    b.disabled = true;
+    b.style.opacity = '0.65';
+    try {
+      const keepOpen = await onPick(sv);
+      if (keepOpen !== false && !ov.closed) ov.close('picked');
+      else if (!ov.closed) { b.disabled = false; b.style.opacity = prevText; }
+    } catch (err) {
+      toast((err && err.message) || 'Could not update shot', true, 5200);
+      if (!ov.closed) { b.disabled = false; b.style.opacity = prevText; }
+    } finally {
+      busy = false;
+    }
+  });
+
+  (async () => {
+    try {
+      const [shotList, scMap] = await Promise.all([fetchAllProjectShotsForPicker(20), fetchPickerSceneRows()]);
+      if (ov.closed) return;
+      shots = shotList;
+      sceneMap = scMap;
+      const scSelEl = ov.body.querySelector('[data-psp-new-scene]');
+      if (scSelEl && sceneMap.size > 0) {
+        const prevSel = scSelEl.value || opts.defaultSceneId || S.activeSceneId || '';
+        const sortedSc = Array.from(sceneMap.values()).sort((a, b) => ((a.ord || 0) - (b.ord || 0)));
+        scSelEl.innerHTML = sortedSc.map(r => `<option value="${esc(r.id)}" ${r.id === prevSel ? 'selected' : ''}>${esc(`Scene ${r.scene_num || ''} · ${r.heading || r.location_name || r.id}`.slice(0, 64))}</option>`).join('');
+        if (!Array.from(sceneMap.keys()).includes(prevSel) && sortedSc[0]) scSelEl.value = sortedSc[0].id;
+      }
+      for (const sv of shots) { const r = sv.row || sv; if (r && r.id) shotById.set(r.id, sv); }
+      loaded = true;
+      drawList();
+      setTimeout(() => { try { qInp.focus({ preventScroll: true }); } catch {} }, 30);
+    } catch (err) {
+      if (!ov.closed) listEl.innerHTML = `<div style="padding:16px;color:#b91c1c;background:#fef2f2;border-radius:7px">${esc((err && err.message) || 'Could not load shots')}</div>`;
+    }
+  })();
+  return ov;
+}
+
+function updateShotViewInCache(updated, shotId) {
+  if (!updated) return null;
+  const prev = CV.shots.get(shotId) || null;
+  const nextSv = updated.row ? updated : (prev ? Object.assign({}, prev, { row: Object.assign({}, prev.row || prev, updated) }) : null);
+  if (!nextSv) return null;
+  CV.shots.set(shotId, nextSv);
+  for (const b of CV.bundles || []) {
+    const list = (b.data && b.data.shots) || [];
+    const idx = list.findIndex(x => x && (x.row || x).id === shotId);
+    if (idx >= 0) list[idx] = nextSv;
+  }
+  return nextSv;
+}
+
+export async function attachCanvasItemToShot(opts = {}) {
+  const n = (opts.nodeId && CV.nodes.get(opts.nodeId)) || null;
+  const nodeTake = n ? takeForNode(n) : null;
+  const takeId = opts.takeId || (n && n.ref_id && ['gen_frame', 'gen_video', 'gen_image'].includes(n.kind) ? n.ref_id : '') || (nodeTake ? nodeTake.id : '');
+  const t = (takeId && CV.takes.get(takeId)) || nodeTake || null;
+  if (!takeId || !t || t._synth) {
+    toast('This card has no saved take to link — use Add to storyboard to place its image', true, 4400);
+    return null;
+  }
+  const isVideo = opts.isVideo !== undefined ? !!opts.isVideo : (t.kind === 'video' || (n && n.kind === 'gen_video'));
+  const kind = isVideo ? 'video' : 'frame';
+  const currentShotId = t.shot_id || '';
+  return pickShotForProject(async sv => {
+    const r = sv.row || sv;
+    const shotId = r.id;
+    const reassign = !!(currentShotId && currentShotId !== shotId);
+    try {
+      const body = { kind, take_id: takeId, lock: true, reassign };
+      let updated = null;
+      try {
+        updated = await api(`/api/v1/shots/${encodeURIComponent(shotId)}/select-take`, 'POST', body);
+      } catch (err) {
+        if (err && err.code === 'take_mismatch' && confirm('This take belongs to another shot. Move it to the selected shot?')) {
+          updated = await api(`/api/v1/shots/${encodeURIComponent(shotId)}/select-take`, 'POST', Object.assign({}, body, { reassign: true }));
+        } else throw err;
+      }
+      updateShotViewInCache(updated, shotId);
+      for (const ct of CV.takes.values()) {
+        if (ct && ct.shot_id === shotId && (isVideo ? ct.kind === 'video' : ct.kind !== 'video')) ct.in_use = ct.id === takeId ? 1 : 0;
+      }
+      const ctSelf = CV.takes.get(takeId);
+      if (ctSelf) { ctSelf.shot_id = shotId; ctSelf.in_use = 1; }
+      S.sbLoadedOnce = false;
+      await reloadCanvas();
+      toast('Linked to shot and selected as in-use take');
+      if (typeof opts.onDone === 'function') await opts.onDone();
+      return true;
+    } catch (err) {
+      toast((err && err.message) || 'Could not link take to shot', true, 5600);
+      return false;
+    }
+  }, {
+    title: opts.title || 'Assign to Storyboard',
+    subtitle: 'Create a new shot with this image above, or pick an existing shot below. Links the same file — no duplicate copy.',
+    currentTakeShotId: currentShotId,
+    defaultSceneId: opts.defaultSceneId || (n && n.scene_id && !String(n.scene_id).startsWith('board:') ? n.scene_id : '') || S.activeSceneId || '',
+    defaultNewDesc: opts.defaultNewDesc || (t && t.prompt ? String(t.prompt).slice(0, 90) : '') || 'Canvas frame',
+  });
+}
+
 export async function openAddToStoryboardModal(n) {
+  const take = n ? takeForNode(n) : null;
+  if (n && take && !take._synth && take.id && ['gen_frame', 'gen_video', 'gen_image'].includes(n.kind)) {
+    return attachCanvasItemToShot({ nodeId: n.id, takeId: take.id, isVideo: take.kind === 'video' || n.kind === 'gen_video' });
+  }
   const scenes = (S.sceneTiles || []).map(t => t.row || t);
   let shots = [];
   try {

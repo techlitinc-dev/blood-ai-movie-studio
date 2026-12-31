@@ -13,7 +13,28 @@ const CAP_OPTIONS = [
   ['sfx', 'sfx — Sound Effects menu'],
 ];
 const CAP_VALUES = new Set(CAP_OPTIONS.map(c => c[0]));
-const RESERVED_TOKENS = new Set(['prompt', 'negative', 'seed', 'width', 'height', 'length']);
+const RESERVED_TOKENS = new Set(['prompt', 'negative', 'seed', 'width', 'height', 'length', 'generate_audio']);
+
+function validGitPackUrl(url) {
+  const s = String(url || '').trim();
+  if (!/^https:\/\/[^/@\s]+\/[^@\s?#]+$/i.test(s) || s.includes('..')) return false;
+  try {
+    const u = new URL(s);
+    return u.protocol === 'https:' && !u.username && !u.password && !u.pathname.split('/').includes('..');
+  } catch { return false; }
+}
+
+function validGitCommitOrRef(commit) {
+  const c = String(commit || '').trim();
+  if (!c) return true;
+  if (c.includes('..') || c.endsWith('/')) return false;
+  return /^([0-9a-fA-F]{7,40}|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})$/.test(c);
+}
+
+function extraRowKind(ep) {
+  if (ep && (ep.kind === 'num' || ep.kind === 'bool' || ep.kind === 'combo' || ep.kind === 'str')) return ep.kind;
+  return 'str';
+}
 
 function parseJsonSafe(text, fallback) {
   if (typeof text !== 'string' || !text.trim()) return fallback;
@@ -91,6 +112,7 @@ export function openWorkflowLibraryModal(opts = {}) {
     preflight: new Map(),
     preflightBusy: new Set(),
     volumeCache: new Map(),
+    sourceGraphs: {},
   };
   const timers = new Map();
 
@@ -135,6 +157,10 @@ export function openWorkflowLibraryModal(opts = {}) {
         <div class="pc-prog"><i style="width:${pct}%"></i></div>
         <div style="margin-top:6px">${esc(pf.detail || '')}</div>
         ${Array.isArray(pf.unresolved_models) && pf.unresolved_models.length ? `<div style="margin-top:5px">Unresolved: ${esc(pf.unresolved_models.join(', '))}</div>` : ''}
+        ${pf.state === 'pod_not_ready' ? `<div class="pc-row" style="margin-top:8px;gap:6px">
+          <button type="button" class="pc-btn primary sm" data-wf-wake-pf="${esc(id)}" ${pf._wakeActive ? 'disabled' : ''}>${pf._wakeActive ? 'Pod waking / booting…' : 'Wake / start pod'}</button>
+          <button type="button" class="pc-btn sm" data-wf-pf-retry="${esc(id)}">Retry Preflight</button>
+        </div>` : (pf.state === 'error' || pf.state === 'timeout' ? `<div class="pc-row" style="margin-top:8px"><button type="button" class="pc-btn sm" data-wf-pf-retry="${esc(id)}">Retry Preflight</button></div>` : '')}
       </div>`;
     }
 
@@ -149,8 +175,10 @@ export function openWorkflowLibraryModal(opts = {}) {
           <input class="pc-inp" style="width:100%" value="${esc(row.frame_mode || 'literal')}" disabled title="frame_mode is set on import" />
         </div>
       </div>
-      <label class="pc-lbl">Extra exposed parameters (extra_params JSON array)</label>
-      <textarea class="pc-inp pwf-ta-code" rows="3" data-wf-extra-inp>${esc(row.extra_params_json || '[]')}</textarea>
+      <details style="margin-top:8px">
+        <summary style="font-size:11.5px;color:#475467;cursor:pointer">Advanced: extra_params JSON (tokens must stay unchanged — prefer Edit bindings &amp; params…)</summary>
+        <textarea class="pc-inp pwf-ta-code" style="margin-top:6px" rows="3" data-wf-extra-inp>${esc(row.extra_params_json || '[]')}</textarea>
+      </details>
       <div class="pc-row" style="margin-top:8px;justify-content:flex-end">
         <button type="button" class="pc-btn primary sm" data-wf-save-edit="${esc(id)}">Save details</button>
       </div>
@@ -215,7 +243,7 @@ export function openWorkflowLibraryModal(opts = {}) {
         </label>
         <b style="font-size:14px;color:#111827">${esc(row.name || '')}</b>
         <span class="pc-pill ${row.kind === 'video' ? 'info' : ''}">${row.kind === 'video' ? 'Video' : 'Image'}</span>
-        <select class="pc-sel" data-wf-cap-sel="${esc(id)}" title="Capability tag controls which menus find this workflow" style="padding:4px 8px;font-size:11.5px">${capOptionsHtml(row.capability)}</select>
+        <select class="pc-sel" data-wf-cap-sel="${esc(id)}" title="Capability tag controls Video › menu routing and SFX modal" style="padding:4px 8px;font-size:11.5px">${capOptionsHtml(row.capability)}</select>
         <span class="pc-row" style="gap:4px;margin-left:auto">
           <code style="font-size:11.5px;background:#f4f5f7;padding:3px 7px;border-radius:5px;color:#344054">${esc(modelId)}</code>
           <button type="button" class="pc-btn sm" data-wf-copy="${esc(id)}" title="Copy model id podwf_${esc(id)}">Copy</button>
@@ -227,7 +255,8 @@ export function openWorkflowLibraryModal(opts = {}) {
       <div class="pc-row" style="margin-top:9px;gap:6px">
         <button type="button" class="pc-btn sm ${capOpen ? 'teal' : ''}" data-wf-toggle-models="${esc(id)}">Resolve models</button>
         <button type="button" class="pc-btn sm" data-wf-preflight="${esc(id)}" ${pfBusy ? 'disabled' : ''}>${pfBusy ? 'Preflight running…' : 'Preflight'}</button>
-        <button type="button" class="pc-btn sm" data-wf-toggle-edit="${esc(id)}">${editOpen ? 'Close edit' : 'Edit details'}</button>
+        <button type="button" class="pc-btn primary sm" data-wf-edit-bindings="${esc(id)}">Edit bindings &amp; params…</button>
+        <button type="button" class="pc-btn sm" data-wf-toggle-edit="${esc(id)}">${editOpen ? 'Close details' : 'Edit details'}</button>
         <button type="button" class="pc-btn danger sm" data-wf-del="${esc(id)}" style="margin-left:auto">Delete</button>
       </div>
       ${pfHtml ? `<div style="margin-top:10px">${pfHtml}</div>` : ''}
@@ -257,6 +286,12 @@ export function openWorkflowLibraryModal(opts = {}) {
     try {
       const res = await jfetch('/api/v1/pod/workflows', null, 'GET');
       state.rows = asArray(res && res.items);
+      const sgMap = {};
+      for (const sg of asArray(res && res.source_graphs)) {
+        const wid = sg && (sg.id || sg.workflow_id);
+        if (wid && typeof sg.graph_json === 'string') sgMap[wid] = sg.graph_json;
+      }
+      state.sourceGraphs = sgMap;
       state.loaded = true;
     } catch (e) {
       state.loadErr = e.message || 'Failed to load workflows';
@@ -312,6 +347,9 @@ export function openWorkflowLibraryModal(opts = {}) {
 
   async function runPreflight(id, schedulePoll = true) {
     clearTimer(id);
+    clearTimer(`wake_${id}`);
+    const prevPf = state.preflight.get(id);
+    if (prevPf) prevPf._wakeActive = false;
     state.preflightBusy.add(id);
     renderList();
     try {
@@ -329,6 +367,47 @@ export function openWorkflowLibraryModal(opts = {}) {
     }
   }
 
+  async function startWakeAndPreflight(id) {
+    clearTimer(`wake_${id}`);
+    try {
+      await jfetch('/api/v1/runpod-pod/wake', { allow_manual_start: true }, 'POST');
+      toast('Pod wake requested — preflight resumes automatically once pod is Ready', false, 5200);
+    } catch (e) {
+      toast(e.message || 'Could not wake pod', true, 6000);
+      return;
+    }
+    const prev = state.preflight.get(id) || { state: 'pod_not_ready', detail: '' };
+    prev._wakeActive = true;
+    prev.detail = 'Waking / starting pod — polling overview every 5s until Ready (10 min timeout)…';
+    state.preflight.set(id, prev);
+    renderList();
+    const startedAt = Date.now();
+    const tick = async () => {
+      timers.delete(`wake_${id}`);
+      if (!ov.isOpen()) return;
+      if (Date.now() - startedAt > 10 * 60 * 1000) {
+        prev._wakeActive = false;
+        prev.state = 'timeout';
+        prev.detail = 'Pod is still booting after 10 minutes. Click Retry Preflight to check again once Ready.';
+        renderList();
+        return;
+      }
+      try {
+        const ovRes = await jfetch('/api/v1/runpod-pod/overview', null, 'GET');
+        const pc = (ovRes && ovRes.pod_cloud) || {};
+        if (pc.status === 'ready') {
+          prev._wakeActive = false;
+          await runPreflight(id, true);
+          return;
+        }
+        prev.detail = `Pod status: ${pc.status || 'booting'}${pc.stage ? ' · ' + pc.stage : ''} — preflight resumes automatically when Ready…`;
+        renderList();
+      } catch {}
+      if (ov.isOpen()) timers.set(`wake_${id}`, setTimeout(tick, 5000));
+    };
+    timers.set(`wake_${id}`, setTimeout(tick, 3000));
+  }
+
   ov.body.innerHTML = `
     <div class="pc-note" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:0">
       <div>Custom workflow models are studio-wide. Model weights stay on the shared network volume even if you delete a workflow here.</div>
@@ -344,6 +423,7 @@ export function openWorkflowLibraryModal(opts = {}) {
     if (topImp) {
       openImportWorkflowModal({
         projectId: opts.projectId,
+        zIndex: 1240,
         openLibraryOnSave: false,
         onSaved: async (row) => {
           await loadList();
@@ -356,7 +436,7 @@ export function openWorkflowLibraryModal(opts = {}) {
     if (openPodBtn) {
       try {
         const m = await import('./pod_studio.js');
-        if (m && m.openPodStudio) m.openPodStudio({ tab: 'files', zIndex: 1220 });
+        if (m && m.openPodStudio) m.openPodStudio({ tab: 'files', zIndex: 1250 });
       } catch (err) { toast(err.message || 'Could not open Pod Studio', true); }
       return;
     }
@@ -390,6 +470,35 @@ export function openWorkflowLibraryModal(opts = {}) {
     const pfBtn = t.closest('[data-wf-preflight]');
     if (pfBtn) {
       runPreflight(pfBtn.getAttribute('data-wf-preflight'));
+      return;
+    }
+    const pfRetryBtn = t.closest('[data-wf-pf-retry]');
+    if (pfRetryBtn) {
+      runPreflight(pfRetryBtn.getAttribute('data-wf-pf-retry'));
+      return;
+    }
+    const wakePfBtn = t.closest('[data-wf-wake-pf]');
+    if (wakePfBtn) {
+      startWakeAndPreflight(wakePfBtn.getAttribute('data-wf-wake-pf'));
+      return;
+    }
+    const ebBtn = t.closest('[data-wf-edit-bindings]');
+    if (ebBtn) {
+      const id = ebBtn.getAttribute('data-wf-edit-bindings');
+      const w = state.rows.find(r => r.id === id);
+      if (!w) return;
+      openImportWorkflowModal({
+        projectId: opts.projectId,
+        zIndex: 1240,
+        openLibraryOnSave: false,
+        editRow: w,
+        sourceGraphJson: state.sourceGraphs[w.id] || '',
+        onSaved: async (row) => {
+          await loadList();
+          await refreshModels();
+          if (typeof opts.onSaved === 'function') { try { await opts.onSaved(row); } catch {} }
+        },
+      });
       return;
     }
     const delBtn = t.closest('[data-wf-del]');
@@ -592,39 +701,52 @@ function slotArrayKeys() {
 }
 
 export function openImportWorkflowModal(opts = {}) {
-  const preGraph = typeof opts.prefillGraphJson === 'string' ? opts.prefillGraphJson : (typeof opts.graphJson === 'string' ? opts.graphJson : '');
+  const editRow = opts.editRow || null;
+  const preGraph = typeof opts.sourceGraphJson === 'string' && opts.sourceGraphJson
+    ? opts.sourceGraphJson
+    : (typeof opts.prefillGraphJson === 'string' ? opts.prefillGraphJson : (typeof opts.graphJson === 'string' ? opts.graphJson : ''));
+  const priorBindings = editRow ? parseJsonSafe(editRow.bindings_json, {}) : null;
+  const priorExtras = editRow ? asArray(parseJsonSafe(editRow.extra_params_json, [])) : [];
+  const initKind = editRow && editRow.kind === 'frame' ? 'frame' : (editRow && editRow.kind === 'video' ? 'video' : (opts.kind === 'frame' ? 'frame' : 'video'));
   const W = {
+    id: editRow && editRow.id ? editRow.id : '',
+    isEdit: !!editRow,
+    missingSourceGraph: !!(editRow && !String(preGraph || '').trim()),
     step: 1,
     graphJsonText: preGraph,
     graphParsed: null,
-    fileName: opts.prefillName || '',
-    name: opts.name || opts.prefillName || '',
-    _nameAuto: !(opts.name || opts.prefillName),
-    kind: 'video',
-    capability: opts.capability || 'general',
+    fileName: opts.prefillName || (editRow ? `${editRow.name || 'workflow'}.json` : ''),
+    name: opts.name || opts.prefillName || (editRow ? editRow.name || '' : ''),
+    _nameAuto: !(opts.name || opts.prefillName || (editRow && editRow.name)),
+    kind: initKind,
+    kindManual: !!editRow || opts.kind === 'frame' || opts.kind === 'video',
+    capability: opts.capability || (editRow && editRow.capability) || 'general',
     capabilityTouched: false,
-    capabilityFromOpts: !!opts.capability,
+    capabilityFromOpts: !!opts.capability || !!(editRow && editRow.capability),
     analysis: null,
     bindings: null,
+    priorBindings,
+    priorExtras,
     extraParams: [],
-    refTokenStyle: 'at_typed',
-    frameMode: 'literal',
+    refTokenStyle: (priorBindings && priorBindings.ref_token_style) || 'at_typed',
+    frameMode: (editRow && editRow.frame_mode) || 'literal',
     outputIds: [],
+    outputCandidates: [],
     modelsList: [],
-    aliases: {},
-    customPacks: [],
+    aliases: editRow ? Object.assign({}, parseJsonSafe(editRow.filename_aliases_json, {}) || {}) : {},
+    customPacks: editRow ? asArray(parseJsonSafe(editRow.node_packs_json, [])).map(p => ({ id: String(p.id || p.dir || ''), dir: String(p.dir || p.id || ''), git: String(p.git || ''), commit: String(p.commit || ''), _classes: asArray(p._classes) })).filter(p => p.dir) : [],
     ackUnknown: false,
     candidateQuery: '',
     analyzing: false,
     saving: false,
     errorInfo: null,
     saveError: '',
-    projectId: opts.projectId || '',
+    projectId: opts.projectId || (editRow && editRow.project_id) || '',
   };
 
   const ov = openOverlay({
-    title: 'Import ComfyUI Workflow',
-    subtitle: 'Export API-format JSON from ComfyUI (Dev mode → Workflow → Export (API)), bind inputs, resolve weights and save to model dropdowns',
+    title: editRow ? `Edit ComfyUI Workflow — ${editRow.name || editRow.id}` : 'Import ComfyUI Workflow',
+    subtitle: editRow ? 'Edit bindings, extra parameters and packs for this existing workflow — saving updates it in place' : 'Export API-format JSON from ComfyUI (Dev mode → Workflow → Export (API)), bind inputs, resolve weights and save to model dropdowns',
     zIndex: opts.zIndex || 1180,
     width: 'min(1180px, 96vw)',
     maxWidth: '1180px',
@@ -657,6 +779,7 @@ export function openImportWorkflowModal(opts = {}) {
 
   function step1Html() {
     return `
+      ${W.missingSourceGraph ? `<div class="pc-note warn" style="margin-top:0"><b>Original JSON not stored for this older workflow</b> — drop or paste its API JSON to edit bindings. Name, kind and capability are prefilled; saving without graph JSON keeps the existing template.</div>` : ''}
       <div class="pc-card">
         <div class="pc-card-title"><span>1 · ComfyUI API graph JSON</span><span class="pc-pill info">8 MB max · API format</span></div>
         <div class="pwf-drop" id="pwf-drop">
@@ -682,12 +805,12 @@ export function openImportWorkflowModal(opts = {}) {
         <div class="pc-row" style="gap:16px">
           <label class="pc-row" style="gap:6px;font-size:12.5px;color:#1f2937;cursor:pointer"><input type="radio" name="pwf-kind" value="frame" ${W.kind === 'frame' ? 'checked' : ''} /> Image</label>
           <label class="pc-row" style="gap:6px;font-size:12.5px;color:#1f2937;cursor:pointer"><input type="radio" name="pwf-kind" value="video" ${W.kind !== 'frame' ? 'checked' : ''} /> Video</label>
-          <span class="pc-muted">Auto-selected from output node class after analysis; override here if needed.</span>
+          <span class="pc-muted">Auto-selected from output node class after analysis; manual override is kept on re-analyze.</span>
         </div>
 
         <label class="pc-lbl" style="margin-top:12px">Capability tag</label>
         <select class="pc-sel" id="pwf-cap" style="width:100%">${capOptionsHtml(W.capability)}</select>
-        <div class="pc-hint">Tags control where menu entries find this workflow: <code>motion_ref</code> → Motion Reference, <code>edit_video</code> → Edit Video, <code>extend</code> → Extend Video, <code>sfx</code> → Sound Effects, <code>omni</code> / <code>frame_to_video</code> / <code>general</code> → general model lists.</div>
+        <div class="pc-hint">Tags route matching features: <code>sfx</code> tags the SFX modal; <code>motion_ref</code>, <code>edit_video</code>, <code>dialogue</code> tags route matching canvas Video › actions; enabled video workflows also appear in the matching Video panel tab (Frame to Video or Omni Reference).</div>
         <div class="pc-note" style="margin-bottom:0">Scope: <b>Saved studio-wide (works across all films)</b>.</div>
       </div>
 
@@ -724,6 +847,9 @@ export function openImportWorkflowModal(opts = {}) {
     asArray(b.size_nodes).forEach(s => { mark(s.node_id, s.width_key || 'width'); mark(s.node_id, s.height_key || 'height'); });
     slotArrayKeys().forEach(([arr]) => asArray(b[arr]).forEach(s => mark(s.node_id, s.input_key)));
     const expSet = new Set(W.extraParams.map(ep => `${ep.node_id}::${ep.input_key}`));
+    const aExtras = asArray(W.analysis && (W.analysis.extra_candidates || W.analysis.extra_params));
+    const byNodeKey = new Map();
+    aExtras.forEach(e => { if (e && e.node_id !== undefined) byNodeKey.set(`${e.node_id}::${e.input_key}`, e); });
 
     const out = [];
     Object.keys(g).sort(nodeSortKey).forEach(nid => {
@@ -734,21 +860,32 @@ export function openImportWorkflowModal(opts = {}) {
       const skipKeys = boundByNode.get(nid) || new Set();
       Object.keys(ins).forEach(k => {
         const v = ins[k];
-        if (skipKeys.has(k) || expSet.has(`${nid}::${k}`)) return;
+        if (skipKeys.has(k) || expSet.has(`${nid}::${k}`) || k === 'generate_audio') return;
         if (Array.isArray(v)) return;
-        if (typeof v !== 'number' && typeof v !== 'string') return;
+        const isBool = typeof v === 'boolean';
+        if (!isBool && typeof v !== 'number' && typeof v !== 'string') return;
         if (typeof v === 'number' && !Number.isFinite(v)) return;
         if (['image', 'file', 'video', 'audio'].includes(k.toLowerCase())) return;
         const s = String(v);
         if (/\.(safetensors|ckpt|pt|pth|gguf|bin|sft)(\?|$)/i.test(s)) return;
+        const meta = byNodeKey.get(`${nid}::${k}`);
+        const kind = meta && meta.kind ? meta.kind : (isBool ? 'bool' : (typeof v === 'number' ? 'num' : 'str'));
+        let optsJson = (meta && meta.options_json) || '[]';
+        if (kind === 'combo' && (!optsJson || optsJson === '[]') && typeof v === 'string') optsJson = JSON.stringify([v]);
         out.push({
           key: `${nid}::${k}`,
           node_id: String(nid),
           input_key: k,
           class_type: ct,
-          kind: typeof v === 'number' ? 'num' : 'str',
+          kind,
           val: v,
-          label: `node ${nid} (${ct}) — ${k}`,
+          label: (meta && meta.label) ? `node ${nid} · ${meta.label}` : `node ${nid} (${ct}) — ${k}`,
+          has_min: meta ? !!meta.has_min : false,
+          has_max: meta ? !!meta.has_max : false,
+          min: meta && meta.has_min ? meta.min : null,
+          max: meta && meta.has_max ? meta.max : null,
+          options_json: optsJson,
+          default_raw_json: (meta && meta.default_raw_json) ? String(meta.default_raw_json) : JSON.stringify(v),
         });
       });
     });
@@ -825,8 +962,10 @@ export function openImportWorkflowModal(opts = {}) {
           <div class="pc-row" style="margin-top:8px;gap:8px;align-items:center">
             <label class="pc-lbl" style="margin:0" for="pwf-frame-mode">Length semantics</label>
             <select class="pc-sel" id="pwf-frame-mode">
-              <option value="fps_grid" ${W.frameMode === 'fps_grid' ? 'selected' : ''}>Frames per duration (frame grid — length follows requested duration)</option>
-              <option value="literal" ${W.frameMode === 'literal' ? 'selected' : ''}>Literal frame count (fixed frame count per duration)</option>
+              <option value="fps_grid" ${W.frameMode === 'fps_grid' ? 'selected' : ''}>fps_grid — Frames per duration (length follows requested duration)</option>
+              <option value="h3_grid" ${W.frameMode === 'h3_grid' ? 'selected' : ''}>h3_grid — H3 17n+5 frame grid</option>
+              <option value="ltx_grid" ${W.frameMode === 'ltx_grid' ? 'selected' : ''}>ltx_grid — LTX 8n+1 frame grid</option>
+              <option value="literal" ${W.frameMode === 'literal' ? 'selected' : ''}>literal — Literal frame count (fixed frame count)</option>
             </select>
           </div>
         </div>
@@ -840,15 +979,23 @@ export function openImportWorkflowModal(opts = {}) {
 
       <div class="pc-card">
         <div class="pc-card-title"><span>Output nodes &amp; reference tag style</span></div>
-        ${outIds.length ? `<div class="pwf-scroll-box">${Object.keys(W.graphParsed || {}).sort(nodeSortKey).map(nid => ({ nid, ct: (W.graphParsed[nid] || {}).class_type || '' })).filter(x => outIds.includes(String(x.nid)) || outIds.includes(x.nid)).map(x => `
-          <label class="pwf-bind-row" style="border:0;background:transparent;padding:5px 4px"><input type="checkbox" data-pwf-out-id="${esc(String(x.nid))}" ${outIds.includes(String(x.nid)) ? 'checked' : ''} /> <span>node <b>${esc(String(x.nid))}</b> · <code>${esc(String(x.ct))}</code></span></label>`).join('') || outIds.map(oid => `<div class="pwf-bind-row"><span>node <b>${esc(String(oid))}</b></span></div>`).join('')}</div>
-          <div class="pc-hint">Only final output nodes become takes (<code>SaveImage</code> / <code>VHS_VideoCombine</code> / <code>SaveVideo</code>).</div>` : `<div class="pc-note warn" style="margin:6px 0">No SaveImage/VHS_VideoCombine/SaveVideo output node found in graph — add an output node before running.</div>`}
+        ${(() => {
+          const candList = outputCandidateList();
+          const listHtml = candList.length ? `<div class="pwf-scroll-box">${candList.map(c => {
+            const cid = String(c.id);
+            const checked = outIds.includes(cid);
+            return `<label class="pwf-bind-row" style="border:0;background:transparent;padding:5px 4px"><input type="checkbox" data-pwf-out-id="${esc(cid)}" ${checked ? 'checked' : ''} /> <span>node <b>${esc(cid)}</b> · <code>${esc(String(c.class_type || ''))}</code>${c.label ? ` · ${esc(String(c.label))}` : ''}</span></label>`;
+          }).join('')}</div>` : `<div class="pc-muted">No candidate output nodes detected.</div>`;
+          const warnHtml = outIds.length ? `<div class="pc-hint">Only checked final output nodes become takes (<code>SaveImage</code> / <code>VHS_VideoCombine</code> / <code>SaveVideo</code>). Uncheck or re-check any candidate above.</div>` : `<div class="pc-note warn" style="margin:6px 0">No output node selected — check at least one output node above so generation produces takes.</div>`;
+          return listHtml + warnHtml;
+        })()}
         <div class="pc-grid2" style="margin-top:10px">
           <div>
             <label class="pc-lbl" style="margin-top:0" for="pwf-ref-style">Reference tag style in prompt</label>
             <select class="pc-sel" id="pwf-ref-style" style="width:100%">
               <option value="at_typed" ${W.refTokenStyle === 'at_typed' ? 'selected' : ''}>@Image1 / @Video1 / @Audio1 (default)</option>
               <option value="picture_n" ${W.refTokenStyle === 'picture_n' ? 'selected' : ''}>H3 &lt;Picture N&gt; — for MiniMax H3 custom graphs</option>
+              <option value="none" ${W.refTokenStyle === 'none' ? 'selected' : ''}>None (no @ tag mapping)</option>
             </select>
           </div>
           <div>
@@ -869,28 +1016,75 @@ export function openImportWorkflowModal(opts = {}) {
           </div>
         </div>
         ${extraList.length ? `<div class="pwf-table-wrap" style="margin-top:10px"><table class="pc-table">
-          <thead><tr><th>Token</th><th>Label</th><th>Node input</th><th>Type</th><th>Min</th><th>Max</th><th>Default</th><th></th></tr></thead>
+          <thead><tr><th>Token</th><th>Label</th><th>Node input</th><th>Type</th><th>Min</th><th>Max</th><th>Default / options</th><th></th></tr></thead>
           <tbody>${extraList.map((ep, i) => {
+            const kind = extraRowKind(ep);
             const badTok = !isValidExtraToken(ep.token) || !isTokenUniqueOk(ep.token, i);
+            const parsedDef = parseJsonSafe(ep.default_raw_json, kind === 'bool' ? false : (kind === 'num' ? 0 : ''));
+            let defHtml = '';
+            if (kind === 'bool') {
+              defHtml = `<select class="pc-sel" style="width:80px;padding:4px 6px" data-ep-field="bool_default" data-ep-i="${i}"><option value="false" ${parsedDef !== true ? 'selected' : ''}>false</option><option value="true" ${parsedDef === true ? 'selected' : ''}>true</option></select>`;
+            } else if (kind === 'combo') {
+              const opts = asArray(parseJsonSafe(ep.options_json, []));
+              const optsText = opts.join(', ');
+              defHtml = `<input class="pc-inp" style="width:150px" data-ep-field="options_text" data-ep-i="${i}" value="${esc(optsText)}" title="Allowed combo options (comma-separated)" placeholder="option A, option B" />
+                <input class="pc-inp" style="width:110px;margin-top:3px" data-ep-field="default_text" data-ep-i="${i}" value="${esc(parsedDef === null || parsedDef === undefined ? '' : String(parsedDef))}" title="Default combo value" placeholder="default value" />`;
+            } else if (kind === 'num') {
+              defHtml = `<input class="pc-inp" type="number" step="any" style="width:80px" data-ep-field="num_default" data-ep-i="${i}" value="${esc(parsedDef)}" />`;
+            } else {
+              defHtml = `<input class="pc-inp" style="width:120px" data-ep-field="default_text" data-ep-i="${i}" value="${esc(parsedDef === null || parsedDef === undefined ? '' : String(parsedDef))}" />`;
+            }
+            const isNum = kind === 'num';
             return `<tr data-ep-row="${i}">
               <td><input class="pc-inp ${badTok ? 'pwf-input-err' : ''}" style="width:110px" data-ep-field="token" data-ep-i="${i}" value="${esc(ep.token)}" /></td>
               <td><input class="pc-inp" style="width:150px" data-ep-field="label" data-ep-i="${i}" value="${esc(ep.label || '')}" /></td>
               <td class="pc-muted" style="font-size:11px">${esc(ep.node_id)} · ${esc(ep.input_key)}</td>
-              <td><span class="pc-pill">${esc(ep.kind)}</span></td>
-              <td><input class="pc-inp" type="number" step="any" style="width:68px" data-ep-field="min" data-ep-i="${i}" value="${ep.min === null || ep.min === undefined ? '' : esc(ep.min)}" /></td>
-              <td><input class="pc-inp" type="number" step="any" style="width:68px" data-ep-field="max" data-ep-i="${i}" value="${ep.max === null || ep.max === undefined ? '' : esc(ep.max)}" /></td>
-              <td class="pc-muted" style="font-size:11px;max-width:140px;overflow:hidden;text-overflow:ellipsis" title="${esc(ep.default_raw_json)}">${esc(ep.default_raw_json)}</td>
+              <td><span class="pc-pill">${esc(kind)}</span></td>
+              <td>${isNum ? `<input class="pc-inp" type="number" step="any" style="width:68px" data-ep-field="min" data-ep-i="${i}" value="${ep.min === null || ep.min === undefined ? '' : esc(ep.min)}" />` : '<span class="pc-muted">—</span>'}</td>
+              <td>${isNum ? `<input class="pc-inp" type="number" step="any" style="width:68px" data-ep-field="max" data-ep-i="${i}" value="${ep.max === null || ep.max === undefined ? '' : esc(ep.max)}" />` : '<span class="pc-muted">—</span>'}</td>
+              <td>${defHtml}</td>
               <td><button type="button" class="pc-btn sm" data-ep-del="${i}">Remove</button></td>
             </tr>`;
           }).join('')}</tbody>
         </table></div>` : `<div class="pc-muted" style="margin-top:8px">No extra parameters exposed yet — optional.</div>`}
-        <div class="pc-hint">Token rules: letters, digits and underscore only (<code>[a-zA-Z0-9_]+</code>), unique, and not reserved (<code>prompt</code>, <code>negative</code>, <code>seed</code>, <code>width</code>, <code>height</code>, <code>length</code>) or an existing slot token.</div>
+        <div class="pc-hint">Token rules: letters, digits and underscore only (<code>[a-zA-Z0-9_]+</code>), unique, and not reserved (<code>prompt</code>, <code>negative</code>, <code>seed</code>, <code>width</code>, <code>height</code>, <code>length</code>, <code>generate_audio</code>) or an existing slot token. Numbers, booleans and combos pass typed JSON values to the workflow.</div>
       </div>
       <div class="pwf-wizard-foot">
         <button type="button" class="pc-btn" id="pwf-back1">← Back to graph</button>
         <button type="button" class="pc-btn primary" id="pwf-to3">Continue to models &amp; packs →</button>
       </div>
     `;
+  }
+
+  function outputCandidateList() {
+    if (Array.isArray(W.outputCandidates) && W.outputCandidates.length) return W.outputCandidates;
+    const out = [];
+    const seen = new Set();
+    for (const oid of asArray(W.outputIds)) {
+      const k = String(oid);
+      if (!seen.has(k)) { seen.add(k); out.push({ id: k, class_type: (W.graphParsed && W.graphParsed[k] && W.graphParsed[k].class_type) || '', label: '' }); }
+    }
+    const g = W.graphParsed || {};
+    Object.keys(g).sort(nodeSortKey).forEach(nid => {
+      const ct = String((g[nid] || {}).class_type || '');
+      if (!/SaveImage|SaveVideo|VHS_VideoCombine|PreviewImage|PreviewVideo/i.test(ct)) return;
+      if (!seen.has(String(nid))) { seen.add(String(nid)); out.push({ id: String(nid), class_type: ct, label: '' }); }
+    });
+    return out;
+  }
+
+  function unmappedUnknownClasses() {
+    const uc = asArray(W.analysis && W.analysis.unknown_classes).map(String);
+    if (!uc.length) return [];
+    const covered = new Set();
+    W.customPacks.forEach(p => asArray(p && p._classes).forEach(c => { if (c) covered.add(String(c)); }));
+    return uc.filter(c => !covered.has(c));
+  }
+
+  function needAckRequired() {
+    const ucRem = unmappedUnknownClasses();
+    const missingGitPacks = asArray(W.analysis && W.analysis.missing_packs).filter(p => !p.git);
+    return ucRem.length > 0 || missingGitPacks.length > 0;
   }
 
   function allUsedTokens(excludeExtraIdx = -1) {
@@ -922,6 +1116,10 @@ export function openImportWorkflowModal(opts = {}) {
       if (seen.has(ep.token) || allSlotTokens().has(ep.token)) return `Token "${ep.token}" duplicates a slot or another parameter token.`;
       seen.add(ep.token);
       if (!ep.node_id || !ep.input_key) return `Extra parameter "${ep.token}" is missing node_id/input_key.`;
+      if (extraRowKind(ep) === 'combo') {
+        const opts = asArray(parseJsonSafe(ep.options_json, []));
+        if (!opts.length) return `Combo parameter "${ep.token}" needs at least one comma-separated option.`;
+      }
     }
     return '';
   }
@@ -967,7 +1165,8 @@ export function openImportWorkflowModal(opts = {}) {
     const autoBytes = autoModels.reduce((acc, m) => acc + (Number(m.size) || 0), 0);
     const autoGb = (autoBytes / 1073741824).toFixed(2);
     const missingGitPacks = mp.filter(p => !p.git);
-    const needAck = uc.length > 0 || missingGitPacks.length > 0;
+    const ucRem = unmappedUnknownClasses();
+    const needAck = needAckRequired();
 
     return `
       <div class="pc-card">
@@ -1014,18 +1213,20 @@ export function openImportWorkflowModal(opts = {}) {
         <div class="pc-muted" style="margin-bottom:8px">Node classes in graph: <b>${(a.node_classes || []).length}</b>. These ComfyUI node packs will be installed automatically on the pod volume at first run via <code>/flk/prepare</code> (and before workflow render).</div>
         ${mp.length ? `<div style="margin-bottom:10px">${mp.map(p => `<div class="pwf-bind-row" style="margin-bottom:4px"><span class="pwf-tok">${esc(p.dir || p.id)}</span><span class="pc-muted" style="font-size:11px">${p.git ? esc(p.git) : 'No auto-git URL known'}</span>${p.commit ? `<span class="pc-muted" style="font-size:11px">@${esc(String(p.commit).slice(0, 10))}</span>` : ''}${p.git ? '<span class="pc-pill ok" style="margin-left:auto">auto-install</span>' : '<span class="pc-pill warn" style="margin-left:auto">manual install</span>'}</div>`).join('')}</div>` : `<div class="pc-muted" style="margin-bottom:10px">Only core / built-in ComfyUI classes (or packs already mapped) — nothing extra to install for known packs.</div>`}
 
-        ${uc.length ? `<div class="pc-note warn"><div style="font-weight:650;margin-bottom:4px">Unknown node classes (no pack mapping):</div><div>${uc.map(c => `<span class="pwf-chip">${esc(c)}</span>`).join('')}</div><div style="margin-top:6px">Install their node pack on the pod manually (Pod Studio / <code>custom_nodes</code>) or add its git URL below.</div></div>` : ''}
+        ${ucRem.length ? `<div class="pc-note warn"><div style="font-weight:650;margin-bottom:4px">Unmapped unknown node classes:</div><div>${ucRem.map(c => `<span class="pwf-chip">${esc(c)}</span>`).join('')}</div><div style="margin-top:6px">Add their git pack below and list these class names in <b>For classes</b> so they no longer need manual ack — or tick Save anyway to install manually.</div></div>` : (uc.length ? '<div class="pc-note ok">All unknown node classes are covered by added custom git packs.</div>' : '')}
         ${missingGitPacks.length ? `<div class="pc-note warn">Pack(s) without auto-download git URL: <b>${esc(missingGitPacks.map(p => p.dir || p.id).join(', '))}</b> — install them on the pod manually or supply git URLs below.</div>` : ''}
 
         <div style="margin-top:10px">
-          <label class="pc-lbl" style="margin-top:0">Add custom git node pack (GitHub https URL)</label>
+          <label class="pc-lbl" style="margin-top:0">Add custom git node pack (any https:// git URL)</label>
           <div class="pc-row" style="flex-wrap:nowrap">
             <input class="pc-inp" id="pwf-pack-url" style="flex:1;min-width:0" placeholder="https://github.com/author/ComfyUI-Pack" />
-            <input class="pc-inp" id="pwf-pack-commit" style="width:170px" placeholder="commit / branch (optional)" />
+            <input class="pc-inp" id="pwf-pack-commit" style="width:210px" placeholder="commit SHA or branch/tag (optional)" />
             <button type="button" class="pc-btn sm" id="pwf-add-pack">+ Add git pack</button>
           </div>
+          <input class="pc-inp" id="pwf-pack-classes" style="width:100%;margin-top:6px" placeholder="For classes (comma-separated, optional — maps these unknown classes to this pack)" />
+          <div class="pc-hint" id="pwf-pack-hint">URL must be https:// without credentials or "..". Commit may be a hex SHA or safe branch/tag (no spaces, shell chars or "..").</div>
         </div>
-        ${W.customPacks.length ? `<div style="margin-top:8px">${W.customPacks.map((p, i) => `<div class="pwf-bind-row" style="margin-bottom:4px"><span class="pwf-tok">${esc(p.dir)}</span><span class="pc-muted" style="font-size:11px">${esc(p.git)}${p.commit ? ' · ' + esc(p.commit) : ''}</span><button type="button" class="pc-btn sm" data-pwf-pack-del="${i}" style="margin-left:auto">Remove</button></div>`).join('')}</div>` : ''}
+        ${W.customPacks.length ? `<div style="margin-top:8px">${W.customPacks.map((p, i) => `<div class="pwf-bind-row" style="margin-bottom:4px;flex-wrap:wrap"><span class="pwf-tok">${esc(p.dir)}</span><span class="pc-muted" style="font-size:11px">${esc(p.git)}${p.commit ? ' · ' + esc(p.commit) : ''}</span><button type="button" class="pc-btn sm" data-pwf-pack-del="${i}" style="margin-left:auto">Remove</button><div style="flex:1 1 100%;display:flex;align-items:center;gap:6px"><span class="pc-muted" style="font-size:11px">For classes:</span><input class="pc-inp" style="flex:1;min-width:120px;padding:3px 6px;font-size:11px" data-pack-classes="${i}" value="${esc(asArray(p._classes).join(', '))}" placeholder="Comma-separated class names this pack provides" /></div></div>`).join('')}</div>` : ''}
         ${needAck ? `<label class="pc-row" style="margin-top:10px;font-size:12.5px;color:#7c4a03;background:#fffbeb;border:1px solid #f5dfa4;border-radius:8px;padding:9px 11px;cursor:pointer">
           <input type="checkbox" id="pwf-ack-unknown" ${W.ackUnknown ? 'checked' : ''} /> Save anyway — I will install missing node packs myself
         </label>` : ''}
@@ -1065,6 +1266,29 @@ export function openImportWorkflowModal(opts = {}) {
     if (cap) W.capability = cap.value || 'general';
   }
 
+  function normExtraRow(ep) {
+    const kind = extraRowKind(ep);
+    let def = ep.default_raw_json;
+    if (kind === 'bool') def = (def === true || def === 'true') ? 'true' : 'false';
+    else if (kind === 'num') def = JSON.stringify(Number(def) || 0);
+    else if (typeof def !== 'string' || parseJsonSafe(def, undefined) === undefined) def = JSON.stringify(def === null || def === undefined ? '' : String(def));
+    const hasMin = ep.has_min !== undefined ? !!ep.has_min : (ep.min !== null && ep.min !== undefined && ep.min !== '' && kind === 'num');
+    const hasMax = ep.has_max !== undefined ? !!ep.has_max : (ep.max !== null && ep.max !== undefined && ep.max !== '' && kind === 'num');
+    return {
+      token: String(ep.token || ''),
+      label: String(ep.label || ep.input_key || ep.token || ''),
+      kind,
+      default_raw_json: def,
+      node_id: String(ep.node_id),
+      input_key: String(ep.input_key),
+      min: hasMin && ep.min !== null && ep.min !== undefined && ep.min !== '' ? Number(ep.min) : 0,
+      max: hasMax && ep.max !== null && ep.max !== undefined && ep.max !== '' ? Number(ep.max) : 0,
+      has_min: kind === 'num' && hasMin,
+      has_max: kind === 'num' && hasMax,
+      options_json: kind === 'combo' ? JSON.stringify(asArray(parseJsonSafe(ep.options_json, Array.isArray(ep.options) ? ep.options : [])).map(String)) : '[]',
+    };
+  }
+
   function initWorkingFromAnalysis(a) {
     const b = JSON.parse(JSON.stringify(a.bindings || {}));
     const markBound = (arr) => {
@@ -1072,16 +1296,45 @@ export function openImportWorkflowModal(opts = {}) {
       b[arr] = b[arr].map(item => Object.assign({ bound: true }, item, { bound: item && item.bound !== undefined ? !!item.bound : true }));
     };
     ['prompt_nodes', 'negative_nodes', 'seed_nodes', 'size_nodes', 'length_nodes', 'image_slots', 'video_slots', 'audio_slots'].forEach(markBound);
+
+    const pb = W.priorBindings || {};
+    const findPrior = (arrKey, it) => {
+      const priorArr = asArray(pb[arrKey]);
+      if (!priorArr.length) return null;
+      if (it.token) {
+        const byTok = priorArr.find(p => p && p.token && String(p.token) === String(it.token));
+        if (byTok) return byTok;
+      }
+      const keyB = it.input_key || it.width_key || '';
+      const byNode = priorArr.find(p => p && String(p.node_id) === String(it.node_id) && String(p.input_key || p.width_key || '') === String(keyB));
+      return byNode || null;
+    };
+    if (W.priorBindings) {
+      for (const arrKey of ['prompt_nodes', 'negative_nodes', 'seed_nodes', 'size_nodes', 'length_nodes', 'image_slots', 'video_slots', 'audio_slots']) {
+        for (const it of asArray(b[arrKey])) {
+          const pr = findPrior(arrKey, it);
+          if (!pr) continue;
+          if (pr.bound !== undefined) it.bound = !!pr.bound;
+          if (pr.required !== undefined) it.required = !!pr.required;
+        }
+      }
+    }
+
     b.ref_token_style = b.ref_token_style || 'at_typed';
     W.bindings = b;
-    W.kind = a.kind === 'video' ? 'video' : 'frame';
-    W.refTokenStyle = b.ref_token_style === 'picture_n' ? 'picture_n' : 'at_typed';
-    W.frameMode = Array.isArray(b.length_nodes) && b.length_nodes.length ? 'fps_grid' : 'literal';
-    W.outputIds = Array.isArray(b.output_node_ids) ? b.output_node_ids.slice() : [];
+    if (!W.kindManual) W.kind = a.kind === 'video' ? 'video' : 'frame';
+    const styleCandidate = (pb && pb.ref_token_style) || b.ref_token_style;
+    W.refTokenStyle = ['at_typed', 'picture_n', 'none'].includes(styleCandidate) ? styleCandidate : 'at_typed';
+    const fmCandidate = (W.isEdit && W.frameMode) || a.frame_mode || (Array.isArray(b.length_nodes) && b.length_nodes.length ? 'fps_grid' : 'literal');
+    W.frameMode = ['h3_grid', 'ltx_grid', 'fps_grid', 'literal'].includes(fmCandidate) ? fmCandidate : 'literal';
+    if (pb && Array.isArray(pb.output_node_ids) && pb.output_node_ids.length) W.outputIds = pb.output_node_ids.map(String);
+    else W.outputIds = Array.isArray(b.output_node_ids) ? b.output_node_ids.map(String) : [];
+    W.outputCandidates = asArray(a.output_candidates).map(c => ({ id: String(c && (c.id !== undefined ? c.id : c.node_id) || ''), class_type: (c && c.class_type) || '', label: (c && c.label) || '' })).filter(c => c.id);
     W.modelsList = asArray(a.models).map(m => Object.assign({}, m));
-    W.extraParams = [];
-    W.aliases = {};
-    W.customPacks = [];
+    if (!W._extrasMerged) {
+      W.extraParams = asArray(W.priorExtras).map(normExtraRow).filter(ep => ep.token && ep.node_id && ep.input_key);
+      W._extrasMerged = true;
+    }
     W.ackUnknown = false;
     W.saveError = '';
     if (!W.name.trim()) W.name = (W.fileName ? stemOf(W.fileName) : '') || 'Custom ComfyUI workflow';
@@ -1141,6 +1394,13 @@ export function openImportWorkflowModal(opts = {}) {
 
   async function loadFileOrText(text, filename) {
     W.graphJsonText = String(text || '');
+    W.missingSourceGraph = false;
+    W.kindManual = false;
+    W.aliases = {};
+    W.customPacks = [];
+    W.priorExtras = [];
+    W.priorBindings = null;
+    W._extrasMerged = false;
     if (filename) W.fileName = filename;
     if (filename && W._nameAuto) W.name = stemOf(filename);
     const ta = ov.body.querySelector('#pwf-graph-json');
@@ -1168,9 +1428,9 @@ export function openImportWorkflowModal(opts = {}) {
       renderWizard();
       return;
     }
-    const needAck = (asArray(W.analysis && W.analysis.unknown_classes).length > 0) || asArray(W.analysis && W.analysis.missing_packs).some(p => !p.git);
+    const needAck = needAckRequired();
     if (needAck && !W.ackUnknown) {
-      toast('Check "Save anyway — I will install missing node packs myself" or add a git pack URL first', true, 5000);
+      toast('Map custom git packs to their classes or check "Save anyway — I will install missing node packs myself"', true, 5000);
       renderWizard();
       return;
     }
@@ -1178,42 +1438,48 @@ export function openImportWorkflowModal(opts = {}) {
     const bindingsToSave = JSON.parse(JSON.stringify(W.bindings || {}));
     bindingsToSave.ref_token_style = W.refTokenStyle || 'at_typed';
     bindingsToSave.output_node_ids = Array.isArray(W.outputIds) ? W.outputIds.slice() : (bindingsToSave.output_node_ids || []);
-    const cleanExtras = W.extraParams.map(ep => ({
-      token: ep.token,
-      label: String(ep.label || ep.input_key || ep.token),
-      kind: ep.kind === 'num' ? 'num' : 'str',
-      default_raw_json: String(ep.default_raw_json !== undefined ? ep.default_raw_json : (ep.kind === 'num' ? '0' : '""')),
-      node_id: String(ep.node_id),
-      input_key: String(ep.input_key),
-      min: ep.min === '' || ep.min === undefined ? null : ep.min,
-      max: ep.max === '' || ep.max === undefined ? null : ep.max,
-    }));
+    const cleanExtras = W.extraParams.map(normExtraRow);
     const boundImgCount = asArray(bindingsToSave.image_slots).filter(s => s.bound !== false).length;
+    const hasGraphSrc = !!String(W.graphJsonText || '').trim();
     const payload = {
       name,
-      project_id: W.projectId || '',
       kind: W.kind === 'frame' ? 'frame' : 'video',
       capability: W.capability || 'general',
-      graph_json: W.graphJsonText,
-      bindings_json: JSON.stringify(bindingsToSave),
-      extra_params_json: JSON.stringify(cleanExtras),
-      models_json: JSON.stringify(W.modelsList || []),
-      filename_aliases_json: JSON.stringify(W.aliases || {}),
-      node_packs_json: JSON.stringify(mergedPacks()),
-      ref_token_style: W.refTokenStyle || 'at_typed',
-      max_refs: boundImgCount,
-      frame_mode: W.frameMode === 'fps_grid' ? 'fps_grid' : 'literal',
+      frame_mode: ['h3_grid', 'ltx_grid', 'fps_grid', 'literal'].includes(W.frameMode) ? W.frameMode : 'literal',
     };
+    if (!W.isEdit) {
+      payload.project_id = W.projectId || '';
+      payload.graph_json = W.graphJsonText;
+      payload.template = '';
+      payload.ref_token_style = W.refTokenStyle || 'at_typed';
+      payload.max_refs = boundImgCount;
+      payload.static_images_json = '[]';
+    }
+    if (hasGraphSrc || !W.isEdit) {
+      payload.graph_json = W.graphJsonText;
+      payload.bindings_json = JSON.stringify(bindingsToSave);
+      payload.extra_params_json = JSON.stringify(cleanExtras);
+      payload.models_json = JSON.stringify(W.modelsList || []);
+      payload.filename_aliases_json = JSON.stringify(W.aliases || {});
+      payload.node_packs_json = JSON.stringify(mergedPacks());
+      payload.ref_token_style = W.refTokenStyle || 'at_typed';
+      payload.max_refs = boundImgCount;
+    } else {
+      toast('Original graph JSON not available — saved name & capability only; paste original JSON to update bindings/params', false, 5200);
+    }
 
     W.saving = true;
     renderWizard();
     try {
-      const row = await jfetch('/api/v1/pod/workflows', payload, 'POST');
-      toast('Workflow added to model dropdowns');
+      const isEdit = W.isEdit && W.id;
+      const row = isEdit
+        ? await jfetch(`/api/v1/pod/workflows/${encodeURIComponent(W.id)}`, payload, 'PATCH')
+        : await jfetch('/api/v1/pod/workflows', payload, 'POST');
+      toast(isEdit ? 'Workflow updated — model catalog refreshed' : 'Workflow added to model dropdowns');
       await refreshModels();
       if (typeof opts.onSaved === 'function') { try { await opts.onSaved(row); } catch {} }
       ov.close('saved');
-      if (opts.openLibraryOnSave !== false) {
+      if (!isEdit && opts.openLibraryOnSave !== false) {
         openWorkflowLibraryModal({ highlightId: row && row.id, openModelsFor: row && row.id, onSaved: opts.onSaved });
       }
       return row;
@@ -1303,13 +1569,16 @@ export function openImportWorkflowModal(opts = {}) {
       }
       W.extraParams.push({
         token: uniqueToken(c.input_key, c.node_id),
-        label: c.input_key.replace(/_/g, ' '),
+        label: String(c.input_key || c.token || '').replace(/_/g, ' '),
         node_id: c.node_id,
         input_key: c.input_key,
-        kind: c.kind,
-        default_raw_json: c.kind === 'num' ? String(c.val) : JSON.stringify(String(c.val)),
-        min: null,
-        max: null,
+        kind: extraRowKind(c),
+        default_raw_json: c.default_raw_json || JSON.stringify(c.val),
+        min: c.min !== null && c.min !== undefined ? c.min : 0,
+        max: c.max !== null && c.max !== undefined ? c.max : 0,
+        has_min: !!c.has_min,
+        has_max: !!c.has_max,
+        options_json: c.options_json || '[]',
       });
       renderWizard();
       return;
@@ -1398,18 +1667,24 @@ export function openImportWorkflowModal(opts = {}) {
     if (t.closest('#pwf-add-pack')) {
       const urlInp = ov.body.querySelector('#pwf-pack-url');
       const commitInp = ov.body.querySelector('#pwf-pack-commit');
+      const classesInp = ov.body.querySelector('#pwf-pack-classes');
       const url = (urlInp ? urlInp.value : '').trim().replace(/\/+$/, '');
       const commit = (commitInp ? commitInp.value : '').trim();
-      if (!/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(\.git)?$/.test(url)) {
-        toast('Enter a valid https://github.com/owner/repo URL (http or other hosts rejected)', true, 5000);
+      if (!validGitPackUrl(url)) {
+        toast('Enter a valid https:// git repo URL (no credentials/@, no ".." or http://)', true, 5000);
         return;
       }
-      const repoBase = url.split('/').pop().replace(/\.git$/, '');
+      if (!validGitCommitOrRef(commit)) {
+        toast('Commit must be a hex SHA or safe branch/tag (letters, digits, . _ / -, no ".." or spaces)', true, 5000);
+        return;
+      }
+      const repoBase = url.split('/').filter(Boolean).pop().replace(/\.git$/, '');
       if (mergedPacks().some(p => p.dir === repoBase || p.id === repoBase)) {
         toast('That pack directory is already in the pack list', true);
         return;
       }
-      W.customPacks.push({ id: repoBase, dir: repoBase, git: url, commit });
+      const classes = (classesInp ? classesInp.value : '').split(',').map(s => s.trim()).filter(Boolean);
+      W.customPacks.push({ id: repoBase, dir: repoBase, git: url, commit, _classes: classes });
       renderWizard();
       return;
     }
@@ -1438,10 +1713,10 @@ export function openImportWorkflowModal(opts = {}) {
       }
       return;
     }
-    if (t.name === 'pwf-kind') { W.kind = t.value === 'frame' ? 'frame' : 'video'; return; }
+    if (t.name === 'pwf-kind') { W.kind = t.value === 'frame' ? 'frame' : 'video'; W.kindManual = true; return; }
     if (t.id === 'pwf-cap') { W.capability = t.value; W.capabilityTouched = true; return; }
-    if (t.id === 'pwf-frame-mode') { W.frameMode = t.value === 'literal' ? 'literal' : 'fps_grid'; return; }
-    if (t.id === 'pwf-ref-style') { W.refTokenStyle = t.value === 'picture_n' ? 'picture_n' : 'at_typed'; return; }
+    if (t.id === 'pwf-frame-mode') { W.frameMode = ['h3_grid', 'ltx_grid', 'fps_grid', 'literal'].includes(t.value) ? t.value : 'literal'; return; }
+    if (t.id === 'pwf-ref-style') { W.refTokenStyle = ['at_typed', 'picture_n', 'none'].includes(t.value) ? t.value : 'at_typed'; return; }
     if (t.id === 'pwf-all-prompts') {
       const list = asArray(W.bindings && W.bindings.prompt_nodes);
       const primIdx = Math.max(0, list.findIndex(p => p.is_primary));
@@ -1492,10 +1767,40 @@ export function openImportWorkflowModal(opts = {}) {
     if (t.id === 'pwf-ack-unknown') {
       W.ackUnknown = !!t.checked;
       const sb = ov.body.querySelector('#pwf-save');
-      if (sb) sb.disabled = W.saving || !W.ackUnknown;
+      if (sb) sb.disabled = W.saving || (needAckRequired() && !W.ackUnknown);
       return;
     }
+    if (t.dataset && t.dataset.epField !== undefined && t.dataset.epI !== undefined) {
+      applyExtraFieldInput(t);
+      return;
+    }
+    if (t.dataset && t.dataset.packClasses !== undefined) renderWizard();
   });
+
+  function applyExtraFieldInput(t) {
+    const i = Number(t.dataset.epI);
+    const ep = W.extraParams[i];
+    if (!ep) return;
+    const field = t.dataset.epField;
+    if (field === 'min' || field === 'max') {
+      ep[field] = t.value === '' ? 0 : Number(t.value);
+      ep[field === 'min' ? 'has_min' : 'has_max'] = t.value !== '';
+    } else if (field === 'bool_default') {
+      ep.default_raw_json = t.value === 'true' ? 'true' : 'false';
+    } else if (field === 'num_default') {
+      ep.default_raw_json = JSON.stringify(t.value === '' ? 0 : Number(t.value));
+    } else if (field === 'default_text') {
+      ep.default_raw_json = JSON.stringify(t.value);
+    } else if (field === 'options_text') {
+      ep.options_json = JSON.stringify(t.value.split(',').map(s => s.trim()).filter(Boolean));
+    } else {
+      ep[field] = t.value;
+    }
+    if (field === 'token') {
+      const bad = !isValidExtraToken(t.value) || RESERVED_TOKENS.has(t.value) || !isTokenUniqueOk(t.value, i);
+      t.classList.toggle('pwf-input-err', bad);
+    }
+  }
 
   ov.root.addEventListener('input', (e) => {
     const t = e.target;
@@ -1508,17 +1813,20 @@ export function openImportWorkflowModal(opts = {}) {
       if (sel) sel.innerHTML = candidateOptionsHtml(candidates(), sel.value);
       return;
     }
+    if (t.dataset && t.dataset.packClasses !== undefined) {
+      const p = W.customPacks[Number(t.dataset.packClasses)];
+      if (p) p._classes = t.value.split(',').map(s => s.trim()).filter(Boolean);
+      const sb = ov.body.querySelector('#pwf-save');
+      if (sb) sb.disabled = W.saving || (needAckRequired() && !W.ackUnknown);
+      return;
+    }
+    if (t.id === 'pwf-pack-commit') {
+      const hint = ov.body.querySelector('#pwf-pack-hint');
+      if (hint) hint.textContent = validGitCommitOrRef(t.value.trim()) ? 'Commit/ref looks valid (or leave blank for default branch).' : 'Invalid commit/ref: use hex SHA or branch/tag without spaces or "..".';
+      return;
+    }
     if (t.dataset && t.dataset.epField !== undefined && t.dataset.epI !== undefined) {
-      const i = Number(t.dataset.epI);
-      const ep = W.extraParams[i];
-      if (!ep) return;
-      const field = t.dataset.epField;
-      if (field === 'min' || field === 'max') ep[field] = t.value === '' ? null : Number(t.value);
-      else ep[field] = t.value;
-      if (field === 'token') {
-        const bad = !isValidExtraToken(t.value) || RESERVED_TOKENS.has(t.value) || !isTokenUniqueOk(t.value, i);
-        t.classList.toggle('pwf-input-err', bad);
-      }
+      applyExtraFieldInput(t);
     }
   });
 

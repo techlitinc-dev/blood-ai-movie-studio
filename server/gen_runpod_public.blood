@@ -55,7 +55,8 @@ pub fn public_image_cost_micros(model: str, w_in: i64, h_in: i64, resolution: st
         return (w * h * per_mp + 500000) / 1000000
     }
     if model == "qwen-image-t2i" || model == "qwen-image-edit" || model == "qwen-image-edit-2511" { return 20000 }
-    if model == "p-image-t2i" || model == "p-image-edit" || model == "z-image-turbo" { return 5000 }
+    if model == "p-image-edit" { return 10000 }
+    if model == "p-image-t2i" || model == "z-image-turbo" { return 5000 }
     if model == "wan-2-6-t2i" { return 30000 }
     if model == "seedream-v4-t2i" || model == "seedream-v4-edit" { return 27000 }
     if model == "black-forest-labs-flux-1-kontext-dev" { return 25000 }
@@ -198,6 +199,29 @@ priv fn snap_mult64(v: i64, min_v: i64, max_v: i64) -> i64 {
     snapped
 }
 
+priv fn q2511_official_size(w: i64, h: i64) -> str {
+    if w <= 0 || h <= 0 { return "1024*1024" }
+    let rt = w.to_f64() / h.to_f64()
+    let opts = ["1024*1024", "1024*1280", "1280*1024", "1280*1280", "1280*1536", "1536*1080"].to_vec()
+    let best_s: str = "1024*1024"
+    let best_d = 999999.0
+    for p in opts {
+        let ab = p.split("*")
+        if ab.len() < 2 { continue }
+        let aw = std.num.parse_i64(ab[0]) ?? 1024
+        let ah = std.num.parse_i64(ab[1]) ?? 1024
+        if aw <= 0 || ah <= 0 { continue }
+        let rc = aw.to_f64() / ah.to_f64()
+        let dd = rc - rt
+        let ad = if dd < 0.0 { -dd } else { dd }
+        if ad < best_d {
+            best_d = ad
+            best_s = p.clone()
+        }
+    }
+    best_s
+}
+
 priv fn best_star_size(w: i64, h: i64, allowed_csv: str) -> str {
     let pairs = allowed_csv.split(",")
     let mut_best: str = "1024*1024"
@@ -239,6 +263,12 @@ pub fn public_fmt_token(format_in: str) -> str {
     "png"
 }
 
+priv fn scale_wh_to_max(w: i64, h: i64, max_dim: i64) -> (i64, i64) {
+    if w <= 0 || h <= 0 || max_dim <= 0 { return (w, h) }
+    if w <= max_dim && h <= max_dim { return (w, h) }
+    if w >= h { (max_dim, core.clamp_i64(h * max_dim / w, 64, max_dim)) } else { (core.clamp_i64(w * max_dim / h, 64, max_dim), max_dim) }
+}
+
 // Builds the full RunPod /run request body {"input": {...}} for a public image model.
 // ref_uris are already-resolved data URIs (or public URLs) capped to model capacity by caller.
 pub fn build_public_image_input(model: str, prompt_text: str, negative: str, seed: i64, w_in: i64, h_in: i64, aspect_ratio: str, resolution: str, format_in: str, strength: f64, ref_uris: [str]) -> str {
@@ -257,8 +287,10 @@ pub fn build_public_image_input(model: str, prompt_text: str, negative: str, see
         w_eff = res_base.0
         h_eff = res_base.1
     }
-    let fw = snap_mult64(w_eff, 256, if model == "black-forest-labs-flux-1-schnell" || model == "black-forest-labs-flux-1-dev" || model == "black-forest-labs-flux-1-kontext-dev" { 1536 } else { 4096 })
-    let fh = snap_mult64(h_eff, 256, if model == "black-forest-labs-flux-1-schnell" || model == "black-forest-labs-flux-1-dev" || model == "black-forest-labs-flux-1-kontext-dev" { 1536 } else { 4096 })
+    let max_side: i64 = if model == "black-forest-labs-flux-1-schnell" || model == "black-forest-labs-flux-1-dev" || model == "black-forest-labs-flux-1-kontext-dev" { 1536 } else { 4096 }
+    let scaled_wh = scale_wh_to_max(w_eff, h_eff, max_side)
+    let fw = snap_mult64(scaled_wh.0, 256, max_side)
+    let fh = snap_mult64(scaled_wh.1, 256, max_side)
     let size_str = "${fw}*${fh}"
     let fmt = public_fmt_token(format_in)
     let fields: Vec<str> = Vec.new()
@@ -311,7 +343,8 @@ pub fn build_public_image_input(model: str, prompt_text: str, negative: str, see
     } else if model == "qwen-image-edit-2511" {
         let cap_uris: Vec<str> = if ref_uris.len() > 3 { ref_uris[0..3].to_vec() } else { ref_uris.to_vec() }
         fields.push(jkey_arr("images", cap_uris.view_of()))
-        fields.push(jkey_str("size", best_star_size(fw, fh, "1024*1024,1024*1280,1280*1024,1280*1280,1280*1536,1536*1080")))
+        let q_base = if !aspect_ratio.is_empty() && aspect_ratio != "match" && aspect_ratio != "match_input_image" { public_dims_for_aspect(ar_guess, "1k") } else { (fw, fh) }
+        fields.push(jkey_str("size", q2511_official_size(q_base.0, q_base.1)))
         fields.push(jkey_int("seed", seed))
         fields.push(jkey_str("output_format", fmt))
     } else if model == "seedream-v4-edit" {
@@ -342,17 +375,51 @@ pub fn public_role_ref_label(role: str, idx: i64) -> str {
     "the provided reference image ${idx}"
 }
 
-pub fn public_prompt_with_ref_roles(prompt: str, roles: [str], edit_mode: str) -> str {
+priv fn legend_label_phrase(label: str) -> str {
+    let l = label.trim()
+    if l.ends_with(" (face)") && l.len() > 7 {
+        let nm = l[0..l.len() - 7].trim().clone()
+        if !nm.is_empty() { return "the face and identity of ${nm}" }
+    }
+    if l.ends_with(" (costume)") && l.len() > 10 {
+        let nm = l[0..l.len() - 10].trim().clone()
+        if !nm.is_empty() { return "the outfit and costume of ${nm}" }
+    }
+    l.clone()
+}
+
+priv fn labels_any_nonempty(labels: [str]) -> bool {
+    for l in labels {
+        if !l.trim().is_empty() { return true }
+    }
+    false
+}
+
+priv fn public_prompt_with_ref_roles(prompt: str, roles: [str], edit_mode: str) -> str {
+    public_prompt_with_ref_roles_labels(prompt, roles, [], edit_mode)
+}
+
+priv fn public_prompt_with_ref_roles_labels(prompt: str, roles: [str], labels: [str], edit_mode: str) -> str {
     if roles.len() == 0 { return prompt.clone() }
     let segs: Vec<str> = Vec.new()
     let has_char: bool = false
     let has_outfit: bool = false
     let has_sketch: bool = false
+    let face_count: i64 = 0
+    let any_lbl = labels_any_nonempty(labels)
     for i in 0..roles.len() {
         let idx = i.to_i64() + 1
-        segs.push("Image ${idx} is ${public_role_ref_label(roles[i], idx)}")
+        let lbl = if i < labels.len() { labels[i].trim() } else { "" }
+        if lbl.is_empty() {
+            segs.push("Image ${idx} is ${public_role_ref_label(roles[i], idx)}")
+        } else {
+            segs.push("Image ${idx} = ${legend_label_phrase(lbl)}")
+        }
         let r = roles[i]
-        if r == "character" || r == "face" || r == "identity" { has_char = true }
+        if r == "character" || r == "face" || r == "identity" {
+            has_char = true
+            face_count += 1
+        }
         if r == "outfit" || r == "costume" { has_outfit = true }
         if r == "sketch" || r == "composition" { has_sketch = true }
     }
@@ -361,6 +428,9 @@ pub fn public_prompt_with_ref_roles(prompt: str, roles: [str], edit_mode: str) -
     if has_char { rules.push("Keep the facial identity, structure, features, hairstyle, and outfit design from the provided character reference.") }
     if has_outfit { rules.push("Keep the hairstyle, outfit design, and colors from the provided outfit reference.") }
     if has_sketch { rules.push("Use the sketch for composition, framing, camera position, and pose.") }
+    if any_lbl && face_count >= 2 {
+        rules.push("Put each named character's exact face and hair on that character only — never swap faces between characters.")
+    }
     if !edit_mode.is_empty() {
         rules.push("Preserve composition, camera position, and framing except where the edit instructions explicitly change them. Describe only what should change; do not redesign the subject.")
     } else {
@@ -388,7 +458,7 @@ pub fn cost_micros_from_usd(cost_usd: f64) -> i64 {
     ((cost_usd * 1000000.0) + 0.5).to_i64()
 }
 
-pub fn runpod_pub_submit(endpoint_slug: str, body_json: str, api_key: str) -> str needs { http.Client } fails { ApiError } {
+pub fn runpod_pub_submit(endpoint_slug: str, body_json: str, api_key: str) -> str needs { http.Client, sql.Db, std.sys.Clock } fails { ApiError } {
     let url = "https://api.runpod.ai/v2/${endpoint_slug}/run"
     let base = http.ClientRequest.post(url)
     let with_auth = try { base.with_bearer(api_key)? } catch { _ => fail api_err(400, "header", "Invalid RunPod API key header value") }
@@ -396,21 +466,30 @@ pub fn runpod_pub_submit(endpoint_slug: str, body_json: str, api_key: str) -> st
     let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_http", "Could not reach RunPod Public Endpoint ${endpoint_slug}") }
     let txt = try { resp.text()? } catch { _ => "" }
     if resp.status < 200 || resp.status >= 300 {
-        let snippet = txt[0..(if txt.len() > 240 { 240 } else { txt.len() })].clone()
-        fail api_err(502, "runpod_pub_status", "RunPod Public Endpoint ${endpoint_slug} returned HTTP ${resp.status}: ${snippet}")
+        let snippet = runpod_redact_secret(txt, api_key)
+        if resp.status == 429u16 {
+            let wait_s = runpod_note_429(resp)?
+            fail api_err(429, "runpod_rate_limited", "runpod_rate_limited: RunPod Public Endpoint ${endpoint_slug} rate limited (HTTP 429, retry after ${wait_s}s): ${snippet}")
+        }
+        fail api_err(runpod_upstream_http_status(resp.status), "runpod_pub_status", "RunPod Public Endpoint ${endpoint_slug} returned HTTP ${resp.status}: ${snippet}")
     }
     let parsed = try { jdec<PubJobReply>(txt)? } catch { _ => fail api_err(502, "runpod_json", "RunPod Public Endpoint submit response was not valid job JSON") }
     if parsed.id.is_empty() { fail api_err(502, "runpod_no_id", "RunPod Public Endpoint ${endpoint_slug} returned no job ID") }
     parsed.id
 }
 
-pub fn runpod_pub_poll(endpoint_slug: str, job_id: str, api_key: str) -> (PubJobReply, str) needs { http.Client } fails { ApiError } {
+pub fn runpod_pub_poll(endpoint_slug: str, job_id: str, api_key: str) -> (PubJobReply, str) needs { http.Client, sql.Db, std.sys.Clock } fails { ApiError } {
     let url = "https://api.runpod.ai/v2/${endpoint_slug}/status/${job_id}"
     let req = bearer_req_pub(url, api_key, http.ClientTimeout { connect_ms: 8_000, headers_ms: 15_000, total_ms: 25_000, idle_ms: 15_000 })?
-    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_poll", "RunPod Public Endpoint status poll failed") }
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_poll", "RunPod Public Endpoint status poll failed (network/timeout)") }
     let txt = try { resp.text()? } catch { _ => "" }
     if resp.status < 200 || resp.status >= 300 {
-        fail api_err(502, "runpod_poll_status", "RunPod Public Endpoint status returned HTTP ${resp.status}")
+        let snippet = runpod_redact_secret(txt, api_key)
+        if resp.status == 429u16 {
+            let wait_s = runpod_note_429(resp)?
+            fail api_err(429, "runpod_rate_limited", "runpod_rate_limited: RunPod Public Endpoint status rate limited (HTTP 429, retry after ${wait_s}s): ${snippet}")
+        }
+        fail api_err(runpod_upstream_http_status(resp.status), "runpod_poll_status", "RunPod Public Endpoint status returned HTTP ${resp.status}: ${snippet}")
     }
     let parsed = try { jdec<PubJobReply>(txt)? } catch { _ => fail api_err(502, "runpod_json", "RunPod Public Endpoint status JSON invalid") }
     (parsed, txt)
@@ -455,8 +534,13 @@ pub fn cost_cents_ceil_micros(micros: i64) -> i64 {
     micros_to_cents_min1(micros)
 }
 
-pub fn compose_public_send_prompt(g_prompt: str, p: StageItemIn, style_prompt: str, roles: [str]) -> str {
+priv fn compose_public_send_prompt(g_prompt: str, p: StageItemIn, style_prompt: str, roles: [str]) -> str {
+    compose_public_send_prompt_with_labels(g_prompt, p, style_prompt, roles, [])
+}
+
+priv fn compose_public_send_prompt_with_labels(g_prompt: str, p: StageItemIn, style_prompt: str, roles: [str], labels: [str]) -> str {
     let user = g_prompt.trim()
+    if is_three_panel_sheet(p) { return three_panel_public_prompt(user, roles, p) }
     let sp = if !p.style_prompt_override.is_empty() { p.style_prompt_override } else { style_prompt }
     let mode = p.edit_mode
     let base = if mode == "style" {
@@ -482,5 +566,5 @@ pub fn compose_public_send_prompt(g_prompt: str, p: StageItemIn, style_prompt: s
         let b0 = if user.is_empty() { "single clear subject, well-composed frame" } else { user }
         if !sp.trim().is_empty() && !b0.contains("Visual style:") && !b0.contains(sp.trim()) { "${b0}. Visual style: ${sp.trim()}" } else { b0.clone() }
     }
-    public_prompt_with_ref_roles(base, roles, mode)
+    public_prompt_with_ref_roles_labels(base, roles, labels, mode)
 }

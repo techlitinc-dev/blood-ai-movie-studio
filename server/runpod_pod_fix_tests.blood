@@ -1,0 +1,426 @@
+namespace server
+
+priv fn rpf_req_body(rq: http.ClientRequest) -> str {
+    match rq.body.clone() {
+        http.ClientBody.Json { data } => data,
+        http.ClientBody.Text { data } => data,
+        _ => "",
+    }
+}
+
+priv fn rpf_wf_row(id: str, kind: str, graph: str, models: str, packs: str, frame_mode: str) -> PodWorkflowRow {
+    PodWorkflowRow {
+        id: id.clone(),
+        name: id.clone(),
+        project_id: "",
+        kind: kind.clone(),
+        capability: "general",
+        graph_template: graph.clone(),
+        bindings_json: "{\"output_node_ids\":[\"main_save\"],\"length_default\":37}",
+        extra_params_json: "[]",
+        models_json: models.clone(),
+        filename_aliases_json: "{}",
+        node_packs_json: packs.clone(),
+        static_images_json: "[]",
+        max_refs: 8,
+        frame_mode: frame_mode.clone(),
+        enabled: 1,
+        created_ns: 1,
+        updated_ns: 1,
+    }
+}
+
+priv fn rpf_insert_job(gid: str, tid: str, pid: str, model: str, status: str, pjob: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = now_ns()
+    let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${tid}, ${pid}, '', 'video', 'running', ${gid}, '', '', 'p', '', 1, ${model}, 'runpod_pod', 0, 5000, 0, '', ${now})")?
+    let _ = q_exec(sql"INSERT OR IGNORE INTO take_extras(take_id) VALUES (${tid})")?
+    let params = jenc(StageItemIn { kind: "video", prompt: "p", model: model.clone() })
+    let _ = q_exec(sql"INSERT INTO generations(id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns) VALUES(${gid}, ${pid}, '', '', '', 'video', 'runpod_pod', ${model}, ${status}, 'p', '', ${params}, '[]', 1, 0, 0, ${pjob}, ${tid}, '', 10, 864, 480, 5000, ${now}, ${now})")?
+}
+
+priv fn rpf_pod_row(pid: str, gate: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = std.time.wall_ns()
+    let _ = q_exec(sql"UPDATE pod_cloud SET pod_id = ${pid}, pod_name = ${pid}, gate_url = ${gate}, pod_token = 'tok_lane', mode = 'auto', status = 'ready', stage = 'ready', percent = 100, selected = 1, nodes_verified = 1, gpu_per_hour_micros = 1090000, last_activity_ns = ${now} WHERE id = 'default'")?
+}
+
+test "RunPodFix lease horizon refresh math and manual start body" {
+    assert pc_lease_horizon_val(30) == 900
+    assert pc_lease_horizon_val(120) == 900
+    assert pc_lease_horizon_val(1200) == 1200
+    assert pc_lease_horizon_val(1800) == 1800
+    for lease in [60i64, 300i64, 900i64, 1200i64, 1800i64, 3600i64] {
+        let h = pc_lease_horizon_val(lease)
+        let ok_s = pc_lease_refresh_ok_s(h)
+        let fail_s = pc_lease_refresh_fail_s(h)
+        assert h >= 900
+        assert ok_s >= 60 && ok_s <= 400 && ok_s < h
+        assert fail_s == h / 6 && fail_s < h
+    }
+
+    let now_t: i64 = 1_700_000_000_000_000_000
+    let manual_off = pc_start_action_body(0, 0, 0, now_t, 1200)
+    assert manual_off.1 == ""
+    assert manual_off.0 == "{\"action\":\"start\"}"
+    assert !manual_off.0.contains("stopAt")
+
+    let manual_on = pc_start_action_body(0, 1, 1, now_t, 1200)
+    assert manual_on.1.ends_with("Z") && !manual_on.1.is_empty()
+    assert manual_on.0.contains("\"stopAt\"")
+
+    let created = build_pod_create_body_json("NVIDIA L40S", "US-TX-3", "vol1", "/workspace", "flick-mm-t", "tok1234567890abcd", 1200, 1200, "video", "QUJD", manual_on.1)
+    assert created.contains(manual_on.1)
+}
+
+test "RunPodFix graph class helpers output filters and LTX guards" {
+    let graph = "{\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{}},\"2\":{\"class_type\":\"MissingCustomNode\",\"inputs\":{}},\"3\":{\"class_type\":\"UNETLoader\",\"inputs\":{}}}"
+    let miss = pc_graph_missing_classes(graph, "{\"UNETLoader\":{}}")
+    assert miss.len() == 1 && miss[0] == "MissingCustomNode"
+    assert pc_graph_missing_classes(graph, "{\"UNETLoader\":{},\"MissingCustomNode\":{}}").is_empty()
+
+    let wf0 = rpf_wf_row("w0", "frame", graph, "[]", "[]", "literal")
+    assert pwf_missing_node_classes(wf0, "{\"UNETLoader\":{}}").contains("MissingCustomNode")
+    assert pwf_missing_node_classes(wf0, "{\"UNETLoader\":{},\"MissingCustomNode\":{}}").is_empty()
+
+    let h3w = rpf_wf_row("wh3", "video", "{}", "[]", "[]", "h3_grid")
+    let ltxw = rpf_wf_row("wltx", "video", "{}", "[]", "[]", "ltx_grid")
+    let fpsw = rpf_wf_row("wfps", "video", "{}", "[]", "[]", "fps_grid")
+    assert pwf_length_for_workflow(h3w, 0, 5000) % 17 == 5
+    assert pwf_length_for_workflow(ltxw, 0, 5000) % 8 == 1
+    assert pwf_length_for_workflow(fpsw, 0, 5000) == 120
+    assert pwf_length_for_workflow(wf0, 0, 5000) == 37
+
+    assert pc_ltx_steps_effective(0) == 8
+    assert pc_ltx_steps_effective(4) == 4
+    assert pc_ltx_steps_effective(200) == 64
+    let ltx_err = try {
+        pcv_check_ltx_frame_pair("", "last.png")?
+        "no_error"
+    } catch { e => e.code }
+    assert ltx_err == "end_frame_requires_start_frame"
+    pcv_check_ltx_frame_pair("first.png", "last.png")?
+
+    let steps_ov = pcv_wf_param_overrides(StageItemIn { steps: 12, param_overrides_json: "{}" }, "\"steps\":\"__FLK_NUM_steps__\"")
+    assert steps_ov.contains("\"steps\":12")
+    let user_ov = pcv_wf_param_overrides(StageItemIn { steps: 12, param_overrides_json: "{\"steps\":20}" }, "__FLK_NUM_steps__")
+    assert user_ov.contains("\"steps\":20") && !user_ov.contains("\"steps\":12")
+    let untok_ov = pcv_wf_param_overrides(StageItemIn { steps: 12, param_overrides_json: "{}" }, "{\"a\":1}")
+    assert untok_ov == "{}"
+
+    assert pcv_snap32_3840(1000, 864) % 32 == 0
+    assert pcv_snap32_3840(10, 864) == 864
+    assert pcv_snap32_3840(9999, 864) == 3840
+
+    let lora_p = StageItemIn { loras: [StageLoraIn { lora_id: "l1", strength: 1.0 }].to_vec() }
+    let lora_err = try {
+        pcv_check_podwf_no_loras(lora_p)?
+        "no_error"
+    } catch { e => e.code }
+    assert lora_err == "workflow_loras_unsupported"
+    pcv_check_podwf_no_loras(StageItemIn {})?
+
+    let hjson = r#"{"p_audio":{"status":{"status_str":"success","completed":true},"outputs":{"aud_node":{"audio":[{"filename":"tone.wav","subfolder":"","type":"output"}]},"prev_node":{"images":[{"filename":"prev.png","subfolder":"","type":"output"}]},"main_save":{"videos":[{"filename":"main.mp4","subfolder":"","type":"output"}]}}}}"#
+    let hi = pc_read_history(hjson, "p_audio")
+    assert hi.found && hi.finished && hi.files.len() == 3
+    let allowed = ["main_save"].to_vec()
+    let main_idx = pc_pick_main_output_filtered(hi.files.view_of(), true, allowed.view_of(), true)
+    assert hi.files[main_idx].filename == "main.mp4"
+    let main_only_prev = ["prev_node"].to_vec()
+    let prev_idx = pc_pick_main_output_filtered(hi.files.view_of(), false, main_only_prev.view_of(), true)
+    assert hi.files[prev_idx].filename == "prev.png"
+    let aud_cnt: i64 = 0
+    for f in hi.files { if f.media_kind == "audio" { aud_cnt += 1 } }
+    assert aud_cnt == 1
+}
+
+test "RunPodFix workflow plan pack git urls aliases and folder exact weights" {
+    let graph = "{\"1\":{\"class_type\":\"FooNode\",\"inputs\":{}}}"
+    let packs = r#"[{"id":"NoGitPack","dir":"NoGitPack","git":""},"https://github.com/acme/ComfyUI-AcmePack.git","bare-pack-token"]"#
+    let w0 = rpf_wf_row("wp", "video", graph, "[]", packs, "literal")
+    let plan0 = pcv_wf_plan(w0, "{}", "hf_tok_x")
+    assert plan0.unresolved.len() >= 2
+    assert plan0.packs_present
+    assert plan0.body.contains("ComfyUI-AcmePack")
+    assert !plan0.body.contains("\"git\":\"\"")
+    assert !plan0.body.contains("NoGitPack")
+    assert !plan0.body.contains("bare-pack-token")
+    assert plan0.body.contains("\"check_classes\":[\"FooNode\"]")
+    assert plan0.body.contains("\"hf\":\"hf_tok_x\"")
+
+    let w_badpack = rpf_wf_row("wp2", "video", graph, "[]", r#"[{"id":"EmptyPack","dir":"EmptyPack","git":""}]"#, "literal")
+    let p_bad = pcv_wf_plan(w_badpack, "{}", "")
+    assert p_bad.unresolved.len() == 1
+    assert p_bad.unresolved[0].contains("Missing git URL for pack EmptyPack")
+    assert !p_bad.packs_present
+
+    let models = r#"[{"match":"lora_a.safetensors","folder":"loras","url":""}]"#
+    let w_alias = rpf_wf_row("wa", "frame", graph, models, "[]", "literal")
+    let w_alias_real = w_alias.clone()
+    w_alias_real.filename_aliases_json = "{\"lora_a.safetensors\":\"alias_missing.safetensors\"}"
+    let pa1 = pcv_wf_plan(w_alias_real, "{\"loras/lora_a.safetensors\":100}", "")
+    assert !pa1.unresolved.is_empty() && pa1.unresolved[0].contains("Alias")
+
+    assert pcv_files_has_weight("{\"models/diffusion_models/sub/x.safetensors\":10}", "diffusion_models", "sub/x.safetensors")
+    assert !pcv_files_has_weight("{\"models/loras/x.safetensors\":10}", "diffusion_models", "x.safetensors")
+    assert !pcv_files_has_weight("{\"loras/x.safetensors\":10,\"diffusion_models/y.safetensors\":10}", "diffusion_models", "x.safetensors")
+    assert pcv_files_has_weight("{\"loras/sub/y.safetensors\":10}", "loras", "sub/y.safetensors")
+}
+
+test "RunPodFix terms version pinning revocation and LTX podwf gates" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        pc_terms_post(PcTermsInBody { kind: "h3_video", accept: true, version: "client-bogus" })?
+        assert get_kv("h3_video_terms_version")? == "2026-11-10"
+        pc_check_pod_model_gates("h3-pod-video")?
+        pc_terms_post(PcTermsInBody { kind: "h3_video", accept: false })?
+        assert get_kv("h3_video_terms_version")? == ""
+        let hv_err = try {
+            pc_check_pod_model_gates("h3-pod-video")?
+            "ok"
+        } catch { e => e.code }
+        assert hv_err == "h3_terms_required"
+
+        pc_terms_post(PcTermsInBody { kind: "h3_image", accept: true, version: "client-bogus" })?
+        assert h3_image_terms_accepted()?
+        pc_terms_post(PcTermsInBody { kind: "h3_image", accept: false })?
+        let hi_err = try {
+            pc_check_pod_model_gates("h3-pod-image")?
+            "ok"
+        } catch { e => e.code }
+        assert hi_err == "h3_image_terms_required"
+        pc_terms_post(PcTermsInBody { kind: "h3_image", accept: true })?
+
+        let ltx_row = rpf_wf_row("wfltx", "video", "{\"1\":{\"class_type\":\"LTXVConditioning\"}}", r#"[{"match":"ltx-2.5-model.safetensors","folder":"diffusion_models"}]"#, "[]", "ltx_grid")
+        insert_pod_workflow_row(ltx_row)?
+        let ltx_m = "podwf_wfltx"
+        let hf_err = try {
+            pc_check_pod_model_gates(ltx_m)?
+            "ok"
+        } catch { e => e.code }
+        assert hf_err == "hf_token_missing"
+        let _ = update_settings_patch(SettingsPatchBody { hf_token: "hf_token_test_123" })?
+        let lic_err = try {
+            pc_check_pod_model_gates(ltx_m)?
+            "ok"
+        } catch { e => e.code }
+        assert lic_err == "ltx_license_not_accepted"
+        pc_terms_post(PcTermsInBody { kind: "ltx_hf", accept: true })?
+        pc_check_pod_model_gates(ltx_m)?
+        pc_terms_post(PcTermsInBody { kind: "ltx_hf", accept: false })?
+        assert get_kv("ltx_hf_license_confirmed")? == ""
+        let ltx_off_err = try {
+            pc_check_pod_model_gates(ltx_m)?
+            "ok"
+        } catch { e => e.code }
+        assert ltx_off_err == "ltx_license_not_accepted"
+
+        let h3_wf_row = rpf_wf_row("wfh3f", "frame", "{\"1\":{\"class_type\":\"MiniMaxH3ImageConditioning\"}}", r#"[{"match":"minimax_h3.safetensors"}]"#, "[]", "literal")
+        insert_pod_workflow_row(h3_wf_row)?
+        pc_terms_post(PcTermsInBody { kind: "h3_image", accept: false })?
+        put_kv("h3_image_terms_version", "stale-image-version")?
+        let h3f_err = try {
+            pc_check_pod_model_gates("podwf_wfh3f")?
+            "ok"
+        } catch { e => e.code }
+        assert h3f_err == "h3_image_terms_required"
+
+        let proj = create_project_with_structure(CreateProjectBody { name: "RPF Aspect Film", act_mode: "preset3" })?
+        let _ = q_exec(sql"UPDATE projects SET aspect_ratio = '9:16' WHERE id = ${proj.id}")?
+        rpf_insert_job("g_dims", "t_dims", proj.id, "h3-pod-image", "queued", "")?
+        let gd = get_gen("g_dims")?
+        let d_auto = pcv_h3_image_dims(gd, StageItemIn { aspect_ratio: "auto", width: 1344, height: 768 })?
+        assert d_auto == (1536, 2720)
+        let d_169 = pcv_h3_image_dims(gd, StageItemIn { aspect_ratio: "16:9", width: 1344, height: 768 })?
+        assert d_169 == (2720, 1536)
+    }
+}
+
+test "RunPodFix per model job failure and lazy fetch error isolation" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let pid = "p_iso"
+        rpf_insert_job("g_aq", "t_aq", pid, "ltx-pod-video", "queued", "")?
+        rpf_insert_job("g_ar", "t_ar", pid, "ltx-pod-video", "running", "prompt:pa")?
+        rpf_insert_job("g_bq", "t_bq", pid, "h3-pod-image", "queued", "")?
+        rpf_insert_job("g_br", "t_br", pid, "h3-pod-image", "running", "prompt:pb")?
+
+        pc_fail_pod_jobs_for_model("ltx-pod-video", false, "ltx terms revoked")?
+        assert get_gen("g_aq")?.status == "failed"
+        assert get_gen("g_ar")?.status == "running"
+        assert get_gen("g_bq")?.status == "queued"
+        assert get_gen("g_br")?.status == "running"
+        assert get_take_by_id("t_aq")?.status == "failed"
+        assert get_kv("pod_steps_g_aq")? == ""
+
+        pc_fail_waiting_pod_jobs_for_model("ltx-pod-video", "lazy failed")?
+        assert get_gen("g_ar")?.status == "running"
+        assert get_gen("g_bq")?.status == "queued"
+
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_lazy_test" })?
+        put_kv("h3_image_terms_version", h3_image_terms_current_version())?
+        let gate = "https://podlazy-8189.proxy.runpod.net"
+        rpf_pod_row("podlazy", gate)?
+        rpf_insert_job("g_lq", "t_lq", pid, "h3-pod-image", "queued", "")?
+        rpf_insert_job("g_lw", "t_lw", pid, "h3-pod-image", "running", "pod_wait")?
+        rpf_insert_job("g_lp", "t_lp", pid, "h3-pod-image", "running", "prompt:keepme")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":{}}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/fetch" }, 200, r#"{"state":"error","percent":12,"detail":"disk full","error":"No space left on device"}"#)
+        let pc_row = get_pod_cloud_row()?
+        let keys = load_gen_keys()?
+        let busy = pc_ready_lazy_preflight(pc_row, keys, std.time.wall_ns())?
+        assert !busy
+        assert get_gen("g_lq")?.status == "failed"
+        assert get_gen("g_lw")?.status == "failed"
+        assert get_gen("g_lp")?.status == "running"
+        assert get_gen("g_lq")?.error.contains("pod_model_download_failed")
+        assert get_gen("g_lq")?.error.contains("No space left")
+        for rq in http.ClientStubCtrl.requests() {
+            assert !(rq.method == .Post && rq.url == "${gate}/flk/fetch")
+        }
+    }
+}
+
+test "RunPodFix same-pod select preserves state and mounts preserve others" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_select_test" })?
+        let pin = std.time.wall_ns() + 3600_000_000_000i64
+        let pw = std.time.wall_ns() + 1800_000_000_000i64
+        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'manual', selected = 1, pod_id = 'pod_same', pod_name = 'same', status = 'ready', stage = 'ready', pod_token = 'tok_keep_me', pin_until_ns = ${pin}, prewarm_until_ns = ${pw}, nodes_verified = 1, allow_auto_terminate = 1, auto_terminate = 1 WHERE id = 'default'")?
+        let pjson = r#"{"id":"pod_same","name":"same","status":"RUNNING","cloud":"SECURE","ports":["8189/http"],"dataCenterId":"US-TX-3"}"#
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/pods/pod_same" }, 200, pjson)
+        http.ClientStubCtrl.on(.Patch, .Url { url: "https://api.runpod.io/v2/pods/pod_same" }, 200, pjson)
+
+        let r1 = pc_select_api(PcSelectBody { pod_id: "pod_same", allow_auto_terminate: false, allow_auto_terminate_set: true })?
+        assert r1.status == "ready" && r1.pod_token == "tok_keep_me"
+        assert r1.pin_until_ns == pin && r1.prewarm_until_ns == pw
+        assert r1.nodes_verified == 1
+        assert r1.allow_auto_terminate == 0 && r1.auto_terminate == 0
+
+        let r2 = pc_select_api(PcSelectBody { pod_id: "pod_same", allow_auto_terminate: false, allow_auto_terminate_set: false })?
+        assert r2.allow_auto_terminate == 0 && r2.status == "ready" && r2.pod_token == "tok_keep_me"
+
+        for rq in http.ClientStubCtrl.requests() {
+            assert rq.method != .Patch
+        }
+
+        let pm = PcMountsInfo {
+            network: .Some([
+                PcNetMount { volumeId: "vol_other", path: "/data/other" },
+                PcNetMount { volumeId: "vol_flick", path: "/workspace" },
+            ].to_vec()),
+            persistent: .None,
+        }
+        let rp = RunPodPod { mounts: .Some(pm), ports: ["8189/http"].to_vec() }
+        let (merged, mpath) = pc_network_mounts_with_flick(rp, "vol_flick", "/workspace")
+        assert mpath == "/workspace" && merged.len() == 2
+        let other_ok = false
+        for m in merged { if m.volumeId == "vol_other" && m.path == "/data/other" { other_ok = true } }
+        assert other_ok
+        let rp2 = RunPodPod { mounts: .None, ports: [] }
+        let (added, add_path) = pc_network_mounts_with_flick(rp2, "vol_new", "/mnt/flick-models")
+        assert add_path == "/mnt/flick-models" && added.len() == 1
+    }
+}
+
+test "RunPodFix manual idle and shutdown stop action never DELETE pod" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_stop_test", runpod_pod_idle_seconds: 60 })?
+        let gate = "https://podman1-8189.proxy.runpod.net"
+        rpf_pod_row("podman1", gate)?
+        let now_w = std.time.wall_ns()
+        let old_act = now_w - 180 * PC_SEC_NS
+        let fut = now_w + 600 * PC_SEC_NS
+        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'manual', owned_by_flick = 0, allow_auto_terminate = 1, auto_terminate = 1, last_activity_ns = ${old_act}, pin_until_ns = 0, prewarm_until_ns = 0, next_hb_ns = ${fut}, next_lease_extend_ns = ${fut}, next_reconcile_ns = ${fut}, next_poll_ns = ${fut}, stop_at_iso = '' WHERE id = 'default'")?
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/status" }, 200, r#"{"stage":"ready","queue_busy":false,"uploads_active":0,"fetch":{"state":"idle"},"lora_fetch":{"state":"idle"}}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.io/v2/pods/podman1/action" }, 200, r#"{"id":"podman1","status":"EXITED"}"#)
+        http.ClientStubCtrl.on(.Patch, .Url { url: "https://api.runpod.io/v2/pods/podman1" }, 200, r#"{"id":"podman1","status":"EXITED","stopAt":null}"#)
+        http.ClientStubCtrl.on(.Delete, .Url { url: "https://api.runpod.io/v2/pods/podman1" }, 200, "{}")
+
+        advance_runpod_pod()?
+        let after = get_pod_cloud_row()?
+        assert after.status == "idle" && after.pod_id == "podman1"
+        assert after.detail.contains("Stopped pod compute")
+
+        let srow = pc_shutdown_api(PcShutdownInBody { force: false, action: "stop" })?
+        assert srow.status == "idle" && srow.pod_id == "podman1"
+        assert PcShutdownInBody {}.action == "terminate"
+
+        let reqs = http.ClientStubCtrl.requests()
+        let stop_posts: i64 = 0
+        for rq in reqs {
+            assert rq.method != .Delete
+            if rq.method == .Post && rq.url == "https://api.runpod.io/v2/pods/podman1/action" {
+                if rpf_req_body(rq).contains("\"action\":\"stop\"") { stop_posts += 1 }
+            }
+        }
+        assert stop_posts >= 2
+    }
+}
+
+test "RunPodFix overview redacts token and unassign clears stopAt when stale local" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_ov_test" })?
+        rpf_pod_row("podov1", "https://podov1-8189.proxy.runpod.net")?
+        let _ = q_exec(sql"UPDATE pod_cloud SET pod_token = 'secret_gate_bearer', mode = 'manual', stop_at_iso = '' WHERE id = 'default'")?
+        let ov = pc_overview()?
+        assert ov.pod_cloud.pod_token == ""
+        assert get_pod_cloud_row()?.pod_token == "secret_gate_bearer"
+
+        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'manual', pod_id = 'podov1', status = 'ready', stop_at_iso = '' WHERE id = 'default'")?
+        http.ClientStubCtrl.on(.Patch, .Url { url: "https://api.runpod.io/v2/pods/podov1" }, 200, r#"{"id":"podov1"}"#)
+        let un = pc_unassign_api(PcUnassignInBody { clear_stop_at: true })?
+        assert un.pod_id == "" && un.pod_token == "" && un.stop_at_iso == ""
+        let saw_null_stop = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Patch && rq.url == "https://api.runpod.io/v2/pods/podov1" && rpf_req_body(rq).contains("\"stopAt\":null") {
+                saw_null_stop = true
+            }
+        }
+        assert saw_null_stop
+    }
+}
+
+test "RunPodFix view download failure retries in place and cancel survives HTTP failure" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_view_test" })?
+        let gate = "https://podview-8189.proxy.runpod.net"
+        rpf_pod_row("podview", gate)?
+        rpf_insert_job("g_view", "t_view", "p_view", "h3-pod-video", "running", "prompt:p_view1")?
+        put_kv("pod_run_start_wall_g_view", "${std.time.wall_ns()}")?
+        put_kv("pod_dl_retry_g_view", "0")?
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/history/p_view1" }, 200, r#"{"p_view1":{"status":{"status_str":"success","completed":true},"outputs":{"save":{"videos":[{"filename":"out.mp4","subfolder":"flicklong","type":"output"}]}}}}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/view?filename=out.mp4&subfolder=flicklong&type=output" }, 500, r#"{"error":"transient"}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/prompt" }, 200, r#"{"prompt_id":"new_prompt"}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/interrupt" }, 500, r#"{"error":"down"}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/queue" }, 500, r#"{"error":"down"}"#)
+
+        let gv_row = get_gen("g_view")?
+        step_runpod_pod_gen(gv_row)?
+        let mid = get_gen("g_view")?
+        assert mid.status == "running" && mid.provider_job_id == "prompt:p_view1"
+        assert get_kv("pod_dl_retry_g_view")? == "1"
+        for rq in http.ClientStubCtrl.requests() {
+            assert !(rq.method == .Post && rq.url == "${gate}/prompt")
+        }
+
+        cancel_runpod_pod_gen(mid)?
+        let can = get_gen("g_view")?
+        assert can.status == "cancelled"
+        assert get_kv("pod_dl_retry_g_view")? == ""
+    }
+}
+
+test "RunPodFix pwf_shared_preflight_step pod_not_ready shape offline" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let w = rpf_wf_row("wpre", "video", "{\"1\":{\"class_type\":\"UNETLoader\"}}", "[]", "[]", "literal")
+        let out = pwf_shared_preflight_step(w)?
+        assert out.state == "pod_not_ready" && !out.ready
+    }
+}

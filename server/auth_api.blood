@@ -1,0 +1,205 @@
+namespace server
+
+priv const FLK_SESSION_COOKIE: str = "flk_session"
+priv const FLK_SESSION_TTL_SEC: i64 = 604800
+
+@derive(std.Json)
+priv struct FlkAuthLoginIn {
+    pub username: str = "",
+    pub password: str = "",
+}
+
+@derive(std.Json)
+priv struct FlkAuthLoginOut {
+    pub ok: bool = true,
+    pub username: str = "",
+    pub token: str = "",
+    pub expires_in: i64 = FLK_SESSION_TTL_SEC,
+}
+
+@derive(std.Json)
+priv struct FlkAuthSessionOut {
+    pub authenticated: bool = false,
+    pub username: str = "",
+}
+
+@derive(std.Json, Copy)
+priv struct FlkAuthOkOut {
+    pub ok: bool = true,
+}
+
+fn auth_user_name() -> str { "TechLIT" }
+
+priv fn auth_pass_expected() -> str { "Welcome2027" }
+
+priv fn auth_const_time_eq(a: str, b: str) -> bool {
+    let n: u64 = if a.len() > b.len() { a.len() } else { b.len() }
+    let acc: i64 = if a.len() == b.len() { 0 } else { 1 }
+    let i: u64 = 0
+    while i < n {
+        let x: i64 = if i < a.len() { a.byte(i).to_i64() } else { 0 }
+        let y: i64 = if i < b.len() { b.byte(i).to_i64() } else { 0 }
+        acc = acc | (x ^ y)
+        i += 1
+    }
+    acc == 0
+}
+
+priv fn auth_credentials_ok(username: str, password: str) -> bool {
+    if !auth_const_time_eq(username, auth_user_name()) { return false }
+    auth_const_time_eq(password, auth_pass_expected())
+}
+
+fn auth_cookie_session_token(cookie_header: str) -> str {
+    for part in cookie_header.split(";") {
+        let t = part.trim()
+        if t.starts_with("flk_session=") {
+            return t[12..].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn auth_token_from_request(req: http.Request) -> str {
+    let cookie_h = req.header("Cookie") ?? ""
+    let ct = auth_cookie_session_token(cookie_h)
+    if !ct.is_empty() { return ct }
+    match req.bearer() {
+        .Some(b) => b.trim().clone(),
+        .None => "",
+    }
+}
+
+fn auth_sha256_hex(text: str) -> str {
+    s3_hex_lower(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+fn auth_session_kv_key(token: str) -> str {
+    "auth_sess_${auth_sha256_hex(token)}"
+}
+
+fn auth_now_wall_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+fn auth_issue_session() -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let wall = auth_now_wall_ns()
+    let mono = now_ns()
+    let mut_salt = get_kv("auth_server_salt")?
+    if mut_salt.is_empty() {
+        mut_salt = auth_sha256_hex("flk-salt:${wall}:${mono}:${new_id("salt")}")
+        put_kv("auth_server_salt", mut_salt)?
+    }
+    let material = "flk-session:${wall}:${mono}:${mut_salt}:${new_id("s1")}:${new_id("s2")}"
+    let token = auth_sha256_hex(material)
+    let expiry = wall + FLK_SESSION_TTL_SEC * 1_000_000_000
+    let key = auth_session_kv_key(token)
+    put_kv(key, "${expiry}")?
+    let _ = q_exec(sql"DELETE FROM settings_kv WHERE k LIKE 'auth_sess_%' AND CAST(v AS INTEGER) < ${wall}")?
+    token
+}
+
+fn auth_check_session_token(token: str) -> bool needs { sql.Db, std.sys.Clock } {
+    if token.len() < 32 || token.len() > 128 { return false }
+    let key = auth_session_kv_key(token)
+    let wall = auth_now_wall_ns()
+    let exp_s = get_kv(key) catch { _ => "" }
+    if exp_s.is_empty() { return false }
+    let exp = std.num.parse_i64(exp_s) ?? 0
+    if exp <= wall {
+        let _ = q_exec(sql"DELETE FROM settings_kv WHERE k = ${key}") catch { _ => 0 }
+        return false
+    }
+    true
+}
+
+fn auth_revoke_session_token(token: str) -> () needs { sql.Db } {
+    if token.is_empty() { return }
+    let key = auth_session_kv_key(token)
+    let _ = q_exec(sql"DELETE FROM settings_kv WHERE k = ${key}") catch { _ => 0 }
+}
+
+fn auth_is_authenticated(req: http.Request) -> bool needs { sql.Db, std.sys.Clock } {
+    let tok = auth_token_from_request(req)
+    if tok.is_empty() { return false }
+    auth_check_session_token(tok)
+}
+
+fn auth_gate_enabled_flag() -> bool needs { sql.Db } {
+    let v = get_kv("auth_gate_enabled") catch { _ => "" }
+    v == "1"
+}
+
+priv fn auth_is_public_static_path(path: str) -> bool {
+    if path == "/landing.css" || path == "/landing.js" || path == "/favicon.ico" || path == "/favicon.svg" || path == "/favicon.png" { return true }
+    if path.starts_with("/js/") || path.starts_with("/styles") || path.starts_with("/style_thumbs/") || path.starts_with("/stage3d/") || path.starts_with("/vendor/") || path.starts_with("/video_ref/") { return true }
+    false
+}
+
+fn auth_path_requires_session(path: str) -> bool {
+    if path == "/healthz" || path == "/" || path == "/landing" || path == "/landing.html" || path == "/login" { return false }
+    if path.starts_with("/api/v1/auth/") { return false }
+    if auth_is_public_static_path(path) { return false }
+    true
+}
+
+fn auth_redirect_response(location: str) -> http.Response {
+    http.Response.text(302u16, "Redirecting to ${location}").with_header("Location", location).with_header("Cache-Control", "no-store")
+}
+
+fn auth_json_response(move resp: http.Response) -> http.Response {
+    resp.with_header("Cache-Control", "no-store")
+}
+
+fn auth_cookie_header(token: str) -> str {
+    "flk_session=${token}; Max-Age=${FLK_SESSION_TTL_SEC}; Path=/; HttpOnly; SameSite=Lax"
+}
+
+fn serve_landing_html() -> http.Response needs { std.sys.Fs } {
+    serve_disk_file("${web_root_dir()}/landing.html", "", 0).with_header("Cache-Control", "no-store")
+}
+
+fn serve_studio_index_html() -> http.Response needs { std.sys.Fs } {
+    serve_disk_file("${web_root_dir()}/index.html", "", 0).with_header("Cache-Control", "no-store")
+}
+
+priv fn auth_unauthorized_response() -> http.Response {
+    auth_json_response(http.Response.json(401u16, api_err(401u16, "auth_required", "Sign in to FLICKLONG to access studio data")))
+}
+
+fn handle_auth_endpoint(path: str, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } {
+    if path == "/api/v1/auth/login" {
+        if req.method() != .Post {
+            return auth_json_response(http.Response.json(405u16, api_err(405u16, "method_not_allowed", "Use POST to sign in")).with_header("Allow", "POST"))
+        }
+        let raw = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+        let body: FlkAuthLoginIn = try { std.json.decode<FlkAuthLoginIn>(raw)? } catch { _ => FlkAuthLoginIn {} }
+        if !auth_credentials_ok(body.username, body.password) {
+            return auth_json_response(http.Response.json(401u16, api_err(401u16, "invalid_credentials", "Invalid username or password — check your credentials and try again")))
+        }
+        let tok = try { auth_issue_session()? } catch { _ => "" }
+        if tok.is_empty() {
+            return auth_json_response(http.Response.json(500u16, api_err(500u16, "session_issue_failed", "Could not create session — check database permissions")))
+        }
+        let out = FlkAuthLoginOut { ok: true, username: auth_user_name(), token: tok.clone(), expires_in: FLK_SESSION_TTL_SEC }
+        return auth_json_response(http.Response.json(200u16, out).with_header("Set-Cookie", auth_cookie_header(tok)))
+    }
+    if path == "/api/v1/auth/session" {
+        let authed = auth_is_authenticated(req)
+        let uname: str = if authed { auth_user_name() } else { "" }
+        return auth_json_response(http.Response.json(200u16, FlkAuthSessionOut { authenticated: authed, username: uname }))
+    }
+    if path == "/api/v1/auth/logout" {
+        if req.method() != .Post {
+            return auth_json_response(http.Response.json(405u16, api_err(405u16, "method_not_allowed", "Use POST to sign out")).with_header("Allow", "POST"))
+        }
+        let tok = auth_token_from_request(req)
+        auth_revoke_session_token(tok)
+        return auth_json_response(http.Response.json(200u16, FlkAuthOkOut { ok: true }).with_header("Set-Cookie", "flk_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"))
+    }
+    auth_json_response(http.Response.json(404u16, api_err(404u16, "no_route", "Auth endpoint not found")))
+}
+
+fn auth_should_reject_as_api(path: str) -> bool {
+    path.starts_with("/api/") || path == "/mcp" || path.starts_with("/ws") || path.starts_with("/media/")
+}

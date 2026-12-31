@@ -1,0 +1,158 @@
+namespace server
+
+test "Three-panel sheet preset prompt is character-generic and composers build exact role legends with optional costume and props" {
+    let body = three_panel_sheet_prompt()
+    assert body.starts_with("A character reference sheet made of THREE SEPARATE PANELS placed side by side in one wide horizontal image")
+    assert body.ends_with("Photographed on a 50mm prime, soft natural film grain. Photographed not generated.")
+    assert body.contains("no head, no neck, and no hair")
+    assert body.contains("Reference 1 (Image 1) is the BODY reference")
+    assert body.contains("Reference 2 (Image 2) is the FACE AND HEAD reference")
+    assert body.contains("apply this exact face onto the body from Reference 1")
+    assert body.contains("18% neutral gray")
+    assert body.contains("NEVER worn on the face")
+    let body_low = core.low(body)
+    for bad in ["ash-blonde", "blonde", "cream floral", "burgundy cardigan", "navy trousers", "black low-heeled", "gold ball stud", "gold-framed", "pearl-and-gold", "the woman"] {
+        assert !body_low.contains(core.low(bad))
+    }
+
+    let p = StageItemIn { prompt: body.clone(), sheet_preset: three_panel_sheet_preset_id(), edit_mode: "" }
+    assert is_three_panel_sheet(p)
+    let roles2 = ["character", "face"].to_vec()
+    let pub_p = compose_public_send_prompt(body, p, "NEON CYBERPUNK NIGHT LIGHTING", roles2.view_of())
+    assert pub_p.contains("Image 1") && pub_p.contains("Image 2")
+    assert pub_p.contains("BODY reference") && pub_p.contains("FACE AND HEAD reference")
+    assert pub_p.contains(body)
+    assert !pub_p.contains("NEON CYBERPUNK NIGHT LIGHTING")
+    assert !pub_p.contains("COSTUME REFERENCE") && !pub_p.contains("PROPS REFERENCE")
+
+    let oa_p = openai_prompt_for(body, "", p, "NIGHT RAIN PROJECT STYLE", roles2.view_of())
+    assert oa_p.contains("Image 1") && oa_p.contains(body)
+    assert !oa_p.contains("NIGHT RAIN PROJECT STYLE")
+
+    let h3_p = three_panel_h3_prompt(body, roles2.view_of(), p)
+    assert h3_p.contains("<Picture 1> = Reference 1, the BODY reference")
+    assert h3_p.contains("<Picture 2> = Reference 2, the FACE AND HEAD reference")
+    assert !h3_p.contains("COSTUME REFERENCE")
+
+    let neg = three_panel_sheet_negative_prompt()
+    assert neg.contains("floor shadow") && neg.contains("glasses worn on face") && neg.contains("wireframe")
+
+    let refs5: Vec<StageRefIn> = [
+        StageRefIn { node_id: "a", role: "character" },
+        StageRefIn { node_id: "b", role: "face" },
+        StageRefIn { node_id: "c", role: "costume" },
+        StageRefIn { node_id: "d", role: "prop", label: "leather satchel" },
+        StageRefIn { node_id: "e", role: "prop", label: "silver pocket watch" },
+    ]
+    let p5 = StageItemIn { prompt: body.clone(), sheet_preset: three_panel_sheet_preset_id(), refs: refs5 }
+    let roles5 = ["character", "face", "costume", "prop", "prop"].to_vec()
+    let pub5 = compose_public_send_prompt(body, p5, "STYLE SHOULD NOT APPEAR", roles5.view_of())
+    assert pub5.contains("Image 3 = COSTUME reference") && pub5.contains("COSTUME REFERENCE")
+    assert pub5.contains("overriding any clothing mentioned from Reference 1 or Reference 2")
+    assert pub5.contains("Image 4 = leather satchel") && pub5.contains("Image 5 = silver pocket watch")
+    assert pub5.contains("PROPS REFERENCE") && pub5.contains("PROP 2")
+
+    let h3_5 = three_panel_h3_prompt(body, roles5.view_of(), p5)
+    assert h3_5.contains("<Picture 3> = COSTUME reference") && h3_5.contains("<Picture 5> = silver pocket watch")
+    assert h3_ref_rank("character") == h3_ref_rank("face")
+    assert h3_ref_rank("costume") == h3_ref_rank("prop")
+    assert h3_ref_rank("face") < h3_ref_rank("costume")
+}
+
+test "Three-panel sheet staging keeps ordered body, face, costume and prop refs, wires cards and sets primary sheet" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rp_3panel_test_key" })?
+        let p = create_project_with_structure(CreateProjectBody { name: "Three Panel Film", act_mode: "preset3" })?
+        let _ = q_exec(sql"UPDATE projects SET approval_mode = 'auto' WHERE id = ${p.id}")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. STUDIO - DAY" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let c = create_character_full(p.id, CharacterBody { name: "Mara", appearance: "custom character" })?
+        let _ = q_exec(sql"UPDATE characters SET face_path = '/media/should_not_be_added.png', sheet_path = '/media/old_primary_sheet.png' WHERE id = ${c.id}")?
+
+        let sr = http.call(.Post, "/api/v1/projects/${p.id}/styles", "Content-Type: application/json", "{\"name\":\"Style With Ref\",\"prompt\":\"red\",\"ref_paths\":[\"/media/style_ref_should_skip.png\"],\"apply_to_project\":true}")
+        assert sr.status == 201u16 || sr.status == 200u16
+
+        let png = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAYklEQVR4nO3PQREAIBADMcC/Z1Bx5LMR0M7uu2btNftwRtc/KEArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0B7MlcCf2/t1vwAAAAASUVORK5CYII=")?
+        write_file_bytes("data/media/test_3panel_body_src.png", png)?
+        write_file_bytes("data/media/test_3panel_head_src.png", png)?
+        write_file_bytes("data/media/test_3panel_costume_src.png", png)?
+        write_file_bytes("data/media/test_3panel_prop_src.png", png)?
+
+        let ops: Vec<CanvasOpItem> = [
+            CanvasOpItem { op: "add", id: "nd_3panel_body", kind: "image_ref", ref_id: .Some("/media/test_3panel_body_src.png"), body: .Some("/media/test_3panel_body_src.png"), title: .Some("Body ref"), x: .Some(0.0), y: .Some(0.0), w: .Some(300.0), h: .Some(500.0) },
+            CanvasOpItem { op: "add", id: "nd_3panel_head", kind: "image_ref", ref_id: .Some("/media/test_3panel_head_src.png"), body: .Some("/media/test_3panel_head_src.png"), title: .Some("Headshot"), x: .Some(340.0), y: .Some(0.0), w: .Some(300.0), h: .Some(500.0) },
+            CanvasOpItem { op: "add", id: "nd_3panel_costume", kind: "image_ref", ref_id: .Some("/media/test_3panel_costume_src.png"), body: .Some("/media/test_3panel_costume_src.png"), title: .Some("Costume"), x: .Some(680.0), y: .Some(0.0), w: .Some(300.0), h: .Some(500.0) },
+            CanvasOpItem { op: "add", id: "nd_3panel_prop", kind: "image_ref", ref_id: .Some("/media/test_3panel_prop_src.png"), body: .Some("/media/test_3panel_prop_src.png"), title: .Some("Prop"), x: .Some(1020.0), y: .Some(0.0), w: .Some(300.0), h: .Some(500.0) },
+        ]
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops })?
+
+        let refs4: Vec<StageRefIn> = [
+            StageRefIn { node_id: "nd_3panel_body", role: "character" },
+            StageRefIn { node_id: "nd_3panel_head", role: "face" },
+            StageRefIn { node_id: "nd_3panel_costume", role: "costume" },
+            StageRefIn { node_id: "nd_3panel_prop", role: "prop", label: "field bag" },
+        ]
+        let it = StageItemIn {
+            kind: "character_sheet", scene_id: sc.id.clone(), target_id: c.id.clone(),
+            model: "google-nano-banana-2-edit", provider: "runpod",
+            aspect_ratio: "21:9", resolution: "2k", format: "png",
+            refs: refs4.clone(), place_node: true, place_anchor_id: "nd_3panel_body",
+            sheet_preset: three_panel_sheet_preset_id(), sheet_set_primary: true,
+        }
+        let res = stage_items_full(p.id, [it], "")?
+        assert res.staged == 1 && res.enqueued == 1 && res.approval_id.is_empty()
+        assert res.gen_ids.len() == 1
+
+        let g = get_gen(res.gen_ids[0])?
+        assert g.prompt == three_panel_sheet_prompt()
+        assert g.ref_paths_json == "[]"
+        assert g.width == 2048 && g.height == 896
+        let resolved = resolve_refs_for_gen(g)?
+        assert resolved.len() == 4
+        assert resolved[0].path == "data/media/test_3panel_body_src.png" && resolved[0].role == "character"
+        assert resolved[1].path == "data/media/test_3panel_head_src.png" && resolved[1].role == "face"
+        assert resolved[2].path == "data/media/test_3panel_costume_src.png" && resolved[2].role == "costume"
+        assert resolved[3].path == "data/media/test_3panel_prop_src.png" && resolved[3].role == "prop"
+        let staged_roles: Vec<str> = [resolved[0].role.clone(), resolved[1].role.clone(), resolved[2].role.clone(), resolved[3].role.clone()].to_vec()
+        let g_prompt_sent = three_panel_public_prompt(g.prompt, staged_roles.view_of(), jdec<StageItemIn>(g.params_json)?)
+        assert g_prompt_sent.contains("Image 4 = field bag") && g_prompt_sent.contains("COSTUME REFERENCE")
+
+        let e_body = q_opt<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id} AND src_id = 'nd_3panel_body' AND role = 'identity' LIMIT 1")?
+        let e_face = q_opt<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id} AND src_id = 'nd_3panel_head' AND role = 'identity' LIMIT 1")?
+        let e_cost = q_opt<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id} AND src_id = 'nd_3panel_costume' AND role = 'costume' LIMIT 1")?
+        assert e_body.is_some() && e_face.is_some() && e_cost.is_some()
+
+        finalize_gen_success(g.id, "/media/test_3panel_result.png", "/media/test_3panel_result_thumb.jpg", 5000, 13)?
+        let c_done = get_character(c.id)?
+        assert c_done.sheet_path == "/media/test_3panel_result.png"
+        let refs_done = q_all<CharacterRefRow>(sql"SELECT id, character_id, project_id, kind, asset_path, take_id, label, created_ns FROM character_refs WHERE character_id = ${c.id} AND kind = 'character_sheet'")?
+        assert refs_done.len() == 1
+        assert refs_done[0].label == "Mara 3-panel sheet"
+
+        let mut_missing_ref_failed: i64 = 0
+        try { let _ = stage_items_full(p.id, [StageItemIn { kind: "character_sheet", scene_id: sc.id.clone(), model: "google-nano-banana-2-edit", provider: "runpod", refs: [StageRefIn { node_id: "nd_3panel_body", role: "character" }], sheet_preset: three_panel_sheet_preset_id() }], "")? } catch { _ => { mut_missing_ref_failed = 1 } }
+        assert mut_missing_ref_failed == 1
+
+        let mut_dup_ref_failed: i64 = 0
+        let dup4: Vec<StageRefIn> = [StageRefIn { node_id: "nd_3panel_body" }, StageRefIn { node_id: "nd_3panel_head" }, StageRefIn { node_id: "nd_3panel_costume" }, StageRefIn { node_id: "nd_3panel_body" }]
+        try { let _ = stage_items_full(p.id, [StageItemIn { kind: "character_sheet", scene_id: sc.id.clone(), model: "google-nano-banana-2-edit", provider: "runpod", refs: dup4, sheet_preset: three_panel_sheet_preset_id() }], "")? } catch { _ => { mut_dup_ref_failed = 1 } }
+        assert mut_dup_ref_failed == 1
+
+        let mut_over_cap_failed: i64 = 0
+        try { let _ = stage_items_full(p.id, [StageItemIn { kind: "character_sheet", scene_id: sc.id.clone(), model: "qwen-image-edit-2511", provider: "runpod", refs: refs4, sheet_preset: three_panel_sheet_preset_id() }], "")? } catch { _ => { mut_over_cap_failed = 1 } }
+        assert mut_over_cap_failed == 1
+
+        let mut_single_ref_model_failed: i64 = 0
+        let two_refs_ok: Vec<StageRefIn> = [StageRefIn { node_id: "nd_3panel_body" }, StageRefIn { node_id: "nd_3panel_head" }]
+        try { let _ = stage_items_full(p.id, [StageItemIn { kind: "character_sheet", scene_id: sc.id.clone(), model: "black-forest-labs-flux-1-kontext-dev", provider: "runpod", refs: two_refs_ok, sheet_preset: three_panel_sheet_preset_id() }], "")? } catch { _ => { mut_single_ref_model_failed = 1 } }
+        assert mut_single_ref_model_failed == 1
+
+        let _ = remove_quiet("data/media/test_3panel_body_src.png")
+        let _ = remove_quiet("data/media/test_3panel_head_src.png")
+        let _ = remove_quiet("data/media/test_3panel_costume_src.png")
+        let _ = remove_quiet("data/media/test_3panel_prop_src.png")
+    }
+}

@@ -104,6 +104,36 @@ fn fx_sql_now_ns() -> i64 needs { sql.Db } fails { ApiError } {
     }
 }
 
+priv fn fx_auto_should_refresh(auto: bool, cached_at_ns: i64, last_attempt_ns: i64, now_ns: i64) -> bool {
+    if !auto { return false }
+    let day_ns: i64 = 86_400_000_000_000
+    let hour_ns: i64 = 3_600_000_000_000
+    if cached_at_ns > 0 && now_ns - cached_at_ns < day_ns { return false }
+    if last_attempt_ns > 0 && now_ns - last_attempt_ns < hour_ns { return false }
+    true
+}
+
+priv fn maybe_auto_refresh_fx() -> () needs { sql.Db, http.Client, std.sys.Clock } {
+    let keys = load_gen_keys() catch { _ => return }
+    if !keys.fx_auto_update { return }
+    let now_ns = std.time.wall_ns()
+    let cached_at: i64 = std.num.parse_i64(get_kv("fx_cached_at_ns") catch { _ => "" }) ?? 0
+    let last_attempt: i64 = std.num.parse_i64(get_kv("fx_last_attempt_ns") catch { _ => "" }) ?? 0
+    if !fx_auto_should_refresh(keys.fx_auto_update, cached_at, last_attempt, now_ns) { return }
+    let wrote = try {
+        put_kv("fx_last_attempt_ns", "${now_ns}")?
+        true
+    } catch {
+        _ => false
+    }
+    if !wrote { return }
+    try {
+        let _ = refresh_fx_rate()?
+    } catch {
+        _ => {}
+    }
+}
+
 pub fn refresh_fx_rate() -> FxRefreshResult needs { sql.Db, http.Client } fails { ApiError } {
     let url = "https://open.er-api.com/v6/latest/USD"
     let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 })

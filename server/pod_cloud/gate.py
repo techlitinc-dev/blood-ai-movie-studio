@@ -46,8 +46,9 @@ import model_downloader  # noqa: E402
 ALLOWED_CATEGORIES = {
     "loras", "diffusion_models", "unet", "checkpoints", "text_encoders", "clip",
     "vae", "latent_upscale_models", "upscale_models", "controlnet", "clip_vision",
+    "embeddings", "vae_approx", "audio_encoders", "model_patches",
 }
-PREPARE_ALLOWED_CATEGORIES = ALLOWED_CATEGORIES | {"model_patches"}
+PREPARE_ALLOWED_CATEGORIES = ALLOWED_CATEGORIES
 FORBIDDEN_SEGMENTS = {".s3compat_uploads", ".locks", ".upload_staging", "flick", ".trash"}
 UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 INPUT_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
@@ -59,6 +60,29 @@ STREAM_CHUNK = 65536  # 64 KiB
 STATUS_FILE = Path("/tmp/flk-status.json")
 LORA_STATUS_FILE = Path("/tmp/flk-lora-status.json")
 RESTART_FLAG_FILE = Path("/tmp/flk-restart.flag")
+COMFY_STATE_FILE = Path("/tmp/flk_comfy_state.json")
+SIDECAR_REBOOT_TIMEOUT = 45.0
+
+CORE_MODEL_RELPATHS = frozenset({
+    "models/diffusion_models/Minimax H3/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    "models/text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+    "models/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+    "models/vae/minimax_h3_audio_vae_fp32.safetensors",
+    "models/loras/MiniMax H3/Turbo/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors",
+    "models/diffusion_models/Minimax H3/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+    "models/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+    "models/vae/minimax_h3_image_vae_fp16.safetensors",
+    "models/latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
+    "models/loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+    "models/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+    "models/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+    "models/vae/ltx-2.5-video-vae-bf16.safetensors",
+    "models/vae/ltx-2.5-audio-vae-bf16.safetensors",
+    "models/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+})
+
+PACK_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 
 NEVER_IDLE_ROUTES = {
     ("GET", "/flk/status"),
@@ -83,7 +107,7 @@ LOADER_FIELDS = {
 }
 
 FETCH_PUBLIC_KEYS = ("state", "percent", "bytesDone", "bytesTotal", "speed", "detail", "error")
-LORA_PUBLIC_KEYS = ("state", "job_key", "percent", "bytesDone", "bytesTotal", "speed", "error", "rel_path", "sha256", "rel_folder")
+LORA_PUBLIC_KEYS = ("state", "job_key", "percent", "bytesDone", "bytesTotal", "speed", "error", "detail", "rel_path", "sha256", "rel_folder")
 
 HOP_HEADERS = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
@@ -92,7 +116,7 @@ HOP_HEADERS = {
 PROXY_STRIP_HEADERS = HOP_HEADERS | {"authorization", "origin", "referer"}
 
 
-def safe_volume_rel(rel, volume_mount=None, require_models=True, require_category=True, allow_root=False, allow_trailing=False, require_safetensors=False):
+def safe_volume_rel(rel, volume_mount=None, require_models=True, require_category=True, allow_root=False, allow_trailing=False, require_safetensors=False, allow_gguf=False):
     """Validate relative volume path + realpath containment + no symlink components under models/."""
     vm = volume_mount or STATE.volume_mount
     if not isinstance(rel, str) or not rel or len(rel) > 512:
@@ -122,8 +146,11 @@ def safe_volume_rel(rel, volume_mount=None, require_models=True, require_categor
                 raise ValueError("path must include model category")
         elif require_category and segments[1] not in ALLOWED_CATEGORIES:
             raise ValueError("unsupported model category")
-    if require_safetensors and not rel.lower().endswith(".safetensors"):
-        raise ValueError("only .safetensors files allowed")
+    if require_safetensors:
+        low_rel = rel.lower()
+        ok_ext = low_rel.endswith(".safetensors") or (allow_gguf and low_rel.endswith(".gguf"))
+        if not ok_ext:
+            raise ValueError("only .safetensors files allowed" if not allow_gguf else "only .safetensors or .gguf model weights are allowed")
 
     vm_real = os.path.realpath(vm)
     models_real = os.path.realpath(os.path.join(vm_real, "models"))
@@ -142,7 +169,7 @@ def safe_volume_rel(rel, volume_mount=None, require_models=True, require_categor
     return Path(abs_path)
 
 
-def safe_models_path(rel, volume_mount=None, require_safetensors=False, allow_root=False, allow_trailing=False):
+def safe_models_path(rel, volume_mount=None, require_safetensors=False, allow_root=False, allow_trailing=False, allow_gguf=False):
     return safe_volume_rel(
         rel,
         volume_mount=volume_mount,
@@ -151,6 +178,7 @@ def safe_models_path(rel, volume_mount=None, require_safetensors=False, allow_ro
         allow_root=allow_root,
         allow_trailing=allow_trailing,
         require_safetensors=require_safetensors,
+        allow_gguf=allow_gguf,
     )
 
 
@@ -219,14 +247,18 @@ class GateState:
         self.fetch_ids = []
         self.lora_fetch = {
             "state": "idle", "job_key": "", "percent": 0, "bytesDone": 0, "bytesTotal": 0,
-            "speed": 0.0, "error": "", "rel_path": "", "sha256": "", "rel_folder": "",
+            "speed": 0.0, "error": "", "detail": "", "rel_path": "", "sha256": "", "rel_folder": "",
         }
+        self.lora_cancel_event = None
+        self.lora_seq = 0
         self.verifies = {}
         self.commits = {}
         self.prepare = {
             "state": "idle", "percent": 0, "stage": "", "detail": "", "error": "", "restarted": False,
+            "fingerprint": "", "code": "",
         }
         self.prepare_task = None
+        self._sidecar_link_at = 0.0
         self._ops = 0
         self._upload_locks = {}
         self._queue_cache_at = 0.0
@@ -415,7 +447,323 @@ def write_lora_status_file():
         "rel_path": snap["rel_path"],
         "rel_folder": snap["rel_folder"],
         "sha256": snap["sha256"],
+        "detail": snap.get("detail", ""),
     })
+
+
+def is_sidecar_mode(state=None):
+    st = state or STATE
+    return (
+        os.environ.get("FLK_SIDECAR") == "1"
+        or os.environ.get("FLK_MODE") == "sidecar"
+        or getattr(st, "mode", "") == "sidecar"
+    )
+
+
+def read_comfy_state(path=None):
+    p = Path(path or COMFY_STATE_FILE)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            pid = data.get("pid")
+            bc = data.get("boot_count")
+            return {
+                "pid": int(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None,
+                "boot_id": str(data.get("boot_id") or ""),
+                "boot_count": int(bc) if isinstance(bc, int) and not isinstance(bc, bool) else 0,
+                "started_ns": data.get("started_ns") or 0,
+            }
+    except (OSError, ValueError):
+        pass
+    return {"pid": None, "boot_id": "", "boot_count": 0, "started_ns": 0}
+
+
+_PROC_CACHE = {"at": 0.0, "info": None}
+
+
+def _looks_like_comfy_root(root):
+    if not root:
+        return False
+    try:
+        return os.path.isfile(os.path.join(root, "main.py")) or os.path.isfile(os.path.join(root, "nodes.py"))
+    except OSError:
+        return False
+
+
+def discover_comfy_process(proc_root="/proc", force=False, cache_ttl=10.0):
+    """Discover the user's running ComfyUI `main.py` process from /proc (with failure-safe cache).
+
+    Returns {"pid", "exe", "cwd", "root", "argv"} or None.
+    """
+    now = time.time()
+    cached = _PROC_CACHE.get("info")
+    if not force and cached and now - _PROC_CACHE.get("at", 0.0) < cache_ttl:
+        if _looks_like_comfy_root(cached.get("root", "")) and os.path.isdir(os.path.join(proc_root, str(cached.get("pid")))):
+            return dict(cached)
+
+    p_root = Path(proc_root)
+    found = []
+    fallback = []
+    try:
+        entries = sorted((e for e in p_root.iterdir() if e.name.isdigit()), key=lambda e: int(e.name))
+    except OSError:
+        entries = []
+    for entry in entries:
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        if not argv:
+            continue
+        main_args = [a for a in argv[1:] if os.path.basename(a.rstrip("/")) == "main.py"]
+        if not main_args:
+            continue
+        cwd = ""
+        exe = ""
+        try:
+            cwd = os.readlink(entry / "cwd")
+        except OSError:
+            pass
+        try:
+            exe = os.readlink(entry / "exe")
+        except OSError:
+            pass
+        if not exe:
+            cand = argv[0] if argv else ""
+            exe = cand if cand and os.path.isabs(cand) else (shutil.which(cand or "python3") or "python3")
+        main_arg = main_args[0]
+        script_path = main_arg if main_arg.startswith("/") else posixpath.join(cwd or "/", main_arg)
+        root = posixpath.normpath(posixpath.dirname(script_path))
+        if not root or root == "/":
+            root = cwd
+        info = {"pid": pid, "exe": exe or "python3", "cwd": cwd, "root": root, "argv": argv}
+        if _looks_like_comfy_root(root):
+            found.append(info)
+        elif root:
+            fallback.append(info)
+    chosen = (found or fallback or [None])[0]
+    _PROC_CACHE["at"] = now
+    _PROC_CACHE["info"] = chosen
+    return dict(chosen) if chosen else None
+
+
+def _argv_opt_value(argv, opt_name):
+    for i, a in enumerate(argv or []):
+        if a == opt_name and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith(opt_name + "="):
+            return a.split("=", 1)[1]
+    return None
+
+
+def _resolve_against(path, base):
+    if not path:
+        return path
+    p = os.path.expanduser(path)
+    if os.path.isabs(p):
+        return os.path.normpath(p)
+    return os.path.normpath(os.path.join(base or "/", p))
+
+
+def comfy_user_input_dir(info=None):
+    if info is None:
+        info = discover_comfy_process()
+    if not info:
+        return os.path.join(STATE.volume_mount, "flick", "data", "input")
+    argv = info.get("argv") or []
+    root = info.get("root") or info.get("cwd") or "/"
+    cwd = info.get("cwd") or root
+    raw_in = _argv_opt_value(argv, "--input-directory")
+    if raw_in:
+        return _resolve_against(raw_in, cwd)
+    return os.path.join(root, "input")
+
+
+def _input_upload_dirs():
+    if is_sidecar_mode():
+        root = comfy_user_input_dir()
+    else:
+        root = os.path.join(STATE.volume_mount, "flick", "data", "input")
+    return root, os.path.join(root, ".uploading"), os.path.join(root, "flicklong")
+
+
+def _parse_extra_model_paths_text(text):
+    """Minimal stdlib parser for ComfyUI extra_model_paths.yaml sections.
+
+    Returns list of {"base": str, "dirs": {category: [rel_paths]}}.
+    """
+    sections = []
+    cur = None
+    block_cat = None
+    block_lines = []
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indented = len(line) - len(line.lstrip(" "))
+        if block_cat is not None:
+            if indented >= 4 and ":" not in stripped:
+                block_lines.append(stripped)
+                continue
+            if cur is not None and block_lines:
+                cur["dirs"].setdefault(block_cat, []).extend(block_lines)
+            block_cat = None
+            block_lines = []
+        if indented <= 2 and ":" in stripped:
+            key, _, val = stripped.partition(":")
+            key = key.strip().strip("'\"")
+            val = val.strip().strip("'\"")
+            if key == "base_path":
+                if cur:
+                    sections.append(cur)
+                cur = {"base": val, "dirs": {}}
+            elif cur is not None:
+                if val == "|" or val == "":
+                    block_cat = key
+                    block_lines = []
+                else:
+                    cur["dirs"].setdefault(key, []).append(val)
+    if block_cat is not None and cur is not None and block_lines:
+        cur["dirs"].setdefault(block_cat, []).extend(block_lines)
+    if cur:
+        sections.append(cur)
+    return sections
+
+
+def sync_sidecar_model_links(volume_mount=None, info=None):
+    """Symlink volume models/<category>/<rel> into user's ComfyUI model dirs without touching real files."""
+    vm = Path(volume_mount or STATE.volume_mount)
+    v_models = vm / "models"
+    result = {"linked": 0, "skipped": 0, "warnings": []}
+    if not v_models.is_dir():
+        return result
+    if info is None:
+        info = discover_comfy_process()
+    if not info or not info.get("root"):
+        result["warnings"].append("user ComfyUI process not discovered; skipped model symlink sync")
+        return result
+
+    argv = info.get("argv") or []
+    root = info["root"]
+    cwd = info.get("cwd") or root
+    primary_models = _resolve_against(_argv_opt_value(argv, "--models-directory") or "models", root if not _argv_opt_value(argv, "--models-directory") else cwd)
+    targets_by_cat = {}
+
+    def add_target(cat, base_dir):
+        d = os.path.join(base_dir, cat)
+        lst = targets_by_cat.setdefault(cat, [])
+        if d not in lst:
+            lst.append(d)
+
+    vm_real = os.path.realpath(str(vm))
+    extra_cfg = _argv_opt_value(argv, "--extra-model-paths-config")
+    yaml_files = []
+    if extra_cfg:
+        yaml_files.append(_resolve_against(extra_cfg, cwd))
+    yaml_files.append(os.path.join(root, "extra_model_paths.yaml"))
+    for yf in yaml_files:
+        try:
+            txt = Path(yf).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for sec in _parse_extra_model_paths_text(txt):
+            base = _resolve_against(sec.get("base") or "", cwd)
+            if not base or not os.path.isdir(base):
+                continue
+            b_real = os.path.realpath(base)
+            if b_real == vm_real or b_real.startswith(vm_real + os.sep):
+                continue
+            for cat, rels in (sec.get("dirs") or {}).items():
+                for rel in rels:
+                    rel_clean = str(rel).strip().strip("/")
+                    if not rel_clean or ".." in rel_clean.split("/"):
+                        continue
+                    dest_parent = os.path.join(base, rel_clean)
+                    if os.path.isdir(dest_parent):
+                        lst = targets_by_cat.setdefault(cat, [])
+                        if dest_parent not in lst:
+                            lst.append(dest_parent)
+
+    cat_map = {
+        "diffusion_models": ["diffusion_models"],
+        "unet": ["unet", "diffusion_models"],
+        "loras": ["loras"],
+        "vae": ["vae"],
+        "text_encoders": ["text_encoders"],
+        "clip": ["clip", "text_encoders"],
+        "checkpoints": ["checkpoints"],
+        "upscale_models": ["upscale_models"],
+        "latent_upscale_models": ["latent_upscale_models"],
+        "embeddings": ["embeddings"],
+        "vae_approx": ["vae_approx"],
+        "audio_encoders": ["audio_encoders"],
+        "model_patches": ["model_patches"],
+        "controlnet": ["controlnet"],
+        "clip_vision": ["clip_vision"],
+    }
+
+    touched_dirs = set()
+    for src_cat in sorted(os.listdir(v_models)):
+        src_cat_dir = v_models / src_cat
+        if src_cat.startswith(".") or not src_cat_dir.is_dir() or src_cat_dir.is_symlink():
+            continue
+        dst_cats = cat_map.get(src_cat, [src_cat])
+        for dst_cat in dst_cats:
+            primary_t = os.path.join(primary_models, dst_cat)
+            tlist = [primary_t] + [t for t in (targets_by_cat.get(dst_cat) or []) if t != primary_t]
+            for target_dir in tlist:
+                for r, dirs, files in os.walk(src_cat_dir, followlinks=False):
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and not os.path.islink(os.path.join(r, d))]
+                    for fn in files:
+                        if fn.startswith(".") or fn.endswith((".part", ".part.json", ".sha256", ".uploadpart")):
+                            continue
+                        src = os.path.join(r, fn)
+                        if os.path.islink(src) or not os.path.isfile(src):
+                            continue
+                        rel_file = os.path.relpath(src, str(src_cat_dir))
+                        dst_dir = os.path.join(target_dir, os.path.dirname(rel_file)) if os.path.dirname(rel_file) else target_dir
+                        dst = os.path.join(dst_dir, fn)
+                        try:
+                            os.makedirs(dst_dir, exist_ok=True)
+                            touched_dirs.add(dst_dir)
+                            touched_dirs.add(target_dir)
+                            if os.path.lexists(dst):
+                                if os.path.islink(dst) and os.path.realpath(dst) == os.path.realpath(src):
+                                    result["skipped"] += 1
+                                    continue
+                                result["skipped"] += 1
+                                if len(result["warnings"]) < 30:
+                                    result["warnings"].append(f"target exists (left untouched): {dst}")
+                                continue
+                            os.symlink(src, dst)
+                            result["linked"] += 1
+                        except OSError as e:
+                            if len(result["warnings"]) < 30:
+                                result["warnings"].append(f"symlink failed for {dst}: {e.strerror or e}")
+    for d in touched_dirs:
+        try:
+            os.utime(d, None)
+        except OSError:
+            pass
+    return result
+
+
+def _maybe_sync_sidecar_models(force=False):
+    if not is_sidecar_mode():
+        return None
+    now = time.time()
+    if not force and now - getattr(STATE, "_sidecar_link_at", 0.0) < 60.0:
+        return None
+    STATE._sidecar_link_at = now
+    try:
+        return sync_sidecar_model_links()
+    except Exception:
+        return None
 
 
 def _run_model_fetch(ids, hf_token):
@@ -446,6 +794,10 @@ def _run_model_fetch(ids, hf_token):
                 "speed": 0.0, "detail": "all requested models ready", "error": "",
             })
         STATE.touch_last_seen()
+        try:
+            _maybe_sync_sidecar_models(force=True)
+        except Exception:
+            pass
     except Exception as e:
         msg = model_downloader.redact_token(str(e) or type(e).__name__, hf_token)[:600]
         if model_downloader.is_volume_full_error(e) and "volume_full" not in msg:
@@ -456,11 +808,17 @@ def _run_model_fetch(ids, hf_token):
         STATE.touch_last_seen()
 
 
-def _run_lora_fetch(job_key, version_id, site, rel_folder, file_name, dest, expected_size, sha256, token, rel_path):
+def _run_lora_fetch(job_key, version_id, site, rel_folder, file_name, dest, expected_size, sha256, token, rel_path, cancel_event=None, seq=None):
     last_file_report = [0.0]
+
+    def is_current():
+        with STATE.lock:
+            return seq is None or STATE.lora_seq == seq
 
     def cb(ev):
         with STATE.lock:
+            if seq is not None and STATE.lora_seq != seq:
+                return
             STATE.lora_fetch.update({
                 "percent": int(ev.get("percent") or 0),
                 "bytesDone": int(ev.get("bytesDone") or 0),
@@ -472,6 +830,13 @@ def _run_lora_fetch(job_key, version_id, site, rel_folder, file_name, dest, expe
         if now - last_file_report[0] >= 0.5:
             last_file_report[0] = now
             write_lora_status_file()
+
+    def set_state(updates):
+        with STATE.lock:
+            if seq is not None and STATE.lora_seq != seq:
+                return
+            STATE.lora_fetch.update(updates)
+        write_lora_status_file()
 
     try:
         lock_root = os.path.join(STATE.volume_mount, ".locks", "models")
@@ -487,23 +852,29 @@ def _run_lora_fetch(job_key, version_id, site, rel_folder, file_name, dest, expe
             progress=cb,
             lock_root=lock_root,
             volume_mount=STATE.volume_mount,
+            cancel_event=cancel_event,
         )
+        if cancel_event is not None and cancel_event.is_set():
+            set_state({"state": "idle", "speed": 0.0, "error": "", "detail": "cancelled"})
+            return
         sz = int(res.get("size_bytes") or 0)
-        with STATE.lock:
-            STATE.lora_fetch.update({
-                "state": "done", "percent": 100, "bytesDone": sz, "bytesTotal": max(sz, expected_size),
-                "speed": 0.0, "error": "", "rel_path": rel_path, "sha256": res.get("sha256", ""), "rel_folder": rel_folder,
-            })
+        set_state({
+            "state": "done", "percent": 100, "bytesDone": sz, "bytesTotal": max(sz, expected_size),
+            "speed": 0.0, "error": "", "detail": "", "rel_path": rel_path, "sha256": res.get("sha256", ""), "rel_folder": rel_folder,
+        })
         STATE.touch_last_seen()
-        write_lora_status_file()
+    except model_downloader.DownloadCancelled:
+        set_state({"state": "idle", "speed": 0.0, "error": "", "detail": "cancelled"})
+        STATE.touch_last_seen()
     except Exception as e:
+        if (cancel_event is not None and cancel_event.is_set()) or not is_current():
+            set_state({"state": "idle", "speed": 0.0, "error": "", "detail": "cancelled"})
+            return
         msg = model_downloader.redact_token(str(e) or type(e).__name__, token)[:600]
         if model_downloader.is_volume_full_error(e) and "volume_full" not in msg:
             free = shutil.disk_usage(STATE.volume_mount).free
             msg = model_downloader.volume_full_message(0, free)
-        with STATE.lock:
-            STATE.lora_fetch.update({"state": "error", "speed": 0.0, "error": msg})
-        write_lora_status_file()
+        set_state({"state": "error", "speed": 0.0, "error": msg, "detail": msg})
         STATE.touch_last_seen()
 
 
@@ -606,7 +977,17 @@ def _write_chunk_at(path, offset, data):
         cur = int(os.fstat(fd).st_size)
         if offset > cur:
             return 409, cur, cur
-        os.lseek(fd, offset, os.SEEK_SET)
+        if offset < cur:
+            overlap = min(len(data), cur - offset)
+            existing = os.pread(fd, overlap, offset) if overlap > 0 else b""
+            if existing != bytes(data[:overlap]):
+                return 409, cur, cur
+            if offset + len(data) <= cur:
+                return 200, cur, cur
+            data = data[overlap:]
+            os.lseek(fd, cur, os.SEEK_SET)
+        else:
+            os.lseek(fd, offset, os.SEEK_SET)
         view = memoryview(data)
         written = 0
         while written < len(view):
@@ -622,11 +1003,11 @@ def _model_upload_target(raw_path):
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None, (400, {"error": "invalid_model_path"})
     rel = raw_path.strip()
-    if not rel.lower().endswith(".safetensors"):
-        return None, (400, {"error": "unsafe_extension", "detail": "only .safetensors model weights are allowed"})
+    if not rel.lower().endswith((".safetensors", ".gguf")):
+        return None, (400, {"error": "unsafe_extension", "detail": "only .safetensors or .gguf model weights are allowed (.ckpt/.pt/.bin/.json rejected)"})
     full_rel = rel if rel.startswith("models/") else f"models/{rel}"
     try:
-        target = safe_models_path(full_rel, require_safetensors=True)
+        target = safe_models_path(full_rel, require_safetensors=True, allow_gguf=True)
     except ValueError as e:
         return None, (400, {"error": str(e) or "invalid_model_path"})
     return target, None
@@ -640,6 +1021,18 @@ def _is_https_url(url):
     except ValueError:
         return False
     return u.scheme.lower() == "https" and bool(u.hostname)
+
+
+def _is_model_url_allowed(url):
+    if _is_https_url(url):
+        return True
+    if not isinstance(url, str) or "file://" in url.lower():
+        return False
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return u.scheme.lower() == "http" and (u.hostname or "").lower() in ("127.0.0.1", "localhost")
 
 
 def _prepare_snapshot():
@@ -665,6 +1058,19 @@ def _validate_prepare_body(body):
     if not isinstance(raw_packs, list) or not isinstance(raw_models, list):
         raise _PrepareBadRequest("invalid_prepare", "packs and models must be lists")
 
+    raw_cc = body.get("check_classes")
+    if raw_cc is None:
+        raw_cc = []
+    if not isinstance(raw_cc, list) or len(raw_cc) > 500:
+        raise _PrepareBadRequest("bad_check_classes", "check_classes must be a list of at most 500 class names")
+    check_classes = []
+    for c in raw_cc:
+        if not isinstance(c, str) or not c.strip() or len(c) > 120 or any(ord(ch) < 32 for ch in c):
+            raise _PrepareBadRequest("bad_check_classes", "each check_classes entry must be a non-empty string <= 120 chars")
+        cc = c.strip()
+        if cc not in check_classes:
+            check_classes.append(cc)
+
     packs = []
     seen_dirs = set()
     for item in raw_packs:
@@ -679,12 +1085,15 @@ def _validate_prepare_body(body):
             raise _PrepareBadRequest("bad_pack_dir", f"invalid pack dir name: {d!r}")
         if d in ("ComfyUI-IV-Studio", "ComfyUI-Viggle-Remake"):
             raise _PrepareBadRequest("bad_pack_dir", f"proprietary pack dir is not allowed: {d}")
-        git_url = item.get("git") or item.get("url")
+        git_url = item.get("git") if item.get("git") is not None else item.get("url")
+        if git_url is None or (isinstance(git_url, str) and not git_url.strip()):
+            raise _PrepareBadRequest("pack_git_missing", f"pack {d} (id={item.get('id') or d}): git URL is required (non-empty https:// URL)")
         if not _is_https_url(git_url):
-            raise _PrepareBadRequest("bad_pack_url", f"pack {d}: git/url must be an https:// URL (file:// is not allowed)")
+            raise _PrepareBadRequest("bad_pack_url", f"pack {d} (id={item.get('id') or d}): git must be an https:// URL")
         commit = str(item.get("commit") or "").strip()
-        if commit and not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
-            raise _PrepareBadRequest("bad_pack_commit", f"pack {d}: commit must be a hex sha or omitted")
+        if commit and not HEX_SHA_RE.fullmatch(commit):
+            if not PACK_GIT_REF_RE.fullmatch(commit) or ".." in commit or commit.startswith("-"):
+                raise _PrepareBadRequest("bad_pack_commit", f"pack {d}: commit must be a hex sha, branch/tag name (no '..'), or empty")
         if d not in seen_dirs:
             seen_dirs.add(d)
             packs.append({"dir": d, "git": git_url, "commit": commit})
@@ -715,8 +1124,8 @@ def _validate_prepare_body(body):
         if not (low.endswith(".safetensors") or low.endswith(".gguf")):
             raise _PrepareBadRequest("unsafe_extension", f"model filename must be .safetensors (or .gguf), got {fname!r}")
         url = item.get("url")
-        if not _is_https_url(url):
-            raise _PrepareBadRequest("bad_model_url", f"model {fname}: url must be https:// (file:// and non-https URLs are rejected)")
+        if not _is_model_url_allowed(url):
+            raise _PrepareBadRequest("bad_model_url", f"model {fname}: url must be https:// or loopback http://127.0.0.1/http://localhost (file:// and other http:// URLs are rejected)")
         try:
             size = int(item.get("size") or 0)
         except (TypeError, ValueError):
@@ -736,9 +1145,17 @@ def _validate_prepare_body(body):
             "sha256": sha,
         })
 
-    hf_token = body.get("hf") or os.environ.get("HF_TOKEN") or ""
+    hf_token = body.get("hf") or body.get("hf_token") or os.environ.get("HF_TOKEN") or ""
     hf_token = str(hf_token) if hf_token else ""
-    return packs, models, hf_token
+    return packs, models, hf_token, check_classes
+
+
+def _prepare_fingerprint(packs, models, check_classes):
+    raw = json.dumps(
+        {"packs": packs, "models": models, "check_classes": list(check_classes or [])},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _find_uv_bin():
@@ -814,28 +1231,29 @@ def _git_out(args, timeout=120):
     return (p.stdout or "").strip()
 
 
-def _install_pack_requirements(pack_dir, venv_py):
+def _install_pack_requirements(pack_dir, venv_py, sidecar=False):
     preq = Path(pack_dir) / "requirements.txt"
     if not preq.is_file():
         return
     filtered = model_downloader.requirements_without_torch(preq.read_text(encoding="utf-8"))
     if not filtered.strip():
         return
-    if not Path(venv_py).exists():
+    if not sidecar and not Path(venv_py).exists():
         raise RuntimeError(f"pack venv python not found at {venv_py}")
     req_fd, req_name = tempfile.mkstemp(prefix="flk-pack-req-", suffix=".txt")
     os.close(req_fd)
     req_out = Path(req_name)
     try:
         req_out.write_text(filtered + "\n", encoding="utf-8")
-        uv = _find_uv_bin()
+        uv = None if sidecar else _find_uv_bin()
         if uv:
             cmd = [uv, "pip", "install", "--python", str(venv_py), "-r", str(req_out)]
         else:
             cmd = [str(venv_py), "-m", "pip", "install", "-r", str(req_out)]
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=2400)
         if p.returncode != 0:
-            raise RuntimeError(f"pip requirements install failed: {(p.stderr or p.stdout or '').strip()[-300:]}")
+            tail = (p.stderr or p.stdout or "").strip()[-600:]
+            raise RuntimeError(f"pip requirements install failed for {Path(pack_dir).name} (exit {p.returncode}): {tail}")
     finally:
         try:
             req_out.unlink(missing_ok=True)
@@ -843,10 +1261,46 @@ def _install_pack_requirements(pack_dir, venv_py):
             pass
 
 
-def _prepare_packs_sync(packs):
+def _git_fetch_pack_ref(dest, commit):
+    if commit:
+        try:
+            _git_out(["-C", str(dest), "fetch", "-q", "origin", commit], timeout=1200)
+            return
+        except RuntimeError:
+            pass
+    _git_out(["-C", str(dest), "fetch", "-q", "--tags", "origin"], timeout=1200)
+
+
+def _git_checkout_pack_ref(dest, commit, fetched=False):
+    fetch_head = Path(dest) / ".git" / "FETCH_HEAD"
+    if fetched and fetch_head.is_file():
+        try:
+            _git_out(["-C", str(dest), "checkout", "-q", "--detach", "FETCH_HEAD"], timeout=300)
+            return
+        except RuntimeError:
+            pass
+    try:
+        _git_out(["-C", str(dest), "checkout", "-q", commit], timeout=300)
+    except RuntimeError:
+        if not fetch_head.is_file():
+            raise
+        _git_out(["-C", str(dest), "checkout", "-q", "--detach", "FETCH_HEAD"], timeout=300)
+
+
+def _pack_target_dirs():
+    if is_sidecar_mode():
+        info = discover_comfy_process(force=True)
+        if not info or not info.get("root"):
+            raise RuntimeError("sidecar: could not discover running ComfyUI process to locate custom_nodes")
+        custom_nodes = Path(info["root"]) / "custom_nodes"
+        venv_py = info.get("exe") or sys.executable or "python3"
+        return custom_nodes, venv_py, True
     flick_root = Path(STATE.volume_mount) / "flick"
-    custom_nodes = flick_root / "comfy" / "custom_nodes"
-    venv_py = flick_root / "venv" / "bin" / "python"
+    return flick_root / "comfy" / "custom_nodes", flick_root / "venv" / "bin" / "python", False
+
+
+def _prepare_packs_sync(packs):
+    custom_nodes, venv_py, sidecar = _pack_target_dirs()
     custom_nodes.mkdir(parents=True, exist_ok=True)
     packs_changed = False
 
@@ -865,32 +1319,38 @@ def _prepare_packs_sync(packs):
 
         if dest.is_dir() and (dest / ".git").exists():
             cur_sha = _git_out(["-C", str(dest), "rev-parse", "HEAD"], timeout=60)
-            if not commit or cur_sha.lower() == commit.lower():
+            if not commit or (HEX_SHA_RE.fullmatch(commit) and cur_sha.lower().startswith(commit.lower())):
                 continue
-            _git_out(["-C", str(dest), "fetch", "-q", "origin"], timeout=1200)
-            _git_out(["-C", str(dest), "checkout", "-q", commit], timeout=300)
-            _install_pack_requirements(dest, venv_py)
-            packs_changed = True
+            _git_fetch_pack_ref(dest, commit)
+            _git_checkout_pack_ref(dest, commit, fetched=True)
+            _install_pack_requirements(dest, venv_py, sidecar=sidecar)
+            new_sha = _git_out(["-C", str(dest), "rev-parse", "HEAD"], timeout=60)
+            if new_sha != cur_sha:
+                packs_changed = True
             continue
 
         if dest.exists():
             raise RuntimeError(f"custom_nodes/{d} exists but is not a git checkout; refusing to overwrite")
 
-        stage_root = Path(tempfile.mkdtemp(prefix="flk-pack-stage-"))
+        stage_root = Path(tempfile.mkdtemp(prefix=".flk-pack-stage-", dir=str(custom_nodes)))
         stage_dest = stage_root / d
         try:
             _git_out(["clone", "-q", git_url, str(stage_dest)], timeout=1200)
             if commit:
-                _git_out(["-C", str(stage_dest), "checkout", "-q", commit], timeout=300)
+                try:
+                    _git_checkout_pack_ref(stage_dest, commit)
+                except RuntimeError:
+                    _git_fetch_pack_ref(stage_dest, commit)
+                    _git_checkout_pack_ref(stage_dest, commit, fetched=True)
             if dest.exists():
                 raise RuntimeError(f"custom_nodes/{d} appeared during install; refusing to overwrite")
             shutil.move(str(stage_dest), str(dest))
         finally:
             try:
-                os.rmdir(stage_root)
+                shutil.rmtree(stage_root, ignore_errors=True)
             except OSError:
                 pass
-        _install_pack_requirements(dest, venv_py)
+        _install_pack_requirements(dest, venv_py, sidecar=sidecar)
         packs_changed = True
     return packs_changed
 
@@ -928,61 +1388,196 @@ def _record_required_packs(packs):
     model_downloader.atomic_write_json(rp_path, merged)
 
 
-def _restart_comfy_and_wait():
-    RESTART_FLAG_FILE.write_text(str(time.time()), encoding="utf-8")
-    deadline = time.time() + 120.0
-    flag_wait_deadline = time.time() + 25.0
+class _PrepareStageError(RuntimeError):
+    def __init__(self, code, detail, state_name="error"):
+        super().__init__(detail)
+        self.code = code
+        self.detail = detail
+        self.state_name = state_name
+
+
+def fetch_object_info_dict(timeout=5):
+    url = STATE.comfy_upstream.rstrip("/") + "/object_info"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            if r.status != 200:
+                return None
+            parsed = json.loads(r.read().decode("utf-8", "replace"))
+            return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def check_classes_present(object_info, expected):
+    expected_list = [c for c in (expected or []) if isinstance(c, str) and c]
+    if not isinstance(object_info, dict):
+        return False, list(expected_list)
+    missing = sorted({c for c in expected_list if c not in object_info})
+    return not missing, missing
+
+
+def verify_check_classes_sync(check_classes, timeout=10):
+    if not check_classes:
+        return True
+    oi = fetch_object_info_dict(timeout=timeout)
+    ok, missing = check_classes_present(oi, check_classes)
+    if not ok:
+        detail_missing = ", ".join(missing) if oi is not None else ", ".join(check_classes)
+        raise _PrepareStageError("missing_classes", f"Missing ComfyUI node classes after prepare: {detail_missing}")
+    return True
+
+
+def _restart_comfy_and_wait(check_classes=None, timeout=120.0, flag_wait=20.0, state_path=None, flag_path=None):
+    check_classes = list(check_classes or [])
+    spath = Path(state_path or COMFY_STATE_FILE)
+    fpath = Path(flag_path or RESTART_FLAG_FILE)
+    old = read_comfy_state(spath)
+    tmp_flag = Path(str(fpath) + ".tmp")
+    tmp_flag.write_text(str(time.time()), encoding="utf-8")
+    os.replace(tmp_flag, fpath)
+
+    start = time.time()
+    deadline = start + float(timeout)
+    flag_wait_deadline = min(deadline, start + float(flag_wait))
     _set_prepare(stage="restarting", percent=92, detail="Restarting ComfyUI to load new node packs…")
     while time.time() < flag_wait_deadline:
         STATE.touch_progress()
-        if not RESTART_FLAG_FILE.exists():
-            time.sleep(3.0)
+        if not fpath.exists():
             break
-        time.sleep(2.0)
+        time.sleep(0.5)
+    if fpath.exists():
+        raise _PrepareStageError(
+            "restart_pending",
+            "ComfyUI restart pending: supervisor did not consume restart flag in time (queue busy or supervisor unresponsive)",
+        )
 
-    comfy_url = "http://127.0.0.1:8188/object_info"
     while time.time() < deadline:
         STATE.touch_progress()
-        try:
-            with urllib.request.urlopen(comfy_url, timeout=5) as r:
-                if r.status == 200:
-                    body = r.read()
-                    try:
-                        parsed = json.loads(body.decode("utf-8", "replace"))
-                    except ValueError:
-                        parsed = None
-                    if isinstance(parsed, dict):
+        cur = read_comfy_state(spath)
+        if not old.get("boot_id") and not old.get("pid"):
+            new_observed = bool(cur.get("boot_id") or cur.get("pid"))
+        else:
+            new_observed = (
+                bool(cur.get("boot_id") and cur.get("boot_id") != old.get("boot_id"))
+                or bool(cur.get("pid") and cur.get("pid") != old.get("pid"))
+                or (cur.get("boot_count") != old.get("boot_count") and bool(cur.get("boot_count")))
+            )
+        if new_observed:
+            oi = fetch_object_info_dict(timeout=5)
+            if isinstance(oi, dict):
+                ok, missing = check_classes_present(oi, check_classes)
+                if not ok:
+                    raise _PrepareStageError("missing_classes", f"Missing ComfyUI node classes after prepare: {', '.join(missing)}")
+                return True
+        time.sleep(0.5)
+    raise _PrepareStageError(
+        "restart_timeout",
+        f"ComfyUI restart timed out after {int(timeout)}s: no new boot observed with /object_info HTTP 200",
+    )
+
+
+def _sidecar_restart_after_packs(packs_changed, check_classes, install_dir=None):
+    check_classes = list(check_classes or [])
+    install_dir = str(install_dir or "custom_nodes")
+    oi_now = fetch_object_info_dict(timeout=5)
+    already_ok = check_classes_present(oi_now, check_classes)[0]
+    if already_ok and not packs_changed and check_classes:
+        return False
+
+    info_before = discover_comfy_process(force=True)
+    pid_before = (info_before or {}).get("pid")
+    manager_ok = False
+    url = STATE.comfy_upstream.rstrip("/") + "/api/manager/reboot"
+    try:
+        req = urllib.request.Request(url, data=b"{}", method="POST", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            manager_ok = r.status in (200, 202, 204)
+    except Exception:
+        manager_ok = False
+
+    if manager_ok:
+        deadline = time.time() + float(SIDECAR_REBOOT_TIMEOUT)
+        went_down = False
+        _set_prepare(stage="restarting", percent=92, detail="Waiting for ComfyUI Manager reboot…")
+        while time.time() < deadline:
+            STATE.touch_progress()
+            oi = fetch_object_info_dict(timeout=3)
+            if oi is None:
+                went_down = True
+            else:
+                info_after = discover_comfy_process(force=True)
+                pid_after = (info_after or {}).get("pid")
+                pid_changed = bool(pid_before and pid_after and pid_after != pid_before)
+                if went_down or pid_changed:
+                    ok, _missing = check_classes_present(oi, check_classes)
+                    if ok:
                         return True
-        except Exception:
-            pass
-        time.sleep(2.0)
-    raise RuntimeError("ComfyUI did not become ready on 127.0.0.1:8188/object_info within 120s after restart")
+            time.sleep(1.0)
+
+    detail = f"Packs installed into {install_dir}; restart this pod's ComfyUI to load them, then click Preflight/Run again"
+    raise _PrepareStageError("manual_restart_required", detail, state_name="manual_restart_required")
 
 
-async def _run_prepare_async(packs, models, hf_token):
+async def _run_prepare_async(packs, models, hf_token, check_classes=None, fingerprint=""):
+    check_classes = list(check_classes or [])
     try:
         STATE.touch_last_seen()
         if models:
             _set_prepare(stage="models", percent=0, detail="Downloading model weights…", error="")
             await asyncio.to_thread(_prepare_models_sync, models, hf_token)
+            if is_sidecar_mode():
+                await asyncio.to_thread(_maybe_sync_sidecar_models, True)
         packs_changed = False
+        packs_dir = None
         if packs:
+            if is_sidecar_mode():
+                packs_dir, _vp, _s = _pack_target_dirs()
             packs_changed = await asyncio.to_thread(_prepare_packs_sync, packs)
+            try:
+                await asyncio.to_thread(_record_required_packs, packs)
+            except OSError:
+                pass
         restarted = False
-        if packs_changed:
-            _record_required_packs(packs)
-            restarted = await asyncio.to_thread(_restart_comfy_and_wait)
+        if is_sidecar_mode():
+            if packs or check_classes:
+                _set_prepare(stage="restarting", percent=90, detail="Checking ComfyUI nodes after pack install…", error="")
+                restarted = await asyncio.to_thread(
+                    _sidecar_restart_after_packs, packs_changed, check_classes, packs_dir or "custom_nodes",
+                )
+            elif check_classes:
+                await asyncio.to_thread(verify_check_classes_sync, check_classes)
+        else:
+            need_boot_restart = bool(packs_changed) or (
+                bool(check_classes) and not check_classes_present(fetch_object_info_dict(timeout=5), check_classes)[0]
+            )
+            if need_boot_restart:
+                restarted = await asyncio.to_thread(_restart_comfy_and_wait, check_classes)
+            elif check_classes:
+                await asyncio.to_thread(verify_check_classes_sync, check_classes)
+        if check_classes:
+            await asyncio.to_thread(verify_check_classes_sync, check_classes)
         with STATE.lock:
             STATE.prepare.update({
                 "state": "done", "percent": 100, "stage": "done",
-                "detail": "Workflow dependencies ready", "error": "", "restarted": bool(restarted),
+                "detail": "Workflow dependencies ready", "error": "", "code": "",
+                "restarted": bool(restarted), "fingerprint": fingerprint or STATE.prepare.get("fingerprint", ""),
+            })
+        STATE.touch_progress()
+    except _PrepareStageError as e:
+        msg = model_downloader.redact_token(e.detail, hf_token)[:600]
+        with STATE.lock:
+            STATE.prepare.update({
+                "state": e.state_name, "stage": e.state_name, "detail": msg,
+                "error": e.code if e.state_name == "manual_restart_required" else msg,
+                "code": e.code,
+                "restarted": bool(STATE.prepare.get("restarted", False)),
             })
         STATE.touch_progress()
     except Exception as e:
         msg = model_downloader.redact_token(str(e) or type(e).__name__, hf_token)[:600]
         with STATE.lock:
             STATE.prepare.update({
-                "state": "error", "stage": "error", "detail": msg, "error": msg,
+                "state": "error", "stage": "error", "detail": msg, "error": msg, "code": "prepare_failed",
                 "restarted": bool(STATE.prepare.get("restarted", False)),
             })
         STATE.touch_progress()
@@ -1017,14 +1612,17 @@ def create_app(state=None):
     # --- gate routes ---
     async def health(req):
         st = STATE.status_snapshot()
+        cs = read_comfy_state()
         return web.json_response({
             "gate": "ok",
+            "ok": True,
             "stage": st.get("stage", "booting"),
             "detail": st.get("detail", ""),
             "percent": st.get("percent", 0),
             "pod_id": os.environ.get("RUNPOD_POD_ID") or "",
-            "fetch": STATE.fetch_snapshot(),
-            "lora_fetch": STATE.lora_snapshot(),
+            "comfy_pid": cs.get("pid"),
+            "comfy_boot_id": cs.get("boot_id", ""),
+            "boot_count": cs.get("boot_count", 0),
         })
 
     async def heartbeat(req):
@@ -1032,7 +1630,10 @@ def create_app(state=None):
         return web.json_response({"ok": True})
 
     async def status(req):
+        if is_sidecar_mode():
+            await asyncio.to_thread(_maybe_sync_sidecar_models, False)
         st = STATE.status_snapshot()
+        cs = read_comfy_state()
         try:
             du = shutil.disk_usage(STATE.volume_mount)
             free_b, total_b = int(du.free), int(du.total)
@@ -1057,6 +1658,9 @@ def create_app(state=None):
             "fetch": STATE.fetch_snapshot(),
             "lora_fetch": STATE.lora_snapshot(),
             "uploads_active": uploads_n,
+            "comfy_pid": cs.get("pid"),
+            "comfy_boot_id": cs.get("boot_id", ""),
+            "boot_count": cs.get("boot_count", 0),
         })
 
     async def files(req):
@@ -1100,7 +1704,7 @@ def create_app(state=None):
             STATE.fetch.update({"state": "running", "percent": 0, "bytesDone": 0, "bytesTotal": 0, "speed": 0.0, "detail": "queued", "error": ""})
             STATE.fetch_ids = list(ids)
         STATE.touch_last_seen()
-        hf_token = body.get("hf") or os.environ.get("HF_TOKEN") or None
+        hf_token = body.get("hf") or body.get("hf_token") or os.environ.get("HF_TOKEN") or None
         if hf_token is not None:
             hf_token = str(hf_token)
         threading.Thread(target=_run_model_fetch, args=(ids, hf_token), daemon=True).start()
@@ -1143,21 +1747,38 @@ def create_app(state=None):
             return _json_error("sha256 must be 64 hex chars or empty", 400)
         token = str(body.get("token") or "")
         job_key = str(body.get("job_key") or vid)
+        cancel_ev = threading.Event()
         with STATE.lock:
             if STATE.lora_fetch.get("state") == "running":
                 return web.json_response({"state": "running", "job_key": STATE.lora_fetch.get("job_key", "")}, status=409)
+            STATE.lora_seq += 1
+            seq = STATE.lora_seq
+            STATE.lora_cancel_event = cancel_ev
             STATE.lora_fetch.update({
                 "state": "running", "job_key": job_key, "percent": 0, "bytesDone": 0, "bytesTotal": expected_size,
-                "speed": 0.0, "error": "", "rel_path": "", "sha256": "", "rel_folder": folder_clean,
+                "speed": 0.0, "error": "", "detail": "", "rel_path": "", "sha256": "", "rel_folder": folder_clean,
             })
         STATE.touch_last_seen()
         write_lora_status_file()
         threading.Thread(
             target=_run_lora_fetch,
-            args=(job_key, vid, site, folder_clean, file_name, dest, expected_size, sha256.lower(), token, rel_path),
+            args=(job_key, vid, site, folder_clean, file_name, dest, expected_size, sha256.lower(), token, rel_path, cancel_ev, seq),
             daemon=True,
         ).start()
         return web.json_response({"state": "running", "job_key": job_key}, status=202)
+
+    async def lora_cancel(req):
+        was_running = False
+        with STATE.lock:
+            if STATE.lora_fetch.get("state") == "running":
+                was_running = True
+                ev = STATE.lora_cancel_event
+                if ev is not None:
+                    ev.set()
+                STATE.lora_seq += 1
+                STATE.lora_fetch.update({"state": "idle", "speed": 0.0, "error": "", "detail": "cancelled"})
+        write_lora_status_file()
+        return web.json_response({"ok": True, "cancelled": bool(was_running)}, status=200)
 
     async def lora_get(req):
         return web.json_response(STATE.lora_snapshot())
@@ -1202,7 +1823,7 @@ def create_app(state=None):
             rel_clean = Path(abs_dir).relative_to(Path(STATE.volume_mount)).as_posix() if os.path.exists(abs_dir) else posixpath.normpath(path.rstrip("/"))
         except ValueError as e:
             return _json_error(str(e) or "invalid path", 400)
-        core_rel = set()
+        core_rel = set(CORE_MODEL_RELPATHS)
         try:
             for m in model_downloader.load_cloud(_HERE / "cloud.json").get("models", []):
                 core_rel.add(f"models/{m['folder'].strip('/')}/{m['match']}")
@@ -1224,7 +1845,7 @@ def create_app(state=None):
                         if not is_dir:
                             if name.endswith((".part", ".part.json", ".sha256", ".uploadpart")):
                                 continue
-                            if not show_all and not name.lower().endswith(".safetensors"):
+                            if not show_all and not name.lower().endswith((".safetensors", ".gguf")):
                                 continue
                         try:
                             st = entry.stat(follow_symlinks=False)
@@ -1265,12 +1886,17 @@ def create_app(state=None):
     async def fs_delete(req):
         body = await _json_body(req) or {}
         is_dir = bool(body.get("is_dir", False))
+        allow_core = bool(body.get("allow_core") or body.get("allow_core_model"))
         try:
             target = safe_volume_rel(body.get("path", ""), allow_trailing=is_dir)
         except ValueError as e:
             return _json_error(str(e) or "invalid path", 400)
         if not os.path.lexists(target):
             return _json_error("not_found", 404)
+        rel_check = posixpath.normpath(str(body.get("path", "")).strip().replace("\\", "/")).rstrip("/")
+        core_hit = rel_check in CORE_MODEL_RELPATHS or (rel_check.endswith(".sha256") and rel_check[:-7] in CORE_MODEL_RELPATHS)
+        if core_hit and not allow_core:
+            return _json_error("core_model_protected", 409, detail="This file is a core model required by the studio. Pass allow_core: true to override.")
         try:
             if is_dir:
                 # os.rmdir ONLY — never shutil.rmtree; non-empty directories stay untouched.
@@ -1348,11 +1974,16 @@ def create_app(state=None):
     async def fs_rename(req):
         body = await _json_body(req) or {}
         overwrite = bool(body.get("overwrite", False))
+        allow_core = bool(body.get("allow_core") or body.get("allow_core_model"))
         try:
             src = safe_volume_rel(body.get("src", ""))
             dst = safe_volume_rel(body.get("dst", ""))
         except ValueError as e:
             return _json_error(str(e) or "invalid path", 400)
+        src_rel = posixpath.normpath(str(body.get("src", "")).strip()).rstrip("/")
+        dst_rel = posixpath.normpath(str(body.get("dst", "")).strip()).rstrip("/")
+        if not allow_core and (src_rel in CORE_MODEL_RELPATHS or dst_rel in CORE_MODEL_RELPATHS):
+            return _json_error("core_model_protected", 409, detail="Source or destination is a core studio model. Pass allow_core: true to override.")
         if not os.path.lexists(src):
             return _json_error("src_not_found", 404)
         if os.path.realpath(dst).startswith(os.path.realpath(src) + os.sep):
@@ -1423,23 +2054,10 @@ def create_app(state=None):
                 return _json_error("volume_full", 507, received_offset=int(cur), free_bytes=int(free_b))
             def do_write():
                 with lk:
-                    fd = os.open(part, os.O_RDWR | os.O_CREAT, 0o644)
-                    try:
-                        cur = int(os.fstat(fd).st_size)
-                        if offset == cur:
-                            os.lseek(fd, offset, os.SEEK_SET)
-                            view = memoryview(data)
-                            written = 0
-                            while written < len(view):
-                                written += os.write(fd, view[written:])
-                            os.fsync(fd)
-                            new_size = int(os.fstat(fd).st_size)
-                            return 200, {"received_offset": new_size}
-                        if offset + len(data) <= cur:
-                            return 200, {"received_offset": cur}
-                        return 409, {"received_offset": cur, "error": "offset_mismatch"}
-                    finally:
-                        os.close(fd)
+                    code, new_size, cur = _write_chunk_at(part, offset, data)
+                    if code == 409:
+                        return 409, {"received_offset": int(cur), "error": "offset_mismatch"}
+                    return 200, {"received_offset": int(new_size)}
 
             status_code, payload = await asyncio.to_thread(do_write)
             if status_code == 200:
@@ -1460,7 +2078,7 @@ def create_app(state=None):
         overwrite = bool(body.get("overwrite", False))
         expected_sha = str(body.get("sha256") or "").strip()
         try:
-            target = safe_models_path(body.get("target_relpath", ""), require_safetensors=True)
+            target = safe_models_path(body.get("target_relpath", ""), require_safetensors=True, allow_gguf=True)
         except ValueError as e:
             return _json_error(str(e) or "invalid target_relpath", 400)
         cur_st = read_commit_state(uid)
@@ -1580,6 +2198,7 @@ def create_app(state=None):
     r.add_post("/flk/fetch", fetch_post)
     r.add_get("/flk/fetch", fetch_get)
     r.add_post("/flk/lora/fetch", lora_post)
+    r.add_post("/flk/lora/cancel", lora_cancel)
     r.add_get("/flk/lora/fetch", lora_get)
     r.add_get("/flk/lora/status", lora_get)
     r.add_get("/flk/loader-list", loader_list)
@@ -1611,7 +2230,7 @@ def create_app(state=None):
         if len(data) > MAX_RAW_CHUNK_BYTES:
             return _json_error("body_too_large", 413)
 
-        base_dir = os.path.join(STATE.volume_mount, "flick", "data", "input", ".uploading")
+        input_root, base_dir, _dest_dir = _input_upload_dirs()
         part = os.path.join(base_dir, f"{uid}.part")
         STATE.op_begin()
         try:
@@ -1620,9 +2239,18 @@ def create_app(state=None):
 
             def do_write():
                 with lk:
+                    cur_size = os.path.getsize(part) if os.path.exists(part) else 0
+                    try:
+                        free_b = int(shutil.disk_usage(base_dir).free)
+                    except OSError:
+                        free_b = UPLOAD_MIN_FREE_BYTES
+                    if free_b < UPLOAD_MIN_FREE_BYTES:
+                        return 507, cur_size, cur_size
                     return _write_chunk_at(part, offset, data)
 
             code, new_size, _cur = await asyncio.to_thread(do_write)
+            if code == 507:
+                return _json_error("volume_full", 507, received_offset=int(new_size), free_bytes=int(shutil.disk_usage(base_dir).free))
             if code == 409:
                 return _json_error("offset_conflict", 409, received_offset=int(new_size))
             free_after = int(shutil.disk_usage(base_dir).free)
@@ -1653,10 +2281,14 @@ def create_app(state=None):
         if ext not in MEDIA_UPLOAD_EXTS:
             return _json_error("unsupported media extension", 400)
 
-        input_root = os.path.join(STATE.volume_mount, "flick", "data", "input")
-        staging = os.path.join(input_root, ".uploading")
+        want_sha = str(
+            body.get("sha256") or req.query.get("sha256") or req.headers.get("X-FLK-SHA256") or ""
+        ).strip().lower()
+        if want_sha and not re.fullmatch(r"[0-9a-f]{64}", want_sha):
+            return _json_error("invalid_sha256", 400, detail="sha256 must be 64 hex chars or empty")
+
+        input_root, staging, dest_dir = _input_upload_dirs()
         part = os.path.join(staging, f"{uid}.part")
-        dest_dir = os.path.join(input_root, "flicklong")
         dest = os.path.join(dest_dir, name)
 
         def do_commit():
@@ -1665,6 +2297,12 @@ def create_app(state=None):
                 if not os.path.isfile(part) or os.path.islink(part) or os.path.getsize(part) <= 0:
                     return None
                 digest = model_downloader.sha256_file(part, on_progress=lambda _n: STATE.touch_progress())
+                if want_sha and digest.lower() != want_sha:
+                    try:
+                        os.unlink(part)
+                    except OSError:
+                        pass
+                    return "sha256_mismatch", digest
                 os.makedirs(dest_dir, exist_ok=True)
                 os.replace(part, dest)
                 size_b = int(os.path.getsize(dest))
@@ -1688,6 +2326,8 @@ def create_app(state=None):
             return _json_error(f"commit failed: {e.strerror or e}", 500)
         if res is None:
             return _json_error("part_not_found_or_empty", 400)
+        if isinstance(res, tuple) and res and res[0] == "sha256_mismatch":
+            return _json_error("sha256_mismatch", 400, detail="Uploaded input media failed SHA-256 verification; partial file removed")
         size_b, digest = res
         STATE.touch_last_seen()
         return web.json_response({
@@ -1695,6 +2335,22 @@ def create_app(state=None):
             "size_bytes": size_b,
             "sha256": digest,
         }, status=200)
+
+    async def input_upload_abort(req):
+        body = await _json_body(req) or {}
+        uid = body.get("upload_id") or req.query.get("upload_id", "")
+        if not isinstance(uid, str) or not INPUT_UPLOAD_ID_RE.fullmatch(uid):
+            return _json_error("invalid upload_id", 400)
+        _root, staging, _dest = _input_upload_dirs()
+        part = os.path.join(staging, f"{uid}.part")
+        lk = STATE.upload_lock("input:" + uid)
+        try:
+            with lk:
+                if os.path.lexists(part):
+                    os.unlink(part)
+        except OSError as e:
+            return _json_error(f"abort failed: {e.strerror or e}", 500)
+        return web.json_response({"ok": True})
 
     async def upload_model_put(req):
         target, err = _model_upload_target(req.query.get("path", ""))
@@ -1719,9 +2375,18 @@ def create_app(state=None):
 
             def do_write():
                 with lk:
+                    cur_size = int(part.stat().st_size) if part.exists() else 0
+                    try:
+                        free_b = int(shutil.disk_usage(str(target.parent)).free)
+                    except OSError:
+                        free_b = UPLOAD_MIN_FREE_BYTES
+                    if free_b < UPLOAD_MIN_FREE_BYTES:
+                        return 507, cur_size, cur_size
                     return _write_chunk_at(part, offset, data)
 
             code, new_size, _cur = await asyncio.to_thread(do_write)
+            if code == 507:
+                return _json_error("volume_full", 507, received_offset=int(new_size))
             if code == 409:
                 return _json_error("offset_conflict", 409, received_offset=int(new_size))
             STATE.touch_last_seen()
@@ -1782,28 +2447,32 @@ def create_app(state=None):
         body = await _json_body(req)
         if body is None:
             return _json_error("json body required", 400)
-        with STATE.lock:
-            if STATE.prepare.get("state") == "running":
-                return web.json_response(dict(STATE.prepare), status=409)
         try:
-            packs, models, hf_token = _validate_prepare_body(body)
+            packs, models, hf_token, check_classes = _validate_prepare_body(body)
         except _PrepareBadRequest as e:
             return _json_error(e.code, 400, detail=e.detail)
+        fp = _prepare_fingerprint(packs, models, check_classes)
         with STATE.lock:
             if STATE.prepare.get("state") == "running":
-                return web.json_response(dict(STATE.prepare), status=409)
+                snap = dict(STATE.prepare)
+                if snap.get("fingerprint") == fp:
+                    return web.json_response(snap, status=200)
+                snap.update({"code": "prepare_busy", "error_code": "prepare_busy", "busy": True})
+                return web.json_response(snap, status=409)
             STATE.prepare.update({
                 "state": "running", "percent": 0, "stage": "starting",
-                "detail": "queued", "error": "", "restarted": False,
+                "detail": "queued", "error": "", "code": "", "restarted": False,
+                "fingerprint": fp,
             })
         STATE.touch_last_seen()
-        task = asyncio.create_task(_run_prepare_async(packs, models, hf_token))
+        task = asyncio.create_task(_run_prepare_async(packs, models, hf_token, check_classes, fp))
         STATE.prepare_task = task
         return web.json_response(_prepare_snapshot(), status=202)
 
     r.add_post("/flk/refresh-loaders", refresh_loaders)
     r.add_put("/flk/input-upload", input_upload_put)
     r.add_post("/flk/input-upload/commit", input_upload_commit)
+    r.add_post("/flk/input-upload/abort", input_upload_abort)
     r.add_put("/flk/upload-model", upload_model_put)
     r.add_post("/flk/upload-model/complete", upload_model_complete)
     r.add_post("/flk/prepare", prepare_post)

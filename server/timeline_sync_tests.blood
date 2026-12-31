@@ -1,0 +1,231 @@
+namespace server
+
+@derive(sql.Row)
+priv struct TlSyncTestMetaRow {
+    pub clip_id: str,
+    pub take_id: str,
+    pub auto_managed: i64,
+    pub manually_edited: i64,
+}
+
+priv fn ts_test_insert_take(id: str, pid: str, shot_id: str, kind: str, path: str, dur: i64) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${id}, ${pid}, ${shot_id}, ${kind}, 'succeeded', 'test take', ${path}, '', '', '', 1, 'test-model', 'local', 0, ${dur}, 1, '', 1000)")?
+}
+
+priv fn ts_test_clip_by_id(id: str) -> TimelineClipRow needs { sql.Db } fails { ApiError } {
+    q_one<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE id = ${id}")?
+}
+
+priv fn ts_test_meta(clip_id: str) -> TlSyncTestMetaRow needs { sql.Db } fails { ApiError } {
+    q_one<TlSyncTestMetaRow>(sql"SELECT clip_id, take_id, auto_managed, manually_edited FROM timeline_clip_meta WHERE clip_id = ${clip_id}")?
+}
+
+priv fn ts_test_project_scene_shot(prefix: str) -> (ProjectRow, SceneRow, ShotRow) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let p = create_project_with_structure(CreateProjectBody { name: "${prefix} Film", act_mode: "preset3" })?
+    let acts = list_acts(p.id)?
+    let init_lines: Vec<LineInput> = Vec.new()
+    init_lines.push(LineInput { kind: "action", text: "Neha crosses the room and lifts the brass compass." })
+    init_lines.push(LineInput { kind: "dialogue", speaker: "NEHA", text: "We leave before sunrise." })
+    let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. SYNC ROOM - DAY" }, init_lines)?
+    let shots = plan_shots_for_scene_full(sc.id, "standard")?
+    assert shots.len() >= 1
+    (p, sc, shots[0].clone())
+}
+
+test "timeline sync is non-destructive and tracks auto vs manual edits" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let (p, sc, s0) = ts_test_project_scene_shot("B4 Sync")?
+        let tkey = timeline_key_str("scene", sc.id)
+        let t1 = "tk_b4_sync_t1"
+        let t2 = "tk_b4_sync_t2"
+        ts_test_insert_take(t1, p.id, s0.id, "video", "/media/b4_t1.mp4", 4000)?
+        ts_test_insert_take(t2, p.id, s0.id, "video", "/media/b4_t2.mp4", 6500)?
+        let _ = q_exec(sql"UPDATE shots SET video_take_id = ${t1}, duration_ms = 5000 WHERE id = ${s0.id}")?
+
+        let _ = auto_edit_timeline_full(tkey, AutoEditBody { scope: "scene", scope_id: sc.id.clone(), use_sketches: true, mode: "rebuild" }, p.id)?
+        let am = q_one<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE timeline_key = ${tkey} AND track = 'main' AND shot_id = ${s0.id}")?
+        assert am.asset_path == "/media/b4_t1.mp4"
+        let am_meta = ts_test_meta(am.id)?
+        assert am_meta.auto_managed == 1 && am_meta.take_id == t1
+
+        let _ = apply_timeline_ops(tkey, TimelineOpsBody { ops: [
+            TimelineOpItem { op: "add", id: "cl_b4_title", track: "title", start_ms: 100, duration_ms: 2000, title: "Opening Card", asset_path: "/media/title.png" },
+            TimelineOpItem { op: "add", id: "cl_b4_music", track: "music", start_ms: 0, duration_ms: 9000, title: "Score", asset_path: "/media/music.wav", kind: "audio" },
+            TimelineOpItem { op: "add", id: "cl_b4_manual_main", track: "main", start_ms: 20000, duration_ms: 1500, title: "Manual insert", asset_path: "/media/manual.mp4", kind: "video" },
+        ] })?
+        let manual_meta = ts_test_meta("cl_b4_manual_main")?
+        assert manual_meta.auto_managed == 0
+
+        let _ = q_exec(sql"UPDATE shots SET video_take_id = ${t2} WHERE id = ${s0.id}")?
+        sync_timeline_shot_clips(s0.id)?
+        let after_single = ts_test_clip_by_id(am.id)?
+        assert after_single.asset_path == "/media/b4_t2.mp4"
+        assert after_single.duration_ms == 6500
+
+        let _ = apply_timeline_ops(tkey, TimelineOpsBody { ops: [
+            TimelineOpItem { op: "update", id: am.id.clone(), track: "main", start_ms: 500, duration_ms: 2345, title: am.title.clone(), asset_path: am.asset_path.clone(), kind: am.kind.clone(), shot_id: s0.id.clone() },
+        ] })?
+        assert ts_test_meta(am.id)?.manually_edited == 1
+
+        let _ = q_exec(sql"UPDATE shots SET video_take_id = ${t1} WHERE id = ${s0.id}")?
+        let sum1 = run_timeline_sync_full(tkey, "scene", sc.id, true, p.id, true)?
+        assert sum1.timeline_key == tkey
+        let after_sync = ts_test_clip_by_id(am.id)?
+        assert after_sync.asset_path == "/media/b4_t1.mp4"
+        assert after_sync.duration_ms == 2345
+        assert after_sync.start_ms == 500
+        let meta_after = ts_test_meta(am.id)?
+        assert meta_after.take_id == t1 && meta_after.manually_edited == 1 && meta_after.auto_managed == 1
+
+        let title_after = ts_test_clip_by_id("cl_b4_title")?
+        assert title_after.duration_ms == 2000 && title_after.start_ms == 100
+        let music_after = ts_test_clip_by_id("cl_b4_music")?
+        assert music_after.duration_ms == 9000
+        let manual_after = ts_test_clip_by_id("cl_b4_manual_main")?
+        assert manual_after.start_ms == 20000 && manual_after.duration_ms == 1500 && manual_after.asset_path == "/media/manual.mp4"
+
+        sync_timeline_shot_clips(s0.id)?
+        let after_single2 = ts_test_clip_by_id(am.id)?
+        assert after_single2.duration_ms == 2345 && after_single2.start_ms == 500
+
+        let via_body = auto_edit_timeline_full(tkey, AutoEditBody { scope: "scene", scope_id: sc.id.clone(), use_sketches: true, mode: "sync" }, p.id)?
+        let sum2 = run_timeline_sync_full(tkey, "scene", sc.id, true, p.id, true)?
+        assert via_body.timeline_key == sum2.timeline_key
+        assert via_body.clips.len() == sum2.payload.clips.len()
+    }
+}
+
+test "detach_take_from_shot clears shot selection and lock flags" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let (p, _sc, s0) = ts_test_project_scene_shot("B4 Detach")?
+        let tf = "tk_b4_detach_f"
+        let tv = "tk_b4_detach_v"
+        ts_test_insert_take(tf, p.id, s0.id, "frame", "/media/b4_f.jpg", 0)?
+        ts_test_insert_take(tv, p.id, s0.id, "video", "/media/b4_v.mp4", 3000)?
+        let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${tf}, lock_frame = 1, video_take_id = ${tv}, lock_video = 1 WHERE id = ${s0.id}")?
+
+        detach_take_from_shot(tf)?
+        let sf = get_shot(s0.id)?
+        assert sf.frame_take_id == "" && sf.lock_frame == 0
+        assert sf.video_take_id == tv && sf.lock_video == 1
+        let tf_take = get_take_by_id(tf)?
+        assert tf_take.shot_id == "" && tf_take.in_use == 0
+
+        detach_take_from_shot(tv)?
+        let sv = get_shot(s0.id)?
+        assert sv.video_take_id == "" && sv.lock_video == 0
+        let tv_take = get_take_by_id(tv)?
+        assert tv_take.shot_id == ""
+    }
+}
+
+test "system asset folders are idempotent and never override custom folders" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "B4 Folders", act_mode: "preset3" })?
+        let id1 = ensure_system_asset_folder(p.id, "sheets")?
+        let id2 = ensure_system_asset_folder(p.id, "sheets")?
+        assert id1 == id2
+        let rows = q_all<AssetFolderRow>(sql"SELECT id, project_id, name, created_ns FROM asset_folders WHERE id = ${id1}")?
+        assert rows.len() == 1
+        assert rows[0].name == "Character Sheets"
+        assert system_asset_folder_name("refs") == "Faces & Character Refs"
+        assert system_asset_folder_name("costumes") == "Costumes"
+        assert asset_category_sys_key_for_take_or_kind("frame", "m", "Neha 3-panel sheet", "") == "sheets"
+        assert asset_category_sys_key_for_take_or_kind("frame", "m", "Close face ref", "") == "refs"
+        assert asset_category_sys_key_for_take_or_kind("audio", "m", "Line", "") == "audio"
+        assert asset_category_sys_key_for_take_or_kind("image", "uploaded", "pic.png", "") == "uploads"
+
+        let aid = "as_b4_unfiled"
+        insert_asset_row(AssetRow {
+            id: aid.clone(), project_id: p.id.clone(), kind: "image", name: "Sheet.png", asset_path: "/media/assets/x.png", thumb_path: "",
+            mime: "image/png", width: 0, height: 0, duration_ms: 0, size_bytes: 0, sha256: "", folder_id: "",
+            favorite: 0, archived: 0, saved: 1, peaks_json: "[]", created_ns: 1,
+        })?
+        auto_file_asset_into_category(aid, p.id, "sheets")?
+        assert asset_select_by_id(aid)?.folder_id == id1
+
+        let _ = q_exec(sql"UPDATE reference_assets SET folder_id = 'afld_custom_keep' WHERE id = ${aid}")?
+        auto_file_asset_into_category(aid, p.id, "refs")?
+        assert asset_select_by_id(aid)?.folder_id == "afld_custom_keep"
+    }
+}
+
+test "script bootstrap creates characters, locations and props idempotently" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "B4 Bootstrap", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let l1: Vec<LineInput> = Vec.new()
+        l1.push(LineInput { kind: "action", text: "Neha holds the brass compass near a flickering lamp." })
+        l1.push(LineInput { kind: "dialogue", speaker: "NEHA", text: "The pier is empty." })
+        l1.push(LineInput { kind: "dialogue", speaker: "ARJUN", text: "Check the boat." })
+        let sc1 = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. OLD LIGHTHOUSE - NIGHT" }, l1)?
+
+        let l2: Vec<LineInput> = Vec.new()
+        l2.push(LineInput { kind: "action", text: "Rain hits the wooden planks of the pier." })
+        l2.push(LineInput { kind: "dialogue", speaker: "NEHA (O.S.)", text: "Over here." })
+        let _sc2 = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. HARBOR PIER - DAY" }, l2)?
+
+        let line_cut = new_id("sl")
+        let _ = q_exec(sql"INSERT INTO script_lines(id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev) VALUES(${line_cut}, ${p.id}, ${sc1.id}, ${sc1.act_id}, 999, 999, 'dialogue', 'CUT TO', 'CUT TO:', '', '', 0, 1)")?
+
+        let b1 = bootstrap_project_from_script_full(p.id, true)?
+        assert b1.characters_created >= 2
+        assert b1.locations_created >= 2
+        assert b1.characters_total == b1.characters_created
+        assert b1.scene_count >= 2 && b1.line_count >= 4
+
+        let chars_after = list_characters(p.id)?
+        let has_neha = false
+        let has_arjun = false
+        for c in chars_after {
+            assert ascii_upper_for_test(c.name) != "CUT TO"
+            if core.low(c.name) == "neha" { has_neha = true }
+            if core.low(c.name) == "arjun" { has_arjun = true }
+        }
+        assert has_neha && has_arjun
+        assert chars_after.len().to_i64() == b1.characters_total
+
+        let locs_after = list_locations(p.id)?
+        let has_light = false
+        let has_pier = false
+        for l in locs_after {
+            if l.name == "Old Lighthouse" { has_light = true }
+            if l.name == "Harbor Pier" { has_pier = true }
+        }
+        assert has_light && has_pier
+
+        let cands = std.json.decode<Vec<BootstrapTestPropCand>>(b1.prop_candidates_json) ?? Vec.new()
+        assert cands.len() >= 2
+        assert b1.props_created >= 2
+
+        let b2 = bootstrap_project_from_script_full(p.id, true)?
+        assert b2.characters_created == 0
+        assert b2.locations_created == 0
+        assert b2.props_created == 0
+
+        sync_scene_reference_cards_for_scene(sc1.id)?
+        let cv = q_one<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE scene_id = ${sc1.id}")?
+        let ref_cards = q_all<NodeRow>(sql"SELECT n.id, n.canvas_id, n.scene_id, n.kind, n.ref_id, n.parent_id, n.x, n.y, n.w, n.h, n.locked, n.title, n.body, n.rev FROM canvas_nodes n INNER JOIN canvas_nodes sec ON sec.id = n.parent_id WHERE n.canvas_id = ${cv.id} AND n.kind = 'character_card' AND sec.title = 'Scene References'")?
+        assert ref_cards.len() >= 1
+        assert ref_cards[0].ref_id != ""
+    }
+}
+
+@derive(std.Json)
+priv struct BootstrapTestPropCand {
+    pub name: str = "",
+    pub count: i64 = 0,
+}
+
+priv fn ascii_upper_for_test(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}

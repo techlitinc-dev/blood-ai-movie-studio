@@ -4,27 +4,70 @@ import {
 } from './pod_common.js';
 import { openPodFilesBrowser } from './pod_files.js';
 
+const KNOWN_FAMILIES = ['h3', 'h3image', 'ltx'];
+
+export function clampLoraStrength(v, fallback = 1) {
+  let n = Number(v);
+  if (!Number.isFinite(n)) n = Number(fallback);
+  if (!Number.isFinite(n)) n = 1;
+  return Math.max(-2, Math.min(2, n));
+}
+
+export function loraStatusMeta(row) {
+  const st = (row && row.status) || '';
+  const pct = Math.min(100, Math.max(0, Number(row && row.progress) || 0));
+  if (st === 'ready') {
+    if (row && Number(row.on_volume) === 0) return { label: 'Ready (not on volume)', cls: 'warn' };
+    return { label: 'ready', cls: 'ok' };
+  }
+  if (st === 'downloading') return { label: `Downloading ${pct}%`, cls: 'info' };
+  if (st === 'importing') {
+    const unv = row && typeof row.error === 'string' && row.error.startsWith('Unverified');
+    return { label: unv ? 'Pending verify' : `Importing ${pct}%`, cls: 'info' };
+  }
+  if (st === 'waiting_pod') return { label: 'Queued — starts pod on wake', cls: 'warn' };
+  if (st === 'missing') return { label: 'Missing on volume', cls: 'warn' };
+  if (st === 'cancelled') return { label: 'Cancelled', cls: 'neutral' };
+  if (st === 'needs_tag') return { label: 'Needs family tag', cls: 'warn' };
+  if (st === 'error') return { label: 'error', cls: 'err' };
+  return { label: st || 'unknown', cls: 'neutral' };
+}
+
+export function loraBrowseButtonMeta(row) {
+  if (!row) return { label: 'Download to pod', disabled: false, action: 'download' };
+  const st = row.status || '';
+  if (st === 'ready') {
+    if (Number(row.on_volume) === 1) return { label: 'In library ✓', disabled: true, action: 'none' };
+    return { label: 'Download to pod', disabled: false, action: 'download' };
+  }
+  if (st === 'downloading') {
+    const pct = Math.min(100, Math.max(0, Number(row.progress) || 0));
+    return { label: `Downloading ${pct}%…`, disabled: true, action: 'none' };
+  }
+  if (st === 'waiting_pod') return { label: 'Queued — starting pod…', disabled: true, action: 'none' };
+  if (st === 'importing') return { label: 'Importing…', disabled: true, action: 'none' };
+  if (st === 'error') return { label: 'Retry download', disabled: false, action: 'retry' };
+  if (st === 'cancelled' || st === 'missing') return { label: 'Download again', disabled: false, action: 'retry' };
+  return { label: 'Download to pod', disabled: false, action: 'download' };
+}
+
+function loraStatusBadge(row) {
+  const m = loraStatusMeta(row);
+  const cls = m.cls === 'neutral' ? 'pc-pill' : `pc-pill ${m.cls}`;
+  return `<span class="${cls}">${esc(m.label)}</span>`;
+}
+
+function familyPill(f) {
+  const known = KNOWN_FAMILIES.includes(f);
+  return `<span class="pc-pill ${known ? 'info' : 'warn'}">${esc(familyLabel(f))}</span>`;
+}
+
 function parseWords(json) {
   if (Array.isArray(json)) return json.map(String).filter(Boolean);
   try {
     const a = JSON.parse(json || '[]');
     return Array.isArray(a) ? a.map(String).filter(Boolean) : [];
   } catch { return []; }
-}
-
-function loraStatusBadge(row) {
-  const st = row.status || '';
-  if (st === 'ready') return '<span class="pc-pill ok">ready</span>';
-  if (st === 'downloading') return `<span class="pc-pill info">downloading ${Number(row.progress) || 0}%</span>`;
-  if (st === 'importing') return `<span class="pc-pill info">importing ${Number(row.progress) || 0}%</span>`;
-  if (st === 'waiting_pod') return '<span class="pc-pill warn">Queued — starts pod on wake</span>';
-  if (st === 'error') return '<span class="pc-pill err">error</span>';
-  return `<span class="pc-pill">${esc(st || 'unknown')}</span>`;
-}
-
-function familyPill(f) {
-  const known = f === 'h3' || f === 'h3image' || f === 'ltx';
-  return `<span class="pc-pill ${known ? 'info' : 'warn'}">${esc(familyLabel(f))}</span>`;
 }
 
 async function patchLoraRow(id, body) {
@@ -34,17 +77,20 @@ async function patchLoraRow(id, body) {
 export function mountLoraStudio(container, opts = {}) {
   ensurePodStyles();
   const baseZ = opts.zIndex || 1000;
+  const tabOpt = opts.initialTab || opts.tab || '';
+  const famOpt = opts.loraFamily || opts.family || '';
   const L = {
-    tab: opts.initialTab || 'library',
+    tab: tabOpt === 'browse' ? 'browse' : 'library',
     rows: [],
     libLoading: false,
     libError: '',
     q: '',
-    family: opts.family || '',
+    family: KNOWN_FAMILIES.includes(famOpt) ? famOpt : '',
     cursor: '1',
     nextCursor: '',
     results: [],
     searching: false,
+    browseLoaded: false,
     browseError: '',
     matureBlock: false,
     urlInput: '',
@@ -54,7 +100,9 @@ export function mountLoraStudio(container, opts = {}) {
     urlMaturePrompt: false,
     mature: !!(S.settings && S.settings.civitai_mature),
     dead: false,
-    showKeyInput: false,
+    showKeyInput: !(S.settings && S.settings.has_civitai_key),
+    dlBusy: {},
+    matureErr: {},
   };
 
   const interval = setInterval(() => {
@@ -68,8 +116,11 @@ export function mountLoraStudio(container, opts = {}) {
   window.addEventListener('flick:loras-changed', onLorasChanged);
 
   async function init() {
-    try { await reloadSettings(); } catch {}
-    L.mature = !!(S.settings && S.settings.civitai_mature);
+    try {
+      await reloadSettings();
+      L.mature = !!(S.settings && S.settings.civitai_mature);
+      if (!(S.settings && S.settings.has_civitai_key)) L.showKeyInput = true;
+    } catch {}
     render();
     await loadLibrary(true);
     if (L.tab === 'browse' && !L.browseLoaded) loadSearch(false);
@@ -89,6 +140,7 @@ export function mountLoraStudio(container, opts = {}) {
     const ae = document.activeElement;
     const editingInside = silent && ae && container.contains(ae) && (ae.tagName === 'INPUT' || ae.tagName === 'SELECT') && ae.closest('[data-lora-lib-list]');
     if (!editingInside) renderLibraryList();
+    syncBrowseButtons();
   }
 
   async function loadSearch(append = false) {
@@ -124,6 +176,22 @@ export function mountLoraStudio(container, opts = {}) {
     renderBrowseResults();
   }
 
+  function findRow(id) {
+    return L.rows.find(r => r.id === id) || null;
+  }
+
+  function findLibRowForItem(it) {
+    if (!it) return null;
+    const site = L.mature ? 'mature' : 'safe';
+    const vid = Number(it.version_id) || 0;
+    if (vid <= 0) return null;
+    const exactId = `cv_${site}_${vid}`;
+    let r = L.rows.find(x => x.id === exactId);
+    if (!r) r = L.rows.find(x => Number(x.version_id) === vid && x.site === site);
+    if (!r) r = L.rows.find(x => Number(x.version_id) === vid);
+    return r || null;
+  }
+
   function libListHtml() {
     if (L.libLoading) return '<div class="pc-muted" style="padding:18px;text-align:center">Loading LoRA library…</div>';
     if (L.libError) return `<div class="pc-note err">${esc(L.libError)}</div>`;
@@ -138,6 +206,9 @@ export function mountLoraStudio(container, opts = {}) {
       const sizeMb = r.size_bytes ? (Number(r.size_bytes) / 1048576).toFixed(1) + ' MB' : '';
       const active = ['downloading', 'importing'].includes(r.status);
       const rel = String(r.rel_path || '').replace(/^models\/loras\//, '');
+      const canCancel = r.status === 'downloading' || r.status === 'waiting_pod';
+      const canRetry = r.status === 'error' || r.status === 'cancelled' || r.status === 'missing';
+      const retryLabel = r.status === 'missing' ? 'Download again' : 'Retry';
       return `<div class="pc-card" data-lora-row="${esc(r.id)}">
         <div class="pc-between" style="margin-bottom:6px">
           <div style="min-width:0">
@@ -148,7 +219,8 @@ export function mountLoraStudio(container, opts = {}) {
         </div>
         ${r.base_model ? `<div class="pc-hint" style="margin-top:0">Base model: ${esc(r.base_model)}</div>` : ''}
         ${active && r.progress ? `<div class="pc-prog" style="margin:6px 0"><i style="width:${Math.min(100, Number(r.progress) || 0)}%"></i></div>` : ''}
-        ${r.status === 'error' && r.error ? `<div class="pc-note err" style="margin:6px 0">${esc(r.error)}</div>` : ''}
+        ${(r.status === 'error' || r.status === 'importing') && r.error ? `<div class="pc-note ${r.status === 'error' ? 'err' : 'warn'}" style="margin:6px 0">${esc(r.error)}</div>` : ''}
+        ${r.status === 'needs_tag' ? `<div class="pc-note warn" style="margin:6px 0">Choose a family tag below (or Auto to identify) so this LoRA can be used in model stacks.</div>` : ''}
         <div class="pc-row pc-muted" style="font-size:11px;gap:10px;margin:4px 0">
           ${sizeMb ? `<span>${sizeMb}</span>` : ''}
           <span>${Number(r.on_volume) === 1 ? 'On shared volume' : 'Not on volume yet'}</span>
@@ -157,9 +229,9 @@ export function mountLoraStudio(container, opts = {}) {
         <div class="pc-row" style="margin:6px 0">
           ${words.length ? words.map(w => `<span class="pc-pill">${esc(w)}</span>`).join('') : '<span class="pc-hint" style="margin:0">No trigger words set</span>'}
         </div>
-        <div class="pc-row" style="margin-top:8px;gap:10px;font-size:11.5px;color:#374151">
+        <div class="pc-row" style="margin:6px 0;gap:10px;font-size:11.5px;color:#374151">
           <label style="display:inline-flex;align-items:center;gap:5px">Strength
-            <input type="number" class="pc-inp" style="width:72px;padding:4px 6px" min="0" max="2" step="0.05" data-ls-strength="${esc(r.id)}" value="${esc(r.default_strength !== undefined ? r.default_strength : 1)}" />
+            <input type="number" class="pc-inp" style="width:72px;padding:4px 6px" min="-2" max="2" step="0.05" data-ls-strength="${esc(r.id)}" value="${esc(r.default_strength !== undefined ? r.default_strength : 1)}" />
           </label>
           <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
             <input type="checkbox" data-ls-auto="${esc(r.id)}" ${Number(r.auto_trigger) !== 0 ? 'checked' : ''} /> Auto-trigger
@@ -169,8 +241,8 @@ export function mountLoraStudio(container, opts = {}) {
           </label>
           <button type="button" class="pc-btn sm" data-ls-save-trig="${esc(r.id)}">Save tags</button>
         </div>
-        <div class="pc-between" style="margin-top:8px;padding-top:8px;border-top:1px solid #f0f2f5">
-          <div class="pc-row" style="font-size:11.5px;color:#4b5563">
+        <div class="pc-between" style="margin-top:8px;padding-top:8px;border-top:1px solid #f0f2f5;flex-wrap:wrap;gap:8px">
+          <div class="pc-row" style="font-size:11.5px;color:#4b5563;flex-wrap:wrap">
             <span>Family tag:</span>
             <select class="pc-sel" style="padding:3px 7px;font-size:11.5px" data-ls-fam="${esc(r.id)}" data-rel="${esc(rel)}">
               <option value="" ${r.family === 'unknown' ? 'selected' : ''}>Auto / identify via Civitai</option>
@@ -178,9 +250,14 @@ export function mountLoraStudio(container, opts = {}) {
               <option value="h3image" ${r.family === 'h3image' ? 'selected' : ''}>MiniMax H3 Image</option>
               <option value="ltx" ${r.family === 'ltx' ? 'selected' : ''}>LTX 2.5</option>
             </select>
-            <span class="pc-hint" style="margin:0">Changing family retags on volume</span>
+            <span class="pc-hint" style="margin:0">Changes library family tag only; file location on volume is unchanged</span>
           </div>
-          <button type="button" class="pc-btn sm danger" data-ls-forget="${esc(r.id)}">Forget from library</button>
+          <div class="pc-row" style="gap:6px">
+            ${r.status === 'needs_tag' ? `<button type="button" class="pc-btn sm" data-ls-tagfocus="${esc(r.id)}">Tag family</button>` : ''}
+            ${canCancel ? `<button type="button" class="pc-btn sm" data-ls-cancel="${esc(r.id)}">Cancel</button>` : ''}
+            ${canRetry ? `<button type="button" class="pc-btn sm primary" data-ls-retry="${esc(r.id)}">${retryLabel}</button>` : ''}
+            <button type="button" class="pc-btn sm danger" data-ls-forget="${esc(r.id)}">Forget from library</button>
+          </div>
         </div>
       </div>`;
     }).join('');
@@ -194,18 +271,13 @@ export function mountLoraStudio(container, opts = {}) {
     bindLibraryRowEvents(box);
   }
 
-  function findRow(id) {
-    return L.rows.find(r => r.id === id) || null;
-  }
-
   function bindLibraryRowEvents(box) {
+    if (!box) return;
     box.querySelectorAll('[data-ls-strength]').forEach(inp => {
       inp.onchange = async () => {
         const row = findRow(inp.dataset.lsStrength);
         if (!row) return;
-        let v = Number(inp.value);
-        if (!Number.isFinite(v)) v = Number(row.default_strength) || 1;
-        v = Math.max(0, Math.min(2, v));
+        const v = clampLoraStrength(inp.value, Number(row.default_strength) || 1);
         inp.value = String(v);
         try {
           const updated = await patchLoraRow(row.id, { default_strength: v });
@@ -245,29 +317,70 @@ export function mountLoraStudio(container, opts = {}) {
       sel.onchange = async () => {
         const row = findRow(sel.dataset.lsFam);
         const fam = sel.value;
-        if (!row || !fam) { renderLibraryList(); return; }
-        const rel = sel.dataset.rel || '';
-        const origFam = row.family;
+        if (!row) { renderLibraryList(); return; }
+        const origFam = row.family === 'unknown' ? '' : row.family;
         sel.disabled = true;
         try {
-          const res = await jfetch('/api/v1/runpod-pod/files/import-lora', {
-            path: 'models/loras/' + rel, family: fam, name: '', trigger_words: [], auto_civitai: true,
-          });
-          if (res && res.ok === false) {
-            toast(res.message || 'Could not retag LoRA — pod may be off and file not hashed yet', true, 6000);
-            sel.disabled = false;
-            renderLibraryList();
-            return;
+          const res = fam
+            ? await patchLoraRow(row.id, { action: 'set_family', family: fam })
+            : await patchLoraRow(row.id, { action: 'retag', family: '' });
+          if (res && res.id) Object.assign(row, res);
+          if (fam) {
+            toast(`Family tag set to ${familyLabel(fam)} (library tag only)`, false, 4200);
+          } else {
+            const msg = res && res.status === 'importing'
+              ? 'Re-identifying LoRA via volume hash — family tag updates shortly'
+              : `Auto-identify finished: ${familyLabel((res && res.family) || 'unknown')}`;
+            toast(msg, false, 4600);
           }
-          row.family = fam;
-          toast(res && res.message ? res.message : `Family set to ${familyLabel(fam)}`, false, 4200);
           window.dispatchEvent(new CustomEvent('flick:loras-changed'));
-          setTimeout(() => loadLibrary(true), 1800);
-          renderLibraryList();
+          await loadLibrary(true);
+          if (!fam) setTimeout(() => loadLibrary(true), 2000);
         } catch (e) {
-          toast(e.message || 'Could not change family tag', true, 5200);
-          sel.value = origFam === 'unknown' ? '' : (origFam || '');
+          toast(e.message || 'Could not change family tag', true, 5600);
+          sel.value = origFam;
           sel.disabled = false;
+          renderLibraryList();
+        }
+      };
+    });
+    box.querySelectorAll('[data-ls-tagfocus]').forEach(btn => {
+      btn.onclick = () => {
+        const sel = box.querySelector(`[data-ls-fam="${CSS.escape(btn.dataset.lsTagfocus)}"]`);
+        if (sel) { sel.focus(); sel.click(); }
+      };
+    });
+    box.querySelectorAll('[data-ls-cancel]').forEach(btn => {
+      btn.onclick = async () => {
+        const row = findRow(btn.dataset.lsCancel);
+        if (!row) return;
+        btn.disabled = true;
+        try {
+          const updated = await patchLoraRow(row.id, { action: 'cancel' });
+          if (updated && updated.id) Object.assign(row, updated);
+          await loadLibrary(true);
+          window.dispatchEvent(new CustomEvent('flick:loras-changed'));
+          toast('LoRA download cancelled');
+        } catch (e) { toast(e.message || 'Could not cancel download', true); btn.disabled = false; }
+      };
+    });
+    box.querySelectorAll('[data-ls-retry]').forEach(btn => {
+      btn.onclick = async () => {
+        const row = findRow(btn.dataset.lsRetry);
+        if (!row) return;
+        btn.disabled = true;
+        const origLabel = btn.textContent;
+        btn.textContent = 'Retrying…';
+        try {
+          const updated = await patchLoraRow(row.id, { action: 'retry' });
+          if (updated && updated.id) Object.assign(row, updated);
+          await loadLibrary(true);
+          window.dispatchEvent(new CustomEvent('flick:loras-changed'));
+          toast(updated && updated.status === 'waiting_pod' ? 'Requeued for pod download' : 'Retry started');
+        } catch (e) {
+          toast(e.message || 'Could not retry LoRA', true, 6000);
+          btn.disabled = false;
+          btn.textContent = origLabel;
         }
       };
     });
@@ -275,22 +388,40 @@ export function mountLoraStudio(container, opts = {}) {
       btn.onclick = async () => {
         const row = findRow(btn.dataset.lsForget);
         if (!row) return;
-        const ok = await confirmOverlay({
+        const choice = await confirmOverlay({
           title: 'Forget this LoRA?',
           zIndex: baseZ + 40,
-          html: `Removes <b>${esc(row.name)}</b> from Flick's LoRA library and generation picker. The <code>.safetensors</code> file on the network volume is kept (delete it from Volume Files if unwanted).`,
+          html: `<div>Removes <b>${esc(row.name || row.file_name)}</b> from library; file stays on volume.</div>
+            <label style="display:flex;align-items:center;gap:6px;margin-top:12px;cursor:pointer">
+              <input type="checkbox" data-forget-del-file /> Also delete .safetensors from volume (requires running pod or S3 configured)
+            </label>`,
           okText: 'Forget LoRA',
           danger: true,
+          onOk: (bodyEl) => {
+            const cb = bodyEl && bodyEl.querySelector('[data-forget-del-file]');
+            return cb && cb.checked ? 'delete' : 'keep';
+          },
         });
-        if (!ok) return;
+        if (!choice) return;
+        const removeFile = choice === 'delete';
         try {
-          await patchLoraRow(row.id, { action: 'forget' });
+          await patchLoraRow(row.id, { action: 'forget', remove_file: removeFile });
           L.rows = L.rows.filter(r => r.id !== row.id);
           renderLibraryList();
-          toast('Removed from LoRA library (volume file kept)');
+          window.dispatchEvent(new CustomEvent('flick:loras-changed'));
+          toast(removeFile ? 'Removed from library; requested volume file deletion' : 'Removed from LoRA library (volume file kept)');
         } catch (e) { toast(e.message || 'Could not forget LoRA', true); }
       };
     });
+  }
+
+  function browseButtonView(it) {
+    if (!it) return { label: 'Download to pod', disabled: true };
+    const key = `${L.mature ? 'mature' : 'safe'}:${Number(it.version_id) || 0}`;
+    if (L.dlBusy[key]) return { label: 'Starting…', disabled: true };
+    if (L.matureErr[key]) return { label: 'Enable mature & retry', disabled: false };
+    const bm = loraBrowseButtonMeta(findLibRowForItem(it));
+    return { label: bm.label, disabled: !!bm.disabled || it.compatible === false };
   }
 
   function browseResultsHtml() {
@@ -308,6 +439,9 @@ export function mountLoraStudio(container, opts = {}) {
         ? `<img src="${esc(it.preview_url)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.style.display='none'" style="width:92px;height:96px;max-height:100px;object-fit:cover;border-radius:7px;border:1px solid #e5e8ee;background:#f2f4f7;flex-shrink:0" />`
         : '';
       const canDl = it.compatible !== false;
+      const bv = browseButtonView(it);
+      const libRow = findLibRowForItem(it);
+      const errNote = libRow && libRow.status === 'error' && libRow.error ? esc(libRow.error) : '';
       return `<div class="pc-card" style="display:flex;gap:12px;align-items:flex-start;margin-bottom:10px">
         ${thumb}
         <div style="flex:1;min-width:0">
@@ -321,9 +455,9 @@ export function mountLoraStudio(container, opts = {}) {
             <div>
               ${!canDl ? `<span class="pc-pill warn">Unsupported base model: ${esc(it.base_model || 'unknown')}</span>` : (it.commercial_use ? `<span class="pc-hint" style="margin:0">${esc(String(it.commercial_use))}</span>` : '')}
             </div>
-            <button type="button" class="pc-btn sm primary" data-b-dl="${i}" ${canDl ? '' : 'disabled'}>${canDl ? 'Download LoRA' : 'Download (unsupported)'}</button>
+            <button type="button" class="pc-btn sm primary" data-b-dl="${i}" ${bv.disabled ? 'disabled' : ''}>${esc(canDl ? bv.label : 'Download (unsupported)')}</button>
           </div>
-          <div class="pc-hint" data-b-dl-msg="${i}"></div>
+          <div class="pc-hint" data-b-dl-msg="${i}">${errNote}</div>
         </div>
       </div>`;
     }).join('');
@@ -338,8 +472,20 @@ export function mountLoraStudio(container, opts = {}) {
     const box = container.querySelector('[data-b-results]');
     if (!box) return;
     box.innerHTML = browseResultsHtml();
+    bindBrowseResultButtons(box);
+  }
+
+  function bindBrowseResultButtons(box) {
+    if (!box) return;
     box.querySelectorAll('[data-b-dl]').forEach(btn => {
-      btn.onclick = () => downloadSearchItem(Number(btn.dataset.bDl), btn);
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.bDl);
+        const it = L.results[idx];
+        if (!it) return;
+        const key = `${L.mature ? 'mature' : 'safe'}:${Number(it.version_id) || 0}`;
+        if (L.matureErr[key]) enableMatureAndRetryDownload(idx);
+        else downloadSearchItem(idx);
+      };
     });
     const moreBtn = box.querySelector('[data-b-more]');
     if (moreBtn) moreBtn.onclick = () => { L.cursor = L.nextCursor || String(Number(L.cursor || '1') + 1); loadSearch(true); };
@@ -354,56 +500,94 @@ export function mountLoraStudio(container, opts = {}) {
     };
   }
 
-  async function downloadSearchItem(idx, btn) {
+  function syncBrowseButtons() {
+    if (L.dead || !container.isConnected || L.tab !== 'browse') return;
+    const box = container.querySelector('[data-b-results]');
+    if (!box) return;
+    box.querySelectorAll('[data-b-dl]').forEach(btn => {
+      const idx = Number(btn.dataset.bDl);
+      const it = L.results[idx];
+      if (!it) return;
+      const canDl = it.compatible !== false;
+      const bv = browseButtonView(it);
+      const label = canDl ? bv.label : 'Download (unsupported)';
+      btn.disabled = bv.disabled;
+      if (btn.textContent !== label) btn.textContent = label;
+      const msgEl = box.querySelector(`[data-b-dl-msg="${idx}"]`);
+      if (msgEl) {
+        const libRow = findLibRowForItem(it);
+        const nextMsg = bv.label === 'Enable mature & retry'
+          ? 'Mature (18+) mode is off — enable mature mode to download from civitai.red.'
+          : (libRow && libRow.status === 'error' && libRow.error ? String(libRow.error) : '');
+        if (msgEl.textContent !== nextMsg) msgEl.textContent = nextMsg;
+      }
+    });
+  }
+
+  async function enableMatureAndRetryDownload(idx) {
     const it = L.results[idx];
-    if (!it || it.compatible === false || btn.disabled) return;
-    btn.disabled = true;
-    btn.textContent = 'Starting…';
+    if (!it) return;
+    const key = `${L.mature ? 'mature' : 'safe'}:${Number(it.version_id) || 0}`;
+    try {
+      await patchSettings({ civitai_mature: true });
+      L.mature = true;
+      delete L.matureErr[key];
+      render();
+      await loadLibrary(true);
+      await downloadSearchItem(idx);
+    } catch (e) {
+      toast(e.message || 'Could not enable mature mode', true, 5200);
+      renderBrowseResults();
+    }
+  }
+
+  async function downloadSearchItem(idx) {
+    const it = L.results[idx];
+    if (!it || it.compatible === false) return;
     const site = L.mature ? 'mature' : 'safe';
+    const key = `${site}:${Number(it.version_id) || 0}`;
+    if (L.dlBusy[key]) return;
+    L.dlBusy[key] = true;
+    delete L.matureErr[key];
+    syncBrowseButtons();
     try {
       const row = await jfetch('/api/v1/runpod-pod/loras/download', {
         model_id: Number(it.model_id),
         version_id: Number(it.version_id) || 0,
-        family: ['h3', 'h3image', 'ltx'].includes(it.family) ? it.family : '',
+        family: KNOWN_FAMILIES.includes(it.family) ? it.family : '',
         site,
         mature_confirm: L.mature ? true : false,
         auto_start_pod: true,
       });
-      const msgEl = container.querySelector(`[data-b-dl-msg="${idx}"]`);
-      if (row && row.status === 'error') {
-        btn.textContent = 'Failed';
-        const em = row.error || 'Download failed';
-        if (msgEl) msgEl.textContent = em;
-        toast(em, true, 6500);
-        return;
+      if (row && row.id) {
+        const pos = L.rows.findIndex(r => r.id === row.id);
+        if (pos >= 0) L.rows[pos] = row;
+        else L.rows.unshift(row);
       }
       const st = (row && row.status) || 'queued';
-      if (st === 'downloading') {
-        btn.textContent = 'Downloading…';
+      if (st === 'error') {
+        toast(row.error || 'Download failed', true, 6500);
+      } else if (st === 'downloading') {
         toast('Downloading LoRA to shared volume via pod gate');
       } else if (st === 'waiting_pod') {
-        btn.textContent = 'Queued (pod will start)';
         toast('Queued — Minimax pod will start to download LoRA to shared volume, then auto-stop when idle. GPU is billed while pod runs.', false, 6500);
+      } else if (st === 'ready') {
+        toast('LoRA is ready in your library on the shared volume');
       } else {
-        btn.textContent = st;
         toast('LoRA added to library (' + st + ')');
       }
-      if (row && row.error && msgEl) msgEl.textContent = row.error;
-      loadLibrary(true);
+      await loadLibrary(true);
       window.dispatchEvent(new CustomEvent('flick:loras-changed'));
     } catch (e) {
       if (e && (e.code === 'mature_mode_off' || (e.status === 400 && /mature/i.test(e.message || '')))) {
-        btn.textContent = 'Enable mature & retry';
-        btn.disabled = false;
-        btn.onclick = async () => {
-          try { await patchSettings({ civitai_mature: true }); L.mature = true; render(); } catch (err) { toast(err.message, true); }
-        };
-        toast(e.message || 'Mature mode is off', true, 5200);
-        return;
+        L.matureErr[key] = true;
+        toast(e.message || 'Mature mode is off — enable 18+ mode to download this LoRA', true, 5600);
+      } else {
+        toast(e.message || 'Could not start LoRA download', true, 6500);
       }
-      toast(e.message || 'Could not start LoRA download', true, 6500);
-      btn.textContent = 'Download LoRA';
-      btn.disabled = false;
+    } finally {
+      delete L.dlBusy[key];
+      syncBrowseButtons();
     }
   }
 
@@ -503,13 +687,13 @@ export function mountLoraStudio(container, opts = {}) {
           <div class="pc-row" style="gap:10px">
             <b style="font-size:12.5px">Civitai API key</b>
             ${st.has_civitai_key ? '<span class="pc-pill ok">Saved in Settings</span>' : '<span class="pc-pill warn">Not set — required for downloads</span>'}
-            <button type="button" class="pc-btn sm" data-ls-key-toggle>${L.showKeyInput || !st.has_civitai_key ? 'Hide key field' : 'Set / replace key'}</button>
+            <button type="button" class="pc-btn sm" data-ls-key-toggle>${L.showKeyInput ? 'Hide key field' : (st.has_civitai_key ? 'Show key field' : 'Add Civitai key')}</button>
           </div>
           <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:#374151;cursor:pointer" title="Enables mature 18+ search on civitai.red; safe mode searches civitai.com with NSFW filters">
             <input type="checkbox" data-ls-mature-toggle ${L.mature ? 'checked' : ''} /> Show mature (18+) on civitai.red
           </label>
         </div>
-        <div data-ls-key-row style="display:${L.showKeyInput || !st.has_civitai_key ? 'flex' : 'none'};margin-top:8px;gap:8px;align-items:center;flex-wrap:wrap">
+        <div data-ls-key-row style="display:${L.showKeyInput ? 'flex' : 'none'};margin-top:8px;gap:8px;align-items:center;flex-wrap:wrap">
           <input type="password" class="pc-inp" data-ls-civ-key placeholder="Civitai API key (from Civitai → Account settings → API keys)" style="flex:1;min-width:220px" autocomplete="off" />
           <button type="button" class="pc-btn sm primary" data-ls-civ-save>Save Civitai key</button>
         </div>
@@ -525,10 +709,10 @@ export function mountLoraStudio(container, opts = {}) {
       </div>
 
       ${L.tab === 'library' ? `
-        <div class="pc-row" style="margin-bottom:10px">
+        <div class="pc-row" style="margin-bottom:10px;flex-wrap:wrap">
           <button type="button" class="pc-btn sm" data-ls-refresh>Refresh library</button>
-          <button type="button" class="pc-btn sm" data-ls-sync>Sync with network volume</button>
-          <span class="pc-hint" style="margin:0">Ready LoRAs with a matching family appear in pod model LoRA stack pickers.</span>
+          <button type="button" class="pc-btn sm" data-ls-sync title="Checks ready files on volume (marks missing ones Missing on volume without re-downloading), imports new volume LoRAs, and retries error rows with known family. Never touches Missing or Cancelled rows.">Sync volume &amp; status</button>
+          <span class="pc-hint" style="margin:0">Sync checks volume files, imports new ones and retries errors — Missing/Cancelled stay untouched. Ready tagged LoRAs appear in stack pickers.</span>
         </div>
         <div data-lora-lib-list>${libListHtml()}</div>
       ` : `
@@ -565,6 +749,10 @@ export function mountLoraStudio(container, opts = {}) {
       `}`;
     bindEvents();
     renderUrlBanner();
+    if (L.tab === 'browse') {
+      bindBrowseResultButtons(container.querySelector('[data-b-results]'));
+      syncBrowseButtons();
+    }
   }
 
   function bindEvents() {
@@ -574,6 +762,7 @@ export function mountLoraStudio(container, opts = {}) {
         render();
         if (L.tab === 'library') loadLibrary(true);
         else if (!L.browseLoaded && !L.searching) loadSearch(false);
+        else syncBrowseButtons();
       };
     });
     const keyTog = container.querySelector('[data-ls-key-toggle]');
@@ -643,11 +832,12 @@ export function mountLoraStudio(container, opts = {}) {
           const res = await jfetch('/api/v1/runpod-pod/loras/sync-volume', {});
           if (res && Array.isArray(res.items)) L.rows = res.items;
           else await loadLibrary(true);
-          toast(res && res.message ? res.message : 'LoRA library synced with volume');
+          toast(res && res.message ? res.message : 'LoRA library synced with volume', false, 6500);
           renderLibraryList();
+          window.dispatchEvent(new CustomEvent('flick:loras-changed'));
         } catch (e) { toast(e.message || 'Volume sync failed', true, 5200); }
         sBtn.disabled = false;
-        sBtn.textContent = 'Sync with network volume';
+        sBtn.textContent = 'Sync volume & status';
       };
       bindLibraryRowEvents(container.querySelector('[data-lora-lib-list]') || container);
     } else {
@@ -673,7 +863,12 @@ export function mountLoraStudio(container, opts = {}) {
   init();
   return {
     refresh: () => loadLibrary(false),
-    openTab: (t) => { L.tab = t; render(); if (t === 'library') loadLibrary(true); },
+    openTab: (t) => {
+      L.tab = t === 'browse' ? 'browse' : 'library';
+      render();
+      if (L.tab === 'library') loadLibrary(true);
+      else if (!L.browseLoaded && !L.searching) loadSearch(false);
+    },
     destroy: () => {
       L.dead = true;
       clearInterval(interval);
@@ -696,7 +891,7 @@ export function openLoraStudio(opts = {}) {
       if (opts.onClose) { try { opts.onClose(); } catch {} }
     },
   });
-  const m = mountLoraStudio(ov.body, { ...opts, zIndex: z });
+  const m = mountLoraStudio(ov.body, { ...opts, zIndex: z, initialTab: opts.initialTab || opts.tab || 'library' });
   return { close: () => ov.close(), refresh: () => m.refresh(), openTab: t => m.openTab(t) };
 }
 
@@ -705,14 +900,14 @@ export function openLoraStackPicker(currentFamily, currentStack, onChange, opts 
   const z = opts.zIndex || 1010;
   const fam = currentFamily || 'h3image';
   const cap = fam === 'h3image' ? 4 : 3;
-  let stack = Array.isArray(currentStack) ? currentStack.map(s => ({ ...s })) : [];
+  let stack = Array.isArray(currentStack) ? currentStack.map(s => ({ ...s, strength: clampLoraStrength(s.strength, 1) })) : [];
   let lib = [];
   let loading = true;
   let error = '';
 
   const ov = openOverlay({
     title: `Add LoRA to stack (${familyLabel(fam)})`,
-    subtitle: `Up to ${cap} ready ${familyLabel(fam)} LoRAs can be chained on this generation. Strength is per-model.`,
+    subtitle: `Up to ${cap} ready ${familyLabel(fam)} LoRAs can be chained on this generation. Strength is per-model (-2 to 2).`,
     zIndex: z,
     width: 'min(720px, 95vw)',
     maxWidth: '760px',
@@ -722,7 +917,7 @@ export function openLoraStackPicker(currentFamily, currentStack, onChange, opts 
   });
 
   const emit = () => {
-    const clean = stack.map(s => ({ lora_id: s.lora_id, strength: Number(s.strength), family: s.family || fam, ...(s.name ? { name: s.name } : {}) }));
+    const clean = stack.map(s => ({ lora_id: s.lora_id, strength: clampLoraStrength(s.strength, 1), family: s.family || fam, ...(s.name ? { name: s.name } : {}) }));
     if (typeof onChange === 'function') onChange(clean);
   };
 
@@ -744,7 +939,7 @@ export function openLoraStackPicker(currentFamily, currentStack, onChange, opts 
     const body = ov.body;
     if (!body.isConnected) return;
     const matching = lib.filter(r => r.status === 'ready' && r.family === fam);
-    const unknown = lib.filter(r => r.status === 'ready' && (r.family === 'unknown' || !r.family));
+    const unknown = lib.filter(r => (r.status === 'ready' || r.status === 'needs_tag') && (r.family === 'unknown' || !r.family));
     let html = `<div class="pc-row" style="margin-bottom:10px">
       <button type="button" class="pc-btn sm primary" data-sp-browse>Browse Civitai / Upload…</button>
       <button type="button" class="pc-btn sm" data-sp-open-studio>Open LoRA Studio</button>
@@ -759,12 +954,16 @@ export function openLoraStackPicker(currentFamily, currentStack, onChange, opts 
       }
       for (const r of matching) {
         const inStack = stack.some(s => s.lora_id === r.id);
+        const sItem = inStack ? stack.find(s => s.lora_id === r.id) : null;
         const words = parseWords(r.trigger_words_json).slice(0, 6);
         html += `<div class="pc-card" style="margin-bottom:8px;padding:10px 12px">
           <div class="pc-between">
             <div style="min-width:0"><b style="font-size:12.5px">${esc(r.name || r.file_name)}</b> ${r.version_name ? `<span class="pc-muted">· ${esc(r.version_name)}</span>` : ''}</div>
             <div class="pc-row">
-              ${inStack ? '<span class="pc-pill ok">Added ✓</span><button type="button" class="pc-btn sm" data-sp-remove="' + esc(r.id) + '">Remove</button>'
+              ${inStack
+                ? `<label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#374151">Strength
+                     <input type="number" class="pc-inp" style="width:76px;padding:3px 6px" min="-2" max="2" step="0.05" data-sp-strength="${esc(r.id)}" value="${esc(String(sItem ? sItem.strength : 1))}" />
+                   </label><span class="pc-pill ok">Added ✓</span><button type="button" class="pc-btn sm" data-sp-remove="${esc(r.id)}">Remove</button>`
                 : `<button type="button" class="pc-btn sm primary" data-sp-add="${esc(r.id)}">+ Add</button>`}
             </div>
           </div>
@@ -788,9 +987,21 @@ export function openLoraStackPicker(currentFamily, currentStack, onChange, opts 
         if (!r) return;
         if (stack.some(s => s.lora_id === r.id)) { toast('Already in the LoRA stack'); return; }
         if (stack.length >= cap) { toast(`Maximum ${cap} LoRAs allowed in the stack for ${familyLabel(fam)}`, true); return; }
-        stack.push({ lora_id: r.id, strength: Number(r.default_strength ?? 1), name: r.name || r.file_name });
+        const ds = Number(r.default_strength ?? 1);
+        const defStrength = Number.isFinite(ds) ? Math.max(0, Math.min(2, ds)) : 1;
+        stack.push({ lora_id: r.id, strength: defStrength, family: fam, name: r.name || r.file_name });
         emit();
         renderList();
+      };
+    });
+    body.querySelectorAll('[data-sp-strength]').forEach(inp => {
+      inp.onchange = () => {
+        const it = stack.find(s => s.lora_id === inp.dataset.spStrength);
+        if (!it) return;
+        const v = clampLoraStrength(inp.value, Number(it.strength));
+        inp.value = String(v);
+        it.strength = v;
+        emit();
       };
     });
     body.querySelectorAll('[data-sp-remove]').forEach(b => {
@@ -801,9 +1012,9 @@ export function openLoraStackPicker(currentFamily, currentStack, onChange, opts 
       };
     });
     const br = body.querySelector('[data-sp-browse]');
-    if (br) br.onclick = () => openLoraStudio({ zIndex: z + 10, onClose: () => load() });
+    if (br) br.onclick = () => openLoraStudio({ zIndex: z + 10, loraFamily: fam, initialTab: 'browse', tab: 'browse', onClose: () => load() });
     const os = body.querySelector('[data-sp-open-studio]');
-    if (os) os.onclick = () => openLoraStudio({ zIndex: z + 10, onClose: () => load() });
+    if (os) os.onclick = () => openLoraStudio({ zIndex: z + 10, initialTab: 'library', tab: 'library', onClose: () => load() });
     const done = body.querySelector('[data-sp-done]');
     if (done) done.onclick = () => ov.close();
   }

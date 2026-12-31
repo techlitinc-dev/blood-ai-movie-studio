@@ -141,6 +141,17 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Post, "/api/v1/gnm/captures", 567)?
         b.add(.Post, "/api/v1/gnm/stage-models", 568)?
         b.add(.Get, "/api/v1/gnm/stage-models/{projectId}", 569)?
+        b.add(.Post, "/api/v1/projects/{id}/bootstrap-from-script", 570)?
+        b.add(.Post, "/api/v1/scenes/{id}/sync-reference-cards", 571)?
+        b.add(.Get, "/api/v1/projects/{id}/director-prefs", 572)?
+        b.add(.Post, "/api/v1/projects/{id}/director-prefs", 573)?
+        b.add(.Post, "/api/v1/characters/{id}/canon", 574)?
+        b.add(.Post, "/api/v1/costumes/{id}/image", 575)?
+        b.add(.Post, "/api/v1/projects/{id}/timeline/sync", 576)?
+        b.add(.Post, "/api/v1/generations/preflight-refs", 577)?
+        b.add(.Post, "/api/v1/projects/{id}/scene-wardrobe", 578)?
+        b.add(.Post, "/api/v1/nodes/locate", 579)?
+        b.add(.Post, "/api/v1/shots/{id}/cast", 580)?
 
         b.add(.Get, "/api/v1/projects/{id}/story-doc", 370)?
         b.add(.Post, "/api/v1/projects/{id}/story-blocks", 371)?
@@ -279,8 +290,29 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
 
     fn handle(mut req: http.Request) -> http.Response {
         let rid = req.route_id()
+        let path = std.text.from_utf8_slice(req.path()) ?? "/"
+        if auth_gate_enabled_flag() {
+            if path.starts_with("/api/v1/auth/") {
+                return handle_auth_endpoint(path, mut req)
+            }
+            if path == "/" || path == "/landing" || path == "/landing.html" || path == "/login" {
+                if path == "/login" && auth_is_authenticated(req) { return auth_redirect_response("/studio") }
+                return serve_landing_html()
+            }
+            if path == "/studio/" {
+                return auth_redirect_response("/studio")
+            }
+            if auth_path_requires_session(path) && !auth_is_authenticated(req) {
+                if auth_should_reject_as_api(path) {
+                    return auth_unauthorized_response()
+                }
+                return auth_redirect_response("/?login=1")
+            }
+            if path == "/studio" || path == "/index.html" {
+                return serve_studio_index_html()
+            }
+        }
         if rid == http.NO_ROUTE {
-            let path = std.text.from_utf8_slice(req.path()) ?? "/"
             let range_h = req.header("Range") ?? ""
             if path.starts_with("/media/") {
                 return serve_media_url(path[7..].clone(), range_h)

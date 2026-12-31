@@ -1,0 +1,388 @@
+namespace server
+
+@derive(std.Json)
+priv struct AgentEasyFnProbe {
+    pub name: str = "",
+}
+
+@derive(std.Json)
+priv struct AgentEasyToolProbe {
+    pub function: AgentEasyFnProbe = AgentEasyFnProbe {},
+}
+
+@derive(std.Json)
+priv struct AgentEasyAsstProbe {
+    pub role: str = "",
+    pub reasoning: str = "",
+    pub tool_calls: Vec<LlmToolCallItem> = [],
+}
+
+@derive(sql.Row)
+priv struct AgentEasyCastRow {
+    pub character_id: str,
+}
+
+priv struct AgentEasyFixture {
+    pub pid: str,
+    pub act_id: str,
+    pub scene_id: str,
+    pub shot1_id: str,
+    pub shot2_id: str,
+}
+
+priv fn agent_easy_insert_shot(pid: str, act_id: str, sc_id: str, num: i64) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let sid = new_id("sh")
+    let row = ShotRow {
+        id: sid.clone(), project_id: pid.clone(), act_id: act_id.clone(), scene_id: sc_id.clone(),
+        film_ord: num * 1000, shot_number: num, description: "Original description", purpose: "", status: "todo",
+        size: "medium", angle: "eye_level", focal_mm: 50, aperture_tenths: 28, move_kind: "static", move_speed: "slow",
+        duration_ms: 5000, key_dir: "soft left key", kelvin: 3200, light_mood: "neutral", light_quality: "soft",
+        composition: "centered", mood: "quiet", dialogue: "", line_ids_json: "[]", sound: "", prompt_override: "",
+        frame_take_id: "", video_take_id: "", sketch_take_id: "", lock_sketch: 0, lock_frame: 0, lock_video: 0,
+        subject: "Ada", action: "Ada waits", axis_side: "", rev: 1,
+    }
+    let _ = q_exec(insert_shot_row_q(row))?
+    sid
+}
+
+priv fn agent_easy_insert_take(tid: str, pid: str, shot_id: str, kind: str, status: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = now_ns()
+    let row = TakeRow {
+        id: tid.clone(), project_id: pid.clone(), shot_id: shot_id.clone(), kind: kind.clone(), status: status.clone(),
+        label: "Test take ${tid}", asset_path: "/media/agent_easy_test.png", thumb_path: "", prompt: "test", negative_prompt: "",
+        seed: 7, model: "studio_concept", provider: "local",
+        cost_cents: 0, duration_ms: 4000, in_use: 0, error: "", created_ns: now,
+    }
+    let _ = q_exec(take_insert_q(row))?
+}
+
+priv fn agent_easy_seed_fixture() -> AgentEasyFixture needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    run_migrations()?
+    let p = create_project_with_structure(CreateProjectBody { name: "B5 Agent Easy Film", act_mode: "count", act_count: 1 })?
+    let acts = list_acts(p.id)?
+    let act_id = acts[0].id.clone()
+    let sc = create_scene_full(p.id, CreateSceneBody { act_id: act_id.clone(), heading: "INT. TEST ROOM - NIGHT" }, Vec.new())?
+    let _ = q_exec(sql"UPDATE projects SET active_scene_id = ${sc.id}, active_act_id = ${act_id} WHERE id = ${p.id}")?
+    let s1 = agent_easy_insert_shot(p.id, act_id, sc.id, 1)?
+    let s2 = agent_easy_insert_shot(p.id, act_id, sc.id, 2)?
+    AgentEasyFixture { pid: p.id.clone(), act_id: act_id, scene_id: sc.id.clone(), shot1_id: s1, shot2_id: s2 }
+}
+
+priv fn agent_easy_tool_ids_from_json(json_str: str) -> Vec<str> {
+    let v: Vec<AgentEasyToolProbe> = std.json.decode<Vec<AgentEasyToolProbe>>(json_str) ?? Vec.new()
+    let names: Vec<str> = Vec.new()
+    for t in v { names.push(t.function.name.clone()) }
+    names
+}
+
+priv fn agent_easy_check_pairs_ok(msgs: [str]) -> bool {
+    let known_tc_ids: Vec<str> = Vec.new()
+    for m in msgs {
+        let role = hist_msg_role(m)
+        if role == "assistant" {
+            for id in hist_tool_call_ids(m) { known_tc_ids.push(id.clone()) }
+        }
+        if role == "tool" {
+            let tid = hist_tool_result_id(m)
+            if tid.is_empty() || !known_tc_ids.contains(tid) { return false }
+        }
+    }
+    true
+}
+
+priv fn agent_easy_req_body(rq: http.ClientRequest) -> str {
+    match rq.body.clone() {
+        http.ClientBody.Json { data } => data,
+        http.ClientBody.Text { data } => data,
+        _ => "",
+    }
+}
+
+test "Slash command normalizer maps quick commands and respects command word boundaries" {
+    assert is_director_slash_command("/plan shots for scene 2")
+    assert is_director_slash_command("  /cut  ")
+    assert !is_director_slash_command("/plant trees")
+    assert !is_director_slash_command("plan shots for scene 2")
+    assert normalize_director_slash_command("/plan shots for scene 2") == "plan shots for scene 2"
+    assert normalize_director_slash_command("/plan") == "plan shots"
+    assert normalize_director_slash_command("/lighting moodier") == "lighting moodier"
+    assert normalize_director_slash_command("/lens 85mm") == "lens 85mm"
+    assert normalize_director_slash_command("/tighten") == "tighten dialogue"
+    assert normalize_director_slash_command("/continuity") == "continuity"
+    assert normalize_director_slash_command("/tidy") == "tidy canvas"
+    assert normalize_director_slash_command("/animate") == "animate all shots in this scene"
+    assert normalize_director_slash_command("/storyboard") == "make storyboard"
+    assert normalize_director_slash_command("/cut") == "auto edit"
+    assert normalize_director_slash_command("plan shots for scene 2") == "plan shots for scene 2"
+}
+
+test "New tool arg structs decode partial JSON with defaults and catalog is valid JSON with unique tools" {
+    let a_char = jdec<ArgsCreateCharacterTool>(r#"{"name":"Ada"}"#)?
+    assert a_char.name == "Ada" && a_char.role_tier == "supporting" && a_char.appearance == "" && a_char.age == ""
+    let a_cast = jdec<ArgsSetShotCastTool>(r#"{"shot_id":"s1"}"#)?
+    assert a_cast.shot_id == "s1" && a_cast.character_ids.len() == 0
+    let a_spec = jdec<ArgsUpdateShotSpecTool>(r#"{"shot_id":"sh1","focal_mm":85}"#)?
+    assert a_spec.focal_mm == 85 && a_spec.size == "" && a_spec.duration_ms == 0 && a_spec.prompt_override == ""
+    let a_lock = jdec<ArgsLockIdentityTool>(r#"{"character_id":"c1"}"#)?
+    assert a_lock.locked && a_lock.face_path == "" && a_lock.body_ref_path == ""
+    let a_take = jdec<ArgsSelectTakeTool>(r#"{"shot_id":"sh1","take_id":"tk1"}"#)?
+    assert a_take.lock
+    let a_wd = jdec<ArgsWardrobeTool>(r#"{"costume_id":"cos1","scene_id":"sc1","character_id":"c1"}"#)?
+    assert a_wd.act_id.is_empty() && a_wd.scene_id == "sc1"
+    let a_loc = jdec<ArgsCreateLocationTool>(r#"{"name":"Pier"}"#)?
+    assert a_loc.kind == "interior" && a_loc.canonical_block.is_empty()
+
+    let names = agent_easy_tool_ids_from_json(llm_tools_catalog_json())
+    assert names.len() >= 26
+    let expected_new = ["create_character", "create_location", "create_prop", "update_shot_spec", "set_shot_cast", "select_shot_take", "lock_character_identity", "set_wardrobe_costume", "run_continuity_check", "sync_scene_cut", "list_scene_shots", "apply_lens_pass"]
+    for en in expected_new {
+        assert names.contains(en)
+        let mut_cnt: u64 = 0
+        for n in names {
+            if n == en { mut_cnt += 1 }
+        }
+        assert mut_cnt == 1
+    }
+}
+
+test "History sanitizer keeps whole tool turn groups and drops orphans on tiny windows" {
+    let u1 = simple_text_msg_json("user", "first question")
+    let a1 = r#"{"role":"assistant","content":null,"tool_calls":[{"id":"tc1","type":"function","function":{"name":"list_characters","arguments":"{}"}},{"id":"tc2","type":"function","function":{"name":"list_characters","arguments":"{}"}}]}"#
+    let t1 = jenc(LlmToolMsgOut { tool_call_id: "tc1", content: "{\"ok\":true}" })
+    let t2 = jenc(LlmToolMsgOut { tool_call_id: "tc2", content: "{\"ok\":true}" })
+    let u2 = simple_text_msg_json("user", "second question")
+    let a2 = r#"{"role":"assistant","content":null,"tool_calls":[{"id":"tc3","type":"function","function":{"name":"list_scene_shots","arguments":"{\"scene_id\":\"s\"}"}}]}"#
+    let t3 = jenc(LlmToolMsgOut { tool_call_id: "tc3", content: "[1,2]" })
+    let orphan = jenc(LlmToolMsgOut { tool_call_id: "tc_old", content: "orphan" })
+
+    let input: Vec<str> = Vec.new()
+    input.push(orphan)
+    input.push(u1)
+    input.push(a1)
+    input.push(t1)
+    input.push(t2)
+    input.push(u2)
+    input.push(a2)
+    input.push(t3)
+
+    let all_clean = sanitize_tool_history_pairs(input.view_of(), 16, 100000)
+    assert all_clean.len() == 7
+    assert agent_easy_check_pairs_ok(all_clean.view_of())
+
+    let one_group = sanitize_tool_history_pairs(input.view_of(), 1, 100000)
+    assert one_group.len() == 2
+    assert hist_msg_role(one_group[0]) == "assistant"
+    assert hist_msg_role(one_group[1]) == "tool"
+    assert agent_easy_check_pairs_ok(one_group.view_of())
+
+    let tight_chars = sanitize_tool_history_pairs(input.view_of(), 10, 90)
+    assert agent_easy_check_pairs_ok(tight_chars.view_of())
+    for m in tight_chars { assert hist_msg_role(m) != "tool" }
+
+    let tiny_budget = sanitize_tool_history_pairs(input.view_of(), 4, 2)
+    assert tiny_budget.len() == 0
+
+    let incomplete_tc = r#"{"role":"assistant","content":null,"tool_calls":[{"id":"tc_unanswered","type":"function","function":{"name":"plan_shots","arguments":"{}"}}]}"#
+    let partial_in: Vec<str> = Vec.new()
+    partial_in.push(simple_text_msg_json("user", "hi"))
+    partial_in.push(incomplete_tc)
+    let partial_out = sanitize_tool_history_pairs(partial_in.view_of(), 8, 100000)
+    assert partial_out.len() == 1
+    assert hist_msg_role(partial_out[0]) == "user"
+}
+
+test "LLM request builder sets max_tokens and OpenRouter reasoning effort and assistant tool msg preserves reasoning" {
+    let msgs: Vec<str> = Vec.new()
+    msgs.push(simple_text_msg_json("system", "sys"))
+    msgs.push(simple_text_msg_json("user", "hello"))
+    let or_body = build_llm_tools_request_body(msgs.view_of(), "moonshotai/kimi-k3.2-flash", 8192, "low", true)
+    assert or_body.contains("\"max_tokens\":8192")
+    assert or_body.contains("\"reasoning\":{\"effort\":\"low\"}")
+    assert !or_body.contains("parallel_tool_calls")
+
+    let plain_body = build_llm_tools_request_body(msgs.view_of(), "gpt-4o-mini", 0, "none", false)
+    assert plain_body.contains("\"max_tokens\":4096")
+    assert !plain_body.contains("\"reasoning\"")
+
+    let bad_eff_body = build_llm_tools_request_body(msgs.view_of(), "m", 100, "none", true)
+    assert bad_eff_body.contains("\"reasoning\":{\"effort\":\"medium\"}")
+
+    let raw_resp = r#"{"choices":[{"message":{"content":null,"reasoning":"step-by-step thought","reasoning_details":[{"type":"reasoning.text","text":"step-by-step thought","signature":"sig123"}],"tool_calls":[{"id":"call_r1","type":"function","function":{"name":"list_characters","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#
+    let bytes_v = std.bytes.of_str(raw_resp)
+    let rd_raw = extract_reasoning_details_raw(bytes_v.view_of(), 0)
+    assert rd_raw.contains("\"signature\":\"sig123\"")
+    let resp_p: LlmToolsResp = std.json.decode<LlmToolsResp>(raw_resp) ?? LlmToolsResp {}
+    assert resp_p.choices.len() == 1
+    let ch0 = resp_p.choices[0].clone()
+    assert ch0.finish_reason == "tool_calls"
+    let msg0 = ch0.message.clone()
+    msg0.reasoning_details_json = rd_raw
+    let asst_json = assistant_tool_msg_json(msg0)
+    assert asst_json.contains("\"reasoning\":\"step-by-step thought\"")
+    assert asst_json.contains("\"signature\":\"sig123\"")
+    let parsed_asst = jdec<AgentEasyAsstProbe>(asst_json)?
+    assert parsed_asst.role == "assistant" && parsed_asst.reasoning == "step-by-step thought"
+    assert parsed_asst.tool_calls.len() == 1 && parsed_asst.tool_calls[0].id == "call_r1"
+}
+
+test "New DB agent tools dedupe characters/locations/props and update only given shot fields with undo" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let f = agent_easy_seed_fixture()?
+        let r1 = exec_agent_tool("create_character", r#"{"name":"Ada Lovelace","appearance":"red scarf, short hair"}"#, f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert !r1.0.contains("\"ok\":false")
+        let out1 = jdec<CreateCharToolOut>(r1.0)?
+        assert out1.existed == false && out1.character_id != ""
+
+        let r2 = exec_agent_tool("create_character", r#"{"name":"ada lovelace"}"#, f.pid, f.scene_id, AgentMeta {}, [], [])?
+        let out2 = jdec<CreateCharToolOut>(r2.0)?
+        assert out2.existed && out2.character_id == out1.character_id
+        let chars = list_characters(f.pid)?
+        let mut_match_cnt: i64 = 0
+        for c in chars {
+            if core.low(c.name) == "ada lovelace" { mut_match_cnt += 1 }
+        }
+        assert mut_match_cnt == 1
+        assert get_character(out1.character_id)?.canonical_block == "red scarf, short hair"
+
+        let l1 = exec_agent_tool("create_location", r#"{"name":"Harbor Pier"}"#, f.pid, f.scene_id, AgentMeta {}, [], [])?
+        let l2 = exec_agent_tool("create_location", r#"{"name":"harbor pier"}"#, f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert !l1.0.contains("\"ok\":false") && !l2.0.contains("\"ok\":false")
+        assert jdec<CreateLocToolOut>(l2.0)?.existed
+        let p1 = exec_agent_tool("create_prop", r#"{"name":"Brass Compass","description":"scratched lid"}"#, f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert jdec<CreatePropToolOut>(p1.0)?.ok
+        assert list_props(f.pid)?.len() >= 1
+
+        let cid_list: Vec<str> = Vec.new()
+        cid_list.push(out1.character_id.clone())
+        cid_list.push("missing_char")
+        let cast_cids_json = std.json.encode(cid_list)
+        let cast_sid_json = std.json.encode(f.shot1_id.clone())
+        let cast_args = "{\"shot_id\":${cast_sid_json},\"character_ids\":${cast_cids_json}}"
+        let cast_res = exec_agent_tool("set_shot_cast", cast_args, f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert !cast_res.0.contains("\"ok\":false")
+        assert jdec<SetCastToolOut>(cast_res.0)?.count == 1
+        assert get_kv("shot_cast_manual_${f.shot1_id}")? == "1"
+        let cast_rows = q_all<AgentEasyCastRow>(sql"SELECT character_id FROM shot_cast WHERE shot_id = ${f.shot1_id}")?
+        assert cast_rows.len() == 1
+
+        let up_res = exec_agent_tool("update_shot_spec", "{\"shot_id\":${std.json.encode(f.shot1_id)},\"size\":\"close_up\",\"focal_mm\":85}", f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert !up_res.0.contains("\"ok\":false")
+        let sh_after = get_shot(f.shot1_id)?
+        assert sh_after.size == "close_up" && sh_after.focal_mm == 85
+        assert sh_after.angle == "eye_level" && sh_after.kelvin == 3200 && sh_after.duration_ms == 5000
+        assert sh_after.rev == 3
+        assert up_res.2.len() == 1
+        let u_gid = up_res.2[0].clone()
+        let u = apply_undo_group(u_gid)?
+        assert u.reverted >= 1
+        let sh_reverted = get_shot(f.shot1_id)?
+        assert sh_reverted.size == "medium" && sh_reverted.focal_mm == 50
+
+        let ls_res = exec_agent_tool("list_scene_shots", "{\"scene_id\":${std.json.encode(f.scene_id)}}", f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert ls_res.0.contains(f.shot1_id.clone())
+
+        let tk_ok = new_id("tk")
+        agent_easy_insert_take(tk_ok, f.pid, f.shot1_id, "frame", "succeeded")?
+        let sel_res = exec_agent_tool("select_shot_take", "{\"shot_id\":${std.json.encode(f.shot1_id)},\"take_id\":${std.json.encode(tk_ok)}}", f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert !sel_res.0.contains("\"ok\":false")
+        assert get_shot(f.shot1_id)?.frame_take_id == tk_ok
+
+        let tk_bad = new_id("tk")
+        agent_easy_insert_take(tk_bad, f.pid, f.shot2_id, "frame", "failed")?
+        let sel_bad = exec_agent_tool("select_shot_take", "{\"shot_id\":${std.json.encode(f.shot2_id)},\"take_id\":${std.json.encode(tk_bad)}}", f.pid, f.scene_id, AgentMeta {}, [], [])?
+        assert sel_bad.0.contains("\"ok\":false")
+    }
+}
+
+test "Stubbed LLM loop sends max_tokens and reasoning, flags length truncation honestly and skips duplicate tool_call_ids" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        let f = agent_easy_seed_fixture()?
+        let keys = GenKeys { llm_key: "sk-test-openrouter", llm_base: "https://openrouter.ai/api/v1", llm_model: "moonshotai/kimi-k3.2-flash", llm_mode: "auto" }
+        put_kv("llm_max_tokens", "4096")?
+        put_kv("llm_reasoning_effort", "low")?
+        put_kv("llm_max_steps", "2")?
+
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://openrouter.ai/api/v1/chat/completions" }, 200, r#"{"choices":[{"message":{"content":""},"finish_reason":"length"}]}"#)
+        let trunc_out = run_llm_agent_loop(f.pid, "director", "Write a huge monologue", f.scene_id, AgentMeta {}, keys, [])?
+        assert trunc_out.meta.llm_truncated
+        assert trunc_out.meta.llm_status == "length_truncated"
+        assert trunc_out.text.contains("output token limit")
+        assert !trunc_out.text.contains("Done — review")
+
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert reqs1.len() > 0
+        let sent_b1 = agent_easy_req_body(reqs1[0].clone())
+        assert sent_b1.contains("\"max_tokens\":4096")
+        assert sent_b1.contains("\"reasoning\":{\"effort\":\"low\"}")
+        assert !sent_b1.contains("parallel_tool_calls")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://openrouter.ai/api/v1/chat/completions" }, 200, r#"{"choices":[{"message":{"content":"Halfway sentence"},"finish_reason":"length"}]}"#)
+        let part_out = run_llm_agent_loop(f.pid, "director", "Start text", f.scene_id, AgentMeta {}, keys, [])?
+        assert part_out.text.contains("Halfway sentence")
+        assert part_out.text.contains("Stopped early: output token limit reached.")
+        assert part_out.meta.llm_truncated
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let tc_reply = r#"{"choices":[{"message":{"content":null,"reasoning":"Creating one character.","reasoning_details":[{"type":"reasoning.text","text":"Creating one character."}],"tool_calls":[{"id":"call_dup_1","type":"function","function":{"name":"create_character","arguments":"{\"name\":\"Dedup Detective\"}"}},{"id":"call_dup_1","type":"function","function":{"name":"create_character","arguments":"{\"name\":\"Dedup Detective\"}"}}]},"finish_reason":"tool_calls"}]}"#
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://openrouter.ai/api/v1/chat/completions" }, 200, tc_reply)
+        let loop_out = run_llm_agent_loop(f.pid, "director", "Create a detective character twice", f.scene_id, AgentMeta {}, keys, [])?
+        assert loop_out.text.contains("2-step tool limit")
+        let chars_after = list_characters(f.pid)?
+        let mut_det_cnt: i64 = 0
+        for c in chars_after {
+            if c.name == "Dedup Detective" { mut_det_cnt += 1 }
+        }
+        assert mut_det_cnt == 1
+
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() >= 2
+        let round2_body = agent_easy_req_body(reqs2[1].clone())
+        assert round2_body.contains("Already applied in this turn (idempotent skip)")
+        assert round2_body.contains("\"reasoning\":\"Creating one character.\"")
+        assert round2_body.contains("\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Creating one character.\"}]")
+        assert round2_body.contains("\"tool_call_id\":\"call_dup_1\"")
+    }
+}
+
+test "LLM-first routing reaches LLM on multi-part prompts while slash commands and local_only stay local and 502 falls back cleanly" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        let f = agent_easy_seed_fixture()?
+        let ctx = ChatUserCtx { scene_id: f.scene_id.clone(), node_ids: [], context_label: "" }
+        let keys = GenKeys { llm_key: "sk-test", llm_base: "https://openrouter.ai/api/v1", llm_model: "moonshotai/kimi-k3.2-flash", llm_mode: "auto" }
+        save_gen_keys(keys)?
+
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://openrouter.ai/api/v1/chat/completions" }, 200, r#"{"choices":[{"message":{"content":"LLM combined plan and mood pass."},"finish_reason":"stop"}]}"#)
+        let out_llm = run_director_intent(f.pid, "director", "Plan shots for this scene and make them moodier", ctx.clone())?
+        assert out_llm.text == "LLM combined plan and mood pass."
+
+        let slash_out = run_director_intent(f.pid, "director", "/continuity", ctx.clone())?
+        assert slash_out.text.contains("Continuity pass across the project")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://openrouter.ai/api/v1/chat/completions" }, 502, r#"{"error":{"message":"upstream down"}}"#)
+        let fb_out = run_director_intent(f.pid, "director", "Plan shots for this scene", ctx.clone())?
+        assert fb_out.text.contains("Planned")
+        assert list_scene_shots(f.scene_id)?.len() >= 1
+
+        let local_keys_cfg = GenKeys { llm_key: "sk-test", llm_base: "https://openrouter.ai/api/v1", llm_model: "moonshotai/kimi-k3.2-flash", llm_mode: "local_only" }
+        save_gen_keys(local_keys_cfg)?
+        http.ClientStubCtrl.clear_requests()
+        let local_out = run_director_intent(f.pid, "director", "/lens 85mm", ctx)?
+        assert local_out.text.contains("Updated lens and framing")
+        assert http.ClientStubCtrl.requests().len() == 0
+
+        let ai_only_keys = GenKeys { llm_key: "", llm_base: "https://openrouter.ai/api/v1", llm_model: "x", llm_mode: "ai_only" }
+        save_gen_keys(ai_only_keys)?
+        let ai_only_failed = try {
+            let _ = run_director_intent(f.pid, "director", "Plan shots", ctx)?
+            false
+        } catch {
+            _ => true
+        }
+        assert ai_only_failed
+    }
+}

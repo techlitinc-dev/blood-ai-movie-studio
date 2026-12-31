@@ -337,6 +337,43 @@
       "LTXVScheduleBuilder",
       "LTXVScheduler",
       "LTXVTextEncoderLoader"
+    ],
+    "ComfyUI-KJNodes": [
+      "GetImageSizeAndCount",
+      "ImageBatchMulti",
+      "ImageResizeKJ"
+    ],
+    "comfyui_controlnet_aux": [
+      "CannyEdgePreprocessor",
+      "DWPreprocessor",
+      "DepthAnythingPreprocessor",
+      "LineartPreprocessor"
+    ],
+    "ComfyUI-Impact-Pack": [
+      "DetailerForEach",
+      "FaceDetailer"
+    ],
+    "ComfyUI_IPAdapter_plus": [
+      "IPAdapterAdvanced",
+      "IPAdapterUnifiedLoader"
     ]
+  },
+  "pack_repos": {
+    "ComfyUI-KJNodes": {
+      "git": "https://github.com/kijai/ComfyUI-KJNodes",
+      "dir": "ComfyUI-KJNodes"
+    },
+    "comfyui_controlnet_aux": {
+      "git": "https://github.com/Fannovel16/comfyui_controlnet_aux",
+      "dir": "comfyui_controlnet_aux"
+    },
+    "ComfyUI-Impact-Pack": {
+      "git": "https://github.com/ltdrdata/ComfyUI-Impact-Pack",
+      "dir": "ComfyUI-Impact-Pack"
+    },
+    "ComfyUI_IPAdapter_plus": {
+      "git": "https://github.com/cubiq/ComfyUI_IPAdapter_plus",
+      "dir": "ComfyUI_IPAdapter_plus"
+    }
   }
 }

@@ -158,12 +158,15 @@ test "PodFiles core model list cross-checks cloud.json and pure validators rejec
 
         let _ = validate_upload_filename("style.safetensors")?
         let _ = validate_upload_filename("Style_Name.SafeTensors")?
-        for bad_name in ["evil.ckpt", "evil.pt", "x.bin"] {
+        let _ = validate_upload_filename("flux.gguf")?
+        let _ = validate_upload_filename("a.gguf")?
+        let _ = validate_upload_filename("MODEL.Q4_K_M.GGUF")?
+        for bad_name in ["evil.ckpt", "evil.pt", "evil.pth", "x.bin", "x.pickle"] {
             let caught = try {
                 validate_upload_filename(bad_name)?
                 false
             } catch {
-                e => e.status == 400u16 && e.code == "unsupported_model_format" && e.detail.contains("Only .safetensors weights")
+                e => e.status == 400u16 && e.code == "unsupported_model_format" && e.detail.contains(".safetensors") && e.detail.contains(".gguf")
             }
             assert caught
         }
@@ -374,6 +377,7 @@ test "PodFiles background S3 multipart upload completes imports LoRA cleans stag
         pf_t_stub_s3_etag(.Put, "${base}?partNumber=1&uploadId=upl-id-123", "\"etag-part-1\"")?
         pf_t_stub_s3_etag(.Put, "${base}?partNumber=2&uploadId=upl-id-123", "\"etag-part-2\"")?
         http.ClientStubCtrl.on(.Post, .Url { url: "${base}?uploadId=upl-id-123" }, 200, "<CompleteMultipartUploadResult><Location>https://s3</Location><Bucket>voltest123</Bucket><ETag>\"done\"</ETag></CompleteMultipartUploadResult>")
+        http.ClientStubCtrl.on(.Put, .Url { url: "${base}.sha256" }, 200, "")
 
         for i in 0..20u64 {
             advance_pod_uploads()?
@@ -405,6 +409,7 @@ test "PodFiles background S3 multipart upload completes imports LoRA cleans stag
                 let body_txt = match rq.body.clone() {
                     http.ClientBody.Text { data } => data,
                     http.ClientBody.Bytes { data } => std.text.from_utf8(data) ?? "",
+                    http.ClientBody.Json { data } => data,
                     _ => "",
                 }
                 assert body_txt.contains("<PartNumber>1</PartNumber>") && body_txt.contains("<PartNumber>2</PartNumber>")
@@ -414,6 +419,22 @@ test "PodFiles background S3 multipart upload completes imports LoRA cleans stag
             }
         }
         assert complete_found
+
+        let cached_sha = get_kv("upl_sha256_${uid}")?
+        assert cached_sha.len() == 64
+        let sidecar_ok = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Put && rq.url == "${base}.sha256" {
+                let bt = match rq.body.clone() {
+                    http.ClientBody.Bytes { data } => std.text.from_utf8(data) ?? "",
+                    http.ClientBody.Text { data } => data,
+                    http.ClientBody.Json { data } => data,
+                    _ => "",
+                }
+                if bt == "${cached_sha}\n" { sidecar_ok = true }
+            }
+        }
+        assert sidecar_ok
 
         let uid_abort = new_id("upltest")
         let rel_abort = "models/loras/tfiles_abort_test.safetensors"
@@ -507,6 +528,20 @@ test "PodFiles gate browser list upload commit delete guards and import-lora rid
         }
         let gfin = pf_t_get_upload(uid)?
         assert gfin.status == "done" && gfin.bytes_uploaded == 100
+        let expected_gate_sha = s3_hex_lower(std.crypto.sha256(Vec.filled(100u64, 66u8).view_of()))
+        let saw_commit_sha = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Post && rq.url == "${gate}/flk/upload/commit" {
+                let bt = match rq.body.clone() {
+                    http.ClientBody.Text { data } => data,
+                    http.ClientBody.Bytes { data } => std.text.from_utf8(data) ?? "",
+                    http.ClientBody.Json { data } => data,
+                    _ => "",
+                }
+                if bt.contains("\"sha256\":\"${expected_gate_sha}\"") { saw_commit_sha = true }
+            }
+        }
+        assert saw_commit_sha
         assert !(std.sys.Fs.exists("${stage_dir}/part_0.bin") ?? false)
         assert !(std.sys.Fs.exists(stage_dir) ?? false)
         assert active_gate_uploads_count()? == 0
@@ -553,7 +588,21 @@ test "PodFiles gate browser list upload commit delete guards and import-lora rid
         let r_dok = pf_t_call(507, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/delete", jenc(d_ok)))?
         assert r_dok.status == 200u16 && jdec<FilesOkView>(pf_t_txt(r_dok))?.ok
         let l_after = get_pod_lora_row("loragarly01")?
-        assert l_after.on_volume == 0 && l_after.status == "error"
+        assert l_after.on_volume == 0 && l_after.status == "missing" && l_after.status != "waiting_pod"
+        let saw_file_del = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Post && rq.url == "${gate}/flk/fs/delete" {
+                let bt = match rq.body.clone() {
+                    http.ClientBody.Text { data } => data,
+                    http.ClientBody.Bytes { data } => std.text.from_utf8(data) ?? "",
+                    http.ClientBody.Json { data } => data,
+                    _ => "",
+                }
+                let dreq = jdec<PfGateDeleteReq>(bt) catch { _ => PfGateDeleteReq {} }
+                if dreq.path == "models/loras/custom/my_style.safetensors" && !dreq.is_dir && !dreq.allow_core { saw_file_del = true }
+            }
+        }
+        assert saw_file_del
 
         let e_imp = try {
             let _ = pf_t_call(508, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/import-lora", jenc(LoraImportBody { path: "models/vae/x.safetensors" })))?
@@ -613,10 +662,399 @@ test "PodFiles mkdir gate and small-file download cache serve and clean" {
         assert r_dl_cached.status == 200u16 && r_dl_cached.body.as_bytes().len() == 100u64
         assert http.ClientStubCtrl.request_count() == 0
 
-        let full_hash = s3_hex_lower(std.crypto.sha256(std.bytes.of_str(rel)))
-        let key = full_hash[0..32].clone()
-        let _ = remove_quiet("data/tmp/pod_dl_cache/${key}.json")
-        let _ = remove_quiet("data/tmp/pod_dl_cache/${key}_100.bin")
-        assert !(std.sys.Fs.exists("data/tmp/pod_dl_cache/${key}.part") ?? false)
+        let r_probe = pf_t_call(509, mut pf_t_req(.Get, "/api/v1/runpod-pod/files/download?path=${dl_enc}&probe=1&size=100", ""))?
+        assert r_probe.status == 200u16
+        assert jdec<DownloadStateView>(pf_t_txt(r_probe))?.status == "done"
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let key = pf_dl_cache_key(rel, 100, "")
+        assert (std.sys.Fs.exists("data/tmp/pod_dl_cache/${key}.json") ?? false)
+        assert (std.sys.Fs.exists("data/tmp/pod_dl_cache/${key}_100.bin") ?? false)
+
+        let alt_key = pf_dl_cache_key(rel, 100, "2026-01-01T00:00:00Z")
+        pf_dl_state_write("data/tmp/pod_dl_cache/${alt_key}.json", PfDownloadState { path: rel.clone(), size: 100, received: 100, done: true })
+        write_file_bytes("data/tmp/pod_dl_cache/${alt_key}_100.bin", content.clone())?
+        write_file_bytes("data/tmp/pod_dl_cache/${alt_key}.part", content.clone())?
+
+        let other_rel = "models/loras/tfiles_other_keep.safetensors"
+        let other_key = pf_dl_cache_key(other_rel, 5, "")
+        write_file_bytes("data/tmp/pod_dl_cache/${other_key}_5.bin", Vec.filled(5u64, 1u8))?
+
+        pf_invalidate_download_cache(rel)?
+        assert !(std.sys.Fs.exists("data/tmp/pod_dl_cache/${key}.json") ?? false)
+        assert !(std.sys.Fs.exists("data/tmp/pod_dl_cache/${key}_100.bin") ?? false)
+        assert !(std.sys.Fs.exists("data/tmp/pod_dl_cache/${alt_key}.json") ?? false)
+        assert !(std.sys.Fs.exists("data/tmp/pod_dl_cache/${alt_key}_100.bin") ?? false)
+        assert !(std.sys.Fs.exists("data/tmp/pod_dl_cache/${alt_key}.part") ?? false)
+        assert (std.sys.Fs.exists("data/tmp/pod_dl_cache/${other_key}_5.bin") ?? false)
+        let _ = remove_quiet("data/tmp/pod_dl_cache/${other_key}_5.bin")
+    }
+}
+
+fn pf_t_rq_txt(rq: http.ClientRequest) -> str {
+    match rq.body.clone() {
+        http.ClientBody.Text { data } => data,
+        http.ClientBody.Bytes { data } => std.text.from_utf8(data) ?? "",
+        http.ClientBody.Json { data } => data,
+                    _ => "",
+    }
+}
+
+test "PodFiles upload-begin gguf size caps 50 suffix exhaustion resume error and close zombie errors" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        pf_t_setup_s3()?
+        let gguf_url = "https://s3api-us-nc-1.runpod.io/voltest123/models/loras/model.gguf"
+        http.ClientStubCtrl.on(.Head, .Url { url: gguf_url }, 404, "")
+        let b_g = FileUploadBeginBody { target_dir: "models/loras", file_name: "model.gguf", size_bytes: 1000 }
+        let rg = pf_t_call(502, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-begin", jenc(b_g)))?
+        assert rg.status == 200u16 && jdec<FileUploadBeginOut>(pf_t_txt(rg))?.file_name == "model.gguf"
+        let gguf_uid = jdec<FileUploadBeginOut>(pf_t_txt(rg))?.upload_id
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let bad_sizes: Vec<i64> = [0, -5, 167_772_160_001]
+        for bad_size in bad_sizes {
+            let bz = FileUploadBeginBody { target_dir: "models/loras", file_name: "big.safetensors", size_bytes: bad_size }
+            let ez = try {
+                let _ = pf_t_call(502, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-begin", jenc(bz)))?
+                api_err(999u16, "no_throw", "")
+            } catch { e => e }
+            assert ez.status == 400u16
+            if bad_size > 0 { assert ez.code == "upload_too_large" }
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let base_url = "https://s3api-us-nc-1.runpod.io/voltest123/models/loras/base.safetensors"
+        http.ClientStubCtrl.on(.Head, .Url { url: base_url }, 200, "x")
+        for k in 2..52 {
+            let u = "https://s3api-us-nc-1.runpod.io/voltest123/models/loras/base_${k}.safetensors"
+            http.ClientStubCtrl.on(.Head, .Url { url: u }, 200, "x")
+        }
+        let before_ex = pf_t_upload_count()?
+        let b_ex = FileUploadBeginBody { target_dir: "models/loras", file_name: "base.safetensors", size_bytes: 1000 }
+        let e_ex = try {
+            let _ = pf_t_call(502, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-begin", jenc(b_ex)))?
+            api_err(999u16, "no_throw", "")
+        } catch { e => e }
+        assert e_ex.status == 409u16 && e_ex.code == "name_exhausted"
+        assert pf_t_upload_count()? == before_ex
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let uid_err = new_id("upltest")
+        let rel_err = "models/loras/tfiles_resumex.safetensors"
+        pf_t_seed_upload(PfTSeedUpload {
+            upload_id: uid_err.clone(), file_name: "tfiles_resumex.safetensors", target_relpath: rel_err,
+            size_bytes: 1000, bytes_staged: 1000, transport: "s3", status: "error",
+        })?
+        let b_res = FileUploadBeginBody {
+            target_dir: "models/loras", file_name: "tfiles_resumex.safetensors", size_bytes: 1000,
+            overwrite: true, resume_existing: true, lora_family: "h3",
+        }
+        let rr = pf_t_call(502, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-begin", jenc(b_res)))?
+        assert jdec<FileUploadBeginOut>(pf_t_txt(rr))?.upload_id == uid_err
+        let resumed_row = pf_t_get_upload(uid_err.clone())?
+        assert resumed_row.status == "uploading" && resumed_row.error.is_empty() && resumed_row.lora_family == "h3"
+        assert resumed_row.bytes_staged == 1000
+
+        let b_fresh = FileUploadBeginBody {
+            target_dir: "models/loras", file_name: "tfiles_resumex.safetensors", size_bytes: 1000,
+            overwrite: true, resume_existing: false,
+        }
+        let rf = pf_t_call(502, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-begin", jenc(b_fresh)))?
+        assert rf.status == 200u16
+        let fresh_out = jdec<FileUploadBeginOut>(pf_t_txt(rf))?
+        pf_t_clean_local(fresh_out.upload_id)
+        pf_t_clean_local(gguf_uid)
+        pf_t_clean_local(uid_err)
+        let b_z = FileUploadBeginBody {
+            target_dir: "models/loras", file_name: "tfiles_zomb.safetensors", size_bytes: 50,
+            overwrite: true, resume_existing: false,
+        }
+        let rel_z = "models/loras/tfiles_zomb.safetensors"
+        let uid_z = new_id("upltest")
+        pf_t_seed_upload(PfTSeedUpload {
+            upload_id: uid_z.clone(), file_name: "tfiles_zomb.safetensors", target_relpath: rel_z,
+            size_bytes: 50, bytes_staged: 20, transport: "s3", status: "error",
+        })?
+        http.ClientStubCtrl.on(.Head, .Url { url: "https://s3api-us-nc-1.runpod.io/voltest123/models/loras/tfiles_zomb.safetensors" }, 200, "x")
+        let rz = pf_t_call(502, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-begin", jenc(b_z)))?
+        let new_z = jdec<FileUploadBeginOut>(pf_t_txt(rz))?.upload_id
+        assert new_z != uid_z
+        assert pf_t_get_upload(uid_z.clone())?.status == "aborted"
+        assert pf_t_get_upload(new_z.clone())?.status == "uploading"
+        pf_t_clean_local(new_z)
+    }
+}
+
+test "PodFiles folder delete protects category roots checks S3 emptiness deletes marker and gate is_dir" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        pf_t_setup_s3()?
+        let d_root = FileDeleteBody { path: "models/loras", confirm_name: "loras", is_dir: true }
+        let e_root = try {
+            let _ = pf_t_call(507, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/delete", jenc(d_root)))?
+            api_err(999u16, "no_throw", "")
+        } catch { e => e }
+        assert e_root.status == 400u16 && e_root.code == "category_root_protected"
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let busy_list_url = "https://s3api-us-nc-1.runpod.io/voltest123?list-type=2&max-keys=2&prefix=models%2Floras%2Fbusydir%2F"
+        http.ClientStubCtrl.on(.Get, .Url { url: busy_list_url }, 200, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>models/loras/busydir/sub/a.safetensors</Key><Size>10</Size></Contents></ListBucketResult>")
+        let d_busy = FileDeleteBody { path: "models/loras/busydir", confirm_name: "busydir", is_dir: true, transport: "s3" }
+        let e_busy = try {
+            let _ = pf_t_call(507, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/delete", jenc(d_busy)))?
+            api_err(999u16, "no_throw", "")
+        } catch { e => e }
+        assert e_busy.status == 409u16 && e_busy.code == "dir_not_empty"
+        for rq in http.ClientStubCtrl.requests() {
+            assert rq.method != .Delete
+        }
+
+        let empty_list_url = "https://s3api-us-nc-1.runpod.io/voltest123?list-type=2&max-keys=2&prefix=models%2Floras%2Femptydir%2F"
+        let marker_del_url = "https://s3api-us-nc-1.runpod.io/voltest123/models/loras/emptydir/"
+        http.ClientStubCtrl.on(.Get, .Url { url: empty_list_url }, 200, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>models/loras/emptydir/</Key><Size>0</Size></Contents></ListBucketResult>")
+        http.ClientStubCtrl.on(.Delete, .Url { url: marker_del_url.clone() }, 204, "")
+        let d_empty = FileDeleteBody { path: "models/loras/emptydir", confirm_name: "emptydir", is_dir: true, transport: "s3" }
+        let r_empty = pf_t_call(507, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/delete", jenc(d_empty)))?
+        assert r_empty.status == 200u16
+        let saw_marker_del = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Delete && rq.url == marker_del_url { saw_marker_del = true }
+        }
+        assert saw_marker_del
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let gate = "https://files-del-gate-8189.proxy.runpod.net"
+        let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', gate_url = ${gate}, pod_token = 'gtokdel' WHERE id = 'default'")?
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/fs/delete" }, 200, "{\"ok\":true}")
+        let d_gdir = FileDeleteBody { path: "models/loras/subfolder", confirm_name: "subfolder", is_dir: true }
+        let rg = pf_t_call(507, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/delete", jenc(d_gdir)))?
+        assert rg.status == 200u16
+        let saw_gdir = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Post && rq.url == "${gate}/flk/fs/delete" {
+                let greq = jdec<PfGateDeleteReq>(pf_t_rq_txt(rq))?
+                if greq.path == "models/loras/subfolder" && greq.is_dir && !greq.allow_core { saw_gdir = true }
+            }
+        }
+        assert saw_gdir
+    }
+}
+
+test "PodFiles LoRA delete marks missing exact path only deletes row on flag and cancels active gate lora" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let gate = "https://files-loradel-gate-8189.proxy.runpod.net"
+        let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', gate_url = ${gate}, pod_token = 'gtokloradel' WHERE id = 'default'")?
+        let now_wall = std.time.wall_ns()
+        let _ = q_exec(sql"INSERT INTO pod_lora_library(id, family, rel_path, file_name, status, on_volume, version_id, created_ns, updated_ns) VALUES('loradelA01', 'h3', 'subA/hero.safetensors', 'hero.safetensors', 'ready', 1, 777, ${now_wall}, ${now_wall})")?
+        let _ = q_exec(sql"INSERT INTO pod_lora_library(id, family, rel_path, file_name, status, on_volume, version_id, created_ns, updated_ns) VALUES('loradelB02', 'h3', 'subB/hero.safetensors', 'hero.safetensors', 'ready', 1, 888, ${now_wall}, ${now_wall})")?
+        let _ = q_exec(sql"INSERT INTO pod_lora_library(id, family, rel_path, file_name, status, on_volume, version_id, created_ns, updated_ns) VALUES('loradelC03', 'h3', 'subC/dl.safetensors', 'dl.safetensors', 'downloading', 0, 55, ${now_wall}, ${now_wall})")?
+        let _ = q_exec(sql"INSERT INTO pod_lora_library(id, family, rel_path, file_name, status, on_volume, version_id, created_ns, updated_ns) VALUES('loradelD04', 'h3', 'subA/fb_name.safetensors.x', 'fb_name.safetensors', 'ready', 1, 1, ${now_wall}, ${now_wall})")?
+        let _ = q_exec(sql"INSERT INTO pod_lora_library(id, family, rel_path, file_name, status, on_volume, version_id, created_ns, updated_ns) VALUES('loradelE05', 'h3', 'subB/fb_name.safetensors.x', 'fb_name.safetensors', 'ready', 1, 1, ${now_wall}, ${now_wall})")?
+
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/fs/delete" }, 200, "{\"ok\":true}")
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/cancel" }, 200, "{\"ok\":true,\"cancelled\":true}")
+
+        let d_a = FileDeleteBody { path: "models/loras/subA/hero.safetensors", confirm_name: "hero.safetensors" }
+        let ra = pf_t_call(507, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/delete", jenc(d_a)))?
+        assert ra.status == 200u16
+        let a_row = get_pod_lora_row("loradelA01")?
+        assert a_row.status == "missing" && a_row.on_volume == 0 && a_row.status != "waiting_pod"
+        let b_row = get_pod_lora_row("loradelB02")?
+        assert b_row.status == "ready" && b_row.on_volume == 1
+
+        let match_pure = pf_find_lora_for_deleted_file("models/loras/subA/hero.safetensors", [a_row.clone(), b_row.clone()])
+        if match_pure is .Some(mp) {
+            assert mp.id == "loradelA01"
+        } else {
+            assert false
+        }
+        let d_row = get_pod_lora_row("loradelD04")?
+        let e_row = get_pod_lora_row("loradelE05")?
+        let fb_pure = pf_find_lora_for_deleted_file("models/loras/subA/fb_name.safetensors", [d_row.clone(), e_row.clone()])
+        if fb_pure is .Some(fp) {
+            assert fp.id == "loradelD04"
+        } else {
+            assert false
+        }
+
+        let d_c = FileDeleteBody { path: "models/loras/subC/dl.safetensors", confirm_name: "dl.safetensors", remove_lora_row: true }
+        let rc = pf_t_call(507, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/delete", jenc(d_c)))?
+        assert rc.status == 200u16
+        let cnt_c = q_one<PfTCountRow>(sql"SELECT COUNT(*) AS n FROM pod_lora_library WHERE id = 'loradelC03'")?
+        assert cnt_c.n == 0
+        let saw_cancel = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Post && rq.url == "${gate}/flk/lora/cancel" {
+                assert (rq.headers.get("Authorization") ?? "") == "Bearer gtokloradel"
+                saw_cancel = true
+            }
+        }
+        assert saw_cancel
+    }
+}
+
+test "PodFiles rename move via gate fs/rename and S3 signed copy with core and overwrite guards" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let gate = "https://files-rename-gate-8189.proxy.runpod.net"
+        let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', gate_url = ${gate}, pod_token = 'gtokrename' WHERE id = 'default'")?
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/fs/rename" }, 200, "{\"ok\":true}")
+
+        let rm1 = pf_t_call(501, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/mkdir", jenc(FilesMkdirBody {
+            path: "models/loras/a_style.safetensors", action: "rename", new_name: "b_style.safetensors",
+        })))?
+        assert rm1.status == 200u16
+        assert jdec<FilesMkdirOut>(pf_t_txt(rm1))?.new_path == "models/loras/b_style.safetensors"
+        let saw_rename_body = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.url == "${gate}/flk/fs/rename" {
+                let rb = jdec<PfGateRenameReq>(pf_t_rq_txt(rq))?
+                if rb.src == "models/loras/a_style.safetensors" && rb.dst == "models/loras/b_style.safetensors" && !rb.overwrite { saw_rename_body = true }
+            }
+        }
+        assert saw_rename_body
+
+        let e_core_rm = try {
+            let _ = pf_t_call(501, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/mkdir", jenc(FilesMkdirBody {
+                path: "models/loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+                action: "rename", new_name: "moved_core.safetensors",
+            })))?
+            api_err(999u16, "no_throw", "")
+        } catch { e => e }
+        assert e_core_rm.status == 409u16 && e_core_rm.code == "core_model_protected"
+
+        let e_cat_rm = try {
+            let _ = pf_t_call(501, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/mkdir", jenc(FilesMkdirBody {
+                path: "models/loras", action: "rename", new_name: "loras_new",
+            })))?
+            api_err(999u16, "no_throw", "")
+        } catch { e => e }
+        assert e_cat_rm.status == 400u16
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        pf_t_setup_s3()?
+        let src_url = "https://s3api-us-nc-1.runpod.io/voltest123/models/loras/srcmove.safetensors"
+        let dst_url = "https://s3api-us-nc-1.runpod.io/voltest123/models/loras/dstmove.safetensors"
+        let h_src = http.ClientHeaders.new()
+        h_src.set("Content-Length", "50")?
+        let h_dst = http.ClientHeaders.new()
+        h_dst.set("Content-Length", "50")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: src_url.clone() }, 200, h_src, Vec.new()))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: dst_url.clone() }, 200, h_dst, Vec.new()))
+        http.ClientStubCtrl.on(.Put, .Url { url: dst_url.clone() }, 200, "<CopyObjectResult><ETag>\"mv1\"</ETag></CopyObjectResult>")
+        http.ClientStubCtrl.on(.Delete, .Url { url: src_url.clone() }, 204, "")
+
+        let rm_s3 = pf_t_call(501, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/mkdir", jenc(FilesMkdirBody {
+            path: "models/loras/srcmove.safetensors", action: "rename",
+            new_path: "models/loras/dstmove.safetensors", overwrite: true, transport: "s3",
+        })))?
+        assert rm_s3.status == 200u16
+        let saw_s3_del = false
+        let saw_s3_copy = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Delete && rq.url == src_url { saw_s3_del = true }
+            if rq.method == .Put && rq.url == dst_url && (rq.headers.get("x-amz-copy-source") ?? "") == "/voltest123/models/loras/srcmove.safetensors" { saw_s3_copy = true }
+        }
+        assert saw_s3_del && saw_s3_copy
+
+        http.ClientStubCtrl.clear_requests()
+        let src2_url = "https://s3api-us-nc-1.runpod.io/voltest123/models/loras/srcmove2.safetensors"
+        let dst2_url = "https://s3api-us-nc-1.runpod.io/voltest123/models/loras/dstmove2.safetensors"
+        let h_s2 = http.ClientHeaders.new()
+        h_s2.set("Content-Length", "50")?
+        let h_d2 = http.ClientHeaders.new()
+        h_d2.set("Content-Length", "50")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: src2_url.clone() }, 200, h_s2, Vec.new()))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: dst2_url.clone() }, 200, h_d2, Vec.new()))
+        let e_ow = try {
+            let _ = pf_t_call(501, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/mkdir", jenc(FilesMkdirBody {
+                path: "models/loras/srcmove2.safetensors", action: "rename",
+                new_path: "models/loras/dstmove2.safetensors", overwrite: false, transport: "s3",
+            })))?
+            api_err(999u16, "no_throw", "")
+        } catch { e => e }
+        assert e_ow.status == 409u16 && e_ow.code == "file_exists"
+        for rq in http.ClientStubCtrl.requests() {
+            assert !(rq.method == .Put && rq.url == dst2_url)
+            assert !(rq.method == .Delete && rq.url == src2_url)
+        }
+    }
+}
+
+test "PodFiles pause resume transitions skip paused rows stale guard and abort from paused" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        pf_t_setup_s3()?
+        let uid = new_id("upltest")
+        let rel = "models/loras/tfiles_pause_test.safetensors"
+        pf_t_seed_upload(PfTSeedUpload {
+            upload_id: uid.clone(), file_name: "tfiles_pause_test.safetensors", target_relpath: rel,
+            size_bytes: 100, bytes_staged: 100, bytes_uploaded: 0, transport: "s3", status: "uploading",
+        })?
+        let stage_dir = "data/tmp/pod_uploads/${uid}"
+        ensure_dir(stage_dir)?
+        write_file_bytes("${stage_dir}/part_0.bin", Vec.filled(100u64, 88u8))?
+
+        let rp = pf_t_call(506, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-abort", jenc(FileUploadAbortBody { upload_id: uid.clone(), action: "pause" })))?
+        assert rp.status == 200u16 && jdec<PodUploadRow>(pf_t_txt(rp))?.status == "paused"
+        advance_pod_uploads()?
+        assert pf_t_get_upload(uid.clone())?.status == "paused"
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let _ = q_exec(sql"UPDATE pod_uploads SET updated_ns = 1 WHERE upload_id = ${uid}")?
+        advance_pod_uploads()?
+        assert pf_t_get_upload(uid.clone())?.status == "paused"
+
+        let rres = pf_t_call(506, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-abort", jenc(FileUploadAbortBody { upload_id: uid.clone(), action: "resume" })))?
+        assert rres.status == 200u16 && jdec<PodUploadRow>(pf_t_txt(rres))?.status == "uploading"
+
+        let _ = q_exec(sql"UPDATE pod_uploads SET status = 'completing', error = 'old note' WHERE upload_id = ${uid}")?
+        let _ = pf_t_call(506, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-abort", jenc(FileUploadAbortBody { upload_id: uid.clone(), action: "pause" })))?
+        assert pf_t_get_upload(uid.clone())?.status == "paused"
+        let rres2 = pf_t_call(506, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-abort", jenc(FileUploadAbortBody { upload_id: uid.clone(), action: "resume" })))?
+        let rrow2 = jdec<PodUploadRow>(pf_t_txt(rres2))?
+        assert rrow2.status == "completing" && rrow2.error.is_empty()
+
+        let _ = pf_t_call(506, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-abort", jenc(FileUploadAbortBody { upload_id: uid.clone(), action: "pause" })))?
+        let rab = pf_t_call(506, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/upload-abort", jenc(FileUploadAbortBody { upload_id: uid.clone(), action: "abort" })))?
+        assert rab.status == 200u16 && jdec<FilesOkView>(pf_t_txt(rab))?.ok
+        assert pf_t_get_upload(uid.clone())?.status == "aborted"
+        assert !(std.sys.Fs.exists(stage_dir) ?? false)
+        pf_t_clean_local(uid)
+    }
+}
+
+test "PodFiles S3 list surfaces is_truncated next_token cursor pagination and gguf default filter" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        pf_t_setup_s3()?
+        let p1_url = "https://s3api-us-nc-1.runpod.io/voltest123?delimiter=%2F&list-type=2&max-keys=1000&prefix=models%2Floras%2F"
+        let p2_url = "https://s3api-us-nc-1.runpod.io/voltest123?continuation-token=tokPg2&delimiter=%2F&list-type=2&max-keys=1000&prefix=models%2Floras%2F"
+        let p1_xml = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tokPg2</NextContinuationToken><Contents><Key>models/loras/a.safetensors</Key><Size>100</Size></Contents><Contents><Key>models/loras/w.gguf</Key><Size>50</Size></Contents><Contents><Key>models/loras/skip.txt</Key><Size>5</Size></Contents></ListBucketResult>"
+        let p2_xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>models/loras/b.safetensors</Key><Size>200</Size></Contents></ListBucketResult>"
+        http.ClientStubCtrl.on(.Get, .Url { url: p1_url }, 200, p1_xml)
+        http.ClientStubCtrl.on(.Get, .Url { url: p2_url }, 200, p2_xml)
+
+        let r1 = pf_t_call(500, mut pf_t_req(.Get, "/api/v1/runpod-pod/files?path=models/loras&transport=s3", ""))?
+        assert r1.status == 200u16
+        let lv1 = jdec<FilesListView>(pf_t_txt(r1))?
+        assert lv1.transport == "s3" && lv1.is_truncated && lv1.next_token == "tokPg2"
+        assert lv1.entries.len() == 2 && lv1.free_bytes == 0
+
+        let r2 = pf_t_call(500, mut pf_t_req(.Get, "/api/v1/runpod-pod/files?path=models/loras&transport=s3&cursor=tokPg2", ""))?
+        let lv2 = jdec<FilesListView>(pf_t_txt(r2))?
+        assert !lv2.is_truncated && lv2.next_token.is_empty() && lv2.entries.len() == 1
+        assert lv2.entries[0].name == "b.safetensors"
+
+        let emb_url = "https://s3api-us-nc-1.runpod.io/voltest123?delimiter=%2F&list-type=2&max-keys=1000&prefix=models%2Fembeddings%2F"
+        http.ClientStubCtrl.on(.Get, .Url { url: emb_url }, 200, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>models/embeddings/emb.safetensors</Key><Size>10</Size></Contents></ListBucketResult>")
+        let remb = pf_t_call(500, mut pf_t_req(.Get, "/api/v1/runpod-pod/files?path=models/embeddings&transport=s3", ""))?
+        assert remb.status == 200u16 && jdec<FilesListView>(pf_t_txt(remb))?.entries.len() == 1
     }
 }

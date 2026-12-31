@@ -146,6 +146,175 @@ pub struct ArgsSectionTool {
     pub name: str = "",
 }
 
+@derive(std.Json)
+priv struct ArgsCreateCharacterTool {
+    pub name: str = "",
+    pub role_tier: str = "supporting",
+    pub appearance: str = "",
+    pub age: str = "",
+}
+
+@derive(std.Json)
+priv struct ArgsCreateLocationTool {
+    pub name: str = "",
+    pub kind: str = "interior",
+    pub canonical_block: str = "",
+}
+
+@derive(std.Json)
+priv struct ArgsCreatePropTool {
+    pub name: str = "",
+    pub description: str = "",
+}
+
+@derive(std.Json)
+priv struct ArgsUpdateShotSpecTool {
+    pub shot_id: str = "",
+    pub size: str = "",
+    pub angle: str = "",
+    pub focal_mm: i64 = 0,
+    pub move_kind: str = "",
+    pub duration_ms: i64 = 0,
+    pub description: str = "",
+    pub action: str = "",
+    pub subject: str = "",
+    pub prompt_override: str = "",
+}
+
+@derive(std.Json)
+priv struct ArgsSetShotCastTool {
+    pub shot_id: str = "",
+    pub character_ids: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct ArgsSelectTakeTool {
+    pub shot_id: str = "",
+    pub take_id: str = "",
+    pub lock: bool = true,
+}
+
+@derive(std.Json)
+priv struct ArgsLockIdentityTool {
+    pub character_id: str = "",
+    pub locked: bool = true,
+    pub face_path: str = "",
+    pub body_ref_path: str = "",
+}
+
+@derive(std.Json)
+priv struct ArgsWardrobeTool {
+    pub costume_id: str = "",
+    pub act_id: str = "",
+    pub scene_id: str = "",
+    pub character_id: str = "",
+}
+
+@derive(std.Json)
+priv struct ArgsLensPassTool {
+    pub scene_id: str = "",
+    pub focal_mm: i64 = 0,
+    pub size: str = "",
+}
+
+@derive(std.Json)
+priv struct CreateCharToolOut {
+    pub ok: bool = true,
+    pub character_id: str = "",
+    pub name: str = "",
+    pub existed: bool = false,
+}
+
+@derive(std.Json)
+priv struct CreateLocToolOut {
+    pub ok: bool = true,
+    pub location_id: str = "",
+    pub name: str = "",
+    pub existed: bool = false,
+}
+
+@derive(std.Json)
+priv struct CreatePropToolOut {
+    pub ok: bool = true,
+    pub prop_id: str = "",
+    pub name: str = "",
+    pub existed: bool = false,
+}
+
+@derive(std.Json)
+priv struct ShotSpecToolOut {
+    pub ok: bool = true,
+    pub shot_id: str = "",
+    pub updated_fields: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct SetCastToolOut {
+    pub ok: bool = true,
+    pub count: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct SelectTakeToolOut {
+    pub ok: bool = true,
+    pub shot_id: str = "",
+    pub take_id: str = "",
+    pub kind: str = "",
+}
+
+@derive(std.Json)
+priv struct LockIdentityToolOut {
+    pub ok: bool = true,
+    pub character_id: str = "",
+    pub locked: bool = true,
+}
+
+@derive(std.Json)
+priv struct OkFlagToolOut {
+    pub ok: bool = true,
+}
+
+@derive(std.Json)
+priv struct ContToolIssue {
+    pub rule_kind: str = "",
+    pub severity: str = "",
+    pub scene_id: str = "",
+    pub shot_id: str = "",
+    pub message: str = "",
+}
+
+@derive(std.Json)
+priv struct ContToolOut {
+    pub ok: bool = true,
+    pub open_count: i64 = 0,
+    pub high_count: i64 = 0,
+    pub issues: Vec<ContToolIssue> = [],
+}
+
+@derive(std.Json)
+priv struct SyncCutToolOut {
+    pub ok: bool = true,
+    pub timeline_key: str = "",
+    pub updated: i64 = 0,
+    pub added: i64 = 0,
+    pub removed: i64 = 0,
+    pub skipped_manual: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct ShotBriefToolRow {
+    pub shot_id: str = "",
+    pub shot_number: i64 = 0,
+    pub size: str = "",
+    pub angle: str = "",
+    pub focal_mm: i64 = 0,
+    pub duration_ms: i64 = 0,
+    pub status: str = "",
+    pub frame_take_id: str = "",
+    pub video_take_id: str = "",
+    pub description: str = "",
+}
+
 fn resolve_tool_scene(args_sid: str, fallback_sid: str) -> str {
     if !args_sid.is_empty() { return args_sid.clone() }
     fallback_sid.clone()
@@ -362,8 +531,32 @@ pub fn exec_agent_tool(tool_name: str, args_json: str, project_id: str, scene_id
             let u2 = push_group_id(uids.view_of(), gid_t)
             m.actions.push("Tidied Scene Canvas layout")
             (jenc(AgentSimpleOut { ok: true, message: "Canvas tidied" }), m, u2)
+        } else if tool_name == "create_character" {
+            exec_tool_create_character(aj, project_id, m, uids.view_of())?
+        } else if tool_name == "create_location" {
+            exec_tool_create_location(aj, project_id, m, uids.view_of())?
+        } else if tool_name == "create_prop" {
+            exec_tool_create_prop(aj, project_id, m, uids.view_of())?
+        } else if tool_name == "update_shot_spec" {
+            exec_tool_update_shot_spec(aj, project_id, m, uids.view_of())?
+        } else if tool_name == "set_shot_cast" {
+            exec_tool_set_shot_cast(aj, project_id, m, uids.view_of())?
+        } else if tool_name == "select_shot_take" {
+            exec_tool_select_shot_take(aj, project_id, m, uids.view_of())?
+        } else if tool_name == "lock_character_identity" {
+            exec_tool_lock_character_identity(aj, project_id, m, uids.view_of())?
+        } else if tool_name == "set_wardrobe_costume" {
+            exec_tool_set_wardrobe_costume(aj, project_id, m, uids.view_of())?
+        } else if tool_name == "run_continuity_check" {
+            exec_tool_run_continuity_check(aj, project_id, m, uids.view_of())?
+        } else if tool_name == "sync_scene_cut" {
+            exec_tool_sync_scene_cut(aj, scene_id, project_id, m, uids.view_of())?
+        } else if tool_name == "list_scene_shots" {
+            exec_tool_list_scene_shots(aj, scene_id, project_id, m, uids.view_of())?
+        } else if tool_name == "apply_lens_pass" {
+            exec_tool_apply_lens_pass(aj, scene_id, project_id, m, uids.view_of())?
         } else {
-            (json_tool_err("Unknown tool ${tool_name}"), m, uids)
+            (json_tool_err("Unknown tool ${tool_name}"), m, uids.clone())
         }
     } catch {
         err => (json_tool_err(err.detail), meta.clone(), undo_ids.to_vec())
@@ -385,8 +578,267 @@ fn find_char_id_by_name(project_id: str, name_or_full: str) -> str needs { sql.D
     ""
 }
 
+priv fn exec_tool_create_character(aj: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let a = jdec<ArgsCreateCharacterTool>(aj)?
+    let nm = a.name.trim().clone()
+    if nm.is_empty() { return (json_tool_err("name is required"), m_in.clone(), uids.to_vec()) }
+    let low_nm = core.low(nm)
+    for c in list_characters(project_id)? {
+        if core.low(c.name.trim()) == low_nm {
+            return (jenc(CreateCharToolOut { ok: true, character_id: c.id.clone(), name: c.name.clone(), existed: true }), m_in.clone(), uids.to_vec())
+        }
+    }
+    let row = create_character_full(project_id, CharacterBody { name: nm.clone(), role_tier: a.role_tier.clone(), age: a.age.clone(), appearance: a.appearance.clone(), canonical_block: a.appearance.clone() })?
+    let m = m_in.clone()
+    m.actions.push("Created character ${row.name} in Cast Bible")
+    (jenc(CreateCharToolOut { ok: true, character_id: row.id.clone(), name: row.name.clone(), existed: false }), m, uids.to_vec())
+}
+
+priv fn exec_tool_create_location(aj: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let a = jdec<ArgsCreateLocationTool>(aj)?
+    let nm = a.name.trim().clone()
+    if nm.is_empty() { return (json_tool_err("name is required"), m_in.clone(), uids.to_vec()) }
+    let low_nm = core.low(nm)
+    for l in list_locations(project_id)? {
+        if core.low(l.name.trim()) == low_nm {
+            return (jenc(CreateLocToolOut { ok: true, location_id: l.id.clone(), name: l.name.clone(), existed: true }), m_in.clone(), uids.to_vec())
+        }
+    }
+    let row = create_location_full(project_id, LocationBody { name: nm.clone(), kind: a.kind.clone(), canonical_block: a.canonical_block.clone() })?
+    let m = m_in.clone()
+    m.actions.push("Created location ${row.name} in Locations Bible")
+    (jenc(CreateLocToolOut { ok: true, location_id: row.id.clone(), name: row.name.clone(), existed: false }), m, uids.to_vec())
+}
+
+priv fn exec_tool_create_prop(aj: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let a = jdec<ArgsCreatePropTool>(aj)?
+    let nm = a.name.trim().clone()
+    if nm.is_empty() { return (json_tool_err("name is required"), m_in.clone(), uids.to_vec()) }
+    let low_nm = core.low(nm)
+    for p in list_props(project_id)? {
+        if core.low(p.name.trim()) == low_nm {
+            return (jenc(CreatePropToolOut { ok: true, prop_id: p.id.clone(), name: p.name.clone(), existed: true }), m_in.clone(), uids.to_vec())
+        }
+    }
+    let row = create_prop_full(project_id, PropBody { name: nm.clone(), description: a.description.clone() })?
+    let m = m_in.clone()
+    m.actions.push("Created prop ${row.name} in Props Bible")
+    (jenc(CreatePropToolOut { ok: true, prop_id: row.id.clone(), name: row.name.clone(), existed: false }), m, uids.to_vec())
+}
+
+priv fn exec_tool_update_shot_spec(aj: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let a = jdec<ArgsUpdateShotSpecTool>(aj)?
+    if a.shot_id.is_empty() { return (json_tool_err("shot_id is required — call list_scene_shots first"), m_in.clone(), uids.to_vec()) }
+    let sh = get_shot(a.shot_id)?
+    if sh.project_id != project_id { return (json_tool_err("Shot ${a.shot_id} does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    let changed_n: i64 = (if !a.size.is_empty() { 1 } else { 0 }) + (if !a.angle.is_empty() { 1 } else { 0 }) + (if a.focal_mm > 0 { 1 } else { 0 }) + (if !a.move_kind.is_empty() { 1 } else { 0 }) + (if a.duration_ms > 0 { 1 } else { 0 }) + (if !a.description.is_empty() { 1 } else { 0 }) + (if !a.action.is_empty() { 1 } else { 0 }) + (if !a.subject.is_empty() { 1 } else { 0 }) + (if !a.prompt_override.is_empty() { 1 } else { 0 })
+    if changed_n == 0 { return (jenc(ShotSpecToolOut { ok: true, shot_id: sh.id.clone(), updated_fields: 0 }), m_in.clone(), uids.to_vec()) }
+    let steps: Vec<UndoStep> = [UndoStep { kind: "restore", table: "shots", id: sh.id.clone(), data_json: jenc(sh), target_rev: sh.rev + changed_n }]
+    let sh_id = sh.id.clone()
+    if !a.size.is_empty() {
+        let v = a.size.clone()
+        let _ = q_exec(sql"UPDATE shots SET size = ${v}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+    }
+    if !a.angle.is_empty() {
+        let v = a.angle.clone()
+        let _ = q_exec(sql"UPDATE shots SET angle = ${v}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+    }
+    if a.focal_mm > 0 {
+        let v = a.focal_mm
+        let _ = q_exec(sql"UPDATE shots SET focal_mm = ${v}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+    }
+    if !a.move_kind.is_empty() {
+        let v = a.move_kind.clone()
+        let _ = q_exec(sql"UPDATE shots SET move_kind = ${v}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+    }
+    if a.duration_ms > 0 {
+        let v = a.duration_ms
+        let _ = q_exec(sql"UPDATE shots SET duration_ms = ${v}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+    }
+    if !a.description.is_empty() {
+        let v = a.description.clone()
+        let _ = q_exec(sql"UPDATE shots SET description = ${v}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+    }
+    if !a.action.is_empty() {
+        let v = a.action.clone()
+        let _ = q_exec(sql"UPDATE shots SET action = ${v}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+    }
+    if !a.subject.is_empty() {
+        let v = a.subject.clone()
+        let _ = q_exec(sql"UPDATE shots SET subject = ${v}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+    }
+    if !a.prompt_override.is_empty() {
+        let v = a.prompt_override.clone()
+        let _ = q_exec(sql"UPDATE shots SET prompt_override = ${v}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+    }
+    populate_shot_cast_for_scene(sh.scene_id.clone(), project_id.clone()) catch { e => () }
+    let gid = save_undo_group(project_id, "LLM shot spec update", steps)?
+    let uids_v = push_group_id(uids, gid)
+    let m = m_in.clone()
+    m.actions.push("Updated ${changed_n} spec field(s) on Shot ${sh.shot_number}")
+    (jenc(ShotSpecToolOut { ok: true, shot_id: sh_id, updated_fields: changed_n }), m, uids_v)
+}
+
+priv fn exec_tool_set_shot_cast(aj: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db } fails { ApiError } {
+    let a = jdec<ArgsSetShotCastTool>(aj)?
+    if a.shot_id.is_empty() { return (json_tool_err("shot_id is required"), m_in.clone(), uids.to_vec()) }
+    let sh = get_shot(a.shot_id)?
+    if sh.project_id != project_id { return (json_tool_err("Shot ${a.shot_id} does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    let chars = list_characters(project_id)?
+    let valid_ids: Vec<str> = Vec.new()
+    for c in chars {
+        if a.character_ids.contains(c.id.clone()) { valid_ids.push(c.id.clone()) }
+    }
+    let sh_id = sh.id.clone()
+    let _ = q_exec(sql"DELETE FROM shot_cast WHERE shot_id = ${sh_id}")?
+    for cid in valid_ids {
+        let _ = q_exec(sql"INSERT OR IGNORE INTO shot_cast(shot_id, character_id) VALUES(${sh_id}, ${cid})")?
+    }
+    put_kv("shot_cast_manual_${sh_id}", "1")?
+    let m = m_in.clone()
+    m.actions.push("Set cast of ${valid_ids.len().to_i64()} character(s) on Shot ${sh.shot_number}")
+    (jenc(SetCastToolOut { ok: true, count: valid_ids.len().to_i64() }), m, uids.to_vec())
+}
+
+priv fn exec_tool_select_shot_take(aj: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db } fails { ApiError } {
+    let a = jdec<ArgsSelectTakeTool>(aj)?
+    if a.shot_id.is_empty() || a.take_id.is_empty() { return (json_tool_err("shot_id and take_id are required"), m_in.clone(), uids.to_vec()) }
+    let sh = get_shot(a.shot_id)?
+    if sh.project_id != project_id { return (json_tool_err("Shot ${a.shot_id} does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    let t = get_take_by_id(a.take_id)?
+    if t.status != "succeeded" { return (json_tool_err("Take ${a.take_id} is not finished yet (status ${t.status})"), m_in.clone(), uids.to_vec()) }
+    if !t.project_id.is_empty() && t.project_id != project_id { return (json_tool_err("Take does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    let slot_kind = if t.kind == "video" { "video" } else if t.kind == "sketch" { "sketch" } else if t.kind == "frame" { "frame" } else { "" }
+    if slot_kind.is_empty() { return (json_tool_err("Take kind ${t.kind} cannot be placed into a shot frame/video/sketch slot"), m_in.clone(), uids.to_vec()) }
+    let _ = select_take_for_shot(a.shot_id, slot_kind, a.take_id)?
+    if !a.lock {
+        let sh_id = a.shot_id.clone()
+        if slot_kind == "frame" { let _ = q_exec(sql"UPDATE shots SET lock_frame = 0 WHERE id = ${sh_id}")? }
+        if slot_kind == "video" { let _ = q_exec(sql"UPDATE shots SET lock_video = 0 WHERE id = ${sh_id}")? }
+        if slot_kind == "sketch" { let _ = q_exec(sql"UPDATE shots SET lock_sketch = 0 WHERE id = ${sh_id}")? }
+    }
+    let m = m_in.clone()
+    m.actions.push("Selected ${slot_kind} take for Shot ${sh.shot_number}")
+    (jenc(SelectTakeToolOut { ok: true, shot_id: a.shot_id.clone(), take_id: a.take_id.clone(), kind: slot_kind }), m, uids.to_vec())
+}
+
+priv fn exec_tool_lock_character_identity(aj: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db } fails { ApiError } {
+    let a = jdec<ArgsLockIdentityTool>(aj)?
+    if a.character_id.is_empty() { return (json_tool_err("character_id is required"), m_in.clone(), uids.to_vec()) }
+    let c = get_character(a.character_id)?
+    if c.project_id != project_id { return (json_tool_err("Character does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    set_character_canon_lock_full(a.character_id, a.locked)?
+    if !a.face_path.is_empty() {
+        let fp = a.face_path.clone()
+        let cid = a.character_id.clone()
+        let _ = q_exec(sql"UPDATE characters SET face_path = ${fp}, rev = rev + 1 WHERE id = ${cid} AND project_id = ${project_id}")?
+    }
+    if !a.body_ref_path.is_empty() {
+        set_character_body_ref_full(a.character_id, a.body_ref_path)?
+    }
+    let m = m_in.clone()
+    m.actions.push("${if a.locked { "Locked" } else { "Unlocked" }} identity canon for ${c.name}")
+    (jenc(LockIdentityToolOut { ok: true, character_id: a.character_id.clone(), locked: a.locked }), m, uids.to_vec())
+}
+
+priv fn exec_tool_set_wardrobe_costume(aj: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db } fails { ApiError } {
+    let a = jdec<ArgsWardrobeTool>(aj)?
+    if a.character_id.is_empty() { return (json_tool_err("character_id is required"), m_in.clone(), uids.to_vec()) }
+    let c = get_character(a.character_id)?
+    if c.project_id != project_id { return (json_tool_err("Character does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    if !a.scene_id.is_empty() {
+        let sc = get_scene(a.scene_id)?
+        if sc.project_id != project_id { return (json_tool_err("Scene does not belong to this project"), m_in.clone(), uids.to_vec()) }
+        set_scene_wardrobe_full(a.scene_id, a.character_id, a.costume_id)?
+    } else if !a.act_id.is_empty() {
+        set_wardrobe_cell_full(a.act_id, a.character_id, a.costume_id)?
+    } else {
+        return (json_tool_err("Provide scene_id or act_id"), m_in.clone(), uids.to_vec())
+    }
+    let m = m_in.clone()
+    m.actions.push("Updated wardrobe costume for ${c.name}")
+    (jenc(OkFlagToolOut { ok: true }), m, uids.to_vec())
+}
+
+priv fn exec_tool_run_continuity_check(aj: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db } fails { ApiError } {
+    let a = jdec<ArgsSceneOnly>(aj)?
+    if !a.scene_id.is_empty() {
+        let sc = get_scene(a.scene_id)?
+        if sc.project_id != project_id { return (json_tool_err("Scene does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    }
+    let rep = run_continuity_filtered_full(project_id, a.scene_id, "", "", "")?
+    let issues_v: Vec<ContToolIssue> = Vec.new()
+    let lim = if rep.findings.len() > 20 { 20 } else { rep.findings.len() }
+    for i in 0..lim {
+        let f = rep.findings[i]
+        issues_v.push(ContToolIssue { rule_kind: f.rule_kind.clone(), severity: f.severity.clone(), scene_id: f.scene_id.clone(), shot_id: f.shot_id.clone(), message: f.message.clone() })
+    }
+    let m = m_in.clone()
+    m.links.push(LinkChip { kind: "continuity", id: project_id.clone(), label: "Open continuity report" })
+    (jenc(ContToolOut { ok: true, open_count: rep.open_count, high_count: rep.high_count, issues: issues_v }), m, uids.to_vec())
+}
+
+priv fn exec_tool_sync_scene_cut(aj: str, fallback_sid: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let a = jdec<ArgsSceneOnly>(aj)?
+    let sid0 = resolve_tool_scene(a.scene_id, fallback_sid)
+    let sid = if !sid0.is_empty() { sid0 } else { get_project(project_id)?.active_scene_id }
+    if sid.is_empty() { return (json_tool_err("No scene_id given and project has no active scene"), m_in.clone(), uids.to_vec()) }
+    let sc = get_scene(sid)?
+    if sc.project_id != project_id { return (json_tool_err("Scene does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    let key = timeline_key_str("scene", sid)
+    let sum = run_timeline_sync_full(key.clone(), "scene", sid.clone(), true, project_id, false)?
+    let tk = if sum.timeline_key.is_empty() { key } else { sum.timeline_key.clone() }
+    let m = m_in.clone()
+    m.timeline_key = tk.clone()
+    m.actions.push("Synced scene cut (updated ${sum.updated}, added ${sum.added}, skipped ${sum.skipped_manual} manual)")
+    m.links.push(LinkChip { kind: "editor", id: sid.clone(), label: "Open Video Editor", scene_id: sid.clone(), timeline_key: tk.clone() })
+    (jenc(SyncCutToolOut { ok: true, timeline_key: tk, updated: sum.updated, added: sum.added, removed: sum.removed, skipped_manual: sum.skipped_manual }), m, uids.to_vec())
+}
+
+priv fn exec_tool_list_scene_shots(aj: str, fallback_sid: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db } fails { ApiError } {
+    let a = jdec<ArgsSceneOnly>(aj)?
+    let sid0 = resolve_tool_scene(a.scene_id, fallback_sid)
+    let sid = if !sid0.is_empty() { sid0 } else { get_project(project_id)?.active_scene_id }
+    if sid.is_empty() { return (json_tool_err("scene_id is required"), m_in.clone(), uids.to_vec()) }
+    let sc = get_scene(sid)?
+    if sc.project_id != project_id { return (json_tool_err("Scene does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    let shots = list_scene_shots(sid)?
+    let rows: Vec<ShotBriefToolRow> = Vec.new()
+    for s in shots {
+        let d_txt = s.description.clone()
+        let d_short = if d_txt.len() > 140 { d_txt[0..d_txt.floor_char_boundary(140)].clone() } else { d_txt }
+        rows.push(ShotBriefToolRow { shot_id: s.id.clone(), shot_number: s.shot_number, size: s.size.clone(), angle: s.angle.clone(), focal_mm: s.focal_mm, duration_ms: s.duration_ms, status: s.status.clone(), frame_take_id: s.frame_take_id.clone(), video_take_id: s.video_take_id.clone(), description: d_short })
+    }
+    (jenc(rows), m_in.clone(), uids.to_vec())
+}
+
+priv fn exec_tool_apply_lens_pass(aj: str, fallback_sid: str, project_id: str, m_in: AgentMeta, uids: [str]) -> (str, AgentMeta, Vec<str>) needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let a = jdec<ArgsLensPassTool>(aj)?
+    if a.focal_mm <= 0 && a.size.is_empty() { return (json_tool_err("Provide focal_mm (e.g. 35, 50, 85) or size"), m_in.clone(), uids.to_vec()) }
+    let sid0 = resolve_tool_scene(a.scene_id, fallback_sid)
+    let sid = if !sid0.is_empty() { sid0 } else { get_project(project_id)?.active_scene_id }
+    let sc = get_scene(sid)?
+    if sc.project_id != project_id { return (json_tool_err("Scene does not belong to this project"), m_in.clone(), uids.to_vec()) }
+    let shots = list_scene_shots(sid)?
+    let steps: Vec<UndoStep> = Vec.new()
+    let mut_changed: i64 = 0
+    for s in shots {
+        steps.push(UndoStep { kind: "restore", table: "shots", id: s.id.clone(), data_json: jenc(s), target_rev: s.rev + 1 })
+        let sh_id = s.id.clone()
+        let new_mm = if a.focal_mm > 0 { a.focal_mm } else { s.focal_mm }
+        let new_size = if !a.size.is_empty() { a.size.clone() } else { s.size.clone() }
+        let _ = q_exec(sql"UPDATE shots SET focal_mm = ${new_mm}, size = ${new_size}, rev = rev + 1 WHERE id = ${sh_id} AND project_id = ${project_id}")?
+        mut_changed += 1
+    }
+    let gid = save_undo_group(project_id, "LLM lens pass", steps)?
+    let uids_v = push_group_id(uids, gid)
+    let m = m_in.clone()
+    m.actions.push("Applied lens pass (${a.focal_mm}mm) to ${mut_changed} shot(s)")
+    ("{\"ok\":true,\"updated\":${mut_changed},\"scene_id\":${std.json.encode(sid)}}", m, uids_v)
+}
+
 fn llm_tools_catalog_json() -> str {
-    r#"[{"type":"function","function":{"name":"read_scene_script","description":"Read screenplay lines for a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"read_story_blocks","description":"Read Story document blocks, script docs and line mappings","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"list_characters","description":"List project cast characters with IDs and canon blocks","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"insert_story_blocks","description":"Insert Story document blocks (headings, paragraphs, lists, table blocks with table_json) into Story","parameters":{"type":"object","properties":{"blocks":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"level":{"type":"integer"},"table_json":{"type":"string"}},"required":["kind","text"]}}},"required":["blocks"]}}},{"type":"function","function":{"name":"append_script_lines","description":"Append screenplay lines (character/dialogue/action/scene) into a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"after_line_id":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"speaker":{"type":"string"}},"required":["kind","text"]}}},"required":["lines"]}}},{"type":"function","function":{"name":"rename_character","description":"Rename a character everywhere (name, script cues, shot text) undoably","parameters":{"type":"object","properties":{"character_id":{"type":"string"},"new_name":{"type":"string"}},"required":["new_name"]}}},{"type":"function","function":{"name":"plan_shots","description":"Break a scene script into storyboard shots on Storyboard and Scene Canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"density":{"type":"string"}}}}},{"type":"function","function":{"name":"tighten_dialogue","description":"Tighten dialogue lines in a scene with inline diffs and undo","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"update_lighting","description":"Update Kelvin color temperature, key direction and contrast on scene shots","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"kelvin":{"type":"integer"},"key_dir":{"type":"string"},"contrast":{"type":"string"}},"required":["kelvin"]}}},{"type":"function","function":{"name":"stage_images","description":"Generate new images via RunPod Public Endpoints (model optional: e.g. black-forest-labs-flux-1-schnell $0.0025/MP, seedream-v4-t2i $0.027, or character_sheet/expression_sheet kind)","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"prompt":{"type":"string"},"shot_ids":{"type":"array","items":{"type":"string"}},"model":{"type":"string"},"kind":{"type":"string"},"target_id":{"type":"string"},"character_id":{"type":"string"}}}}},{"type":"function","function":{"name":"edit_image","description":"Edit an existing image on canvas (prompt change keeping rest) via RunPod Public Endpoints into a new connected image node","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"source_node_id":{"type":"string"},"model":{"type":"string"}},"required":["prompt"]}}},{"type":"function","function":{"name":"stage_videos","description":"Stage video motion generations for shots, selected start-frame nodes, or prompt-only text-to-video (respects approval policy and budget)","parameters":{"type":"object","properties":{"scene_id":{"type":"string","description":"Scene ID used for canvas placement when staging without shot_ids"},"prompt":{"type":"string","description":"Motion/action prompt; used as motion_prompt when motion_prompt is omitted"},"motion_prompt":{"type":"string","description":"Explicit motion prompt override describing subject movement, camera and what to keep"},"shot_ids":{"type":"array","items":{"type":"string"},"description":"Optional shot IDs to animate"},"model":{"type":"string","description":"Video model ID; overrides the default video model when set. Options: h3-pod-video (MiniMax H3 Pod I2V/T2V with sound), h3-pod-video-fast (faster MiniMax H3 pod video variant), h3-pod-ref-video (Omni reference H3 video), ltx-pod-video (LTX 2.5 pod video), wan22-i2v (Wan serverless I2V; start frame required), studio_animatic (local free silent motion preview)."},"provider":{"type":"string","description":"Optional provider (runpod_pod, runpod, local). Leave empty when passing model so the catalog provider for that model is used."},"source_take_id":{"type":"string","description":"Optional still frame take ID that supplies the start image. Either source_take_id or a canvas start_frame edge (or selected image node) supplies the start image for I2V."},"source_node_id":{"type":"string","description":"Optional canvas image/frame node ID supplying the start frame image and placement anchor"},"duration_s":{"type":"integer","description":"Requested duration in seconds (0 uses shot/model default)"},"aspect_ratio":{"type":"string","description":"Optional aspect ratio such as 16:9 or 2.39:1"}}}}},{"type":"function","function":{"name":"create_section","description":"Create a named section frame on a scene canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"name":{"type":"string"}},"required":["name"]}}},{"type":"function","function":{"name":"tidy_canvas","description":"Tidy nodes on a scene canvas into a clean grid","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}}]"#
+    r#"[{"type":"function","function":{"name":"read_scene_script","description":"Read screenplay lines for a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"read_story_blocks","description":"Read Story document blocks, script docs and line mappings","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"list_characters","description":"List project cast characters with IDs and canon blocks","parameters":{"type":"object","properties":{}}}},{"type":"function","function":{"name":"insert_story_blocks","description":"Insert Story document blocks (headings, paragraphs, lists, table blocks with table_json) into Story","parameters":{"type":"object","properties":{"blocks":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"level":{"type":"integer"},"table_json":{"type":"string"}},"required":["kind","text"]}}},"required":["blocks"]}}},{"type":"function","function":{"name":"append_script_lines","description":"Append screenplay lines (character/dialogue/action/scene) into a scene","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"after_line_id":{"type":"string"},"lines":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string"},"text":{"type":"string"},"speaker":{"type":"string"}},"required":["kind","text"]}}},"required":["lines"]}}},{"type":"function","function":{"name":"rename_character","description":"Rename a character everywhere (name, script cues, shot text) undoably","parameters":{"type":"object","properties":{"character_id":{"type":"string"},"new_name":{"type":"string"}},"required":["new_name"]}}},{"type":"function","function":{"name":"plan_shots","description":"Break a scene script into storyboard shots on Storyboard and Scene Canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"density":{"type":"string"}}}}},{"type":"function","function":{"name":"tighten_dialogue","description":"Tighten dialogue lines in a scene with inline diffs and undo","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"update_lighting","description":"Update Kelvin color temperature, key direction and contrast on scene shots","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"kelvin":{"type":"integer"},"key_dir":{"type":"string"},"contrast":{"type":"string"}},"required":["kelvin"]}}},{"type":"function","function":{"name":"stage_images","description":"Generate new images via RunPod Public Endpoints (model optional: e.g. black-forest-labs-flux-1-schnell $0.0025/MP, seedream-v4-t2i $0.027, or character_sheet/expression_sheet kind)","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"prompt":{"type":"string"},"shot_ids":{"type":"array","items":{"type":"string"}},"model":{"type":"string"},"kind":{"type":"string"},"target_id":{"type":"string"},"character_id":{"type":"string"}}}}},{"type":"function","function":{"name":"edit_image","description":"Edit an existing image on canvas (prompt change keeping rest) via RunPod Public Endpoints into a new connected image node","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"source_node_id":{"type":"string"},"model":{"type":"string"}},"required":["prompt"]}}},{"type":"function","function":{"name":"stage_videos","description":"Stage video motion generations for shots, selected start-frame nodes, or prompt-only text-to-video (respects approval policy and budget)","parameters":{"type":"object","properties":{"scene_id":{"type":"string","description":"Scene ID used for canvas placement when staging without shot_ids"},"prompt":{"type":"string","description":"Motion/action prompt; used as motion_prompt when motion_prompt is omitted"},"motion_prompt":{"type":"string","description":"Explicit motion prompt override describing subject movement, camera and what to keep"},"shot_ids":{"type":"array","items":{"type":"string"},"description":"Optional shot IDs to animate"},"model":{"type":"string","description":"Video model ID; overrides the default video model when set. Options: h3-pod-video (MiniMax H3 Pod I2V/T2V with sound), h3-pod-video-fast (faster MiniMax H3 pod video variant), h3-pod-ref-video (Omni reference H3 video), ltx-pod-video (LTX 2.5 pod video), wan22-i2v (Wan serverless I2V; start frame required), studio_animatic (local free silent motion preview)."},"provider":{"type":"string","description":"Optional provider (runpod_pod, runpod, local). Leave empty when passing model so the catalog provider for that model is used."},"source_take_id":{"type":"string","description":"Optional still frame take ID that supplies the start image. Either source_take_id or a canvas start_frame edge (or selected image node) supplies the start image for I2V."},"source_node_id":{"type":"string","description":"Optional canvas image/frame node ID supplying the start frame image and placement anchor"},"duration_s":{"type":"integer","description":"Requested duration in seconds (0 uses shot/model default)"},"aspect_ratio":{"type":"string","description":"Optional aspect ratio such as 16:9 or 2.39:1"}}}}},{"type":"function","function":{"name":"create_section","description":"Create a named section frame on a scene canvas","parameters":{"type":"object","properties":{"scene_id":{"type":"string"},"name":{"type":"string"}},"required":["name"]}}},{"type":"function","function":{"name":"tidy_canvas","description":"Tidy nodes on a scene canvas into a clean grid","parameters":{"type":"object","properties":{"scene_id":{"type":"string"}}}}},{"type":"function","function":{"name":"create_character","description":"Create a character in the project Cast Bible (dedupes case-insensitive by name and returns existing character_id)","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Character full name"},"role_tier":{"type":"string","description":"lead, supporting, or background (default supporting)"},"appearance":{"type":"string","description":"Canonical appearance description stored as canonical block"},"age":{"type":"string","description":"Age or age range"}},"required":["name"]}}},{"type":"function","function":{"name":"create_location","description":"Create a canon location (dedupes by name)","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Location name"},"kind":{"type":"string","description":"interior, exterior, INT, EXT (default interior)"},"canonical_block":{"type":"string","description":"Visual canon description"}},"required":["name"]}}},{"type":"function","function":{"name":"create_prop","description":"Create a story prop in the project Props Bible (dedupes by name)","parameters":{"type":"object","properties":{"name":{"type":"string","description":"Prop name"},"description":{"type":"string","description":"Prop description"}},"required":["name"]}}},{"type":"function","function":{"name":"update_shot_spec","description":"Update ONLY the provided shot fields (size, angle, focal_mm, move_kind, duration_ms, description, action, subject, prompt_override) on one shot. Call list_scene_shots first to get real shot_ids.","parameters":{"type":"object","properties":{"shot_id":{"type":"string","description":"Shot ID from list_scene_shots"},"size":{"type":"string","description":"e.g. wide, medium, close_up"},"angle":{"type":"string","description":"e.g. eye_level, low_angle, over_shoulder"},"focal_mm":{"type":"integer","description":"Lens focal length in mm (0 leaves unchanged)"},"move_kind":{"type":"string","description":"e.g. static, dolly_in, pan"},"duration_ms":{"type":"integer","description":"Duration in ms (>0 to update)"},"description":{"type":"string","description":"Shot description"},"action":{"type":"string","description":"Subject action in shot"},"subject":{"type":"string","description":"Subject in shot"},"prompt_override":{"type":"string","description":"Explicit image prompt override"}},"required":["shot_id"]}}},{"type":"function","function":{"name":"set_shot_cast","description":"Set the exact cast character_ids for a shot (replaces non-manual cast and marks shot cast manual so auto-populate preserves it)","parameters":{"type":"object","properties":{"shot_id":{"type":"string","description":"Shot ID"},"character_ids":{"type":"array","items":{"type":"string"},"description":"Character IDs from list_characters belonging to this project"}},"required":["shot_id","character_ids"]}}},{"type":"function","function":{"name":"select_shot_take","description":"Place an existing succeeded take into a shot's frame, video, or sketch In-use slot (never deletes takes)","parameters":{"type":"object","properties":{"shot_id":{"type":"string","description":"Shot ID"},"take_id":{"type":"string","description":"Succeeded take ID"},"lock":{"type":"boolean","description":"Lock the selected slot (default true)"}},"required":["shot_id","take_id"]}}},{"type":"function","function":{"name":"lock_character_identity","description":"Lock or unlock a character's identity canon lock and optionally set face_path and body_ref_path. Never overwrite face_path unless explicitly intended.","parameters":{"type":"object","properties":{"character_id":{"type":"string","description":"Character ID"},"locked":{"type":"boolean","description":"Lock canon identity (default true)"},"face_path":{"type":"string","description":"Optional explicit face image path to set"},"body_ref_path":{"type":"string","description":"Optional explicit body reference path to set"}},"required":["character_id"]}}},{"type":"function","function":{"name":"set_wardrobe_costume","description":"Assign a costume to a character for a specific scene (scene_id override) or for an Act (act_id wardrobe matrix cell). Pass empty costume_id to clear.","parameters":{"type":"object","properties":{"costume_id":{"type":"string","description":"Costume ID (empty clears override/cell)"},"act_id":{"type":"string","description":"Act ID for act-level wardrobe"},"scene_id":{"type":"string","description":"Scene ID for scene wardrobe override"},"character_id":{"type":"string","description":"Character ID"}},"required":["character_id"]}}},{"type":"function","function":{"name":"run_continuity_check","description":"Run the continuity report (optionally filtered to scene_id) and return open issue count and top 20 issues","parameters":{"type":"object","properties":{"scene_id":{"type":"string","description":"Optional scene ID; empty checks whole project"}}}}},{"type":"function","function":{"name":"sync_scene_cut","description":"Non-destructively sync a scene's timeline cut from In-use takes/sketches while preserving manually trimmed or edited clips (default active scene)","parameters":{"type":"object","properties":{"scene_id":{"type":"string","description":"Optional scene ID; defaults to current or project active scene"}}}}},{"type":"function","function":{"name":"list_scene_shots","description":"List compact shot specs (shot_id, shot_number, size, angle, focal_mm, duration_ms, status, take IDs) for a scene \u2014 ALWAYS call this before updating shots to get real shot IDs","parameters":{"type":"object","properties":{"scene_id":{"type":"string","description":"Scene ID (defaults to current scene)"}}}}},{"type":"function","function":{"name":"apply_lens_pass","description":"Apply a focal length and optional shot size to ALL shots in a scene in one pass (undoable)","parameters":{"type":"object","properties":{"scene_id":{"type":"string","description":"Scene ID (defaults to current scene)"},"focal_mm":{"type":"integer","description":"Focal length in mm (e.g. 24, 35, 50, 85)"},"size":{"type":"string","description":"Optional target shot size"}}}}}]"#
 }
 
 @derive(std.Json)
@@ -408,11 +860,15 @@ pub struct LlmToolCallItem {
 pub struct LlmChoiceMsgT {
     pub content: Option<str> = .None,
     pub tool_calls: Option<Vec<LlmToolCallItem>> = .None,
+    pub reasoning: Option<str> = .None,
+    pub reasoning_content: Option<str> = .None,
+    pub reasoning_details_json: str = "",
 }
 
 @derive(std.Json)
 pub struct LlmChoiceT {
     pub message: LlmChoiceMsgT,
+    pub finish_reason: str = "",
 }
 
 @derive(std.Json)
@@ -427,40 +883,211 @@ pub struct LlmToolMsgOut {
     pub content: str,
 }
 
-fn call_llm_tools_once(msgs: [str], keys: GenKeys) -> LlmToolsResp needs { http.Client } fails { ApiError } {
+priv fn sanitize_reasoning_effort(effort: str) -> str {
+    let e = core.low(effort.trim())
+    if e == "low" || e == "medium" || e == "high" || e == "xhigh" || e == "max" { return e }
+    "medium"
+}
+
+priv fn build_llm_tools_request_body(msgs: [str], model: str, max_tokens: i64, reasoning_effort: str, is_openrouter: bool) -> str {
     let msgs_join = std.text.join(msgs.to_vec(), ",")
-    let model_js = std.json.encode(keys.llm_model)
-    let body_str = "{\"model\":${model_js},\"messages\":[${msgs_join}],\"tools\":${llm_tools_catalog_json()},\"tool_choice\":\"auto\"}"
+    let model_js = std.json.encode(model.clone())
+    let mt: i64 = if max_tokens > 0 { max_tokens } else { 4096 }
+    let body_s = ""
+    body_s = "{\"model\":${model_js},\"messages\":[${msgs_join}],\"tools\":${llm_tools_catalog_json()},\"tool_choice\":\"auto\",\"max_tokens\":${mt}"
+    if is_openrouter {
+        let eff_js = std.json.encode(sanitize_reasoning_effort(reasoning_effort))
+        body_s = "${body_s},\"reasoning\":{\"effort\":${eff_js}}"
+    }
+    "${body_s}}"
+}
+
+priv fn extract_reasoning_details_raw(body_bytes: [u8], choice_idx: u64) -> str {
+    let out_s: str = try {
+        let root_c = std.json.Cursor.new(body_bytes)
+        let choices_c = root_c.field("choices")?
+        let idx_c = choices_c.index(choice_idx)?
+        let msg_c = idx_c.field("message")?
+        let f_opt = msg_c.get_field("reasoning_details")?
+        match f_opt {
+            .Some(fc) => {
+                let raw_b = fc.raw()?
+                std.text.from_utf8_slice(raw_b) ?? ""
+            },
+            .None => "",
+        }
+    } catch {
+        _ => ""
+    }
+    out_s
+}
+
+priv fn call_llm_tools_once(msgs: [str], keys: GenKeys, max_tokens: i64, reasoning_effort: str) -> LlmToolsResp needs { http.Client } fails { ApiError } {
+    let is_or = core.low(keys.llm_base).contains("openrouter")
+    let body_str = build_llm_tools_request_body(msgs, keys.llm_model, max_tokens, reasoning_effort, is_or)
     let full_url = keys.llm_base.trim()
     let url2 = full_url.replace("/chat/completions", "")
     let base_clean = if url2.ends_with("/") { url2[..url2.len() - 1].clone() } else { url2 }
     let final_url = "${base_clean}/chat/completions"
-    let b = http.ClientRequest.post(final_url).with_json_body(body_str).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 50_000, total_ms: 75_000, idle_ms: 35_000 }).with_max_response_bytes(16 * 1024 * 1024)
+    let b = http.ClientRequest.post(final_url).with_json_body(body_str).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 120_000, idle_ms: 45_000 }).with_max_response_bytes(16 * 1024 * 1024)
     let req = try { b.with_bearer(keys.llm_key)? } catch { _ => fail api_err(400, "header", "Invalid LLM API key header") }
     let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "llm_http", "LLM endpoint unreachable") }
     if resp.status < 200 || resp.status >= 300 {
         let msg = upstream_err_message(resp, "LLM error")
         fail api_err(502, "llm_status", "LLM returned HTTP ${resp.status}: ${msg}")
     }
-    try { resp.json<LlmToolsResp>()? } catch { _ => fail api_err(502, "llm_json", "LLM response JSON format unexpected") }
+    let parsed: LlmToolsResp = try { resp.json<LlmToolsResp>()? } catch { _ => fail api_err(502, "llm_json", "LLM response JSON format unexpected") }
+    let i: u64 = 0
+    while i < parsed.choices.len() {
+        let rd_raw = extract_reasoning_details_raw(resp.bytes(), i)
+        if !rd_raw.is_empty() {
+            let ch = parsed.choices[i].clone()
+            let msg_v = ch.message.clone()
+            msg_v.reasoning_details_json = rd_raw
+            ch.message = msg_v
+            parsed.choices[i] = ch
+        }
+        i += 1
+    }
+    parsed
 }
 
-fn assistant_tool_msg_json(content_opt: Option<str>, tcs: [LlmToolCallItem]) -> str {
-    let cj = match content_opt {
-        .Some(s) => std.json.encode(s.clone()),
+priv fn assistant_tool_msg_json(msg: LlmChoiceMsgT) -> str {
+    let cj = match msg.content.clone() {
+        .Some(s) => std.json.encode(s),
         .None => "null",
     }
-    let tc_arr = tcs.to_vec()
-    let tcj = std.json.encode(tc_arr)
-    "{\"role\":\"assistant\",\"content\":${cj},\"tool_calls\":${tcj}}"
+    let tcs_arr: Vec<LlmToolCallItem> = msg.tool_calls.clone() ?? Vec.new()
+    let tcj = std.json.encode(tcs_arr)
+    let out_s = "{\"role\":\"assistant\",\"content\":${cj},\"tool_calls\":${tcj}"
+    let r_txt = msg.reasoning.clone() ?? ""
+    let rc_txt = msg.reasoning_content.clone() ?? ""
+    if !r_txt.is_empty() {
+        out_s = "${out_s},\"reasoning\":${std.json.encode(r_txt)}"
+    }
+    if !rc_txt.is_empty() {
+        out_s = "${out_s},\"reasoning_content\":${std.json.encode(rc_txt)}"
+    }
+    let rd = msg.reasoning_details_json.clone()
+    if !rd.is_empty() && rd != "null" {
+        out_s = "${out_s},\"reasoning_details\":${rd}"
+    }
+    "${out_s}}"
 }
 
 fn simple_text_msg_json(role: str, content: str) -> str {
     "{\"role\":${std.json.encode(role.clone())},\"content\":${std.json.encode(content.clone())}}"
 }
 
-fn call_llm_tools_safe(msgs: [str], keys: GenKeys) -> (bool, LlmToolsResp, str) needs { http.Client } {
-    let r = try { (true, call_llm_tools_once(msgs, keys)?, "") } catch { err => (false, LlmToolsResp {}, err.detail) }
+@derive(std.Json)
+priv struct HistRoleProbe {
+    pub role: str = "",
+}
+
+@derive(std.Json)
+priv struct HistTcIdProbe {
+    pub id: str = "",
+}
+
+@derive(std.Json)
+priv struct HistToolCallsProbe {
+    pub tool_calls: Vec<HistTcIdProbe> = [],
+}
+
+@derive(std.Json)
+priv struct HistToolResultProbe {
+    pub tool_call_id: str = "",
+}
+
+priv fn hist_msg_role(m: str) -> str {
+    let p: HistRoleProbe = std.json.decode<HistRoleProbe>(m) ?? HistRoleProbe {}
+    p.role
+}
+
+priv fn hist_tool_call_ids(m: str) -> Vec<str> {
+    let p: HistToolCallsProbe = std.json.decode<HistToolCallsProbe>(m) ?? HistToolCallsProbe {}
+    let out: Vec<str> = Vec.new()
+    for tc in p.tool_calls {
+        if !tc.id.is_empty() { out.push(tc.id.clone()) }
+    }
+    out
+}
+
+priv fn hist_tool_result_id(m: str) -> str {
+    let p: HistToolResultProbe = std.json.decode<HistToolResultProbe>(m) ?? HistToolResultProbe {}
+    p.tool_call_id
+}
+
+priv fn sanitize_tool_history_pairs(msgs: [str], max_groups: u64, max_chars: u64) -> Vec<str> {
+    let groups: Vec<Vec<str>> = Vec.new()
+    for m in msgs {
+        let role = hist_msg_role(m)
+        if role.is_empty() { continue }
+        if role == "tool" {
+            if groups.len() == 0 { continue }
+            let g_idx = groups.len() - 1
+            let g = groups[g_idx].clone()
+            let head_ids = hist_tool_call_ids(g[0])
+            let tid = hist_tool_result_id(m)
+            if tid.is_empty() || !head_ids.contains(tid) { continue }
+            let dup = false
+            let mut_j: u64 = 1
+            while mut_j < g.len() {
+                if hist_tool_result_id(g[mut_j]) == tid {
+                    dup = true
+                    break
+                }
+                mut_j += 1
+            }
+            if !dup {
+                g.push(m.clone())
+                groups[g_idx] = g
+            }
+        } else {
+            let ng: Vec<str> = Vec.new()
+            ng.push(m.clone())
+            groups.push(ng)
+        }
+    }
+    let valid_groups: Vec<Vec<str>> = Vec.new()
+    for g in groups {
+        if g.len() == 0 { continue }
+        let head_ids = hist_tool_call_ids(g[0])
+        if head_ids.is_empty() {
+            valid_groups.push(g.clone())
+        } else {
+            let mut_ans: u64 = 0
+            let mut_k: u64 = 1
+            while mut_k < g.len() {
+                mut_ans += 1
+                mut_k += 1
+            }
+            if mut_ans == head_ids.len() { valid_groups.push(g.clone()) }
+        }
+    }
+    let picked_rev: Vec<Vec<str>> = Vec.new()
+    let mut_chars: u64 = 0
+    let mut_idx = valid_groups.len()
+    while mut_idx > 0 {
+        if picked_rev.len() >= max_groups { break }
+        mut_idx -= 1
+        let g = valid_groups[mut_idx].clone()
+        let mut_g_sz: u64 = 0
+        for item in g { mut_g_sz += item.len() + 1 }
+        if mut_chars + mut_g_sz > max_chars { break }
+        mut_chars += mut_g_sz
+        picked_rev.push(g)
+    }
+    picked_rev.reverse()
+    let out: Vec<str> = Vec.new()
+    for g in picked_rev {
+        for item in g { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn call_llm_tools_safe(msgs: [str], keys: GenKeys, max_tokens: i64, reasoning_effort: str) -> (bool, LlmToolsResp, str) needs { http.Client } {
+    let r = try { (true, call_llm_tools_once(msgs, keys, max_tokens, reasoning_effort)?, "") } catch { err => (false, LlmToolsResp {}, err.detail) }
     r
 }
 
@@ -477,11 +1104,28 @@ pub fn run_llm_agent_loop(project_id: str, persona: str, text: str, scene_id: st
             script_buf.push_str("${l.kind}: ${l.text}\n")
         }
     }
+    let mut_mt: i64 = std.num.parse_i64(get_kv("llm_max_tokens")?) ?? 4096
+    if mut_mt <= 0 { mut_mt = 4096 }
+    let eff_raw = get_kv("llm_reasoning_effort")?
+    let eff_val = if eff_raw.trim().is_empty() { "medium" } else { eff_raw.trim().clone() }
+    let mut_steps: i64 = std.num.parse_i64(get_kv("llm_max_steps")?) ?? 10
+    if mut_steps < 1 { mut_steps = 10 }
+    if mut_steps > 40 { mut_steps = 40 }
+
     let rules = agent_memory_rules_context(project_id)?
-    let sys_prompt = "You are the ${persona} AI director on FLICKLONG, a film studio. Use the provided tools to read or edit project data when the user asks you to make, add, rename, plan, stage, or change things. Never claim you changed project files unless a tool succeeded. For pure questions give concise, specific film direction. Reply in the user's language.\n\nCurrent scene: ${sc.heading} (scene_id=${scene_id}), mood ${sc.mood}.\nScene screenplay excerpt:\n${script_buf.to_str() ?? ""}\n\n${rules}"
+    let cat_models = models_catalog()?
+    let model_ids: Vec<str> = Vec.new()
+    for m in cat_models {
+        if model_ids.len() >= 24 { break }
+        if m.kind == "frame" && m.available && m.provider == "runpod" {
+            model_ids.push("${m.id} (max_refs=${m.max_identity_refs})")
+        }
+    }
+    let model_line = if model_ids.len() > 0 { "\nAvailable RunPod frame model IDs (pass `model` verbatim from these or omit for default): ${std.text.join(model_ids, ", ")}" } else { "" }
+    let sys_prompt = "You are the ${persona} AI director on FLICKLONG, a film studio. Use the provided tools to read or edit project data when the user asks you to make, add, rename, plan, stage, or change things. Never claim you changed project files unless a tool succeeded. For pure questions give concise, specific film direction. Reply in the user's language.\n\nYou are the AI Director on set. Use tools to inspect shots and execute multi-step creative requests together (planning + lighting + lenses + generation). Never guess shot IDs — call list_scene_shots first. Keep locked character identity references untouched. Only pass model IDs from the available model list verbatim — never invent slugs. If a tool result contains an approval_id awaiting user approval, summarize what awaits approval and stop dependent steps.${model_line}\n\nCurrent scene: ${sc.heading} (scene_id=${scene_id}), mood ${sc.mood}.\nScene screenplay excerpt:\n${script_buf.to_str() ?? ""}\n\n${rules}"
     let msgs_v: Vec<str> = Vec.new()
     msgs_v.push(simple_text_msg_json("system", sys_prompt))
-    let hist = q_all<ChatMessageRow>(sql"SELECT id, project_id, chat_id, role, persona, text, meta_json, status, created_ns FROM chat_messages WHERE project_id = ${project_id} AND status = 'complete' AND role IN ('user', 'assistant') ORDER BY created_ns DESC, id DESC LIMIT 10")?
+    let hist = q_all<ChatMessageRow>(sql"SELECT id, project_id, chat_id, role, persona, text, meta_json, status, created_ns FROM chat_messages WHERE project_id = ${project_id} AND status = 'complete' AND role IN ('user', 'assistant') ORDER BY created_ns DESC, id DESC LIMIT 24")?
     let hist_ordered: Vec<ChatMessageRow> = Vec.new()
     let hi: u64 = hist.len()
     while hi > 0 {
@@ -489,12 +1133,18 @@ pub fn run_llm_agent_loop(project_id: str, persona: str, text: str, scene_id: st
         hist_ordered.push(hist[hi].clone())
     }
     let skipped_cur = false
+    let hist_jsons: Vec<str> = Vec.new()
     for hm in hist_ordered {
-        if !skipped_cur && hm.role == "user" && hm.text == text { skipped_cur = true; continue }
+        if !skipped_cur && hm.role == "user" && hm.text == text {
+            skipped_cur = true
+            continue
+        }
         if hm.text.is_empty() || hm.text.starts_with("I am your film director and storybuilder.") { continue }
         let c_trim = if hm.text.len() > 1200 { hm.text[0..hm.text.floor_char_boundary(1200)].clone() } else { hm.text.clone() }
-        msgs_v.push(simple_text_msg_json(hm.role.clone(), c_trim))
+        hist_jsons.push(simple_text_msg_json(hm.role.clone(), c_trim))
     }
+    let clean_hist = sanitize_tool_history_pairs(hist_jsons.view_of(), 12, 24000)
+    for hmsg in clean_hist { msgs_v.push(hmsg.clone()) }
     let user_txt = if ctx_node_ids.len() > 0 {
         let titles: Vec<str> = Vec.new()
         for cn in ctx_node_ids {
@@ -509,10 +1159,11 @@ pub fn run_llm_agent_loop(project_id: str, persona: str, text: str, scene_id: st
 
     let m = meta.clone()
     let undo_ids: Vec<str> = Vec.new()
-    let step: u64 = 0
-    while step < 6 {
+    let seen_tool_ids = std.Set<str>.new()
+    let step: i64 = 0
+    while step < mut_steps {
         step += 1
-        let call_r = call_llm_tools_safe(msgs_v.view_of(), keys)
+        let call_r = call_llm_tools_safe(msgs_v.view_of(), keys, mut_mt, eff_val.clone())
         if !call_r.0 {
             return llm_error_turn(project_id, call_r.2, m, undo_ids.view_of())?
         }
@@ -520,27 +1171,52 @@ pub fn run_llm_agent_loop(project_id: str, persona: str, text: str, scene_id: st
         if resp.choices.len() == 0 {
             return llm_error_turn(project_id, "LLM returned zero choices", m, undo_ids.view_of())?
         }
+        let finish_r = resp.choices[0].finish_reason.clone()
         let msg0 = resp.choices[0].message.clone()
-        let tcs: Vec<LlmToolCallItem> = msg0.tool_calls ?? Vec.new()
+        let tcs: Vec<LlmToolCallItem> = msg0.tool_calls.clone() ?? Vec.new()
         if tcs.is_empty() {
-            let content_s = msg0.content ?? ""
+            let content_s = msg0.content.clone() ?? ""
+            if finish_r == "length" {
+                let mut_tm = finalize_llm_meta(project_id, m, undo_ids.view_of())?
+                mut_tm.llm_truncated = true
+                mut_tm.llm_status = "length_truncated"
+                let trunc_txt = if content_s.trim().is_empty() {
+                    "Stopped: the model hit its output token limit (max_tokens) before finishing. Increase LLM max tokens in Settings or ask to continue."
+                } else {
+                    "${content_s}\n\n(Stopped early: output token limit reached.)"
+                }
+                return TurnOut { text: trunc_txt, meta: mut_tm }
+            }
             let final_txt = if content_s.trim().is_empty() { "Done — review the applied steps below." } else { content_s }
             let final_m = finalize_llm_meta(project_id, m, undo_ids.view_of())?
             return TurnOut { text: final_txt, meta: final_m }
         }
-        msgs_v.push(assistant_tool_msg_json(msg0.content.clone(), tcs.view_of()))
+        msgs_v.push(assistant_tool_msg_json(msg0))
         for tc in tcs {
+            let tc_id = tc.id.clone()
+            if !tc_id.is_empty() && seen_tool_ids.contains(tc_id.clone()) {
+                let skip_msg = jenc(LlmToolMsgOut { tool_call_id: tc_id.clone(), content: "Already applied in this turn (idempotent skip)" })
+                msgs_v.push(skip_msg)
+                continue
+            }
             let tname = tc.func.name.clone()
             let targs = tc.func.arguments.clone()
-            let out3 = exec_agent_tool(tname, targs, project_id, scene_id, m, undo_ids.view_of(), ctx_node_ids)?
+            let out3 = try {
+                exec_agent_tool(tname, targs, project_id, scene_id, m.clone(), undo_ids.view_of(), ctx_node_ids)?
+            } catch {
+                err => (json_tool_err(err.detail), m.clone(), undo_ids.clone())
+            }
             m = out3.1
             undo_ids = out3.2
-            let tmsg = jenc(LlmToolMsgOut { tool_call_id: tc.id.clone(), content: out3.0 })
+            if !tc_id.is_empty() { let _ = seen_tool_ids.insert(tc_id.clone()) }
+            let res_json = out3.0.clone()
+            let tmsg = jenc(LlmToolMsgOut { tool_call_id: tc_id, content: res_json })
             msgs_v.push(tmsg)
         }
     }
     let capped_m = finalize_llm_meta(project_id, m, undo_ids.view_of())?
-    TurnOut { text: "Reached the 6-step tool limit for this turn after completing the tool steps below. Review the changes or continue with a follow-up instruction.", meta: capped_m }
+    capped_m.llm_status = "step_limit"
+    TurnOut { text: "Reached the ${mut_steps}-step tool limit for this turn after completing the tool steps below. Review the changes or continue with a follow-up instruction.", meta: capped_m }
 }
 
 fn finalize_llm_meta(project_id: str, meta: AgentMeta, undo_ids: [str]) -> AgentMeta needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -554,6 +1230,7 @@ fn finalize_llm_meta(project_id: str, meta: AgentMeta, undo_ids: [str]) -> Agent
 
 fn llm_error_turn(project_id: str, reason: str, meta: AgentMeta, undo_ids: [str]) -> TurnOut needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let m = finalize_llm_meta(project_id, meta, undo_ids)?
+    m.llm_status = "llm_error"
     let note = if m.actions.len() > 0 { " Some earlier steps in this turn did run and are listed below — you can Revert them." } else { " No project changes were made." }
     TurnOut { text: "The LLM brain could not complete that request (${reason}).${note} Offline commands still work: 'Plan shots for this scene', 'Tighten dialogue', 'Add a table of characters', 'Remember: …', or 'Rename X to Y'.".clone(), meta: m }
 }
@@ -693,6 +1370,41 @@ pub fn try_agent_local_extra_intent(project_id: str, text: str, scene_id: str, c
     .None
 }
 
+priv fn pick_sheet_model_for_chat(t: str, has_existing_ref: bool) -> (str, str, i64) needs { sql.Db } fails { ApiError } {
+    let cat = models_catalog()?
+    let pref_ids: Vec<str> = Vec.new()
+    if has_existing_ref {
+        if t.contains("seedream") {
+            for id in ["seedream-v4-edit", "google-nano-banana-2-edit", "nano-banana-pro-edit", "qwen-image-edit-2511"] { pref_ids.push(id.clone()) }
+        } else if t.contains("nano banana") || t.contains("nano-banana") {
+            for id in ["google-nano-banana-2-edit", "nano-banana-pro-edit", "qwen-image-edit-2511", "seedream-v4-edit"] { pref_ids.push(id.clone()) }
+        } else {
+            for id in ["google-nano-banana-2-edit", "nano-banana-pro-edit", "qwen-image-edit-2511", "seedream-v4-edit"] { pref_ids.push(id.clone()) }
+        }
+        for pid in pref_ids {
+            for m in cat {
+                if m.id == pid && m.kind == "frame" && m.available && m.max_identity_refs >= 1 && m.supports_edit {
+                    return (m.id.clone(), m.provider.clone(), m.max_identity_refs)
+                }
+            }
+        }
+        return ("google-nano-banana-2-edit", "runpod", 14)
+    }
+    if t.contains("seedream") {
+        for id in ["seedream-v4-t2i", "black-forest-labs-flux-1-dev", "black-forest-labs-flux-1-schnell", "qwen-image-t2i"] { pref_ids.push(id.clone()) }
+    } else {
+        for id in ["black-forest-labs-flux-1-dev", "black-forest-labs-flux-1-schnell", "seedream-v4-t2i", "qwen-image-t2i"] { pref_ids.push(id.clone()) }
+    }
+    for pid in pref_ids {
+        for m in cat {
+            if m.id == pid && m.kind == "frame" && m.available && m.supports_t2i && m.max_identity_refs == 0 {
+                return (m.id.clone(), m.provider.clone(), 0)
+            }
+        }
+    }
+    ("black-forest-labs-flux-1-dev", "runpod", 0)
+}
+
 fn image_studio_chat_turn(project_id: str, text: str, t: str, scene_id: str, ctx: ChatUserCtx, meta: AgentMeta) -> Option<TurnOut> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let keys = load_gen_keys()?
     let chars = list_characters(project_id)?
@@ -711,14 +1423,16 @@ fn image_studio_chat_turn(project_id: str, text: str, t: str, scene_id: str, ctx
         match mut_found_ch {
             .Some(ch) => {
                 let has_existing_ref = !ch.face_path.is_empty() || !ch.sheet_path.is_empty()
-                let model_pick: str = if t.contains("seedream") { "seedream-v4-t2i" } else if t.contains("nano banana") && has_existing_ref { "nano-banana-2-edit" } else if has_existing_ref { "qwen-image-edit-2511" } else { "black-forest-labs-flux-1-dev" }
+                let model_pick3 = pick_sheet_model_for_chat(t, has_existing_ref)?
+                let model_pick = model_pick3.0.clone()
+                let prov_pick = model_pick3.1.clone()
                 let kind_pick = if is_expr { "expression_sheet" } else { "character_sheet" }
                 let refs_c: Vec<StageRefIn> = Vec.new()
-                if has_existing_ref && model_pick != "black-forest-labs-flux-1-dev" && model_pick != "seedream-v4-t2i" {
+                if has_existing_ref && model_pick3.2 > 0 {
                     let rp = if !ch.face_path.is_empty() { ch.face_path.clone() } else { ch.sheet_path.clone() }
                     refs_c.push(StageRefIn { path: rp, role: "character" })
                 }
-                let it = StageItemIn { kind: kind_pick, scene_id: scene_id.clone(), target_id: ch.id.clone(), prompt: "", model: model_pick.clone(), provider: "runpod", refs: refs_c }
+                let it = StageItemIn { kind: kind_pick, scene_id: scene_id.clone(), target_id: ch.id.clone(), prompt: "", model: model_pick, provider: prov_pick, refs: refs_c }
                 let st = try { stage_items_full(project_id, [it], "")? } catch { err => { return .Some(TurnOut { text: "Could not stage character sheet: ${err.detail}", meta: meta.clone() }) } }
                 let m = meta.clone()
                 m.gen_ids = st.gen_ids.clone()

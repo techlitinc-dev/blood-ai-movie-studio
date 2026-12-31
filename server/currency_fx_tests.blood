@@ -1,0 +1,32 @@
+namespace server
+
+priv struct FxAutoCase {
+    pub auto: bool = false,
+    pub cached: i64 = 0,
+    pub attempt: i64 = 0,
+    pub want: bool = false,
+}
+
+test "fx_auto_should_refresh daily refresh and hourly failure backoff rules" {
+    let day: i64 = 86_400_000_000_000
+    let hour: i64 = 3_600_000_000_000
+    let now: i64 = 100 * day
+
+    let cases: Vec<FxAutoCase> = [
+        FxAutoCase { auto: false, cached: 0, attempt: 0, want: false },
+        FxAutoCase { auto: true, cached: 0, attempt: 0, want: true },
+        FxAutoCase { auto: true, cached: now, attempt: 0, want: false },
+        FxAutoCase { auto: true, cached: now - 23 * hour, attempt: 0, want: false },
+        FxAutoCase { auto: true, cached: now - 25 * hour, attempt: 0, want: true },
+        FxAutoCase { auto: true, cached: now - day, attempt: 0, want: true },
+        FxAutoCase { auto: true, cached: now - 25 * hour, attempt: now - hour / 2, want: false },
+        FxAutoCase { auto: true, cached: now - 25 * hour, attempt: now - hour + 60_000_000_000, want: false },
+        FxAutoCase { auto: true, cached: now - 25 * hour, attempt: now - hour - 60_000_000_000, want: true },
+        FxAutoCase { auto: true, cached: now - 25 * hour, attempt: now - 2 * hour, want: true },
+        FxAutoCase { auto: true, cached: now - hour, attempt: now - 2 * hour, want: false },
+        FxAutoCase { auto: false, cached: now - 5 * day, attempt: now - 2 * hour, want: false },
+    ]
+    for c in cases {
+        assert fx_auto_should_refresh(c.auto, c.cached, c.attempt, now) == c.want
+    }
+}

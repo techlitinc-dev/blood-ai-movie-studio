@@ -1,0 +1,246 @@
+namespace server
+
+priv fn cl_test_shot(id: str, project_id: str, act_id: str, scene_id: str, num: i64) -> ShotRow {
+    ShotRow {
+        id: id.clone(), project_id: project_id.clone(), act_id: act_id.clone(), scene_id: scene_id.clone(),
+        film_ord: num * 100, shot_number: num, description: "Test shot", purpose: "", status: "planned",
+        size: "medium", angle: "eye_level", focal_mm: 50, aperture_tenths: 28, move_kind: "static", move_speed: "",
+        duration_ms: 4000, key_dir: "", kelvin: 5600, light_mood: "", light_quality: "", composition: "",
+        mood: "", dialogue: "", line_ids_json: "[]", sound: "", prompt_override: "",
+        frame_take_id: "", video_take_id: "", sketch_take_id: "", lock_sketch: 0, lock_frame: 0, lock_video: 0,
+        subject: "", action: "", axis_side: "", rev: 1,
+    }
+}
+
+priv fn cl_test_node(id: str, canvas_id: str, scene_id: str, kind: str, ref_id: str) -> NodeRow {
+    NodeRow { id: id.clone(), canvas_id: canvas_id.clone(), scene_id: scene_id.clone(), kind: kind.clone(), ref_id: ref_id.clone(), parent_id: "", x: 0.0, y: 0.0, w: 320.0, h: 250.0, locked: 0, title: "", body: "", rev: 1 }
+}
+
+priv fn cl_write_png(path: str) -> () needs { std.sys.Fs } fails { ApiError } {
+    let png = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")?
+    write_file_bytes(path, png)?
+}
+
+test "Placeholder and panel run shot_id default to empty and priority ref cap sorts roles before slicing" {
+    let pb_def = PlaceholderBody {}
+    let pr_def = PanelRunBody {}
+    assert pb_def.shot_id == ""
+    assert pr_def.shot_id == ""
+    let ri_def = RefInputItem { path: "/media/x.png" }
+    assert ri_def.label == ""
+
+    let roles = ["style", "character", "base", "face", "outfit", "scene"].to_vec()
+    let all_ord = sort_ref_indices_for_cap(roles.view_of(), 0)
+    assert all_ord.len() == 6
+    assert all_ord[0] == 2 && all_ord[1] == 1 && all_ord[2] == 3
+    assert all_ord[3] == 5 && all_ord[4] == 4 && all_ord[5] == 0
+
+    let capped = sort_ref_indices_for_cap(roles.view_of(), 2)
+    assert capped.len() == 2 && capped[0] == 2 && capped[1] == 1
+}
+
+test "Character card refs use canonical face only and never multi-panel sheet fallback" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Char Face Ref Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. CABIN - DAY" }, Vec.new())?
+        let c = create_character_full(p.id, CharacterBody { name: "Nora", appearance: "custom" })?
+
+        let tag = new_id("clf")
+        let face_disk = "data/media/test_cl_${tag}_face.png"
+        let sheet_disk = "data/media/test_cl_${tag}_sheet.png"
+        cl_write_png(face_disk)?
+        cl_write_png(sheet_disk)?
+
+        let face_url = "/media/test_cl_${tag}_face.png"
+        let sheet_url = "/media/test_cl_${tag}_sheet.png"
+        let _ = q_exec(sql"UPDATE characters SET sheet_path = ${sheet_url}, face_path = '' WHERE id = ${c.id}")?
+
+        let cv = get_canvas_by_scene(sc.id)?
+        let n_card = cl_test_node("nd_cl_card", cv.id, sc.id, "character_card", c.id)
+        assert node_image_ref_for_gen(n_card, "")? == ""
+
+        let _ = q_exec(sql"UPDATE characters SET face_path = ${face_url} WHERE id = ${c.id}")?
+        assert node_image_ref_for_gen(n_card, "")? == face_disk
+
+        let c_body = add_character_ref_full(c.id, CharRefCreateBody { kind: "body", asset_path: sheet_url.clone(), label: "Body capture" })?
+        assert c_body.kind == "body"
+        assert canonical_body_for_character(get_character(c.id)?)? == sheet_url
+        let _ = add_character_ref_full(c.id, CharRefCreateBody { kind: "body", asset_path: face_url.clone(), label: "Later body" })?
+        assert canonical_body_for_character(get_character(c.id)?)? == sheet_url
+
+        let _ = remove_quiet(face_disk)
+        let _ = remove_quiet(sheet_disk)
+    }
+}
+
+test "resolve_panel_shot_id infers shot from shot_card anchor and takes; shot_card add idempotent and tidy keeps children in sections" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Panel Shot Infer Film", act_mode: "preset3" })?
+        let p_other = create_project_with_structure(CreateProjectBody { name: "Other Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let acts_other = list_acts(p_other.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. CABIN - DAY" }, Vec.new())?
+        let sc2 = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. PIER - NIGHT" }, Vec.new())?
+        let sc_other = create_scene_full(p_other.id, CreateSceneBody { act_id: acts_other[0].id.clone(), heading: "INT. OTHER - DAY" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let s1 = cl_test_shot(new_id("sh"), p.id, acts[0].id, sc.id, 1)
+        let s2 = cl_test_shot(new_id("sh"), p.id, acts[0].id, sc2.id, 1)
+        let s_other = cl_test_shot(new_id("sh"), p_other.id, acts_other[0].id, sc_other.id, 1)
+        let _ = q_exec(insert_shot_row_q(s1.clone()))?
+        let _ = q_exec(insert_shot_row_q(s2.clone()))?
+        let _ = q_exec(insert_shot_row_q(s_other.clone()))?
+
+        assert resolve_panel_shot_id(p.id, s1.id, "", "", "")? == s1.id
+        assert resolve_panel_shot_id(p.id, s_other.id, "", "", "")? == ""
+
+        let sc_card_ops: Vec<CanvasOpItem> = [CanvasOpItem { op: "add", id: "nd_shot_card_a", kind: "shot_card", ref_id: .Some(s2.id.clone()), title: .Some("S2") }]
+        let r_add1 = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: sc_card_ops })?
+        assert r_add1.applied == 1
+        let dup_ops: Vec<CanvasOpItem> = [CanvasOpItem { op: "add", id: "nd_shot_card_b", kind: "shot_card", ref_id: .Some(s2.id.clone()), title: .Some("S2 dup") }]
+        let r_add2 = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: dup_ops })?
+        assert r_add2.applied == 0 && r_add2.skipped == 1
+        let cnt_rows = q_all<CountRow>(sql"SELECT count(*) AS n FROM canvas_nodes WHERE canvas_id = ${cv.id} AND kind = 'shot_card' AND ref_id = ${s2.id}")?
+        assert cnt_rows[0].n == 1
+
+        assert resolve_panel_shot_id(p.id, "", "nd_shot_card_a", "", "")? == s2.id
+
+        let t1 = TakeRow {
+            id: new_id("tk"), project_id: p.id.clone(), shot_id: s1.id.clone(), kind: "frame", status: "succeeded",
+            label: "T1", asset_path: "/media/cl_t1.png", thumb_path: "", prompt: "", negative_prompt: "",
+            seed: 1, model: "m", provider: "local", cost_cents: 0, duration_ms: 3000, in_use: 0, error: "", created_ns: now_ns(),
+        }
+        let _ = q_exec(take_insert_q(t1.clone()))?
+        let gen_node = cl_test_node("nd_cl_gen_tk", cv.id, sc.id, "gen_frame", t1.id)
+        let _ = q_exec(node_insert_q(gen_node.clone()))?
+        assert resolve_panel_shot_id(p.id, "", gen_node.id, "", "")? == s1.id
+        assert resolve_panel_shot_id(p.id, "", "", "", t1.id)? == s1.id
+
+        let pay = canvas_payload(cv.id)?
+        let s2_views: i64 = 0
+        for sv in pay.shots {
+            if sv.row.id == s2.id { s2_views += 1 }
+        }
+        assert s2_views == 1
+
+        let sec_row = NodeRow { id: "nd_sec_tidy", canvas_id: cv.id.clone(), scene_id: sc.id.clone(), kind: "section", ref_id: "", parent_id: "", x: 1000.0, y: 1000.0, w: 300.0, h: 200.0, locked: 0, title: "Sec", body: "", rev: 1 }
+        let _ = q_exec(node_insert_q(sec_row))?
+        for k in 0..3u64 {
+            let kid = "nd_sec_child_${k}"
+            let cn = NodeRow { id: kid, canvas_id: cv.id.clone(), scene_id: sc.id.clone(), kind: "text_note", ref_id: "", parent_id: "nd_sec_tidy", x: -500.0 + k.to_f64() * 10.0, y: -200.0, w: 320.0, h: 250.0, locked: 0, title: "c", body: "b", rev: 1 }
+            let _ = q_exec(node_insert_q(cn))?
+        }
+        let root_n = NodeRow { id: "nd_root_tidy", canvas_id: cv.id.clone(), scene_id: sc.id.clone(), kind: "text_note", ref_id: "", parent_id: "", x: -120.0, y: 80.0, w: 320.0, h: 250.0, locked: 0, title: "r", body: "b", rev: 1 }
+        let _ = q_exec(node_insert_q(root_n))?
+
+        let tidy_ops: Vec<CanvasOpItem> = [CanvasOpItem { op: "tidy", mode: "tidy", node_ids: Vec.new() }]
+        let _ = apply_canvas_batch(cv.id, CanvasBatchBody { base_rev: -1, ops: tidy_ops })?
+        let sec_after = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = 'nd_sec_tidy'")?
+        assert sec_after.w >= 300.0 && sec_after.h > 200.0
+        let root_after = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = 'nd_root_tidy'")?
+        assert root_after.parent_id == ""
+        assert root_after.y >= sec_after.y + sec_after.h - 0.5
+        for k in 0..3u64 {
+            let cid = "nd_sec_child_${k}"
+            let cn_a = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${cid}")?
+            assert cn_a.parent_id == "nd_sec_tidy"
+            assert cn_a.x >= sec_after.x && cn_a.y >= sec_after.y
+            assert cn_a.x + cn_a.w <= sec_after.x + sec_after.w + 0.5
+            assert cn_a.y + cn_a.h <= sec_after.y + sec_after.h + 0.5
+        }
+    }
+}
+
+test "resolve_refs_for_gen keeps locked cast faces ahead of active style refs under cap and run_panel preflight switches T2I model" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        save_gen_keys(GenKeys { runpod_key: "cl_test_runpod_key" })?
+        let p = create_project_with_structure(CreateProjectBody { name: "Char Lock Ref Film", act_mode: "preset3" })?
+        let _ = q_exec(sql"UPDATE projects SET approval_mode = 'auto' WHERE id = ${p.id}")?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. FERRY DECK - DAY" }, Vec.new())?
+        let s = cl_test_shot(new_id("sh"), p.id, acts[0].id, sc.id, 1)
+        let _ = q_exec(insert_shot_row_q(s.clone()))?
+
+        let c1 = create_character_full(p.id, CharacterBody { name: "Alma", appearance: "custom" })?
+        let c2 = create_character_full(p.id, CharacterBody { name: "Boris", appearance: "custom" })?
+
+        let tag = new_id("clm")
+        let f1_disk = "data/media/test_cl_${tag}_f1.png"
+        let f2_disk = "data/media/test_cl_${tag}_f2.png"
+        let st1_disk = "data/media/test_cl_${tag}_st1.png"
+        let st2_disk = "data/media/test_cl_${tag}_st2.png"
+        let st3_disk = "data/media/test_cl_${tag}_st3.png"
+        let all_pngs: Vec<str> = [f1_disk.clone(), f2_disk.clone(), st1_disk.clone(), st2_disk.clone(), st3_disk.clone()].to_vec()
+        for fp in all_pngs { cl_write_png(fp.clone())? }
+
+        let f1_url = disk_path_to_media_url(f1_disk)
+        let f2_url = disk_path_to_media_url(f2_disk)
+        let _ = q_exec(sql"UPDATE characters SET face_path = ${f1_url} WHERE id = ${c1.id}")?
+        let _ = q_exec(sql"UPDATE characters SET face_path = ${f2_url} WHERE id = ${c2.id}")?
+        let _ = q_exec(sql"INSERT OR IGNORE INTO shot_cast(shot_id, character_id) VALUES(${s.id}, ${c1.id})")?
+        let _ = q_exec(sql"INSERT OR IGNORE INTO shot_cast(shot_id, character_id) VALUES(${s.id}, ${c2.id})")?
+
+        let prefs = load_director_prefs(p.id)?
+        prefs.character_lock = true
+        save_director_prefs(p.id, prefs)?
+
+        let style_paths: Vec<str> = [
+            disk_path_to_media_url(st1_disk),
+            disk_path_to_media_url(st2_disk),
+            disk_path_to_media_url(st3_disk),
+        ].to_vec()
+        let style_id = new_id("st")
+        let st_name = "Char Lock Style"
+        let st_cat = "film"
+        let st_prompt = "style"
+        let rpj = jenc(style_paths)
+        let now0 = now_ns()
+        let _ = q_exec(sql"INSERT INTO styles(id, project_id, name, category, prompt, negative_prompt, ref_path, preset_version, created_ns, ref_paths_json) VALUES(${style_id}, ${p.id}, ${st_name}, ${st_cat}, ${st_prompt}, '', '', 1, ${now0}, ${rpj})")?
+        put_kv("active_style_${p.id}", style_id)?
+
+        let ph = create_placeholder_full(PlaceholderBody {
+            project_id: p.id.clone(), scene_id: sc.id.clone(), shot_id: s.id.clone(),
+            model: "qwen-image-edit-2511", provider: "runpod", title: "Char lock test",
+        })?
+        assert ph.gen.shot_id == s.id
+        assert get_take_by_id(ph.gen.take_id)?.shot_id == s.id
+        assert jdec<StageItemIn>(ph.gen.params_json)?.shot_id == s.id
+
+        let resolved = resolve_refs_for_gen(get_gen(ph.gen_id)?)?
+        assert resolved.len() == 3
+        assert resolved[0].role == "character" && resolved[1].role == "character"
+        assert resolved[2].role == "style"
+        let has_f1 = resolved[0].path == f1_disk || resolved[1].path == f1_disk
+        let has_f2 = resolved[0].path == f2_disk || resolved[1].path == f2_disk
+        assert has_f1 && has_f2
+        assert resolved[0].label.contains("(face)") && resolved[1].label.contains("(face)")
+        assert resolved[2].path != f1_disk && resolved[2].path != f2_disk
+
+        let ph2 = create_placeholder_full(PlaceholderBody {
+            project_id: p.id.clone(), scene_id: sc.id.clone(), shot_id: s.id.clone(),
+            model: "black-forest-labs-flux-1-schnell", provider: "runpod", title: "T2I switch test",
+        })?
+        let res2 = run_panel_full(ph2.gen_id, PanelRunBody {
+            prompt: "portrait on ferry deck", model: "black-forest-labs-flux-1-schnell", provider: "runpod", count: 1,
+        })?
+        assert res2.gen_ids.len() == 1
+        let g_child = get_gen(res2.gen_ids[0])?
+        assert g_child.model != "black-forest-labs-flux-1-schnell"
+        assert g_child.provider != "local"
+        assert g_child.shot_id == s.id
+        assert get_take_by_id(g_child.take_id)?.shot_id == s.id
+        let refs_child = resolve_refs_for_gen(g_child)?
+        assert refs_child.len() >= 2
+        let face_hits: i64 = 0
+        for rc in refs_child {
+            if rc.path == f1_disk || rc.path == f2_disk { face_hits += 1 }
+        }
+        assert face_hits == 2
+
+        for fp in all_pngs { let _ = remove_quiet(fp.clone()) }
+    }
+}

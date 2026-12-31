@@ -19,6 +19,7 @@ pub struct AutoEditBody {
     pub scope: str = "scene",
     pub scope_id: str = "",
     pub use_sketches: bool = true,
+    pub mode: str = "rebuild",
 }
 
 @derive(std.Json)
@@ -111,7 +112,415 @@ priv fn shots_in_scope(scope: str, scope_id: str) -> Vec<ShotRow> needs { sql.Db
     list_project_shots(scope_id)?
 }
 
+@derive(sql.Row)
+priv struct TimelineClipMetaRow {
+    pub clip_id: str,
+    pub take_id: str,
+    pub auto_managed: i64,
+    pub manually_edited: i64,
+}
+
+@derive(sql.Row)
+priv struct TimelineTakeLite {
+    pub kind: str,
+    pub asset_path: str,
+    pub duration_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct TimelinePidOnlyRow {
+    pub project_id: str,
+}
+
+@derive(std.Json)
+priv struct TimelineSyncSummary {
+    pub payload: TimelinePayload,
+    pub updated: i64 = 0,
+    pub added: i64 = 0,
+    pub removed: i64 = 0,
+    pub skipped_manual: i64 = 0,
+    pub timeline_key: str = "",
+}
+
+priv fn tl_upsert_meta_q(clip_id: str, take_id: str, auto_managed: i64, manually_edited: i64) -> sql.Query {
+    sql"INSERT INTO timeline_clip_meta(clip_id, take_id, auto_managed, manually_edited) VALUES(${clip_id}, ${take_id}, ${auto_managed}, ${manually_edited}) ON CONFLICT(clip_id) DO UPDATE SET take_id = ${take_id}, auto_managed = ${auto_managed}, manually_edited = ${manually_edited}"
+}
+
+priv fn tl_mark_manual_edit_q(clip_id: str) -> sql.Query {
+    sql"INSERT INTO timeline_clip_meta(clip_id, take_id, auto_managed, manually_edited) VALUES(${clip_id}, '', 1, 1) ON CONFLICT(clip_id) DO UPDATE SET manually_edited = 1"
+}
+
+priv fn tl_meta_is_auto(m_opt: Option<TimelineClipMetaRow>, shot_id: str) -> bool {
+    match m_opt {
+        .Some(m) => m.auto_managed == 1,
+        .None => !shot_id.is_empty(),
+    }
+}
+
+priv fn tl_meta_is_manual_edit(m_opt: Option<TimelineClipMetaRow>) -> bool {
+    match m_opt {
+        .Some(m) => m.manually_edited == 1,
+        .None => false,
+    }
+}
+
+priv fn tl_meta_auto_value(m_opt: Option<TimelineClipMetaRow>) -> i64 {
+    match m_opt {
+        .Some(m) => m.auto_managed,
+        .None => 1,
+    }
+}
+
+priv fn tl_auto_title(s: ShotRow) -> str {
+    "SH${s.shot_number} · ${s.size}"
+}
+
+priv fn tl_main_entry(s: ShotRow, use_sketches: bool) -> (str, str, str, i64) needs { sql.Db } fails { ApiError } {
+    let slot: str = if !s.video_take_id.is_empty() { "video" } else if !s.frame_take_id.is_empty() { "frame" } else if use_sketches && !s.sketch_take_id.is_empty() { "sketch" } else { "" }
+    let tid: str = if slot == "video" { s.video_take_id.clone() } else if slot == "frame" { s.frame_take_id.clone() } else if slot == "sketch" { s.sketch_take_id.clone() } else { "" }
+    if tid.is_empty() { return ("", "", "image", s.duration_ms) }
+    let t_opt = q_opt<TimelineTakeLite>(sql"SELECT kind, asset_path, duration_ms FROM takes WHERE id = ${tid}")?
+    match t_opt {
+        .Some(t) => {
+            if slot == "video" {
+                let dur = if t.duration_ms > 0 { t.duration_ms } else { s.duration_ms }
+                return (tid.clone(), t.asset_path.clone(), "video", dur)
+            }
+            if slot == "frame" {
+                let is_vid = t.kind == "video" || t.asset_path.ends_with(".mp4")
+                let kind: str = if is_vid { "video" } else { "image" }
+                let dur = if is_vid && t.duration_ms > 0 { t.duration_ms } else { s.duration_ms }
+                return (tid.clone(), t.asset_path.clone(), kind, dur)
+            }
+            (tid.clone(), t.asset_path.clone(), "image", s.duration_ms)
+        },
+        .None => ("", "", "image", s.duration_ms),
+    }
+}
+
+priv fn tl_rebuild_take_id(s: ShotRow, use_sketches: bool) -> str needs { sql.Db } fails { ApiError } {
+    if !s.video_take_id.is_empty() {
+        let vt = q_opt<TimelineTakeLite>(sql"SELECT kind, asset_path, duration_ms FROM takes WHERE id = ${s.video_take_id}")?
+        match vt {
+            .Some(t) => { if !t.asset_path.is_empty() && t.kind == "video" { return s.video_take_id.clone() } },
+            .None => (),
+        }
+    }
+    if !s.frame_take_id.is_empty() {
+        let ft = q_opt<TimelineTakeLite>(sql"SELECT kind, asset_path, duration_ms FROM takes WHERE id = ${s.frame_take_id}")?
+        match ft {
+            .Some(t) => { if !t.asset_path.is_empty() { return s.frame_take_id.clone() } },
+            .None => (),
+        }
+    }
+    if use_sketches && !s.sketch_take_id.is_empty() {
+        let st = q_opt<TimelineTakeLite>(sql"SELECT kind, asset_path, duration_ms FROM takes WHERE id = ${s.sketch_take_id}")?
+        match st {
+            .Some(t) => { if !t.asset_path.is_empty() { return s.sketch_take_id.clone() } },
+            .None => (),
+        }
+    }
+    ""
+}
+
+priv fn tl_intervals_overlap(a0: i64, ad: i64, b0: i64, bd: i64) -> bool {
+    if ad <= 0 || bd <= 0 { return false }
+    a0 < b0 + bd && b0 < a0 + ad
+}
+
+priv fn tl_free_start(fixed_starts: [i64], fixed_ends: [i64], from_ms: i64, dur: i64) -> i64 {
+    let st: i64 = if from_ms < 0 { 0 } else { from_ms }
+    let placing = true
+    while placing {
+        placing = false
+        for i in 0..fixed_starts.len() {
+            if i < fixed_ends.len() && tl_intervals_overlap(st, dur, fixed_starts[i], fixed_ends[i] - fixed_starts[i]) {
+                st = fixed_ends[i]
+                placing = true
+            }
+        }
+    }
+    st
+}
+
+priv fn tl_find_unclaimed_auto_main(main_clips: [TimelineClipRow], meta_map: Map<str, TimelineClipMetaRow>, shot_id: str, claimed: [str]) -> Option<TimelineClipRow> {
+    for c in main_clips {
+        if c.shot_id != shot_id { continue }
+        if claimed.to_vec().contains(c.id.clone()) { continue }
+        let m_opt = meta_map.lookup(c.id.clone())
+        if tl_meta_is_auto(m_opt.clone(), c.shot_id) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn tl_has_non_auto_main(main_clips: [TimelineClipRow], meta_map: Map<str, TimelineClipMetaRow>, shot_id: str) -> bool {
+    for c in main_clips {
+        if c.shot_id != shot_id { continue }
+        let m_opt = meta_map.lookup(c.id.clone())
+        if !tl_meta_is_auto(m_opt.clone(), c.shot_id) { return true }
+    }
+    false
+}
+
+priv fn tl_sync_project_id(timeline_key: str, project_id: str) -> str needs { sql.Db } fails { ApiError } {
+    if !project_id.is_empty() { return project_id.clone() }
+    let parts = timeline_key.split(":")
+    if parts.len() >= 2 {
+        let prefix = parts[0].clone()
+        let ident = parts[1].clone()
+        if prefix == "project" && !ident.is_empty() { return ident }
+        if prefix == "scene" && !ident.is_empty() {
+            let r = q_opt<TimelinePidOnlyRow>(sql"SELECT project_id FROM scenes WHERE id = ${ident}")?
+            match r {
+                .Some(row) => return row.project_id,
+                .None => (),
+            }
+        }
+        if prefix == "act" && !ident.is_empty() {
+            let r = q_opt<TimelinePidOnlyRow>(sql"SELECT project_id FROM acts WHERE id = ${ident}")?
+            match r {
+                .Some(row) => return row.project_id,
+                .None => (),
+            }
+        }
+    }
+    let projs = list_projects()?
+    if projs.len() > 0 { return projs[0].id.clone() }
+    fail api_err(404, "no_project", "No project found for timeline sync")
+}
+
+priv fn sync_timeline_shot_clips(shot_id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if shot_id.is_empty() { return }
+    let s_opt = q_opt<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${shot_id}")?
+    let s = match s_opt {
+        .Some(row) => row,
+        .None => return,
+    }
+    let entry = tl_main_entry(s, true)?
+    let take_id = entry.0
+    let asset = entry.1
+    let kind = entry.2
+    let dur = entry.3
+    let clips = q_all<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE track = 'main' AND shot_id = ${shot_id} ORDER BY timeline_key ASC, id ASC")?
+    let qs: Vec<sql.Query> = Vec.new()
+    for c in clips {
+        let m_opt = q_opt<TimelineClipMetaRow>(sql"SELECT clip_id, take_id, auto_managed, manually_edited FROM timeline_clip_meta WHERE clip_id = ${c.id}")?
+        let auto_m = tl_meta_is_auto(m_opt.clone(), c.shot_id)
+        if !auto_m { continue }
+        let man_ed = tl_meta_is_manual_edit(m_opt)
+        if man_ed {
+            qs.push(sql"UPDATE timeline_clips SET asset_path = ${asset}, kind = ${kind} WHERE id = ${c.id}")
+        } else {
+            qs.push(sql"UPDATE timeline_clips SET asset_path = ${asset}, kind = ${kind}, duration_ms = ${dur} WHERE id = ${c.id}")
+        }
+        qs.push(tl_upsert_meta_q(c.id, take_id, 1, if man_ed { 1 } else { 0 }))
+    }
+    run_queries_tx(qs)?
+}
+
+priv fn run_timeline_sync_full(timeline_key: str, scope: str, scope_id: str, use_sketches: bool, project_id: str, include_manually_trimmed_media: bool) -> TimelineSyncSummary needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let pid = tl_sync_project_id(timeline_key, project_id)?
+    let proj = get_project(pid)?
+    let eff_scope: str = if scope == "act" { "act" } else if scope == "project" { "project" } else { "scene" }
+    let sid_raw: str = if eff_scope == "project" { pid.clone() } else if scope_id.is_empty() { proj.active_scene_id.clone() } else { scope_id.clone() }
+    let sid_eff = if eff_scope == "scene" && sid_raw.is_empty() {
+        let scs = list_all_scenes(pid)?
+        if scs.len() == 0 { fail api_err(400, "no_scene", "Create scenes before building a timeline") }
+        scs[0].id.clone()
+    } else { sid_raw }
+    let key = if !timeline_key.is_empty() { timeline_key.clone() } else if eff_scope == "project" { "project:${pid}" } else { timeline_key_str(eff_scope, sid_eff) }
+    let scope_for_shots = if eff_scope == "project" { pid.clone() } else { sid_eff.clone() }
+    let shots = shots_in_scope(eff_scope, scope_for_shots)?
+
+    let scope_shot_ids: Vec<str> = Vec.new()
+    for s in shots { scope_shot_ids.push(s.id.clone()) }
+
+    let all_clips = list_timeline_clips(key)?
+    let main_clips: Vec<TimelineClipRow> = Vec.new()
+    let dlg_clips: Vec<TimelineClipRow> = Vec.new()
+    for c in all_clips {
+        if c.track == "main" { main_clips.push(c.clone()) }
+        if c.track == "dialogue" { dlg_clips.push(c.clone()) }
+    }
+    let meta_rows = q_all<TimelineClipMetaRow>(sql"SELECT clip_id, take_id, auto_managed, manually_edited FROM timeline_clip_meta WHERE clip_id IN (SELECT id FROM timeline_clips WHERE timeline_key = ${key})")?
+    let meta_map: Map<str, TimelineClipMetaRow> = Map.new<str, TimelineClipMetaRow>()
+    for m in meta_rows { meta_map.insert(m.clip_id.clone(), m.clone()) }
+
+    let fixed_starts: Vec<i64> = Vec.new()
+    let fixed_ends: Vec<i64> = Vec.new()
+    for c in main_clips {
+        let m_opt = meta_map.lookup(c.id.clone())
+        let auto_m = tl_meta_is_auto(m_opt.clone(), c.shot_id)
+        let man_ed = tl_meta_is_manual_edit(m_opt)
+        if !auto_m || man_ed {
+            fixed_starts.push(c.start_ms)
+            fixed_ends.push(c.start_ms + c.duration_ms)
+        }
+    }
+
+    let qs: Vec<sql.Query> = Vec.new()
+    let updated: i64 = 0
+    let added: i64 = 0
+    let removed: i64 = 0
+    let skipped_manual: i64 = 0
+
+    for c in main_clips {
+        let m_opt = meta_map.lookup(c.id.clone())
+        let auto_m = tl_meta_is_auto(m_opt.clone(), c.shot_id)
+        let man_ed = tl_meta_is_manual_edit(m_opt)
+        if auto_m && !man_ed && !scope_shot_ids.contains(c.shot_id.clone()) {
+            qs.push(sql"DELETE FROM timeline_clip_audio WHERE clip_id = ${c.id} OR audio_clip_id = ${c.id}")
+            qs.push(sql"DELETE FROM timeline_clip_meta WHERE clip_id = ${c.id}")
+            qs.push(sql"DELETE FROM timeline_clips WHERE id = ${c.id}")
+            removed += 1
+        } else if auto_m && man_ed && !scope_shot_ids.contains(c.shot_id.clone()) {
+            skipped_manual += 1
+        }
+    }
+
+    let dur_list: Vec<i64> = Vec.new()
+    let claimed_ids: Vec<str> = Vec.new()
+    let cursor_ms: i64 = 0
+    for i in 0..shots.len() {
+        let s = shots[i]
+        let entry = tl_main_entry(s, use_sketches)?
+        let take_id = entry.0
+        let asset = entry.1
+        let kind = entry.2
+        let dur = if entry.3 > 0 { entry.3 } else { 3000 }
+        dur_list.push(dur)
+        let ord_v = i.to_i64()
+        let title_auto = tl_auto_title(s)
+        let cand = tl_find_unclaimed_auto_main(main_clips.view_of(), meta_map, s.id, claimed_ids.view_of())
+        match cand {
+            .Some(c) => {
+                claimed_ids.push(c.id.clone())
+                let m_opt = meta_map.lookup(c.id.clone())
+                let man_ed = tl_meta_is_manual_edit(m_opt)
+                if man_ed {
+                    skipped_manual += 1
+                    if include_manually_trimmed_media {
+                        let new_title = if c.title.is_empty() || c.title.starts_with("SH") { title_auto.clone() } else { c.title.clone() }
+                        qs.push(sql"UPDATE timeline_clips SET asset_path = ${asset}, kind = ${kind}, title = ${new_title} WHERE id = ${c.id}")
+                        qs.push(tl_upsert_meta_q(c.id, take_id, tl_meta_auto_value(meta_map.lookup(c.id.clone())), 1))
+                        updated += 1
+                    }
+                } else {
+                    let st = tl_free_start(fixed_starts.view_of(), fixed_ends.view_of(), cursor_ms, dur)
+                    let new_title = if c.title.is_empty() || c.title.starts_with("SH") { title_auto.clone() } else { c.title.clone() }
+                    qs.push(sql"UPDATE timeline_clips SET ord = ${ord_v}, start_ms = ${st}, duration_ms = ${dur}, asset_path = ${asset}, kind = ${kind}, title = ${new_title} WHERE id = ${c.id}")
+                    qs.push(tl_upsert_meta_q(c.id, take_id, 1, 0))
+                    cursor_ms = st + dur
+                    updated += 1
+                }
+            },
+            .None => {
+                if !tl_has_non_auto_main(main_clips.view_of(), meta_map, s.id) {
+                    let st = tl_free_start(fixed_starts.view_of(), fixed_ends.view_of(), cursor_ms, dur)
+                    let sc_to: f64 = if kind == "image" { 1.08 } else { 1.0 }
+                    let nrow = TimelineClipRow {
+                        id: new_id("cl"), timeline_key: key.clone(), track: "main", ord: ord_v,
+                        start_ms: st, duration_ms: dur, source_in_ms: 0, volume: 1.0,
+                        title: title_auto, asset_path: asset, kind: kind, shot_id: s.id.clone(), scale_from: 1.0, scale_to: sc_to,
+                    }
+                    let nid = nrow.id.clone()
+                    qs.push(tl_clip_insert_q(nrow))
+                    qs.push(tl_upsert_meta_q(nid, take_id, 1, 0))
+                    cursor_ms = st + dur
+                    added += 1
+                }
+            },
+        }
+    }
+
+    for c in main_clips {
+        if claimed_ids.contains(c.id.clone()) { continue }
+        if !scope_shot_ids.contains(c.shot_id.clone()) { continue }
+        let m_opt = meta_map.lookup(c.id.clone())
+        if tl_meta_is_auto(m_opt.clone(), c.shot_id) && !tl_meta_is_manual_edit(m_opt) {
+            qs.push(sql"DELETE FROM timeline_clip_audio WHERE clip_id = ${c.id} OR audio_clip_id = ${c.id}")
+            qs.push(sql"DELETE FROM timeline_clip_meta WHERE clip_id = ${c.id}")
+            qs.push(sql"DELETE FROM timeline_clips WHERE id = ${c.id}")
+            removed += 1
+        }
+    }
+
+    let dlg_desired: Vec<TimelineClipRow> = Vec.new()
+    for i in 0..shots.len() {
+        let s = shots[i]
+        let shot_start = sum_prior_durations(dur_list, i)
+        let lids = std.json.decode<Vec<str>>(s.line_ids_json) ?? Vec.new()
+        for lid in lids {
+            let ln = q_opt<ScriptLineRow>(sql"SELECT id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev FROM script_lines WHERE id = ${lid}")?
+            if ln is .Some(lrow) {
+                if !lrow.audio_path.is_empty() && lrow.audio_duration_ms > 0 {
+                    dlg_desired.push(TimelineClipRow {
+                        id: new_id("cl"), timeline_key: key.clone(), track: "dialogue", ord: i.to_i64(),
+                        start_ms: shot_start + 200, duration_ms: lrow.audio_duration_ms, source_in_ms: 0, volume: 1.0,
+                        title: lrow.speaker.clone(), asset_path: lrow.audio_path.clone(), kind: "audio", shot_id: s.id.clone(), scale_from: 1.0, scale_to: 1.0,
+                    })
+                }
+            }
+        }
+    }
+    let dlg_claimed: Vec<str> = Vec.new()
+    for drow in dlg_desired {
+        let found_id: str = ""
+        for dc in dlg_clips {
+            if dc.shot_id != drow.shot_id || dc.asset_path != drow.asset_path { continue }
+            if dlg_claimed.contains(dc.id.clone()) { continue }
+            let m_opt = meta_map.lookup(dc.id.clone())
+            if m_opt is .Some(mv) {
+                if mv.auto_managed == 1 && mv.manually_edited == 0 {
+                    found_id = dc.id.clone()
+                    break
+                }
+            }
+        }
+        if !found_id.is_empty() {
+            dlg_claimed.push(found_id.clone())
+            qs.push(sql"UPDATE timeline_clips SET ord = ${drow.ord}, start_ms = ${drow.start_ms}, duration_ms = ${drow.duration_ms}, title = ${drow.title} WHERE id = ${found_id}")
+        } else {
+            let has_manual_dlg = false
+            for dc in dlg_clips {
+                if dc.shot_id == drow.shot_id && dc.asset_path == drow.asset_path {
+                    let m_opt = meta_map.lookup(dc.id.clone())
+                    let is_auto_dlg = match m_opt { .Some(mv) => mv.auto_managed == 1, .None => false }
+                    if !is_auto_dlg { has_manual_dlg = true }
+                }
+            }
+            if !has_manual_dlg {
+                qs.push(tl_clip_insert_q(drow.clone()))
+                qs.push(tl_upsert_meta_q(drow.id, "", 1, 0))
+            }
+        }
+    }
+    for dc in dlg_clips {
+        if dlg_claimed.contains(dc.id.clone()) { continue }
+        if !scope_shot_ids.contains(dc.shot_id.clone()) { continue }
+        let m_opt = meta_map.lookup(dc.id.clone())
+        let is_auto_unedited = match m_opt { .Some(mv) => mv.auto_managed == 1 && mv.manually_edited == 0, .None => false }
+        if is_auto_unedited {
+            qs.push(sql"DELETE FROM timeline_clip_audio WHERE clip_id = ${dc.id} OR audio_clip_id = ${dc.id}")
+            qs.push(sql"DELETE FROM timeline_clip_meta WHERE clip_id = ${dc.id}")
+            qs.push(sql"DELETE FROM timeline_clips WHERE id = ${dc.id}")
+        }
+    }
+
+    run_queries_tx(qs)?
+    let payload = get_timeline_payload(key)?
+    TimelineSyncSummary { payload, updated, added, removed, skipped_manual, timeline_key: key }
+}
+
+priv fn sync_timeline_from_shots_full(timeline_key: str, scope: str, scope_id: str, use_sketches: bool, project_id: str) -> TimelinePayload needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let res = run_timeline_sync_full(timeline_key, scope, scope_id, use_sketches, project_id, true)?
+    res.payload
+}
+
 pub fn auto_edit_timeline_full(timeline_key: str, body: AutoEditBody, project_id: str) -> TimelinePayload needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if body.mode == "sync" {
+        return sync_timeline_from_shots_full(timeline_key, body.scope, body.scope_id, body.use_sketches, project_id)?
+    }
     let scope_id = if body.scope_id.is_empty() { get_project(project_id)?.active_scene_id } else { body.scope_id }
     let sid_eff = if scope_id.is_empty() {
         let scs = list_all_scenes(project_id)?
@@ -121,6 +530,7 @@ pub fn auto_edit_timeline_full(timeline_key: str, body: AutoEditBody, project_id
     let key = if body.scope == "project" { timeline_key } else { timeline_key_str(body.scope, sid_eff) }
     let shots = shots_in_scope(body.scope, sid_eff)?
     let _ = q_exec(sql"DELETE FROM timeline_clip_audio WHERE clip_id IN (SELECT id FROM timeline_clips WHERE timeline_key = ${key})")?
+    let _ = q_exec(sql"DELETE FROM timeline_clip_meta WHERE clip_id IN (SELECT id FROM timeline_clips WHERE timeline_key = ${key})")?
     let _ = q_exec(sql"DELETE FROM timeline_clips WHERE timeline_key = ${key}")?
 
     let qs: Vec<sql.Query> = Vec.new()
@@ -140,7 +550,10 @@ pub fn auto_edit_timeline_full(timeline_key: str, body: AutoEditBody, project_id
             start_ms: cursor_ms, duration_ms: dur, source_in_ms: 0, volume: 1.0,
             title, asset_path: asset, kind, shot_id: s.id.clone(), scale_from: sc_from, scale_to: sc_to,
         }
+        let meta_take_id = tl_rebuild_take_id(s, body.use_sketches)?
+        let row_cid = row.id.clone()
         qs.push(tl_clip_insert_q(row))
+        qs.push(tl_upsert_meta_q(row_cid, meta_take_id, 1, 0))
         dur_list.push(dur)
         cursor_ms += dur
     }
@@ -159,7 +572,9 @@ pub fn auto_edit_timeline_full(timeline_key: str, body: AutoEditBody, project_id
                         start_ms: shot_start + 200, duration_ms: lrow.audio_duration_ms, source_in_ms: 0, volume: 1.0,
                         title: lrow.speaker.clone(), asset_path: lrow.audio_path.clone(), kind: "audio", shot_id: s.id.clone(), scale_from: 1.0, scale_to: 1.0,
                     }
+                    let arow_cid = arow.id.clone()
                     qs.push(tl_clip_insert_q(arow))
+                    qs.push(tl_upsert_meta_q(arow_cid, "", 1, 0))
                 }
             }
         }
@@ -212,11 +627,15 @@ pub fn apply_timeline_ops(timeline_key: str, body: TimelineOpsBody) -> TimelineP
                 ord: 0, start_ms: op.start_ms, duration_ms: op.duration_ms, source_in_ms: op.source_in_ms, volume: op.volume,
                 title: op.title.clone(), asset_path: op.asset_path.clone(), kind: op.kind.clone(), shot_id: op.shot_id.clone(), scale_from: op.scale_from, scale_to: op.scale_to,
             }
+            let row_id = row.id.clone()
             let _ = q_exec(tl_clip_insert_q(row))?
+            let _ = q_exec(sql"INSERT INTO timeline_clip_meta(clip_id, take_id, auto_managed, manually_edited) VALUES(${row_id}, '', 0, 0) ON CONFLICT(clip_id) DO UPDATE SET auto_managed = 0")?
         } else if op.op == "update" {
             let _ = q_exec(sql"UPDATE timeline_clips SET start_ms = ${op.start_ms}, duration_ms = ${op.duration_ms}, source_in_ms = ${op.source_in_ms}, volume = ${op.volume}, title = ${op.title}, asset_path = ${op.asset_path}, scale_from = ${op.scale_from}, scale_to = ${op.scale_to} WHERE id = ${op.id} AND timeline_key = ${timeline_key}")?
+            let _ = q_exec(tl_mark_manual_edit_q(op.id))?
         } else if op.op == "delete" {
             let _ = q_exec(sql"DELETE FROM timeline_clip_audio WHERE clip_id = ${op.id} OR audio_clip_id = ${op.id}")?
+            let _ = q_exec(sql"DELETE FROM timeline_clip_meta WHERE clip_id = ${op.id}")?
             let _ = q_exec(sql"DELETE FROM timeline_clips WHERE id = ${op.id} AND timeline_key = ${timeline_key}")?
         } else if op.op == "split" {
             let rows = q_all<TimelineClipRow>(sql"SELECT id, timeline_key, track, ord, start_ms, duration_ms, source_in_ms, volume, title, asset_path, kind, shot_id, scale_from, scale_to FROM timeline_clips WHERE id = ${op.id} AND timeline_key = ${timeline_key}")?
@@ -229,10 +648,13 @@ pub fn apply_timeline_ops(timeline_key: str, body: TimelineOpsBody) -> TimelineP
                     let new_src_in = c.source_in_ms + offset
                     let right_id = new_id("cl")
                     let _ = q_exec(sql"UPDATE timeline_clips SET duration_ms = ${left_dur} WHERE id = ${c.id}")?
-                    let _ = q_exec(tl_clip_insert_q(TimelineClipRow { id: right_id, timeline_key: c.timeline_key.clone(), track: c.track.clone(), ord: c.ord + 1, start_ms: op.at_ms, duration_ms: right_dur, source_in_ms: new_src_in, volume: c.volume, title: c.title.clone(), asset_path: c.asset_path.clone(), kind: c.kind.clone(), shot_id: c.shot_id.clone(), scale_from: c.scale_from, scale_to: c.scale_to }))?
+                    let _ = q_exec(tl_clip_insert_q(TimelineClipRow { id: right_id.clone(), timeline_key: c.timeline_key.clone(), track: c.track.clone(), ord: c.ord + 1, start_ms: op.at_ms, duration_ms: right_dur, source_in_ms: new_src_in, volume: c.volume, title: c.title.clone(), asset_path: c.asset_path.clone(), kind: c.kind.clone(), shot_id: c.shot_id.clone(), scale_from: c.scale_from, scale_to: c.scale_to }))?
+                    let _ = q_exec(tl_mark_manual_edit_q(c.id))?
+                    let _ = q_exec(tl_mark_manual_edit_q(right_id))?
                 }
             }
         } else if op.op == "clear_track" {
+            let _ = q_exec(sql"DELETE FROM timeline_clip_meta WHERE clip_id IN (SELECT id FROM timeline_clips WHERE timeline_key = ${timeline_key} AND track = ${op.track})")?
             let _ = q_exec(sql"DELETE FROM timeline_clip_audio WHERE clip_id IN (SELECT id FROM timeline_clips WHERE timeline_key = ${timeline_key} AND track = ${op.track}) OR audio_clip_id IN (SELECT id FROM timeline_clips WHERE timeline_key = ${timeline_key} AND track = ${op.track})")?
             let _ = q_exec(sql"DELETE FROM timeline_clips WHERE timeline_key = ${timeline_key} AND track = ${op.track}")?
         }

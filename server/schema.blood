@@ -295,6 +295,12 @@ link_label TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS board_item_meta_board_idx ON board_item_meta(board_id);"
     out.push(sql.Migration { version: 13, name: "design_mood_boards", up: v13 })
+    let v14 = "CREATE TABLE IF NOT EXISTS character_canon(character_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, body_ref_path TEXT NOT NULL DEFAULT '', body_ref_kind TEXT NOT NULL DEFAULT '', locked INTEGER NOT NULL DEFAULT 1, updated_ns INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS character_canon_proj_idx ON character_canon(project_id);
+CREATE TABLE IF NOT EXISTS scene_wardrobe(scene_id TEXT NOT NULL, character_id TEXT NOT NULL, costume_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(scene_id, character_id));
+CREATE TABLE IF NOT EXISTS timeline_clip_meta(clip_id TEXT PRIMARY KEY, take_id TEXT NOT NULL DEFAULT '', auto_managed INTEGER NOT NULL DEFAULT 0, manually_edited INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS timeline_clip_meta_take_idx ON timeline_clip_meta(take_id);"
+    out.push(sql.Migration { version: 14, name: "director_easy_canon_wardrobe_timeline_meta", up: v14 })
     out
 }
 

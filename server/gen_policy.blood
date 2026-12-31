@@ -1,6 +1,6 @@
 namespace server
 
-pub fn policy_requires_approval(mode: str, has_video: bool, batch_count: i64, total_cost_cents: i64, batch_threshold_cents: i64) -> bool {
+priv fn policy_requires_approval(mode: str, has_video: bool, batch_count: i64, total_cost_cents: i64, batch_threshold_cents: i64) -> bool {
     let m = core.low(mode)
     if m == "manual" { return true }
     if m == "auto" {
@@ -10,6 +10,21 @@ pub fn policy_requires_approval(mode: str, has_video: bool, batch_count: i64, to
         return false
     }
     if m == "autopilot" { return batch_count > 12 }
+    true
+}
+
+priv fn policy_requires_approval_with_prefs(mode: str, has_video: bool, batch_count: i64, total_cost_cents: i64, batch_threshold_cents: i64, provider: str, prefs: DirectorPrefs) -> bool {
+    if core.low(provider) == "local" && total_cost_cents == 0 && prefs.approve_free_local { return false }
+    let m = core.low(mode)
+    if m == "manual" { return true }
+    if m == "auto" {
+        if prefs.ask_for_videos && has_video { return true }
+        if batch_count > prefs.max_auto_batch { return true }
+        let cap_cents = if prefs.max_auto_cost_cents > 0 { prefs.max_auto_cost_cents } else { batch_threshold_cents }
+        if cap_cents > 0 && total_cost_cents >= cap_cents { return true }
+        return false
+    }
+    if m == "autopilot" { return batch_count > prefs.max_autopilot_batch }
     true
 }
 

@@ -137,8 +137,15 @@ ALLOWED_MODEL_CATEGORIES = {
     "embeddings", "vae_approx", "audio_encoders",
 }
 MODEL_EXT_RE = re.compile(r"\.(safetensors|ckpt|pt|pth|gguf|bin)$", re.IGNORECASE)
+PICKLE_MODEL_EXT_RE = re.compile(r"\.(ckpt|pt|pth|bin)$", re.IGNORECASE)
 MEDIA_FILENAME_KEYS = {"image", "file", "video", "audio"}
-TOKEN_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,38}$")
+RESERVED_EXTRA_TOKENS = {"prompt", "negative", "seed", "width", "height", "length", "generate_audio"}
+SAVE_PREVIEW_CLASSES = {
+    "SaveImage", "PreviewImage", "SaveVideo", "VHS_VideoCombine", "SaveAnimatedWEBP",
+    "SaveAnimatedPNG", "SaveAudio", "SaveAudioMP3", "PreviewAudio",
+}
+AUDIO_MUX_SAVE_CLASSES = {"VHS_VideoCombine", "SaveVideo", "SaveAudio", "SaveAudioMP3", "PreviewAudio", "CreateVideo"}
 
 _REG_CACHE = None
 _CLOUD_CACHE = None
@@ -184,7 +191,11 @@ def load_registry():
                 for m in cloud.get("models", [])
                 if isinstance(m, dict) and m.get("match") and m.get("folder")
             ]
-        _REG_CACHE = {"models": models, "core_classes": core, "pack_classes": packs}
+        pack_repos = {
+            k: dict(v) for k, v in (reg.get("pack_repos") or {}).items()
+            if isinstance(k, str) and isinstance(v, dict) and v.get("git")
+        }
+        _REG_CACHE = {"models": models, "core_classes": core, "pack_classes": packs, "pack_repos": pack_repos}
     return _REG_CACHE
 
 
@@ -278,6 +289,12 @@ def validate_graph(graph):
                 if "file://" in s.lower():
                     raise ToolError("bad_model_path", f"Node {nid} input '{key}' contains a forbidden file:// URI.")
                 is_model = is_model_key(ct, key, s)
+                if s.strip() and PICKLE_MODEL_EXT_RE.search(s.strip()) and not s.strip().lower().startswith(("http://", "https://")):
+                    if is_model or key in GENERIC_MODEL_KEY_CATEGORY or "ckpt" in key.lower() or "model" in key.lower():
+                        raise ToolError(
+                            "unsafe_extension",
+                            f"Node {nid} ({ct}) input '{key}' references pickle model format '{s}': only .safetensors or .gguf weights are allowed.",
+                        )
                 if (is_model or key in MEDIA_FILENAME_KEYS) and ".." in s:
                     raise ToolError(
                         "bad_model_path",
@@ -455,6 +472,8 @@ def extract_models(graph, reg):
                 continue
             seen_keys.add((nid, k, name))
             entry = match_entry(name, category)
+            low_name = name.replace("\\", "/").lower()
+            ltx25_file = ("ltx" in low_name and ("2.5" in low_name or "2_5" in low_name)) or low_name.startswith("ltx-2.5")
             if entry is not None:
                 url = str(entry.get("url") or "")
                 models.append({
@@ -468,6 +487,7 @@ def extract_models(graph, reg):
                     "size": int(entry.get("size") or 0),
                     "sha256": str(entry.get("sha256") or ""),
                     "auto_download": bool(url) and url.startswith("https://"),
+                    "gated": bool(entry.get("gated", False)) or (ltx25_file and "lightricks" in url.lower()),
                 })
             else:
                 models.append({
@@ -481,6 +501,7 @@ def extract_models(graph, reg):
                     "size": 0,
                     "sha256": "",
                     "auto_download": False,
+                    "gated": bool(ltx25_file),
                 })
     return models
 
@@ -520,6 +541,7 @@ def compute_packs_and_unknown(graph, reg):
         unknown.append(ct)
 
     missing_packs = []
+    pack_repos = reg.get("pack_repos") or {}
     for pid in sorted(pack_ids):
         p = cloud_packs.get(pid)
         if p is not None:
@@ -529,8 +551,25 @@ def compute_packs_and_unknown(graph, reg):
                 "git": p.get("git") or p.get("url") or "",
                 "commit": p.get("commit") or "",
             })
+        elif pid in pack_repos:
+            rp = pack_repos[pid]
+            git_url = str(rp.get("git") or "")
+            default_dir = git_url.rstrip("/").rsplit("/", 1)[-1]
+            if default_dir.endswith(".git"):
+                default_dir = default_dir[:-4]
+            missing_packs.append({
+                "id": pid,
+                "dir": str(rp.get("dir") or default_dir or pid),
+                "git": git_url,
+                "commit": "",
+            })
         else:
             missing_packs.append({"id": pid, "dir": pid, "git": "", "commit": ""})
+    seen_mp = {p["id"] for p in missing_packs}
+    for ct in unknown:
+        if ct not in seen_mp:
+            missing_packs.append({"id": ct, "dir": ct, "git": "", "commit": ""})
+            seen_mp.add(ct)
     return node_classes, unknown, missing_packs
 
 
@@ -551,17 +590,189 @@ def compute_output_node_ids(graph):
     return sorted(candidates, key=node_sort_key)
 
 
-def compute_audio_mux(graph, output_node_ids):
-    for nid in output_node_ids:
-        node = graph.get(nid)
-        if not isinstance(node, dict):
+def compute_output_candidates(graph):
+    consumed = set()
+    for node in graph.values():
+        for v in (node.get("inputs") or {}).values():
+            if is_link(v, graph):
+                consumed.add(v[0])
+    out = []
+    skip_leaf_prefixes = ("Primitive", "Note", "Reroute")
+    for nid in sorted(graph.keys(), key=node_sort_key):
+        node = graph[nid]
+        ct = node.get("class_type", "")
+        is_save = ct in SAVE_PREVIEW_CLASSES
+        is_leaf = nid not in consumed and not ct.startswith(skip_leaf_prefixes) and ct not in ("Int", "Float", "String", "easy seed")
+        if not (is_save or is_leaf):
             continue
-        if node.get("class_type") not in ("VHS_VideoCombine", "SaveVideo", "CreateVideo"):
+        meta = node.get("_meta") if isinstance(node.get("_meta"), dict) else {}
+        label = meta.get("title") if isinstance(meta.get("title"), str) and meta.get("title") else ct
+        out.append({"id": str(nid), "class_type": ct, "label": label})
+    return out
+
+
+def compute_audio_mux(graph, output_node_ids=None):
+    """True when audio is linked into an output save/combine or upstream CreateVideo mux."""
+    starts = []
+    for nid in (output_node_ids or []):
+        if nid in graph and nid not in starts:
+            starts.append(nid)
+    for nid in compute_output_node_ids(graph):
+        if nid in graph and nid not in starts:
+            starts.append(nid)
+    for nid, n in graph.items():
+        if n.get("class_type") in ("SaveVideo", "VHS_VideoCombine", "SaveAudio", "SaveAudioMP3", "PreviewAudio") and nid not in starts:
+            starts.append(nid)
+
+    visited = set()
+    queue = list(starts)
+    while queue:
+        nid = queue.pop(0)
+        if nid in visited or nid not in graph:
             continue
+        visited.add(nid)
+        node = graph[nid]
+        ct = node.get("class_type", "")
         ins = node.get("inputs") or {}
-        if is_link(ins.get("audio"), graph):
+        if ct in AUDIO_MUX_SAVE_CLASSES and is_link(ins.get("audio"), graph):
             return True
+        for v in ins.values():
+            if is_link(v, graph) and v[0] not in visited:
+                queue.append(v[0])
     return False
+
+
+def _suggest_frame_mode(graph, length_nodes):
+    bound_len = [x for x in (length_nodes or []) if isinstance(x, dict) and x.get("bound", True)]
+    if not bound_len:
+        return "literal"
+    cts = {n.get("class_type", "") for n in graph.values()}
+    if any(c.startswith("LTXV") for c in cts):
+        return "ltx_grid"
+    if any(c.startswith("MiniMaxH3") for c in cts):
+        return "h3_grid"
+    return "fps_grid"
+
+
+def _widget_spec_for(node, key):
+    for holder_key in ("input", "input_spec", "_input_spec"):
+        holder = node.get(holder_key)
+        if isinstance(holder, dict):
+            for group in ("required", "optional"):
+                g = holder.get(group)
+                if isinstance(g, dict) and isinstance(g.get(key), (list, tuple)) and g.get(key):
+                    return list(g[key])
+            if isinstance(holder.get(key), (list, tuple)) and holder.get(key):
+                return list(holder[key])
+    return None
+
+
+def _candidate_token(nid, key):
+    import hashlib
+    base = re.sub(r"[^A-Za-z0-9_]", "_", str(key)).strip("_")
+    if not base or not base[0].isalpha():
+        base = "p_" + base
+    base = base[:28].rstrip("_") or "param"
+    h = hashlib.sha1(f"{nid}::{key}".encode("utf-8")).hexdigest()[:7]
+    tok = f"{base}_{h}"[:39]
+    return tok
+
+
+def _extra_param_entry(nid, key, val, node, kind=None, options=None, bounds=None, token=None):
+    ct = node.get("class_type", "")
+    meta = node.get("_meta") if isinstance(node.get("_meta"), dict) else {}
+    label_base = meta.get("title") if isinstance(meta.get("title"), str) and meta.get("title") else ct
+    spec = _widget_spec_for(node, key)
+    opts = list(options) if options else []
+    has_min = False
+    has_max = False
+    mn = 0.0
+    mx = 0.0
+    if spec and isinstance(spec[0], list):
+        opts = [str(x) for x in spec[0] if isinstance(x, (str, int, float))]
+        if kind is None and opts:
+            kind = "combo"
+    if spec and len(spec) > 1 and isinstance(spec[1], dict):
+        md = spec[1]
+        if "min" in md and isinstance(md["min"], (int, float)) and not isinstance(md["min"], bool):
+            has_min = True
+            mn = float(md["min"])
+        if "max" in md and isinstance(md["max"], (int, float)) and not isinstance(md["max"], bool):
+            has_max = True
+            mx = float(md["max"])
+    if isinstance(bounds, dict):
+        if isinstance(bounds.get("min"), (int, float)) and not isinstance(bounds.get("min"), bool):
+            has_min, mn = True, float(bounds["min"])
+        if isinstance(bounds.get("max"), (int, float)) and not isinstance(bounds.get("max"), bool):
+            has_max, mx = True, float(bounds["max"])
+    if kind is None:
+        if type(val) is bool:
+            kind = "bool"
+        elif type(val) in (int, float):
+            kind = "num"
+        else:
+            kind = "str"
+    if kind == "combo" and not opts and isinstance(val, str):
+        opts = []
+    entry = {
+        "token": token or _candidate_token(nid, key),
+        "label": f"{label_base} — {key}",
+        "kind": kind,
+        "default_raw_json": json.dumps(val, ensure_ascii=False),
+        "node_id": str(nid),
+        "input_key": key,
+        "min": mn,
+        "max": mx,
+        "has_min": has_min,
+        "has_max": has_max,
+        "options_json": json.dumps(opts, ensure_ascii=False) if opts else "[]",
+    }
+    return entry
+
+
+def compute_extra_candidates(graph, bindings):
+    bound_by_node = {}
+    def mark(nid, key):
+        bound_by_node.setdefault(str(nid), set()).add(key)
+
+    for p in bindings.get("prompt_nodes") or []:
+        mark(p.get("node_id"), p.get("input_key", "text"))
+    for p in bindings.get("negative_nodes") or []:
+        mark(p.get("node_id"), p.get("input_key", "text"))
+    for s in bindings.get("seed_nodes") or []:
+        mark(s.get("node_id"), s.get("input_key", "seed"))
+    for s in bindings.get("size_nodes") or []:
+        mark(s.get("node_id"), s.get("width_key", "width"))
+        mark(s.get("node_id"), s.get("height_key", "height"))
+    for s in bindings.get("length_nodes") or []:
+        mark(s.get("node_id"), s.get("input_key", "length"))
+    for arr in ("image_slots", "video_slots", "audio_slots"):
+        for s in bindings.get(arr) or []:
+            mark(s.get("node_id"), s.get("input_key"))
+
+    out = []
+    for nid in sorted(graph.keys(), key=node_sort_key):
+        node = graph[nid]
+        ct = node.get("class_type", "")
+        ins = node.get("inputs") or {}
+        skip = bound_by_node.get(str(nid), set())
+        for k in sorted(ins.keys()):
+            v = ins[k]
+            if k in skip or k in MEDIA_FILENAME_KEYS or k == "generate_audio":
+                continue
+            if isinstance(v, list) or v is None:
+                continue
+            if isinstance(v, str):
+                if "file://" in v.lower() or MODEL_EXT_RE.search(v.strip()):
+                    continue
+            elif type(v) not in (bool, int, float):
+                continue
+            opts = None
+            spec = _widget_spec_for(node, k)
+            if spec and isinstance(spec[0], list):
+                opts = [str(x) for x in spec[0]]
+            out.append(_extra_param_entry(nid, k, v, node, kind=None, options=opts))
+    return out
 
 
 def analyze_graph(graph, ref_token_style=None):
@@ -723,6 +934,10 @@ def analyze_graph(graph, ref_token_style=None):
 
     output_node_ids = compute_output_node_ids(graph)
     audio_mux = compute_audio_mux(graph, output_node_ids)
+    length_default = int(length_nodes[0]["default_value"] or 0) if length_nodes else 0
+    has_generate_audio_input = any(
+        type((n.get("inputs") or {}).get("generate_audio")) is bool for n in graph.values()
+    )
     rts = ref_token_style if ref_token_style in ("at_typed", "picture_n", "none") else "at_typed"
 
     bindings = {
@@ -736,8 +951,11 @@ def analyze_graph(graph, ref_token_style=None):
         "audio_slots": audio_slots,
         "output_node_ids": output_node_ids,
         "audio_mux": audio_mux,
+        "length_default": length_default,
         "ref_token_style": rts,
     }
+    if has_generate_audio_input:
+        bindings["check_audio_toggle"] = True
 
     models = extract_models(graph, reg)
     node_classes, unknown_classes, missing_packs = compute_packs_and_unknown(graph, reg)
@@ -750,6 +968,8 @@ def analyze_graph(graph, ref_token_style=None):
         "total_size_bytes": sum(int(m.get("size") or 0) for m in models if m.get("auto_download")),
         "unresolved": [m["name"] for m in models if not m["auto_download"]],
     }
+    extra_candidates = compute_extra_candidates(graph, bindings)
+    frame_mode = _suggest_frame_mode(graph, length_nodes)
 
     return {
         "kind": kind,
@@ -757,8 +977,15 @@ def analyze_graph(graph, ref_token_style=None):
         "models": models,
         "node_classes": node_classes,
         "unknown_classes": unknown_classes,
+        "unmapped_classes": list(unknown_classes),
         "missing_packs": missing_packs,
         "models_summary": models_summary,
+        "length_default": length_default,
+        "frame_mode": frame_mode,
+        "audio_mux": audio_mux,
+        "output_candidates": compute_output_candidates(graph),
+        "extra_candidates": extra_candidates,
+        "extra_params": extra_candidates,
     }
 
 
@@ -784,7 +1011,7 @@ def _is_model_input_key(ct, key, val):
     return isinstance(val, str) and bool(MODEL_EXT_RE.search(val))
 
 
-def render_template(graph_in, bindings_in, extra_params, ref_token_style=None):
+def render_template(graph_in, bindings_in, extra_params, ref_token_style=None, extra_param_options=None):
     graph = copy.deepcopy(graph_in)
     validate_graph(graph)
     reg = load_registry()
@@ -871,6 +1098,7 @@ def render_template(graph_in, bindings_in, extra_params, ref_token_style=None):
                 continue
             apply_str(s.get("node_id"), s.get("input_key") or ("image" if prefix == "img" else "file"), f"__FLK_STR_{tok}__")
 
+    normalized_extras = []
     for ep in extra_params or []:
         if not isinstance(ep, dict):
             continue
@@ -878,10 +1106,41 @@ def render_template(graph_in, bindings_in, extra_params, ref_token_style=None):
         nid = ep.get("node_id")
         key = ep.get("input_key")
         kind = ep.get("kind")
-        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
+        norm = dict(ep)
+        try:
+            norm["min"] = float(ep.get("min") or 0.0)
+        except (TypeError, ValueError):
+            norm["min"] = 0.0
+        try:
+            norm["max"] = float(ep.get("max") or 0.0)
+        except (TypeError, ValueError):
+            norm["max"] = 0.0
+        norm["has_min"] = bool(ep.get("has_min", False))
+        norm["has_max"] = bool(ep.get("has_max", False))
+        opts_json = ep.get("options_json")
+        if not isinstance(opts_json, str) or not opts_json:
+            opts_val = ep.get("options")
+            if isinstance(opts_val, list):
+                opts_json = json.dumps(opts_val, ensure_ascii=False)
+            else:
+                opts_json = "[]"
+        try:
+            parsed_opts = json.loads(opts_json)
+            if not isinstance(parsed_opts, list):
+                opts_json = "[]"
+        except (ValueError, TypeError):
+            opts_json = "[]"
+        norm["options_json"] = opts_json
+        normalized_extras.append(norm)
+
+        if not isinstance(token, str) or not TOKEN_RE.fullmatch(token) or token in RESERVED_EXTRA_TOKENS:
             continue
         if not isinstance(nid, str) or nid not in graph or not isinstance(key, str):
             continue
+        if isinstance(extra_param_options, dict):
+            opt_map_val = extra_param_options.get(f"{nid}::{key}") or extra_param_options.get(key)
+            if isinstance(opt_map_val, list):
+                norm["options_json"] = json.dumps(opt_map_val, ensure_ascii=False)
         node = graph[nid]
         ins = node.get("inputs") or {}
         if key not in ins:
@@ -889,7 +1148,12 @@ def render_template(graph_in, bindings_in, extra_params, ref_token_style=None):
         val = ins.get(key)
         if kind == "num":
             apply_num(nid, key, token)
-        elif kind == "str":
+        elif kind == "bool":
+            if type(val) is not bool and not is_link(val, graph_in):
+                continue
+            if type(val) is bool:
+                ins[key] = f"__FLK_BOOL_{token}__"
+        elif kind in ("str", "combo"):
             if is_link(val, graph_in) or not isinstance(val, str):
                 continue
             default_s = ""
@@ -907,6 +1171,15 @@ def render_template(graph_in, bindings_in, extra_params, ref_token_style=None):
             if (_is_model_input_key(node.get("class_type", ""), key, val) or _is_model_input_key(node.get("class_type", ""), key, default_s)) and (".." in combined or ".." in default_s):
                 continue
             ins[key] = f"__FLK_STR_{token}__"
+
+    has_generate_audio_input = False
+    for node in graph.values():
+        ins = node.get("inputs") or {}
+        if type(ins.get("generate_audio")) is bool:
+            ins["generate_audio"] = "__FLK_BOOL_generate_audio__"
+            has_generate_audio_input = True
+    if has_generate_audio_input:
+        b["check_audio_toggle"] = True
 
     b["skipped_links"] = skipped
 
@@ -931,9 +1204,8 @@ def render_template(graph_in, bindings_in, extra_params, ref_token_style=None):
     out_ids = b.get("output_node_ids")
     if not isinstance(out_ids, list):
         out_ids = compute_output_node_ids(graph)
+    b["output_node_ids"] = list(out_ids)
     audio_mux = compute_audio_mux(graph, out_ids)
-    if "audio_mux" in b and not out_ids:
-        audio_mux = bool(b["audio_mux"])
     b["audio_mux"] = bool(audio_mux)
 
     template_str = json.dumps(graph, ensure_ascii=False)
@@ -943,16 +1215,25 @@ def render_template(graph_in, bindings_in, extra_params, ref_token_style=None):
 
     models = extract_models(graph_in, reg)
     _nc, _uc, missing_packs = compute_packs_and_unknown(graph_in, reg)
+    len_nodes = b.get("length_nodes") or []
+    length_default = int(len_nodes[0].get("default_value") or 0) if len_nodes and isinstance(len_nodes[0], dict) else 0
+    b["length_default"] = length_default
 
     return {
         "template": template_str,
         "bindings": b,
+        "bindings_json": b,
         "models_json": models,
         "node_packs_json": missing_packs,
         "static_images_json": static_images,
         "max_refs": max_refs,
-        "frame_mode": "fps_grid" if (b.get("length_nodes") or []) else "literal",
+        "frame_mode": _suggest_frame_mode(graph_in, len_nodes),
         "audio_mux": bool(audio_mux),
+        "kind": "video" if any(n.get("class_type") in VIDEO_OUTPUT_CLASSES for n in graph_in.values()) else "frame",
+        "length_default": length_default,
+        "output_candidates": compute_output_candidates(graph_in),
+        "extra_params": normalized_extras,
+        "extra_params_json": normalized_extras,
     }
 
 
@@ -984,6 +1265,7 @@ def run_mode(mode, input_path):
             payload.get("bindings"),
             payload.get("extra_params") or [],
             ref_token_style=rts,
+            extra_param_options=payload.get("extra_param_options"),
         )
     raise ToolError("unknown_mode", f"Unknown mode '{mode}'. Expected 'analyze' or 'template'.")
 

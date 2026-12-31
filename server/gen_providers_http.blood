@@ -19,43 +19,231 @@ priv fn post_bearer_json(url: str, key: str, body_json: str, timeout: http.Clien
     with_auth.with_json_body(body_json).with_timeout(timeout)
 }
 
-pub fn runpod_submit_with_images(endpoint_id: str, workflow_json: str, images: Vec<RunPodInputImage>, api_key: str) -> RunPodJobReply needs { http.Client } fails { ApiError } {
+priv fn rp_wall_now_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+priv fn rp_mono_now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_i64()
+}
+
+priv fn runpod_redact_secret(txt: str, secret: str) -> str {
+    let clean = if !secret.is_empty() { txt.replace(secret, "REDACTED") } else { txt.clone() }
+    let lim = if clean.len() > 320 { clean.floor_char_boundary(320) } else { clean.len() }
+    clean[0..lim].clone()
+}
+
+priv fn runpod_upstream_http_status(st: u16) -> u16 {
+    if st == 429u16 { return 429u16 }
+    if st >= 400u16 && st < 500u16 { return st }
+    502u16
+}
+
+priv fn runpod_note_429(resp: http.ClientResponse) -> i64 needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let ra_u: u64 = resp.retry_after_secs() ?? 30u64
+    let wait_s = core.clamp_i64(ra_u.to_i64(), 1, 600)
+    let until = rp_wall_now_ns() + wait_s * 1_000_000_000
+    put_kv("runpod_rl_until_ns", "${until}")?
+    wait_s
+}
+
+priv fn runpod_kv_del(key: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"DELETE FROM settings_kv WHERE k = ${key}")?
+}
+
+priv fn runpod_clear_poll_kv(gid: str) -> () needs { sql.Db } fails { ApiError } {
+    runpod_kv_del("gen_poll_next_${gid}")?
+    runpod_kv_del("gen_poll_fails_${gid}")?
+}
+
+priv fn runpod_clear_gen_kv(gid: str) -> () needs { sql.Db } fails { ApiError } {
+    runpod_kv_del("gen_retry_${gid}")?
+    runpod_kv_del("gen_next_attempt_${gid}")?
+    runpod_kv_del("gen_submit_wall_${gid}")?
+    runpod_clear_poll_kv(gid)?
+}
+
+priv fn runpod_timeout_secs_kv() -> i64 needs { sql.Db } fails { ApiError } {
+    core.clamp_i64(std.num.parse_i64(get_kv("runpod_serverless_timeout_seconds")?) ?? 1800, 60, 86400)
+}
+
+priv fn runpod_record_poll_backoff(gid: str, err: ApiError) -> i64 needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let fails_n = (std.num.parse_i64(get_kv("gen_poll_fails_${gid}")?) ?? 0) + 1
+    let wait_s: i64 = if fails_n <= 1 { 5 } else if fails_n == 2 { 10 } else if fails_n == 3 { 20 } else if fails_n == 4 { 30 } else { 60 }
+    let now_w = rp_wall_now_ns()
+    let next1 = now_w + wait_s * 1_000_000_000
+    let next_at = if err.code == "runpod_rate_limited" {
+        let rl_until = std.num.parse_i64(get_kv("runpod_rl_until_ns")?) ?? 0
+        if rl_until > next1 { rl_until } else { next1 }
+    } else { next1 }
+    put_kv("gen_poll_fails_${gid}", "${fails_n}")?
+    put_kv("gen_poll_next_${gid}", "${next_at}")?
+    next_at
+}
+
+priv fn runpod_poll_next_wait(gid: str) -> bool needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let s = get_kv("gen_poll_next_${gid}")?
+    if s.is_empty() { return false }
+    (std.num.parse_i64(s) ?? 0) > rp_wall_now_ns()
+}
+
+priv fn runpod_serverless_timeout_check(g: GenRow, ep: str, api_key: str) -> () needs { sql.Db, http.Client, std.sys.Clock } fails { ApiError } {
+    if g.status != "running" || g.provider_job_id.is_empty() || g.provider_job_id == "pod_wait" || g.provider_job_id == "submitting" || g.provider_job_id == "local_ready" { return }
+    if ep.is_empty() { return }
+    let key = "gen_submit_wall_${g.id}"
+    let sw_s = get_kv(key)?
+    let sw_ns = std.num.parse_i64(sw_s) ?? 0
+    if sw_ns <= 0 {
+        put_kv(key, "${rp_wall_now_ns()}")?
+        return
+    }
+    let now_w = rp_wall_now_ns()
+    let timeout_s = runpod_timeout_secs_kv()?
+    if now_w - sw_ns > timeout_s * 1_000_000_000 {
+        let cancel_ok: bool = try { runpod_cancel_verified(ep, g.provider_job_id, api_key)? } catch { _ => false }
+        let c_lbl = if cancel_ok { "succeeded" } else { "FAILED or unconfirmed" }
+        fail api_err(504, "runpod_serverless_timeout", "runpod_serverless_timeout: RunPod serverless job ${g.provider_job_id} exceeded ${timeout_s}s wall-clock timeout — remote cancel ${c_lbl} on endpoint ${ep}")
+    }
+}
+
+pub fn runpod_submit_with_images(endpoint_id: str, workflow_json: str, images: Vec<RunPodInputImage>, api_key: str) -> RunPodJobReply needs { http.Client, sql.Db, std.sys.Clock } fails { ApiError } {
     let body = RunPodRunBody { input: RunPodComfyInput { workflow: workflow_json.clone(), images: images.clone() } }
     let url = "https://api.runpod.ai/v2/${endpoint_id}/run"
     let req = post_bearer_json(url, api_key, jenc(body), http_timeout_read())?
     let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_http", "Could not reach RunPod API — check network or endpoint URL") }
     if resp.status < 200 || resp.status >= 300 {
-        fail api_err(502, "runpod_status", "RunPod submit returned HTTP ${resp.status}")
+        let txt = try { resp.text()? } catch { _ => "" }
+        let snip = runpod_redact_secret(txt, api_key)
+        if resp.status == 429u16 {
+            let wait_s = runpod_note_429(resp)?
+            fail api_err(429, "runpod_rate_limited", "runpod_rate_limited: RunPod serverless submit rate limited (HTTP 429, retry after ${wait_s}s): ${snip}")
+        }
+        fail api_err(runpod_upstream_http_status(resp.status), "runpod_status", "RunPod submit returned HTTP ${resp.status}: ${snip}")
     }
     try { resp.json<RunPodJobReply>()? } catch { _ => fail api_err(502, "runpod_json", "RunPod submit response was not valid job JSON") }
 }
 
-pub fn runpod_poll(endpoint_id: str, job_id: str, api_key: str) -> RunPodJobReply needs { http.Client } fails { ApiError } {
+pub fn runpod_poll(endpoint_id: str, job_id: str, api_key: str) -> RunPodJobReply needs { http.Client, sql.Db, std.sys.Clock } fails { ApiError } {
     let url = "https://api.runpod.ai/v2/${endpoint_id}/status/${job_id}"
     let req = bearer_req(url, api_key)?.with_timeout(http_timeout_fast()).with_max_response_bytes(256 * 1024 * 1024)
-    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_poll", "RunPod status poll failed") }
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_poll", "RunPod status poll failed (network/timeout)") }
     if resp.status < 200 || resp.status >= 300 {
-        fail api_err(502, "runpod_poll_status", "RunPod status returned HTTP ${resp.status}")
+        let txt = try { resp.text()? } catch { _ => "" }
+        let snip = runpod_redact_secret(txt, api_key)
+        if resp.status == 429u16 {
+            let wait_s = runpod_note_429(resp)?
+            fail api_err(429, "runpod_rate_limited", "runpod_rate_limited: RunPod status poll rate limited (HTTP 429, retry after ${wait_s}s): ${snip}")
+        }
+        fail api_err(runpod_upstream_http_status(resp.status), "runpod_poll_status", "RunPod status returned HTTP ${resp.status}: ${snip}")
     }
     try { resp.json<RunPodJobReply>()? } catch { _ => fail api_err(502, "runpod_json", "RunPod status response was not valid JSON") }
 }
 
-pub fn runpod_cancel(endpoint_id: str, job_id: str, api_key: str) -> () needs { http.Client } fails { ApiError } {
+priv fn runpod_cancel_once(endpoint_id: str, job_id: str, api_key: str) -> bool needs { http.Client } {
     let url = "https://api.runpod.ai/v2/${endpoint_id}/cancel/${job_id}"
-    let base = http.ClientRequest.post(url).with_json_body("{}")
-    let req = (try { base.with_bearer(api_key)? } catch { _ => fail api_err(400, "header", "Bad key") }).with_timeout(http_timeout_fast())
-    let _ = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_cancel", "RunPod cancel failed") }
+    let base = http.ClientRequest.post(url).with_json_body("{}").with_timeout(http_timeout_fast())
+    let req = try { base.with_bearer(api_key)? } catch { _ => return false }
+    let resp = try { http.Client.execute(req)? } catch { _ => return false }
+    (resp.status >= 200u16 && resp.status < 300u16) || resp.status == 404u16
 }
 
-pub fn runpod_health_json(endpoint_id: str, api_key: str) -> str needs { http.Client } fails { ApiError } {
-    let url = "https://api.runpod.ai/v2/${endpoint_id}/health"
-    let req = bearer_req(url, api_key)?.with_timeout(http_timeout_fast())
-    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_health", "RunPod health check could not connect — verify endpoint ID and key") }
-    if resp.status < 200 || resp.status >= 300 {
-        fail api_err(502, "runpod_health_status", "RunPod health returned HTTP ${resp.status} — check endpoint ID and API key")
+pub fn runpod_cancel(endpoint_id: str, job_id: str, api_key: str) -> () needs { http.Client } fails { ApiError } {
+    if runpod_cancel_once(endpoint_id, job_id, api_key) { return }
+    fail api_err(502, "runpod_cancel", "RunPod cancel failed or was not confirmed for job ${job_id}")
+}
+
+pub fn runpod_cancel_verified(endpoint_id: str, job_id: str, api_key: str) -> bool needs { http.Client } fails { ApiError } {
+    if endpoint_id.is_empty() || job_id.is_empty() { return false }
+    let ok1: bool = try {
+        runpod_cancel(endpoint_id, job_id, api_key)?
+        true
+    } catch { _ => false }
+    if ok1 { return true }
+    try {
+        runpod_cancel(endpoint_id, job_id, api_key)?
+        true
+    } catch { _ => false }
+}
+
+priv fn runpod_health_timeout() -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: 5_000, headers_ms: 8_000, total_ms: 8_000, idle_ms: 8_000 }
+}
+
+priv fn runpod_probe_status(url: str, api_key: str) -> str needs { http.Client } {
+    let req = try { http.ClientRequest.get(url).with_bearer(api_key)? } catch { _ => return "bad_key_header" }
+    let resp = try { http.Client.execute(req.with_timeout(runpod_health_timeout()))? } catch { _ => return "connect_failed" }
+    if resp.status >= 200u16 && resp.status < 300u16 { "ok" } else { "HTTP ${resp.status}" }
+}
+
+priv fn rp_json_raw_field(json: str, key: str, fallback: str) -> str {
+    if json.trim().is_empty() { return fallback.clone() }
+    let buf = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(buf.view_of())
+    let fo = root.get_field(key) catch { _ => .None }
+    match fo {
+        .Some(c) => {
+            let s = std.text.from_utf8_slice(c.raw() ?? []) ?? ""
+            if s.is_empty() { fallback.clone() } else { s }
+        },
+        .None => fallback.clone(),
     }
-    let txt = try { resp.text()? } catch { _ => fail api_err(502, "runpod_health", "Unreadable health response") }
-    txt
+}
+
+priv fn rp_json_str_field(json: str, key: str) -> str {
+    if json.trim().is_empty() { return "" }
+    let buf = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(buf.view_of())
+    root.str_or(key, "") catch { _ => "" }
+}
+
+@derive(std.Json)
+pub struct RunpodHealthOut {
+    pub ok: bool = true,
+    pub status: str = "",
+    @std.Json(raw)
+    pub jobs: str,
+    @std.Json(raw)
+    pub workers: str,
+    pub detail_summary: str = "",
+    pub pod_v2_status: str = "",
+    pub h3_status: str = "",
+    pub wan_status: str = "",
+    pub img_status: str = "",
+}
+
+pub fn runpod_health_json(endpoint_id: str, api_key: str) -> str needs { http.Client, sql.Db } fails { ApiError } {
+    let k = load_gen_keys()?
+    let h_url = "https://api.runpod.ai/v2/${endpoint_id}/health"
+    let h_req = try { http.ClientRequest.get(h_url).with_bearer(api_key)? } catch { _ => fail api_err(400, "header", "Invalid RunPod API key header value") }
+    let h_exec = try { http.Client.execute(h_req.with_timeout(runpod_health_timeout()))? } catch { _ => fail api_err(502, "runpod_health", "RunPod health check could not connect — verify endpoint ID and key") }
+    let primary_ok = h_exec.status >= 200u16 && h_exec.status < 300u16
+    let primary_st = if primary_ok { "ok" } else { "HTTP ${h_exec.status}" }
+    let primary_txt = try { h_exec.text()? } catch { _ => "" }
+
+    let pod_v2_st: str = ""
+    if !k.runpod_key.is_empty() || !api_key.is_empty() {
+        let pk = if !k.runpod_key.is_empty() { k.runpod_key.clone() } else { api_key.clone() }
+        pod_v2_st = runpod_probe_status("https://api.runpod.io/v2/network-volumes", pk)
+    }
+
+    let h3_ep = h3_image_endpoint(k)
+    let h3_st = if h3_ep.is_empty() { "" } else if h3_ep == endpoint_id { primary_st.clone() } else { runpod_probe_status("https://api.runpod.ai/v2/${h3_ep}/health", api_key) }
+    let img_st = if k.runpod_img_ep.is_empty() || k.runpod_img_ep == endpoint_id || k.runpod_img_ep == h3_ep { "" } else { runpod_probe_status("https://api.runpod.ai/v2/${k.runpod_img_ep}/health", api_key) }
+    let wan_st = if k.runpod_vid_ep.is_empty() { "" } else if k.runpod_vid_ep == endpoint_id { primary_st.clone() } else { runpod_probe_status("https://api.runpod.ai/v2/${k.runpod_vid_ep}/health", api_key) }
+
+    let parts: Vec<str> = Vec.new()
+    parts.push("primary (${endpoint_id}): ${primary_st}")
+    if !pod_v2_st.is_empty() { parts.push("pod_v2 volumes: ${pod_v2_st}") }
+    if !h3_st.is_empty() { parts.push("h3 serverless (${h3_ep}): ${h3_st}") }
+    if !img_st.is_empty() { parts.push("image serverless (${k.runpod_img_ep}): ${img_st}") }
+    if !wan_st.is_empty() { parts.push("wan serverless (${k.runpod_vid_ep}): ${wan_st}") }
+
+    let status_str = if primary_ok { let s0 = rp_json_str_field(primary_txt, "status"); if s0.is_empty() { "ok" } else { s0 } } else { "error" }
+    jenc(RunpodHealthOut {
+        ok: primary_ok, status: status_str,
+        jobs: rp_json_raw_field(primary_txt, "jobs", "null"), workers: rp_json_raw_field(primary_txt, "workers", "null"),
+        detail_summary: std.text.join(parts, " · "), pod_v2_status: pod_v2_st, h3_status: h3_st, wan_status: wan_st, img_status: img_st,
+    })
 }
 
 pub fn download_url_bytes(url: str) -> Vec<u8> needs { http.Client } fails { ApiError } {

@@ -2,6 +2,8 @@ import { api, esc, icon, toast, openModal, closeModal, mediaUrl, readFileAsB64, 
 import { S } from './state.js';
 import { stageItemsModal } from './views_storyboard.js';
 import { modelInfo } from './cv_util.js';
+import { openOverlay } from './pod_common.js';
+import { uploadAssetToLibrary } from './assets_drawer.js';
 
 const STYLE_PRESETS = [
   { name: '1970s Sodium Noir', colors: ['#161d24', '#c98a3d', '#2c4a52', '#e2b35e', '#0e1218'], prompt: '1970s 35mm film grain, sodium tungsten practicals against cool moonlight, muted teal and ochre palette, halation, natural skin texture, textured blacks' },
@@ -13,6 +15,133 @@ const STYLE_PRESETS = [
 
 export function refreshBundleLocal() {
   if (window.__appActions) return window.__appActions.refreshBundle();
+}
+
+const charLockCache = new Map();
+
+async function costumePickerScenes() {
+  let list = (S.sceneTiles || []).map(t => (t && t.row) ? t.row : t).filter(Boolean);
+  if (!list.length) {
+    const r = await api(`/api/v1/projects/${S.projectId}/scenes`).catch(() => null);
+    list = (Array.isArray(r) ? r : ((r && (r.tiles || r.scenes || r.items)) || [])).map(t => (t && t.row) ? t.row : t).filter(Boolean);
+  }
+  if (!list.length) {
+    const r2 = await api(`/api/v1/projects/${S.projectId}/scenes/index`).catch(() => null);
+    list = (Array.isArray(r2) ? r2 : ((r2 && (r2.scenes || r2.items)) || [])).map(t => (t && t.row) ? t.row : t).filter(Boolean);
+  }
+  return list.slice().sort((a, b) => (a.ord || 0) - (b.ord || 0));
+}
+
+function openCostumeImagePicker(costume, onSaved) {
+  if (!costume) return;
+  const ov = openOverlay({
+    title: `Costume image — ${costume.name}`,
+    subtitle: 'Outfit reference attached to character shots when Character Lock is on',
+    zIndex: 1180,
+    width: 'min(880px, 95vw)',
+    maxWidth: '880px',
+  });
+  ov.body.innerHTML = `
+    <div style="color:#1f2937;font-size:12.5px">
+      <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:10px 12px;border:1px solid #e3e6eb;border-radius:9px;background:#fafbfc">
+        ${costume.sheet_path ? `<img src="${esc(mediaUrl(costume.sheet_path))}" alt="" style="width:96px;height:80px;object-fit:cover;border-radius:7px;border:1px solid #d8dce2">` : `<div style="width:96px;height:80px;border-radius:7px;background:#f1f3f5;display:flex;align-items:center;justify-content:center;color:#9ca3af">No image</div>`}
+        <div style="flex:1;min-width:200px">
+          <b>${esc(costume.name)}</b>
+          <div class="muted" style="font-size:11.5px;margin:4px 0 8px;line-height:1.4">${esc(costume.prompt || '')}</div>
+          <label class="pc-btn sm" style="cursor:pointer">Upload image file<input type="file" id="cip-file" accept="image/*" style="display:none"></label>
+          <span id="cip-status" class="muted" style="font-size:11.5px;margin-left:8px"></span>
+        </div>
+      </div>
+      <div class="field-label" style="margin-top:14px">Choose from Library</div>
+      <div id="cip-lib-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:9px;max-height:310px;overflow-y:auto;padding:2px"><div class="muted" style="font-size:11.5px">Loading library images…</div></div>
+      <div style="margin-top:12px;padding:10px 12px;border:1px solid #e3e6eb;border-radius:9px;background:#f8fafc">
+        <div style="font-size:11.5px;color:#4b5563;margin-bottom:7px">Scene costume override (overrides Act default for one scene &amp; this character)</div>
+        <div style="display:flex;gap:7px;align-items:center;flex-wrap:wrap">
+          <select class="sel" id="cip-scene" style="flex:1;min-width:180px;font-size:12px"><option value="">Loading scenes…</option></select>
+          <button type="button" class="pc-btn sm" id="cip-apply-scene">Apply to scene…</button>
+          <button type="button" class="pc-btn sm" id="cip-clear-scene">Clear scene override…</button>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;margin-top:12px"><button type="button" class="pc-btn" id="cip-close">Close</button></div>
+    </div>`;
+  const q = s => ov.root.querySelector(s);
+  const status = t => { const el = q('#cip-status'); if (el) el.textContent = t || ''; };
+  q('#cip-close').onclick = () => ov.close('close');
+
+  const saveImage = async sheetPath => {
+    try {
+      status('Saving costume image…');
+      const updated = await api(`/api/v1/costumes/${costume.id}/image`, 'POST', { sheet_path: sheetPath });
+      toast('Costume image saved — used as outfit reference on character shots');
+      ov.close('saved');
+      if (onSaved) await onSaved(updated);
+    } catch (e) {
+      status('');
+      toast(e.message || 'Could not save costume image', true, 5000);
+    }
+  };
+
+  q('#cip-file').onchange = async e => {
+    const f = e.target.files && e.target.files[0];
+    if (!f) return;
+    try {
+      status(`Uploading ${f.name}…`);
+      const up = await uploadAssetToLibrary(f);
+      await saveImage(up.assetPath);
+    } catch (err) {
+      status('');
+      toast(err.message || 'Upload failed', true, 5000);
+    }
+  };
+
+  api(`/api/v1/assets?project_id=${encodeURIComponent(S.projectId || '')}&filter=all&kind=image`).then(r => {
+    const items = (Array.isArray(r) ? r : ((r && r.items) || [])).filter(a => a && a.asset_path && (!a.kind || a.kind === 'image'));
+    const grid = q('#cip-lib-grid');
+    if (!grid) return;
+    grid.innerHTML = items.length ? items.map(a => `<button type="button" class="pc-btn" data-cip-path="${esc(a.asset_path)}" title="${esc(a.name || 'Image')}" style="display:block;padding:5px;text-align:left;height:auto">
+      <img src="${esc(mediaUrl(a.thumb_path || a.asset_path))}" alt="" loading="lazy" style="width:100%;height:78px;object-fit:cover;border-radius:5px;background:#f3f4f6;display:block">
+      <span style="display:block;font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:4px;color:#374151">${esc(a.name || 'Image')}</span>
+    </button>`).join('') : '<div class="muted" style="font-size:11.5px">No image assets in the Library yet — upload an image file above.</div>';
+    grid.querySelectorAll('[data-cip-path]').forEach(b => { b.onclick = () => saveImage(b.dataset.cipPath); });
+  }).catch(e => {
+    const grid = q('#cip-lib-grid');
+    if (grid) grid.innerHTML = `<div class="muted" style="font-size:11.5px">${esc(e.message || 'Could not load Library')}</div>`;
+  });
+
+  costumePickerScenes().then(scenes => {
+    const sel = q('#cip-scene');
+    if (!sel) return;
+    sel.innerHTML = scenes.length
+      ? scenes.map((s, i) => `<option value="${esc(s.id)}" ${s.id === S.activeSceneId ? 'selected' : ''}>Scene ${esc(String(s.scene_num || i + 1))} · ${esc(String(s.location_name || s.heading || '').slice(0, 40))}</option>`).join('')
+      : '<option value="">No scenes in script yet</option>';
+  });
+  q('#cip-apply-scene').onclick = async () => {
+    const sid = q('#cip-scene').value || '';
+    if (!sid) { toast('Choose a scene first', true); return; }
+    try {
+      await api(`/api/v1/projects/${S.projectId}/scene-wardrobe`, 'POST', { scene_id: sid, character_id: costume.character_id, costume_id: costume.id });
+      toast('Scene costume override saved');
+    } catch (e) { toast(e.message || 'Could not apply scene override', true, 5000); }
+  };
+  q('#cip-clear-scene').onclick = async () => {
+    const sid = q('#cip-scene').value || '';
+    if (!sid) { toast('Choose a scene first', true); return; }
+    try {
+      await api(`/api/v1/projects/${S.projectId}/scene-wardrobe`, 'POST', { scene_id: sid, character_id: costume.character_id, costume_id: '' });
+      toast('Scene costume override removed');
+    } catch (e) { toast(e.message || 'Could not clear scene override', true, 5000); }
+  };
+  return ov;
+}
+
+function bindCostumeImageButtons(rootEl, costumes, onSaved) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll('[data-costimg]').forEach(btn => {
+    btn.onclick = () => {
+      const cs = (costumes || []).find(x => x.id === btn.dataset.costimg);
+      if (cs) openCostumeImagePicker(cs, onSaved);
+    };
+  });
 }
 
 export async function renderBiblesView() {
@@ -53,6 +182,8 @@ function renderCastTab(m) {
     <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap">
       <div><h2 class="section-title">Cast & Character Sheets</h2><div class="section-sub">${chars.length} characters · turnaround sheets lock face, build and costume identity across shots.</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn" id="cast-bootstrap-script" title="Create missing characters and locations from screenplay speaker cues and scene headings">${icon('users', 14)} Build cast from script</button>
+        <button class="btn" id="cast-all-refs" title="Generate turnaround sheets, face close-ups, location plates and prop sheets">All cast &amp; world references…</button>
         <button class="btn" id="cast-gen-missing">${icon('spark', 14)} Generate missing sheets</button>
         <button class="btn primary" id="cast-add">${icon('plus', 14)} New character</button>
       </div>
@@ -70,6 +201,26 @@ function renderCastTab(m) {
         </div>
       </div>`).join('')}</div>`;
   document.getElementById('cast-add').onclick = openNewCharacterModal;
+  const bootBtn = document.getElementById('cast-bootstrap-script');
+  if (bootBtn) bootBtn.onclick = async () => {
+    bootBtn.disabled = true;
+    try {
+      const res = await api(`/api/v1/projects/${S.projectId}/bootstrap-from-script`, 'POST', { create_props: false });
+      toast((res && res.message) || `Cast updated — ${(res && res.characters_created) || 0} new character(s)`);
+      await refreshBundleLocal();
+      renderBiblesView();
+    } catch (e) {
+      bootBtn.disabled = false;
+      toast(e.message || 'Could not build cast from script', true, 5000);
+    }
+  };
+  const allRefsBtn = document.getElementById('cast-all-refs');
+  if (allRefsBtn) allRefsBtn.onclick = () => {
+    import('./sb_entities.js').then(m => m.openMakeReferencesModal(async () => {
+      await refreshBundleLocal();
+      if (S.bibleTab === 'cast') renderBiblesView();
+    })).catch(e => toast((e && e.message) || 'Could not open references modal', true));
+  };
   document.getElementById('cast-gen-missing').onclick = async () => {
     const items = chars.filter(c => !c.sheet_path).map(c => ({ kind: 'character_sheet', target_id: c.id, prompt: c.canonical_block || c.appearance }));
     await stageItemsModal(items, 'Generate missing character sheets');
@@ -104,6 +255,7 @@ export async function openCharacterDetailModal(charId) {
   let c = chars.find(x => x.id === charId);
   if (!c) return;
   let costumes = await api(`/api/v1/characters/${charId}/costumes`).catch(() => []);
+  if (!charLockCache.has(charId)) charLockCache.set(charId, true);
   const renderBody = () => `
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:22px">
       <div>
@@ -112,12 +264,19 @@ export async function openCharacterDetailModal(charId) {
         </div>
         <div style="display:flex;gap:7px;margin-top:10px;flex-wrap:wrap">
           <button class="btn sm primary" id="cd-gen-sheet">Generate turnaround</button>
+          <button class="btn sm" id="cd-gen-3panel" title="Generate headless front, full back and close-up face sheet for any character — body and face refs plus optional costume and props">3-Panel Sheet</button>
           <button class="btn sm" id="cd-gen-face">Face close-up</button>
           <button class="btn sm" id="cd-gen-expr">Expression sheet</button>
           <button class="btn sm" id="cd-gnm-expr">GNM 3D Head Lab</button>
           <button class="btn sm" id="cd-gnm-body">GNM 3D Body Lab</button>
           <label class="btn sm ghost" style="cursor:pointer">Upload portrait<input type="file" id="cd-upload" accept="image/*" style="display:none"></label>
           <label class="btn sm ghost" style="cursor:pointer">Upload sheet<input type="file" id="cd-upload-sheet" accept="image/*" style="display:none"></label>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px">
+          ${c.face_path
+            ? `<span class="badge teal" style="font-size:11px">Face locked</span>`
+            : `<span class="badge" style="font-size:11px;background:#fef3c7;color:#92400e;border:1px solid #fcd34d">No face locked — shots won't auto-attach face</span>`}
+          <button type="button" class="btn sm ${charLockCache.get(charId) ? 'primary' : ''}" id="cd-lock-toggle" title="Locked characters automatically attach their face refs to shot generations (project Character Lock must also be enabled)">${charLockCache.get(charId) ? 'Character Lock: ON (toggle)' : 'Character Lock: OFF (toggle)'}</button>
         </div>
         ${c.face_path ? `<div class="muted" style="font-size:11px;margin-top:10px">Face reference:</div><img src="${esc(mediaUrl(c.face_path))}?t=${Date.now()}" style="height:96px;border-radius:8px;border:1px solid var(--line);margin-top:5px">` : ''}
         <div class="cs-char-refs-box" id="char-ref-gallery"><div class="muted" style="font-size:11px">Loading reference gallery…</div></div>
@@ -141,7 +300,11 @@ export async function openCharacterDetailModal(charId) {
     </div>
     <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:12px">
       <div style="display:flex;justify-content:space-between;align-items:center"><b style="font-size:13px">Costumes (${costumes.length})</b><button class="btn sm" id="cd-add-costume">+ Add costume</button></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">${costumes.map(cs => `<span class="chip" title="${esc(cs.prompt)}">${esc(cs.name)}</span>`).join('') || '<span class="muted" style="font-size:11px">No costumes yet</span>'}</div>
+      <div style="display:flex;flex-direction:column;gap:7px;margin-top:8px">${costumes.map(cs => `<div style="display:flex;align-items:center;gap:10px;padding:7px 9px;border:1px solid var(--line);border-radius:9px;background:var(--bg-1);flex-wrap:wrap">
+        ${cs.sheet_path ? `<img src="${esc(mediaUrl(cs.sheet_path))}" alt="" style="width:56px;height:48px;object-fit:cover;border-radius:6px;border:1px solid var(--line)">` : `<div style="width:56px;height:48px;border-radius:6px;border:1px dashed var(--line);display:flex;align-items:center;justify-content:center;color:var(--text-3)">${icon('layers', 16)}</div>`}
+        <div style="flex:1;min-width:140px"><b style="font-size:12px">${esc(cs.name)}</b><div class="muted" style="font-size:11px;line-height:1.35">${esc(cs.prompt || '')}</div></div>
+        <button type="button" class="btn sm" data-costimg="${esc(cs.id)}">Costume image…</button>
+      </div>`).join('') || '<span class="muted" style="font-size:11px">No costumes yet</span>'}</div>
     </div>`;
   openModal(`Character Bible — ${c.name}`, renderBody(), `<button class="btn ghost" id="cd-close">Close</button><button class="btn primary" id="cd-save">Save bible</button>`, 'xl');
   const reloadGallery = async () => {
@@ -159,6 +322,7 @@ export async function openCharacterDetailModal(charId) {
           <div class="cs-char-ref-btns">
             <button type="button" class="btn" data-crefsel="${esc(r.id)}" data-target="sheet">Set as sheet</button>
             <button type="button" class="btn" data-crefsel="${esc(r.id)}" data-target="face">Set as face</button>
+            <button type="button" class="btn" data-cd-bodyref="${esc(r.id)}">Body ref</button>
           </div>
         </div>
       </div>`).join('')}</div>` : '<div class="muted" style="font-size:11px">No saved references yet — upload or generate sheets to build the gallery.</div>'}`;
@@ -173,6 +337,24 @@ export async function openCharacterDetailModal(charId) {
           toast(b.dataset.target === 'sheet' ? 'Character sheet updated' : 'Face reference updated');
           closeModal(); openCharacterDetailModal(charId);
         } catch (e) { b.disabled = false; toast(e.message, true); }
+      };
+    });
+    host.querySelectorAll('[data-cd-bodyref]').forEach(b => {
+      b.onclick = async () => {
+        const refRow = refs.find(r => r.id === b.dataset.cdBodyref);
+        const bodyPath = refRow ? refRow.asset_path : '';
+        if (!bodyPath) { toast('Selected reference has no image path', true); return; }
+        b.disabled = true;
+        try {
+          const updated = await api(`/api/v1/characters/${charId}/canon`, 'POST', { body_ref_path: bodyPath, locked: true });
+          charLockCache.set(charId, true);
+          await refreshBundleLocal();
+          if (updated && updated.id) {
+            S.bundle.characters = (S.bundle.characters || []).map(x => x.id === updated.id ? Object.assign({}, x, updated) : x);
+          }
+          toast(`Saved as ${c.name}'s locked body reference`);
+          closeModal(); openCharacterDetailModal(charId);
+        } catch (e) { b.disabled = false; toast(e.message || 'Could not save body reference', true); }
       };
     });
   };
@@ -190,6 +372,15 @@ export async function openCharacterDetailModal(charId) {
     document.getElementById('cd-gen-sheet').onclick = async () => {
       closeModal();
       await stageItemsModal([{ kind: 'character_sheet', target_id: c.id, prompt: document.getElementById('cd-canon') ? c.canonical_block : c.canonical_block }], 'Generate character turnaround');
+    };
+    const b3p = document.getElementById('cd-gen-3panel');
+    if (b3p) b3p.onclick = () => {
+      import('./character_sheet_workflow.js').then(m => m.openThreePanelSheetModal({
+        characterId: c.id,
+        sceneId: S.activeSceneId || '',
+        onClose: () => { if (document.getElementById('char-ref-gallery')) reloadGallery(); },
+        onSubmitted: () => { setTimeout(() => { if (document.getElementById('char-ref-gallery')) reloadGallery(); }, 2500); },
+      })).catch(e => toast((e && e.message) || 'Could not open 3-panel sheet workflow', true));
     };
     document.getElementById('cd-gen-face').onclick = async () => {
       closeModal();
@@ -236,11 +427,29 @@ export async function openCharacterDetailModal(charId) {
         closeModal(); openCharacterDetailModal(charId);
       } catch (err) { toast(err.message, true); }
     };
+    const lockBtn = document.getElementById('cd-lock-toggle');
+    if (lockBtn) lockBtn.onclick = async () => {
+      const next = !charLockCache.get(charId);
+      lockBtn.disabled = true;
+      try {
+        await api(`/api/v1/characters/${charId}/canon`, 'POST', { locked: next });
+        charLockCache.set(charId, next);
+        lockBtn.textContent = next ? 'Character Lock: ON (toggle)' : 'Character Lock: OFF (toggle)';
+        lockBtn.classList.toggle('primary', next);
+        toast(next ? `${c.name} locked — face refs auto-attach on shot generations` : `Character Lock turned off for ${c.name}`);
+      } catch (e) { toast(e.message || 'Could not change Character Lock', true); }
+      finally { lockBtn.disabled = false; }
+    };
+    bindCostumeImageButtons(document.getElementById('modal-root'), costumes, async () => {
+      costumes = await api(`/api/v1/characters/${charId}/costumes`).catch(() => costumes);
+      if (document.getElementById('cd-save')) { closeModal(); openCharacterDetailModal(charId); }
+    });
     document.getElementById('cd-add-costume').onclick = () => {
       openModal('Add costume', `<input class="inp" id="cost-n" style="width:100%" placeholder="Costume name (e.g. Oilskin raincoat)"><input class="inp" id="cost-p" style="width:100%;margin-top:8px" placeholder="Garment details & materials">`, `<button class="btn primary" id="cost-ok">Add</button>`);
       document.getElementById('cost-ok').onclick = async () => {
         await api(`/api/v1/characters/${charId}/costumes`, 'POST', { name: document.getElementById('cost-n').value || 'Costume', prompt: document.getElementById('cost-p').value });
         closeModal(); toast('Costume added');
+        openCharacterDetailModal(charId);
       };
     };
   };
@@ -277,7 +486,29 @@ async function renderWardrobeTab(m) {
           </select></td>`;
         }).join('')}
       </tr>`).join('')}</tbody>
-    </table></div>`;
+    </table></div>
+    <div class="section-sub" style="margin-top:12px;font-size:12px;color:var(--text-2);line-height:1.5">Act costume applies by default; costume images are attached as outfit references when Character Lock is on. Set per-scene costume overrides from a scene's Shot inspector or via <b>Costume image… → Apply to scene…</b> below.</div>
+    <div style="margin-top:16px">
+      <h3 style="margin:0 0 10px;font-size:14px">Costume library &amp; outfit reference images</h3>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px">
+        ${chars.map(c => (costByChar[c.id] || []).map(o => `<div style="display:flex;gap:10px;align-items:center;padding:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg-1)">
+          ${o.sheet_path ? `<img src="${esc(mediaUrl(o.sheet_path))}" alt="" style="width:52px;height:64px;object-fit:cover;border-radius:7px;border:1px solid var(--line);flex:none">` : `<div style="width:52px;height:64px;border-radius:7px;border:1px dashed var(--line);display:flex;align-items:center;justify-content:center;color:var(--text-3);flex:none">${icon('layers', 18)}</div>`}
+          <div style="flex:1;min-width:0">
+            <b style="font-size:12.5px">${esc(o.name)}</b>
+            <div class="muted" style="font-size:11px">${esc(c.name)}</div>
+            <div class="muted" style="font-size:11px;line-height:1.35;margin-top:3px;max-height:30px;overflow:hidden" title="${esc(o.prompt)}">${esc(o.prompt || '')}</div>
+          </div>
+          <button type="button" class="btn sm" data-wm-costimg="${esc(o.id)}">Costume image…</button>
+        </div>`).join('')).join('') || '<div class="muted" style="font-size:12px">No costumes yet — add one above.</div>'}
+      </div>
+    </div>`;
+  bindCostumeImageButtons(m, wm.costumes || [], async () => { renderWardrobeTab(m); });
+  m.querySelectorAll('[data-wm-costimg]').forEach(b => {
+    b.onclick = () => {
+      const cs = (wm.costumes || []).find(x => x.id === b.dataset.wmCostimg);
+      if (cs) openCostumeImagePicker(cs, async () => { renderWardrobeTab(m); });
+    };
+  });
   m.querySelectorAll('.wm-cell-sel').forEach(s => {
     s.onchange = async () => {
       try { await api('/api/v1/wardrobe', 'POST', { act_id: s.dataset.act, character_id: s.dataset.char, costume_id: s.value }); toast('Wardrobe cell saved'); } catch (e) { toast(e.message, true); }

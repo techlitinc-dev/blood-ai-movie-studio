@@ -93,7 +93,8 @@ pub fn patch_character_full(id: str, body: PatchCharacterBody) -> CharacterRow n
     let age = body.age.clone() ?? cur.age
     let color_hex = body.color_hex.clone() ?? cur.color_hex
     let appearance = body.appearance.clone() ?? cur.appearance
-    let canonical_block = body.canonical_block.clone() ?? cur.canonical_block
+    let cb_explicit = body.canonical_block.clone() ?? cur.canonical_block
+    let canonical_block = if body.canonical_block.is_none() && body.appearance.is_some() && (cur.canonical_block.is_empty() || cur.canonical_block == cur.appearance) { appearance.clone() } else { cb_explicit }
     let personality = body.personality.clone() ?? cur.personality
     let voice_name = body.voice_name.clone() ?? cur.voice_name
     let _ = q_exec(sql"UPDATE characters SET name = ${name}, role_tier = ${role_tier}, age = ${age}, color_hex = ${color_hex}, appearance = ${appearance}, canonical_block = ${canonical_block}, personality = ${personality}, voice_name = ${voice_name}, rev = rev + 1 WHERE id = ${id}")?
@@ -102,6 +103,11 @@ pub fn patch_character_full(id: str, body: PatchCharacterBody) -> CharacterRow n
 
 pub fn update_character_paths(id: str, sheet_path: str, face_path: str) -> () needs { sql.Db } fails { ApiError } {
     let _ = q_exec(sql"UPDATE characters SET sheet_path = ${sheet_path}, face_path = ${face_path}, rev = rev + 1 WHERE id = ${id}")?
+}
+
+priv fn update_costume_sheet_path_full(id: str, sheet_path: str) -> CostumeRow needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"UPDATE costumes SET sheet_path = ${sheet_path}, rev = rev + 1 WHERE id = ${id}")?
+    q_one<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE id = ${id}")?
 }
 
 pub fn list_costumes(character_id: str) -> Vec<CostumeRow> needs { sql.Db } fails { ApiError } {

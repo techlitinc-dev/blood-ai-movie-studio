@@ -6,6 +6,7 @@ pub struct StageRefIn {
     pub path: str = "",
     pub role: str = "reference",
     pub kind: str = "",
+    pub label: str = "",
 }
 
 @derive(std.Json)
@@ -71,6 +72,9 @@ pub struct StageItemIn {
     pub variant_role: str = "",
     pub mention_map_json: str = "",
     pub ref_image_size: str = "match",
+    pub sheet_preset: str = "",
+    pub sheet_set_primary: bool = false,
+    pub set_primary_face: bool = false,
 }
 
 @derive(std.Json)
@@ -99,6 +103,7 @@ pub struct StageBatchResult {
     pub gen_ids: Vec<str> = [],
     pub total_cost_cents: i64 = 0,
     pub node_ids: Vec<str> = [],
+    pub model_switch_notice: str = "",
 }
 
 @derive(std.Json)
@@ -200,10 +205,14 @@ pub fn video_item_prompt(it: StageItemIn, s_opt: Option<ShotRow>) -> str {
             let spd = s.move_speed.trim()
             let move_part = if cam_m == .Static || spd.is_empty() { mw } else { "${spd} ${mw}" }
             let act = if !s.action.trim().is_empty() { s.action.trim() } else { s.description.trim() }
-            if act.is_empty() {
+            let subj_t = s.subject.trim()
+            let act_full = if !subj_t.is_empty() && !core.low(act).contains(core.low(subj_t)) {
+                if act.is_empty() { subj_t.clone() } else { "${subj_t}, ${act}".clone() }
+            } else { act.clone() }
+            if act_full.is_empty() {
                 "${move_part}, ${d_lbl}s continuous shot. Keep subject identity, lighting, and scene continuity consistent."
             } else {
-                "${move_part}, ${d_lbl}s continuous shot. Action: ${act}. Keep subject identity, lighting, and scene continuity consistent."
+                "${move_part}, ${d_lbl}s continuous shot. Action: ${act_full}. Keep subject identity, lighting, and scene continuity consistent."
             }
         },
         .None => {
@@ -212,6 +221,25 @@ pub fn video_item_prompt(it: StageItemIn, s_opt: Option<ShotRow>) -> str {
             video_user_prompt_with_dur(p_user, ms_none)
         },
     }
+}
+
+priv fn video_item_prompt_canon(it: StageItemIn, s_opt: Option<ShotRow>) -> str needs { sql.Db } fails { ApiError } {
+    let base = video_item_prompt(it, s_opt)
+    if it.motion_prompt.trim().is_empty() && it.prompt.trim().is_empty() {
+        match s_opt {
+            .Some(s) => {
+                let cast = resolve_shot_cast_characters(s)?
+                let cparts: Vec<str> = Vec.new()
+                for c in cast {
+                    let cp = effective_costume_prompt_for_scene(s.scene_id, c.id, s.act_id)?
+                    if !cp.trim().is_empty() && !cparts.contains(cp.trim().clone()) { cparts.push(cp.trim().clone()) }
+                }
+                if cparts.len() > 0 { return "${base} Wardrobe: ${std.text.join(cparts, "; ")}." }
+                base
+            },
+            .None => base,
+        }
+    } else { base }
 }
 
 pub fn video_dims_resolve(model: str, ar: str, resolution: str, quality: str, w_in: i64, h_in: i64) -> (i64, i64) {
@@ -288,7 +316,7 @@ fn catalog_model_entry(catalog: [ModelInfoView], model: str) -> Option<ModelInfo
     .None
 }
 
-fn stage_validate_model_for_kind(model: str, provider: str, kind: str, catalog: [ModelInfoView], enforce_available: bool) -> ModelInfoView fails { ApiError } {
+fn stage_validate_model_for_kind(model: str, provider: str, kind: str, catalog: [ModelInfoView], enforce_available: bool) -> ModelInfoView needs { sql.Db } fails { ApiError } {
     let m_opt = catalog_model_entry(catalog, model)
     match m_opt {
         .Some(m) => {
@@ -303,7 +331,13 @@ fn stage_validate_model_for_kind(model: str, provider: str, kind: str, catalog: 
                 if m.provider != provider { fail api_err(400, "model_provider_mismatch", "Model ${model} belongs to provider ${m.provider}, not ${provider}") }
             }
             if enforce_available && !m.available {
-                if m.id == "ltx-pod-video" { fail api_err(400, "model_unavailable", "Model ${m.label} needs your RunPod API key and a Hugging Face token with accepted Lightricks/LTX-2.5 license — save them in Settings") }
+                if m.id == "ltx-pod-video" {
+                    let lic_kv = get_kv("ltx_hf_license_confirmed")?
+                    if !lic_kv.is_empty() {
+                        fail api_err(400, "model_unavailable", "Model ${m.label} needs a Hugging Face token — save hf_token in Settings (LTX license acceptance in Pod Studio is recorded)")
+                    }
+                    fail api_err(400, "ltx_license_not_accepted", "Accept the Lightricks/LTX-2.5 license in Pod Studio (Pod Terms → LTX license) and ensure hf_token is saved in Settings before running ${m.label}")
+                }
                 if m.provider == "openai" { fail api_err(400, "model_unavailable", "Model ${m.label} needs your OpenAI API key — save it in Settings → Providers & API Keys") }
                 if m.provider.starts_with("runpod") { fail api_err(400, "model_unavailable", "Model ${m.label} needs your RunPod API key${if m.provider == "runpod" && m.kind == "video" { " and video endpoint ID" } else { "" }} — save it in Settings") }
                 fail api_err(400, "model_unavailable", "Model ${m.label} is unavailable — save its API key in Settings")
@@ -658,10 +692,17 @@ fn video_default_action_sql(it: StageItemIn, extra_node_id: str, model: str) -> 
 fn validate_video_item_rules_sql(it: StageItemIn, m: ModelInfoView, extra_node_id: str) -> () needs { sql.Db } fails { ApiError } {
     if m.kind != "video" { return }
     let model = m.id.clone()
-    if !m.supports_end_frame && !model.starts_with("podwf_") {
+    if model.starts_with("podwf_") {
+        if video_end_frame_supplied_sql(it, extra_node_id)? {
+            fail api_err(400, "end_frame_unsupported_on_workflow", "End frame is not supported on custom workflow ${model} (end_frame_unsupported_on_workflow) — clear End Frame before staging")
+        }
+    } else if !m.supports_end_frame {
         if video_end_frame_supplied_sql(it, extra_node_id)? {
             fail api_err(400, "video_refs_unsupported", "End frame is not supported by ${model} — choose MiniMax H3 Video, LTX 2.5 Video or another model with End Frame support")
         }
+    }
+    if model == "ltx-pod-video" && video_end_frame_supplied_sql(it, extra_node_id)? && !has_start_frame_hint_sql(it, extra_node_id, it.shot_id)? {
+        fail api_err(400, "end_frame_requires_start_frame", "End Frame requires a Start Frame on ${model} (end_frame_requires_start_frame) — attach a Start Frame image or remove End Frame")
     }
     if model == "wan22-i2v" {
         let bad_roles: Vec<str> = Vec.new()
@@ -730,6 +771,25 @@ fn validate_video_item_rules_sql(it: StageItemIn, m: ModelInfoView, extra_node_i
     }
 }
 
+priv fn validate_podwf_frame_inputs_sql(it: StageItemIn, model: str) -> () needs { sql.Db } fails { ApiError } {
+    if !model.starts_with("podwf_") { return }
+    match get_pod_workflow_by_model_id(model)? {
+        .Some(w) => {
+            let img_c: i64 = 0
+            let vid_c: i64 = 0
+            let aud_c: i64 = 0
+            for sr in it.refs {
+                let info = stage_ref_info_sql(sr)?
+                if info.0 == "video" { vid_c += 1 } else if info.0 == "audio" { aud_c += 1 } else { img_c += 1 }
+            }
+            let has_src_img_hint = !it.source_take_id.is_empty() || !it.source_node_id.is_empty() || !it.start_ref_path.is_empty()
+            let img_tot = if img_c == 0 && has_src_img_hint { img_c + 1 } else { img_c }
+            validate_pod_workflow_inputs(w, img_tot, vid_c, aud_c)?
+        },
+        .None => fail api_err(400, "unknown_image_model", "Custom pod workflow model ${model} was not found or is not enabled"),
+    }
+}
+
 @derive(std.Json)
 pub struct TakeVideoMeta {
     pub video_action: str = "",
@@ -786,10 +846,105 @@ fn nudge_free_xy(all: [NodeRow], x0: f64, y0: f64, w: f64, h: f64) -> (f64, f64)
     (nx, ny)
 }
 
+priv fn place_shot_family_node(cv_id: str, shot_id: str, node_id: str) -> bool needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if cv_id.is_empty() || shot_id.is_empty() || node_id.is_empty() { return false }
+    let cv = get_canvas_by_id(cv_id)?
+    if cv.scene_id.starts_with("board:") || cv_id.starts_with("board:") { return false }
+    let sc_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${cv_id} AND kind = 'shot_card' AND ref_id = ${shot_id} ORDER BY id ASC LIMIT 1")?
+    match sc_opt {
+        .Some(sc) => {
+            let all_nds = list_canvas_nodes(cv_id)?
+            let px = sc.x + sc.w + 60.0
+            let py = sc.y
+            for k in 0..120 {
+                let col = (k % 3).to_f64()
+                let row_i = (k / 3).to_f64()
+                let cx = sc.x + sc.w + 60.0 + col * 420.0
+                let cy = sc.y + row_i * 310.0
+                let hit = false
+                for o in all_nds {
+                    if o.kind == "section" || o.id == node_id { continue }
+                    if cx < o.x + o.w && cx + 390.0 > o.x && cy < o.y + o.h && cy + 275.0 > o.y {
+                        hit = true
+                        break
+                    }
+                }
+                if !hit {
+                    px = cx
+                    py = cy
+                    break
+                }
+            }
+            let npar = sc.parent_id.clone()
+            let _ = q_exec(sql"UPDATE canvas_nodes SET x = ${px}, y = ${py}, parent_id = ${npar} WHERE id = ${node_id}")?
+            let ex_e = q_opt<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE src_id = ${sc.id} AND dst_id = ${node_id} AND role = 'lineage' LIMIT 1")?
+            if ex_e.is_none() {
+                let _ = q_exec(edge_insert_q(EdgeRow { id: new_id("ed"), canvas_id: cv_id.clone(), src_id: sc.id.clone(), dst_id: node_id.clone(), role: "lineage", label: "" }))?
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn preflight_model_fits_refs(m: ModelInfoView, needed_refs: i64) -> bool {
+    m.kind == "frame" && m.provider != "local" && !m.id.starts_with("podwf_") && m.available && m.max_identity_refs >= needed_refs && m.max_identity_refs >= 1
+}
+
+priv fn stage_preflight_still_refs(it0: StageItemIn, catalog: [ModelInfoView], keys: GenKeys, proj: ProjectRow, prefs: DirectorPrefs) -> (str, str) needs { sql.Db } fails { ApiError } {
+    if it0.kind == "video" || is_three_panel_sheet(it0) { return ("", "") }
+    let prov0 = resolve_item_provider(it0, proj, keys, catalog)
+    let mod0 = resolve_item_model(it0, prov0, keys, proj, catalog)
+    if prov0 == "local" || prov0 == "gemini" || prov0 == "bfl" { return ("", "") }
+    if mod0.starts_with("podwf_") { return ("", "") }
+    let max_refs = pcat_max_refs(catalog, mod0)
+    let explicit_refs = it0.refs.len().to_i64()
+    let locked_faces: i64 = 0
+    if prefs.character_lock && !it0.shot_id.is_empty() {
+        let s0 = get_shot(it0.shot_id)?
+        let cast0 = resolve_shot_cast_characters(s0)?
+        for c0 in cast0 {
+            if !canonical_face_for_character(c0)?.is_empty() { locked_faces += 1 }
+        }
+    }
+    let needs_switch = (max_refs <= 0 && (explicit_refs > 0 || locked_faces > 0)) || (max_refs > 0 && locked_faces > max_refs)
+    if !needs_switch { return ("", "") }
+    let needed_raw = if explicit_refs > locked_faces { explicit_refs } else { locked_faces }
+    let needed_refs: i64 = if needed_raw < 1 { 1 } else { needed_raw }
+    let found_id = ""
+    let found_prov = ""
+    let priorities = ["google-nano-banana-2-edit", "gpt-image-2.6-flare", "nano-banana-pro-edit", "seedream-v4-edit", "p-image-edit", "minimax-h3-image", "h3-pod-image", "qwen-image-edit-2511"]
+    for pid in priorities {
+        if found_id.is_empty() {
+            for m in catalog {
+                if m.id == pid && preflight_model_fits_refs(m, needed_refs) {
+                    found_id = m.id.clone()
+                    found_prov = m.provider.clone()
+                    break
+                }
+            }
+        }
+    }
+    if found_id.is_empty() {
+        for m in catalog {
+            if preflight_model_fits_refs(m, needed_refs) {
+                found_id = m.id.clone()
+                found_prov = m.provider.clone()
+                break
+            }
+        }
+    }
+    if found_id.is_empty() {
+        fail api_err(400, "identity_refs_unfit", "Model ${mod0} cannot accept ${needed_refs} identity reference image(s) needed for this shot. Choose an available image-edit model that accepts reference images or add its API key in Settings.")
+    }
+    (found_id, found_prov)
+}
+
 pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> StageBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let proj = get_project(project_id)?
     let keys = load_gen_keys()?
     let catalog = models_catalog()?
+    let prefs = load_director_prefs(project_id)?
     let staged_n: i64 = 0
     let total_cost_n: i64 = 0
     let total_micros_n: i64 = 0
@@ -808,6 +963,15 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
         }
     }
 
+    let pre_sw_models: Vec<str> = Vec.new()
+    let pre_sw_providers: Vec<str> = Vec.new()
+    for it0 in expanded {
+        let sw = stage_preflight_still_refs(it0, catalog.view_of(), keys, proj, prefs)?
+        pre_sw_models.push(sw.0.clone())
+        pre_sw_providers.push(sw.1.clone())
+    }
+
+    let batch_prov_acc = ""
     for idx in 0..expanded.len() {
         let it = expanded[idx].clone()
         let lp = core.low(it.provider)
@@ -819,13 +983,19 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
                 fail api_err(400, "runpod_key_missing", "Image editing requires a RunPod API key (Public Endpoints) — save one in Settings")
             }
         }
-        let provider = resolve_item_provider(it, proj, keys, catalog.view_of())
+        let provider_base = resolve_item_provider(it, proj, keys, catalog.view_of())
+        let provider = if !pre_sw_models[idx].is_empty() { pre_sw_providers[idx].clone() } else { provider_base }
         if provider == "gemini" || provider == "bfl" {
             if it.kind == "video" { fail api_err(400, "image_provider_retired", "Image provider ${provider} is retired and cannot generate video — choose local, runpod or runpod_pod") }
             fail api_err(400, "image_provider_retired", "Image provider ${provider} is retired — choose a RunPod Public, OpenAI, RunPod Pod model or Local preview")
         }
-        let model = resolve_item_model(it, provider, keys, proj, catalog.view_of())
+        let model = if !pre_sw_models[idx].is_empty() { pre_sw_models[idx].clone() } else { resolve_item_model(it, provider, keys, proj, catalog.view_of()) }
+        if !pre_sw_models[idx].is_empty() {
+            it.model = model.clone()
+            it.provider = provider.clone()
+        }
         let m_info = stage_validate_model_for_kind(model, provider, it.kind, catalog.view_of(), true)?
+        if batch_prov_acc.is_empty() { batch_prov_acc = provider.clone() } else if batch_prov_acc != provider { batch_prov_acc = "mixed" }
         if it.kind != "video" {
             if provider == "runpod" && !is_public_image_slug(model) && model != "minimax-h3-image" {
                 fail api_err(400, "unknown_image_model", "Image model ${model} is not a RunPod Public Endpoint or MiniMax H3 Image — choose a supported image model")
@@ -833,6 +1003,11 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
             if provider == "runpod_pod" {
                 for m in catalog { if m.id == model && m.kind != "frame" { fail api_err(400, "model_kind_mismatch", "Model ${model} is not a Pod image model") } }
             }
+            if provider != "local" && !it.refs.is_empty() && !is_three_panel_sheet(it) && it.sheet_preset.is_empty() && m_info.max_identity_refs == 0 {
+                fail api_err(400, "model_not_editable", "Model ${model} does not accept reference images (max_identity_refs=0) — remove explicit references or choose an Edit model")
+            }
+            validate_three_panel_item_sql(it, m_info)?
+            if model.starts_with("podwf_") { validate_podwf_frame_inputs_sql(it, model)? }
         } else {
             validate_video_item_rules_sql(it, m_info, "")?
         }
@@ -853,12 +1028,15 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
             let hv = if it.height > 0 { it.height } else { rdims.1 }
             (wv, hv)
         }
-        let (w, h) = if model == "minimax-h3-image" { h3_dims_for(it.aspect_ratio, wh_base.0, wh_base.1) } else { wh_base }
+        let (w, h) = if model == "minimax-h3-image" { h3_dims_for(it.aspect_ratio, wh_base.0, wh_base.1) } else if model == "h3-pod-image" { h3_image_dims_4mp(ar_eff) } else { wh_base }
         let prompt = if it.kind == "video" {
             let s_opt: Option<ShotRow> = if !it.shot_id.is_empty() { .Some(get_shot(it.shot_id)?) } else { .None }
-            video_item_prompt(it, s_opt)
-        } else if !it.prompt.trim().is_empty() { it.prompt.trim().clone() } else if it.edit_mode != "" { "" } else { compile_item_prompt(it, project_id, proj.style_prompt)? }
-        let neg = if !model_supports_negative(catalog.view_of(), model) { "" } else if !it.negative_prompt.is_empty() { it.negative_prompt.clone() } else { proj.style_negative.clone() }
+            video_item_prompt_canon(it, s_opt)?
+        } else if !it.prompt.trim().is_empty() { it.prompt.trim().clone() } else if it.edit_mode != "" && !is_three_panel_sheet(it) { "" } else { compile_item_prompt(it, project_id, proj.style_prompt)? }
+        if provider != "local" && !is_three_panel_sheet(it) && !it.shot_id.is_empty() {
+            prompt = apply_canon_guard_to_prompt(prompt, it.shot_id, prefs.character_lock)?
+        }
+        let neg = if !model_supports_negative(catalog.view_of(), model) { "" } else if !it.negative_prompt.is_empty() { it.negative_prompt.clone() } else if is_three_panel_sheet(it) { three_panel_sheet_negative_prompt() } else { proj.style_negative.clone() }
         let q_eff = if it.quality.is_empty() { "medium" } else { it.quality.clone() }
         let cost_micros: i64 = if it.kind == "video" {
             video_cost_micros_quote(provider, model, w, h, dur_ms, it.generate_audio, model_audio_mult_permille(catalog.view_of(), model))
@@ -896,7 +1074,8 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
         if it.kind == "video" || !it.variant_role.is_empty() {
             merge_take_video_meta(tid.clone(), it_store.video_action.clone(), prompt.clone(), it.variant_role.clone(), 0, "")?
         }
-        let node_id: str = if it.place_node && !scene_id.is_empty() { stage_place_node(resolve_canvas_id(scene_id)?, scene_id.clone(), tid.clone(), it.kind.clone(), item_views_title(scene_num_label.clone(), model_short_label(catalog.view_of(), model)), prompt.clone())? } else { "" }
+        let placed_cv_id: str = if it.place_node && !scene_id.is_empty() { resolve_canvas_id(scene_id)? } else { "" }
+        let node_id: str = if !placed_cv_id.is_empty() { stage_place_node(placed_cv_id.clone(), scene_id.clone(), tid.clone(), it.kind.clone(), item_views_title(scene_num_label.clone(), model_short_label(catalog.view_of(), model)), prompt.clone())? } else { "" }
         let final_node_id = node_id.clone()
         let eff_anchor = if !it.place_anchor_id.is_empty() { it.place_anchor_id.clone() } else { it.source_node_id.clone() }
         if !node_id.is_empty() && !eff_anchor.is_empty() {
@@ -944,6 +1123,33 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
                 .None => (),
             }
         }
+        if !final_node_id.is_empty() && !it.shot_id.is_empty() && !scene_id.starts_with("board:") && it.sheet_preset.is_empty() && !is_three_panel_sheet(it) {
+            let _ = place_shot_family_node(placed_cv_id.clone(), it.shot_id.clone(), final_node_id.clone())?
+        }
+        if !final_node_id.is_empty() && is_three_panel_sheet(it) {
+            match node_row_by_id_sql(final_node_id)? {
+                .Some(pnn) => {
+                    let p_edges: Vec<CanvasOpItem> = Vec.new()
+                    let mut_pi: i64 = 0
+                    for psr in it.refs {
+                        if mut_pi >= 16 { break }
+                        if !psr.node_id.is_empty() {
+                            let pr_role: str = if psr.role == "costume" { "costume" } else { "identity" }
+                            let src_on_canvas = match node_row_by_id_sql(psr.node_id)? { .Some(pn) => pn.canvas_id == pnn.canvas_id, .None => false }
+                            if src_on_canvas {
+                                let dup_e = q_opt<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${final_node_id} AND src_id = ${psr.node_id} AND role = ${pr_role} LIMIT 1")?
+                                if dup_e.is_none() {
+                                    p_edges.push(CanvasOpItem { op: "edge_add", src_id: psr.node_id.clone(), dst_id: final_node_id.clone(), role: pr_role, label: "" })
+                                }
+                            }
+                            mut_pi += 1
+                        }
+                    }
+                    if p_edges.len() > 0 { let _ = apply_canvas_batch(pnn.canvas_id, CanvasBatchBody { base_rev: -1, ops: p_edges })? }
+                },
+                .None => (),
+            }
+        }
         if !final_node_id.is_empty() { node_ids.push(final_node_id.clone()) }
         let grow = GenRow {
             id: gid.clone(), project_id: project_id.clone(), scene_id: scene_id.clone(), shot_id: it.shot_id.clone(), node_id: final_node_id,
@@ -961,13 +1167,14 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
         item_views.push(ApprovalItem { gen_id: gid.clone(), label: scene_num_label, model, prompt, est_cost_cents: cost, cost_usd_micros: cost_micros, checked: true, kind: it.kind.clone() })
     }
 
-    let over_cap = proj.daily_cap_cents > 0 && total_cost_n > 0 && proj.spent_cents + total_cost_n > proj.daily_cap_cents
+    let over_cap = proj.daily_cap_cents > 0 && total_cost_n > 0 && daily_spent_cents_for_budget()? + total_cost_n > proj.daily_cap_cents
     if over_cap && core.low(proj.approval_mode) == "autopilot" {
         let cap_money = format_money_for_server(proj.daily_cap_cents * 10000)?
         fail api_err(400, "budget_cap_exceeded", "Daily budget cap (${cap_money}) would be exceeded — lower batch or raise cap in Settings")
     }
     let threshold: i64 = 200
-    let needs_approval = policy_requires_approval(proj.approval_mode, has_video_n, staged_n, total_cost_n, threshold) || over_cap
+    let prov_for_policy: str = if batch_prov_acc == "mixed" { "" } else { batch_prov_acc.clone() }
+    let needs_approval = policy_requires_approval_with_prefs(proj.approval_mode, has_video_n, staged_n, total_cost_n, threshold, prov_for_policy, prefs) || over_cap
     if needs_approval {
         let aid = new_id("ap")
         let now = now_ns()
@@ -1040,6 +1247,7 @@ priv fn resolve_item_scene_id(it: StageItemIn) -> str needs { sql.Db } fails { A
 }
 
 priv fn compile_item_prompt(it: StageItemIn, project_id: str, style_prompt: str) -> str needs { sql.Db } fails { ApiError } {
+    if is_three_panel_sheet(it) { return three_panel_sheet_prompt() }
     if !it.shot_id.is_empty() {
         let s = get_shot(it.shot_id)?
         let scene = get_scene(s.scene_id)?
@@ -1100,11 +1308,15 @@ priv fn ref_paths_for(it: StageItemIn, project_id: str) -> str needs { sql.Db } 
             if plates.len() > 0 { paths.push(plates[0].asset_path.clone()) }
         }
     }
-    if !it.target_id.is_empty() && (it.kind == "face_closeup" || it.kind == "costume" || it.kind == "expression_sheet") {
+    if !it.target_id.is_empty() && it.kind == "face_closeup" {
+        let c = get_character(it.target_id)?
+        let cf = canonical_face_for_character(c)?
+        if !cf.is_empty() { paths.push(cf) } else if !c.sheet_path.is_empty() { paths.push(c.sheet_path) }
+    } else if !it.target_id.is_empty() && (it.kind == "costume" || it.kind == "expression_sheet") {
         let c = get_character(it.target_id)?
         if !c.sheet_path.is_empty() { paths.push(c.sheet_path) }
     }
-    if !it.target_id.is_empty() && it.kind == "character_sheet" {
+    if !it.target_id.is_empty() && it.kind == "character_sheet" && it.refs.len() == 0 {
         let c2 = get_character(it.target_id)?
         if !c2.face_path.is_empty() { paths.push(c2.face_path) } else if !c2.sheet_path.is_empty() { paths.push(c2.sheet_path) }
     }
@@ -1120,16 +1332,61 @@ priv fn item_label_for(shot_id: str, kind: str, idx: u64) -> str needs { sql.Db 
     "Ref ${idx + 1}"
 }
 
+@derive(sql.Row)
+priv struct BudgetSpendSumRow {
+    pub micros: i64,
+}
+
+priv fn daily_spent_cents_for_budget() -> i64 needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let wall_now = rp_wall_now_ns()
+    let mono_now = rp_mono_now_ns()
+    let sec_now = wall_now / 1_000_000_000
+    let day_sec = (sec_now / 86400) * 86400
+    let day_start_wall = day_sec * 1_000_000_000
+    let wall_lo = day_start_wall - 20 * 365 * 86400 * 1_000_000_000
+    let mono_day_start = mono_now - (wall_now - day_start_wall)
+    let rows = q_all<BudgetSpendSumRow>(sql"SELECT COALESCE(SUM(CASE WHEN te.take_id IS NOT NULL THEN te.cost_micros ELSE t.cost_cents * 10000 END), 0) AS micros FROM takes t LEFT JOIN take_extras te ON te.take_id = t.id WHERE (t.created_ns >= ${day_start_wall}) OR (t.created_ns < ${wall_lo} AND t.created_ns >= ${mono_day_start})")?
+    let micros: i64 = if rows.len() > 0 { rows[0].micros } else { 0 }
+    if micros <= 0 { return 0 }
+    (micros + 9999) / 10000
+}
+
+priv fn staged_public_edit_has_refs_sql(g: GenRow, p: StageItemIn) -> bool needs { sql.Db } fails { ApiError } {
+    for sr in p.refs {
+        if !sr.path.is_empty() || !sr.node_id.is_empty() { return true }
+    }
+    if !p.source_take_id.is_empty() || !p.source_node_id.is_empty() { return true }
+    let saved = jdec<Vec<str>>(g.ref_paths_json) catch { _ => Vec.new() }
+    if saved.len() > 0 { return true }
+    if !g.node_id.is_empty() {
+        let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${g.node_id} LIMIT 32")?
+        for e in edges {
+            if !edge_role_to_ref_role(e.role).is_empty() || e.role == "reference" { return true }
+        }
+    }
+    let prefs = load_director_prefs(g.project_id)?
+    if prefs.character_lock && !g.shot_id.is_empty() { return true }
+    false
+}
+
 pub fn enqueue_generation_ids(ids: [str]) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let sum_c: i64 = 0
     let cat_enq = models_catalog()?
     for id in ids {
         let g0 = get_gen(id)?
         if g0.status == "staged" || g0.status == "failed" || g0.status == "cancelled" {
+            let p_chk = jdec<StageItemIn>(g0.params_json) catch { _ => StageItemIn {} }
             if g0.status == "staged" && g0.kind == "video" {
                 let m_chk = stage_validate_model_for_kind(g0.model, g0.provider, "video", cat_enq.view_of(), false)?
-                let p_chk = jdec<StageItemIn>(g0.params_json) catch { _ => StageItemIn {} }
                 validate_video_item_rules_sql(p_chk, m_chk, g0.node_id)?
+            }
+            if g0.status == "staged" && g0.kind != "video" && g0.model.starts_with("podwf_") {
+                validate_podwf_frame_inputs_sql(p_chk, g0.model)?
+            }
+            if g0.status == "staged" && g0.kind == "frame" && g0.provider == "runpod" && is_public_image_slug(g0.model) && !public_model_supports_t2i(g0.model) {
+                if !staged_public_edit_has_refs_sql(g0, p_chk)? {
+                    fail api_err(400, "no_ref_image", "Model ${g0.model} requires at least one reference image — attach a reference image or pick a text-to-image model")
+                }
             }
             if g0.model == "minimax-h3-image" && !h3_image_terms_accepted()? {
                 fail api_err(400, "h3_image_terms_required", "Accept MiniMax H3 Image licence terms in the Image panel first")
@@ -1140,7 +1397,8 @@ pub fn enqueue_generation_ids(ids: [str]) -> () needs { sql.Db, std.sys.Clock } 
     if sum_c > 0 {
         if ids.len() > 0 {
             let proj0 = get_project(get_gen(ids[0])?.project_id)?
-            if proj0.daily_cap_cents > 0 && proj0.spent_cents + sum_c > proj0.daily_cap_cents {
+            let day_spent_c = daily_spent_cents_for_budget()?
+            if proj0.daily_cap_cents > 0 && day_spent_c + sum_c > proj0.daily_cap_cents {
                 fail api_err(400, "budget_cap_exceeded", "Daily budget cap exceeded — raise daily cap in project Settings or approve a smaller batch")
             }
         }
@@ -1149,6 +1407,7 @@ pub fn enqueue_generation_ids(ids: [str]) -> () needs { sql.Db, std.sys.Clock } 
         let g = get_gen(id)?
         if g.status == "staged" || g.status == "failed" || g.status == "cancelled" {
             let now = now_ns()
+            runpod_clear_gen_kv(id)?
             let _ = q_exec(sql"UPDATE generations SET status = 'queued', error = '', progress = 2, updated_ns = ${now} WHERE id = ${id}")?
             let tid = g.take_id.clone()
             let _ = q_exec(sql"UPDATE takes SET status = 'queued', error = '' WHERE id = ${tid}")?
@@ -1220,6 +1479,8 @@ pub fn decide_approval_full(id: str, body: ApprovalDecideBody) -> ApprovalView n
                 validate_video_item_rules_sql(p_ap, m_v, g.node_id)?
                 cost_cents_ceil_micros(video_cost_micros_quote(chosen_prov, new_model, g.width, g.height, g.duration_ms, p_ap.generate_audio, model_audio_mult_permille(catalog.view_of(), new_model)))
             } else {
+                let m_ap = stage_validate_model_for_kind(new_model, chosen_prov, g.kind, catalog.view_of(), true)?
+                validate_three_panel_item_sql(p_ap, m_ap)?
                 estimate_item_cost_for(chosen_prov, new_model, g.kind, g.duration_ms)
             }
             new_total_cost += final_cost
@@ -1239,7 +1500,7 @@ pub fn decide_approval_full(id: str, body: ApprovalDecideBody) -> ApprovalView n
     }
     if !body.skip_all && new_total_cost > 0 {
         let proj_b = get_project(first_pid)?
-        if proj_b.daily_cap_cents > 0 && proj_b.spent_cents + new_total_cost > proj_b.daily_cap_cents {
+        if proj_b.daily_cap_cents > 0 && daily_spent_cents_for_budget()? + new_total_cost > proj_b.daily_cap_cents {
             fail api_err(400, "budget_cap_exceeded", "Approving these items exceeds the daily budget cap — reduce selection or raise daily cap")
         }
     }
@@ -1251,6 +1512,7 @@ pub fn decide_approval_full(id: str, body: ApprovalDecideBody) -> ApprovalView n
 
 pub fn mark_gen_failed_count(id: str, msg: str) -> i64 needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let now = now_ns()
+    runpod_clear_gen_kv(id)?
     let n = q_exec(sql"UPDATE generations SET status = 'failed', error = ${msg}, updated_ns = ${now} WHERE id = ${id}")?
     let g = get_gen(id)?
     let _ = q_exec(sql"UPDATE takes SET status = 'failed', error = ${msg} WHERE id = ${g.take_id}")?
@@ -1259,9 +1521,20 @@ pub fn mark_gen_failed_count(id: str, msg: str) -> i64 needs { sql.Db, std.sys.C
 
 pub fn advance_jobs(project_id: str, max_jobs: i64) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client, std.sys.Env } fails { ApiError } {
     let lim = if max_jobs <= 0 { 4 } else { max_jobs }
-    let rows = q_all<GenRow>(sql"SELECT id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns FROM generations WHERE status IN ('queued', 'running') AND (${project_id} = '' OR project_id = ${project_id}) ORDER BY updated_ns ASC LIMIT ${lim}")?
+    let fetch_lim = if lim * 4 > 64 { 64 } else { lim * 4 }
+    let rows = q_all<GenRow>(sql"SELECT id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns FROM generations WHERE status IN ('queued', 'running') AND (${project_id} = '' OR project_id = ${project_id}) ORDER BY updated_ns ASC LIMIT ${fetch_lim}")?
     let done: i64 = 0
+    let now_w = rp_wall_now_ns()
+    let rl_s = get_kv("runpod_rl_until_ns")?
+    let rl_until = std.num.parse_i64(rl_s) ?? 0
     for g in rows {
+        if g.status == "queued" {
+            let na_s = get_kv("gen_next_attempt_${g.id}")?
+            if !na_s.is_empty() && (std.num.parse_i64(na_s) ?? 0) > now_w { continue }
+            if g.provider == "runpod" && rl_until > now_w { continue }
+        } else if g.status == "running" {
+            if runpod_poll_next_wait(g.id)? { continue }
+        }
         let r: i64 = try {
             step_one_generation(g.clone())?
             let rk = "gen_retry_${g.id}"
@@ -1276,25 +1549,46 @@ pub fn advance_jobs(project_id: str, max_jobs: i64) -> i64 needs { sql.Db, std.s
 }
 
 fn is_transient_gen_err(err: ApiError) -> bool {
-    if err.code == "runpod_moderation" { return false }
-    if err.code == "workflow_token_unresolved" || err.code == "workflow_models_unresolved" || err.code == "workflow_input_missing" || err.code == "workflow_graph_unresolved" || err.code == "workflow_graph_invalid_json" || err.code == "pod_render_timeout" || err.code == "pod_model_download_failed" { return false }
+    if err.code == "runpod_rate_limited" { return true }
+    if err.code == "runpod_moderation" || err.code == "runpod_serverless_timeout" || err.code == "runpod_failed" || err.code == "runpod_protocol" { return false }
+    if err.code == "workflow_token_unresolved" || err.code == "workflow_models_unresolved" || err.code == "workflow_input_missing" || err.code == "workflow_refs_too_many" || err.code == "bad_workflow_number" || err.code == "workflow_graph_unresolved" || err.code == "workflow_graph_invalid_json" || err.code == "pod_render_timeout" || err.code == "pod_model_download_failed" { return false }
     if err.code == "video_refs_unsupported" || err.code == "video_refs_required" || err.code == "video_refs_too_many" || err.code == "unknown_video_model" || err.code == "video_provider_invalid" { return false }
-    if err.code == "h3_image_terms_required" { return false }
+    if err.code == "end_frame_requires_start_frame" || err.code == "end_frame_unsupported_on_workflow" || err.code == "model_not_editable" || err.code == "h3_image_terms_required" { return false }
+    if err.code == "ltx_license_not_accepted" || err.code == "hf_token_missing" || err.code == "cancel_failed" { return false }
     if err.code == "model_unavailable" || err.code == "no_start_frame" || err.code == "no_ref_image" || err.code == "runpod_key_missing" || err.code == "runpod_ep_missing" || err.code == "openai_key_missing" || err.code == "gemini_key_missing" || err.code == "budget_cap_exceeded" { return false }
     if err.status == 400 || err.status == 401 || err.status == 403 || err.status == 404 || err.status == 422 { return false }
     true
 }
 
 fn handle_gen_step_error(gid: str, err: ApiError) -> i64 needs { sql.Db, std.sys.Clock } fails { ApiError } {
-    let key = "gen_retry_${gid}"
-    let rc = std.num.parse_i64(get_kv(key)?) ?? 0
-    if is_transient_gen_err(err) && rc < 2 {
-        let nrc = rc + 1
-        put_kv(key, "${nrc}")?
-        let _ = q_exec(sql"UPDATE generations SET status = 'queued', progress = 2 WHERE id = ${gid} AND status = 'running'")?
+    let g = get_gen(gid)?
+    let pjid = g.provider_job_id.clone()
+    let has_remote_job = g.provider != "local" && g.provider != "openai" && !pjid.is_empty() && pjid != "pod_wait" && pjid != "submitting"
+    if g.status == "running" && has_remote_job {
+        if !is_transient_gen_err(err) {
+            let _ = mark_gen_failed_count(gid, err.detail)?
+        } else {
+            let _ = runpod_record_poll_backoff(gid, err)?
+            let _ = q_exec(sql"UPDATE generations SET error = ${err.detail}, updated_ns = ${now_ns()} WHERE id = ${gid} AND status = 'running'")?
+        }
         return 1
     }
-    let _ = q_exec(sql"DELETE FROM settings_kv WHERE k = ${key}")?
+    let key = "gen_retry_${gid}"
+    let rc = std.num.parse_i64(get_kv(key)?) ?? 0
+    if is_transient_gen_err(err) && rc < 4 {
+        let nrc = rc + 1
+        put_kv(key, "${nrc}")?
+        let base_s: i64 = if rc <= 0 { 15 } else if rc == 1 { 30 } else if rc == 2 { 60 } else { 120 }
+        let now_w = rp_wall_now_ns()
+        let next1 = now_w + base_s * 1_000_000_000
+        let rl_until = std.num.parse_i64(get_kv("runpod_rl_until_ns")?) ?? 0
+        let next_at = if err.code == "runpod_rate_limited" && rl_until > next1 { rl_until } else { next1 }
+        put_kv("gen_next_attempt_${gid}", "${next_at}")?
+        let _ = q_exec(sql"UPDATE generations SET status = 'queued', progress = 2, error = ${err.detail}, updated_ns = ${now_ns()} WHERE id = ${gid} AND status != 'succeeded' AND status != 'cancelled'")?
+        let tid_r = g.take_id.clone()
+        let _ = q_exec(sql"UPDATE takes SET status = 'queued' WHERE id = ${tid_r} AND status = 'failed'")?
+        return 1
+    }
     mark_gen_failed_count(gid, err.detail)?
 }
 
@@ -1584,16 +1878,77 @@ pub fn resolve_video_end_frame_disk(g: GenRow, p: StageItemIn) -> str needs { sq
     ""
 }
 
+priv fn media_kind_strict_for_ref(u: str, node_kind: str, want: str) -> bool needs { sql.Db } fails { ApiError } {
+    if u.is_empty() { return false }
+    let pk = path_media_kind(u)
+    if want == "video" {
+        if pk == "video" { return true }
+        if pk == "audio" || pk == "image" { return false }
+        if node_kind == "gen_video" || node_kind == "video_ref" {
+            let pl = core.low(u)
+            if pl.ends_with(".mp4") || pl.ends_with(".webm") || pl.ends_with(".mov") || pl.ends_with(".m4v") { return true }
+        }
+        return false
+    }
+    if pk == "audio" { return true }
+    if pk == "video" || pk == "image" { return false }
+    if node_kind == "audio_ref" || node_kind == "gen_audio" {
+        let pl = core.low(u)
+        if pl.ends_with(".wav") || pl.ends_with(".mp3") || pl.ends_with(".m4a") || pl.ends_with(".ogg") { return true }
+    }
+    false
+}
+
 pub fn resolve_video_media_refs(g: GenRow, p: StageItemIn, kind_want: str) -> Vec<str> needs { sql.Db, std.sys.Fs, std.sys.Process } fails { ApiError } {
-    let _ = g
     let kw = core.low(kind_want)
+    let cat = models_catalog()?
+    let model_id = if !g.model.is_empty() { g.model.clone() } else { p.model.clone() }
+    let mut_cap: i64 = if kw == "video" { 3 } else { 3 }
+    for m in cat {
+        if m.id == model_id {
+            let mc = if kw == "video" { m.max_video_refs } else { m.max_audio_refs }
+            if mc > 0 { mut_cap = mc }
+        }
+    }
     let out: Vec<str> = Vec.new()
     for sr in p.refs {
+        if out.len().to_i64() >= mut_cap { break }
         let info = stage_ref_info_sql(sr)?
         if info.0 != kw.clone() { continue }
         let dp = ref_disk_existing(info.1, sr.node_id.clone())?
         if !dp.is_empty() && !out.contains(dp.clone()) { out.push(dp) }
     }
+
+    let mut_dst_ids: Vec<str> = Vec.new()
+    for cand in [g.node_id.clone(), p.place_anchor_id.clone(), p.source_node_id.clone()].to_vec() {
+        if !cand.is_empty() && !mut_dst_ids.contains(cand.clone()) { mut_dst_ids.push(cand.clone()) }
+    }
+    let mut_seen_edge: Vec<str> = Vec.new()
+    for dst_id in mut_dst_ids {
+        if out.len().to_i64() >= mut_cap { break }
+        let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE dst_id = ${dst_id} ORDER BY id ASC")?
+        for e in edges {
+            if out.len().to_i64() >= mut_cap { break }
+            if e.src_id == dst_id || mut_seen_edge.contains(e.id.clone()) { continue }
+            let r = core.low(e.role)
+            let role_ok = if kw == "video" { r == "motion_ref" || r == "identity" || r == "reference" } else { r == "audio_ref" }
+            if !role_ok { continue }
+            match node_row_by_id_sql(e.src_id)? {
+                .Some(n) => {
+                    let nu = node_media_url_sql(n)?
+                    if media_kind_strict_for_ref(nu, n.kind, kw)? {
+                        let dp2 = ref_disk_existing(nu, e.src_id.clone())?
+                        if !dp2.is_empty() && !out.contains(dp2.clone()) {
+                            out.push(dp2)
+                            mut_seen_edge.push(e.id.clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+
     if kw == "video" && out.is_empty() && (p.video_action == "extend" || p.video_action == "edit") {
         if !p.extend_source_path.is_empty() {
             let ep = ref_disk_existing(p.extend_source_path.clone(), "")?
@@ -1613,26 +1968,83 @@ pub fn resolve_video_media_refs(g: GenRow, p: StageItemIn, kind_want: str) -> Ve
     out
 }
 
-pub fn finalize_gen_success(gen_id: str, asset_path: str, thumb_path: str, dur_ms: i64, cost_cents: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Process } fails { ApiError } {
+priv fn crop_three_panel_face_ref_url(c: CharacterRow, gen_id: str, take_id: str, asset_path: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let src_disk = local_path_from_url(asset_path)
+    if src_disk.is_empty() { return "" }
+    if !(std.sys.Fs.exists(src_disk) ?? false) { return "" }
+    try {
+        let char_dir = project_media_char_dir(c.project_id, c.id)?
+        let dest_disk = "${char_dir}/face_from_sheet_${gen_id}.jpg"
+        let fargs: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", src_disk.clone(), "-vf", "crop=iw/3:ih:floor(iw*2/3):0", "-q:v", "2", dest_disk.clone()] { fargs.push(a.clone()) }
+        run_cmd_args(fargs)?
+        if !(std.sys.Fs.exists(dest_disk) ?? false) {
+            ""
+        } else {
+            let u0 = project_media_url_for(dest_disk)
+            let face_url = if !u0.is_empty() { u0 } else { disk_path_to_media_url(dest_disk) }
+            if face_url.is_empty() {
+                ""
+            } else {
+                let lbl = "${c.name} face (from 3-panel sheet)"
+                let _ = add_character_ref_row(c.id, "face_closeup", face_url.clone(), take_id, lbl)?
+                let _ = q_exec(sql"UPDATE characters SET face_path = ${face_url}, rev = rev + 1 WHERE id = ${c.id} AND face_path = ''")?
+                face_url
+            }
+        }
+    } catch { _ => "" }
+}
+
+priv fn media_category_for_gen(g: GenRow, tkind: str) -> str {
+    if g.kind == "character_sheet" || g.kind == "expression_sheet" { return "character_sheets" }
+    if g.kind == "face_closeup" { return "characters" }
+    if g.kind == "costume" { return "costumes" }
+    if tkind == "audio" { return "audio" }
+    "takes"
+}
+
+priv fn relocate_media_into_project(url_or_disk: str, project_id: str, category: str, character_id: str = "") -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    if url_or_disk.trim().is_empty() || project_id.trim().is_empty() { return url_or_disk.clone() }
+    let src = local_path_from_url(url_or_disk.trim())
+    if !src.starts_with("data/media/") { return url_or_disk.clone() }
+    if src.starts_with("data/media/projects/") { return project_media_url_for(src) }
+    if !(std.sys.Fs.exists(src) ?? false) { return url_or_disk.clone() }
+    let parts = src.split("/")
+    if parts.len() == 0 { return url_or_disk.clone() }
+    let fname = parts[parts.len() - 1].clone()
+    let bytes = try { std.sys.Fs.read(src)? } catch { e => fail api_err(500, "media_read", "Cannot read generated media ${src}: ${e}") }
+    let (dst_disk, dst_url) = project_media_write_bytes(bytes, project_id, category, fname, character_id)?
+    if !(std.sys.Fs.exists(dst_disk) ?? false) { return url_or_disk.clone() }
+    std.sys.Fs.remove(src) catch { _ => () }
+    dst_url
+}
+
+pub fn finalize_gen_success(gen_id: str, asset_path: str, thumb_path: str, dur_ms: i64, cost_cents: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
     let g = get_gen(gen_id)?
+    runpod_clear_gen_kv(gen_id)?
     let take_id = g.take_id.clone()
     let tkind = take_kind_for(g.kind)
     let base_label = take_label_prefix(g)?
     let cnt = succeeded_take_count(g.project_id, g.shot_id, tkind)?
     let letter = letter_for_index(cnt)
     let label = "${base_label} · ${letter}"
+    let params = jdec<StageItemIn>(g.params_json)?
+    let cat_reloc = media_category_for_gen(g, tkind)
+    let char_reloc = if g.kind == "face_closeup" { params.target_id.clone() } else { "" }
+    let final_asset = relocate_media_into_project(asset_path, g.project_id, cat_reloc, char_reloc) catch { _ => asset_path.clone() }
     let mut_thumb = thumb_path.clone()
     if tkind == "video" && mut_thumb.is_empty() {
         let th_disk = "data/media/take_thumb_${take_id}.jpg"
         let fargs: Vec<str> = Vec.new()
-        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", local_path_from_url(asset_path.clone()), "-an", "-frames:v", "1", "-update", "1", "-q:v", "2", th_disk.clone()] { fargs.push(a.clone()) }
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", local_path_from_url(final_asset.clone()), "-an", "-frames:v", "1", "-update", "1", "-q:v", "2", th_disk.clone()] { fargs.push(a.clone()) }
         let ok_th = try {
             run_cmd_args(fargs)?
             true
         } catch { _ => false }
         if ok_th { mut_thumb = "/media/take_thumb_${take_id}.jpg" }
     }
-    let _ = q_exec(sql"UPDATE takes SET status = 'succeeded', label = ${label}, asset_path = ${asset_path}, thumb_path = ${mut_thumb}, cost_cents = ${cost_cents}, duration_ms = ${dur_ms}, error = '' WHERE id = ${take_id}")?
+    let thumb_final = relocate_media_into_project(mut_thumb, g.project_id, cat_reloc, "") catch { _ => mut_thumb.clone() }
+    let _ = q_exec(sql"UPDATE takes SET status = 'succeeded', label = ${label}, asset_path = ${final_asset}, thumb_path = ${thumb_final}, cost_cents = ${cost_cents}, duration_ms = ${dur_ms}, error = '' WHERE id = ${take_id}")?
 
     let still_t = q_all<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE id = ${take_id}")?
     if still_t[0].n == 0 {
@@ -1642,48 +2054,55 @@ pub fn finalize_gen_success(gen_id: str, asset_path: str, thumb_path: str, dur_m
 
     if !g.shot_id.is_empty() {
         let s = get_shot(g.shot_id)?
-        if tkind == "frame" && (s.lock_frame == 0 || s.frame_take_id.is_empty()) {
-            let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${g.shot_id} AND kind = 'frame'")?
-            let _ = q_exec(sql"UPDATE takes SET in_use = 1 WHERE id = ${take_id}")?
-            let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${take_id}, rev = rev + 1 WHERE id = ${g.shot_id}")?
-        } else if tkind == "video" && (s.lock_video == 0 || s.video_take_id.is_empty()) {
-            let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${g.shot_id} AND kind = 'video'")?
-            let _ = q_exec(sql"UPDATE takes SET in_use = 1 WHERE id = ${take_id}")?
-            let _ = q_exec(sql"UPDATE shots SET video_take_id = ${take_id}, rev = rev + 1 WHERE id = ${g.shot_id}")?
-        } else if tkind == "sketch" && (s.lock_sketch == 0 || s.sketch_take_id.is_empty()) {
-            let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${g.shot_id} AND kind = 'sketch'")?
-            let _ = q_exec(sql"UPDATE takes SET in_use = 1 WHERE id = ${take_id}")?
-            let _ = q_exec(sql"UPDATE shots SET sketch_take_id = ${take_id}, rev = rev + 1 WHERE id = ${g.shot_id}")?
+        let dp = load_director_prefs(g.project_id)?
+        let did_auto = false
+        if tkind == "frame" && s.lock_frame == 0 && (s.frame_take_id.is_empty() || dp.auto_select_new_takes) {
+            apply_shot_slot_selection_sql(g.shot_id, "frame", take_id.clone(), s.lock_frame)?
+            did_auto = true
+        } else if tkind == "video" && s.lock_video == 0 && (s.video_take_id.is_empty() || dp.auto_select_new_takes) {
+            apply_shot_slot_selection_sql(g.shot_id, "video", take_id.clone(), s.lock_video)?
+            did_auto = true
+        } else if tkind == "sketch" && s.lock_sketch == 0 && (s.sketch_take_id.is_empty() || dp.auto_select_new_takes) {
+            apply_shot_slot_selection_sql(g.shot_id, "sketch", take_id.clone(), s.lock_sketch)?
+            did_auto = true
+        }
+        if did_auto {
+            try { sync_timeline_shot_clips(g.shot_id)? } catch { _ => {} }
         }
     }
 
-    let params = jdec<StageItemIn>(g.params_json)?
     if tkind == "video" {
         merge_take_video_meta(take_id.clone(), params.video_action.clone(), g.prompt.clone(), params.variant_role.clone(), 0, "")?
     }
     if g.kind == "character_sheet" && !params.target_id.is_empty() {
         let c_sh = get_character(params.target_id)?
-        let _ = add_character_ref_row(c_sh.id.clone(), "character_sheet", asset_path.clone(), take_id.clone(), "${c_sh.name} turnaround")?
-        if c_sh.sheet_path.is_empty() {
-            let _ = q_exec(sql"UPDATE characters SET sheet_path = ${asset_path}, rev = rev + 1 WHERE id = ${params.target_id}")?
+        let lbl_sh = if is_three_panel_sheet(params) { "${c_sh.name} 3-panel sheet" } else { "${c_sh.name} turnaround" }
+        let _ = add_character_ref_row(c_sh.id.clone(), "character_sheet", final_asset.clone(), take_id.clone(), lbl_sh)?
+        if c_sh.sheet_path.is_empty() || params.sheet_set_primary {
+            let _ = q_exec(sql"UPDATE characters SET sheet_path = ${final_asset}, rev = rev + 1 WHERE id = ${params.target_id}")?
+        }
+        if is_three_panel_sheet(params) {
+            let face_u = crop_three_panel_face_ref_url(c_sh, g.id.clone(), take_id.clone(), final_asset.clone())?
+            let _ = face_u
         }
     } else if g.kind == "face_closeup" && !params.target_id.is_empty() {
-        let _ = add_character_ref_row(params.target_id.clone(), "face_closeup", asset_path.clone(), take_id.clone(), "Face close-up")?
-        let _ = q_exec(sql"UPDATE characters SET face_path = ${asset_path}, rev = rev + 1 WHERE id = ${params.target_id}")?
+        let _ = add_character_ref_row(params.target_id.clone(), "face_closeup", final_asset.clone(), take_id.clone(), "Face close-up")?
+        let set_fp: i64 = if params.set_primary_face || params.sheet_set_primary { 1 } else { 0 }
+        let _ = q_exec(sql"UPDATE characters SET face_path = ${final_asset}, rev = rev + 1 WHERE id = ${params.target_id} AND (face_path = '' OR ${set_fp} = 1)")?
     } else if g.kind == "expression_sheet" && !params.target_id.is_empty() {
         let c_ex = get_character(params.target_id)?
-        let _ = add_character_ref_row(c_ex.id.clone(), "expression_sheet", asset_path.clone(), take_id.clone(), "${c_ex.name} expressions")?
+        let _ = add_character_ref_row(c_ex.id.clone(), "expression_sheet", final_asset.clone(), take_id.clone(), "${c_ex.name} expressions")?
     } else if (g.kind == "clean_plate" || g.kind == "plate_angle") && !params.target_id.is_empty() {
         let code = if g.kind == "clean_plate" { "master_clean" } else if params.angle_code.is_empty() { "compass_${params.angle_deg}".clone() } else { params.angle_code.clone() }
         let az = params.angle_deg
         let tod = if params.time_of_day.is_empty() { "night" } else { params.time_of_day.clone() }
         let lbl = "${code} · ${tod}"
-        insert_plate_row(new_id("pl"), params.target_id, code, az, tod, asset_path, lbl)?
+        insert_plate_row(new_id("pl"), params.target_id, code, az, tod, final_asset.clone(), lbl)?
     } else if g.kind == "prop_sheet" && !params.target_id.is_empty() {
-        update_prop_asset(params.target_id, asset_path)?
+        update_prop_asset(params.target_id, final_asset.clone())?
     }
 
-    let probe = probe_media_info(local_path_from_url(asset_path.clone()))
+    let probe = probe_media_info(local_path_from_url(final_asset.clone()))
     if tkind == "video" && probe.2 > 0 {
         let _ = q_exec(sql"UPDATE takes SET duration_ms = ${probe.2} WHERE id = ${take_id}")?
     }
@@ -1829,13 +2248,32 @@ priv fn step_runpod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.
         let reply = runpod_submit_with_images(ep_id, wf.clone(), mut_imgs, keys.runpod_key)?
         if reply.id.is_empty() { fail api_err(502, "runpod_no_id", "RunPod did not return a job ID") }
         let prov_json = jenc(GenProvMeta { workflow: wf, model: g.model.clone(), provider: "runpod" })
+        put_kv("gen_submit_wall_${g.id}", "${rp_wall_now_ns()}")?
+        runpod_kv_del("gen_next_attempt_${g.id}")?
         let _ = q_exec(sql"UPDATE takes SET meta_json = ${prov_json} WHERE id = ${g.take_id}")?
         let _ = q_exec(sql"UPDATE generations SET status = 'running', provider_job_id = ${reply.id}, progress = 12, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         return
     }
     if g.status == "running" {
+        if g.provider_job_id.is_empty() { return }
+        if runpod_poll_next_wait(g.id)? { return }
         let ep_id = keys.runpod_vid_ep.clone()
-        let reply = runpod_poll(ep_id, g.provider_job_id.clone(), keys.runpod_key)?
+        runpod_serverless_timeout_check(g, ep_id, keys.runpod_key)?
+        let poll_ok = true
+        let poll_reply = RunPodJobReply {}
+        try {
+            poll_reply = runpod_poll(ep_id, g.provider_job_id.clone(), keys.runpod_key)?
+        } catch {
+            e => {
+                if !is_transient_gen_err(e) { fail e }
+                poll_ok = false
+                let _ = runpod_record_poll_backoff(g.id, e)?
+                let _ = q_exec(sql"UPDATE generations SET error = ${e.detail}, updated_ns = ${now_ns()} WHERE id = ${g.id} AND status = 'running'")?
+            }
+        }
+        if !poll_ok { return }
+        runpod_clear_poll_kv(g.id)?
+        let reply = poll_reply
         let st = reply.status.clone()
         if st == "COMPLETED" {
             ingest_runpod_completed(g, reply.output)?
@@ -1854,9 +2292,9 @@ priv fn step_runpod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.
             }
             fail api_err(502, "runpod_failed", msg)
         } else if st == "IN_PROGRESS" || st == "RUNNING" {
-            let _ = q_exec(sql"UPDATE generations SET progress = 60, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+            let _ = q_exec(sql"UPDATE generations SET progress = 60, error = '', updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         } else if st == "IN_QUEUE" || st == "QUEUED" || st == "THROTTLED" || st == "PENDING" {
-            let _ = q_exec(sql"UPDATE generations SET progress = 15, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+            let _ = q_exec(sql"UPDATE generations SET progress = 15, error = '', updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         } else {
             fail api_err(502, "runpod_protocol", "Unexpected RunPod status string: ${st}")
         }
@@ -2012,16 +2450,19 @@ pub fn cancel_generation_full(id: str) -> GenRow needs { sql.Db, std.sys.Clock, 
         if g.provider == "openai" && (g.status == "queued" || g.status == "running") {
             cancel_openai_gen(g.clone())?
         }
-        if g.provider == "runpod" && g.status == "running" && !g.provider_job_id.is_empty() {
+        if g.provider == "runpod" && g.status == "running" && !g.provider_job_id.is_empty() && g.provider_job_id != "local_ready" && g.provider_job_id != "pod_wait" && g.provider_job_id != "submitting" {
             let keys = load_gen_keys()?
             let ep = if g.model == "minimax-h3-image" { h3_image_endpoint(keys) } else if g.kind == "video" { keys.runpod_vid_ep.clone() } else { g.model.clone() }
-            if !ep.is_empty() {
-                let cancel_ok = try { let _ = runpod_cancel(ep, g.provider_job_id, keys.runpod_key)?
-                    true } catch { _ => false }
-                let _ = cancel_ok
+            if ep.is_empty() {
+                fail api_err(502, "cancel_failed", "cancel_failed: cannot verify RunPod cancellation because endpoint ID is not configured — job ${g.provider_job_id} left running locally")
+            }
+            let cancel_ok = runpod_cancel_verified(ep, g.provider_job_id, keys.runpod_key)?
+            if !cancel_ok {
+                fail api_err(502, "cancel_failed", "cancel_failed: RunPod did not confirm cancellation of job ${g.provider_job_id} on endpoint ${ep} (non-2xx/non-404 after retry) — job left running in Flick so remote billing is not silently abandoned")
             }
         }
     }
+    runpod_clear_gen_kv(id)?
     let _ = q_exec(sql"UPDATE generations SET status = 'cancelled', error = 'Cancelled by user', updated_ns = ${now_ns()} WHERE id = ${id}")?
     let tid = g.take_id.clone()
     let _ = q_exec(sql"UPDATE takes SET status = 'cancelled', error = 'Cancelled' WHERE id = ${tid}")?
@@ -2118,25 +2559,19 @@ priv fn save_direct_take(s: ShotRow, spec: SaveTakeSpec) -> TakeRow needs { sql.
     let letter = letter_for_index(cnt_rows[0].n)
     let sc = get_scene(s.scene_id)?
     let label = "S${sc.scene_num}.${s.shot_number} · ${letter}"
-    let in_use: i64 = if spec.select_it { 1 } else { 0 }
+    let will_select = if kind == "video" {
+        spec.select_it && (spec.slot_locked == 0 || s.video_take_id.is_empty())
+    } else if kind == "frame" {
+        spec.select_it && (spec.slot_locked == 0 || s.frame_take_id.is_empty())
+    } else if kind == "sketch" {
+        spec.select_it && s.sketch_take_id.is_empty()
+    } else { false }
+    let in_use: i64 = if will_select { 1 } else { 0 }
     let model = if kind == "video" { "studio_animatic" } else { "studio_concept" }
     let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${tid}, ${project_id}, ${shot_id}, ${kind}, 'succeeded', ${label}, ${asset_path}, ${thumb_path}, ${prompt}, '', ${seed}, ${model}, 'local', 0, ${dur_ms}, ${in_use}, '', ${now})")?
-    if spec.select_it {
-        if kind == "video" {
-            let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${shot_id} AND kind = 'video'")?
-            let _ = q_exec(sql"UPDATE takes SET in_use = 1 WHERE id = ${tid}")?
-            if spec.slot_locked == 0 || s.video_take_id.is_empty() {
-                let _ = q_exec(sql"UPDATE shots SET video_take_id = ${tid}, rev = rev + 1 WHERE id = ${shot_id}")?
-            }
-        } else if kind == "frame" {
-            let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${shot_id} AND kind = 'frame'")?
-            let _ = q_exec(sql"UPDATE takes SET in_use = 1 WHERE id = ${tid}")?
-            if spec.slot_locked == 0 || s.frame_take_id.is_empty() {
-                let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${tid}, rev = rev + 1 WHERE id = ${shot_id}")?
-            }
-        } else if kind == "sketch" {
-            let _ = q_exec(sql"UPDATE shots SET sketch_take_id = ${tid} WHERE id = ${shot_id} AND sketch_take_id = ''")?
-        }
+    if will_select {
+        apply_shot_slot_selection_sql(shot_id.clone(), kind.clone(), tid.clone(), spec.slot_locked)?
+        try { sync_timeline_shot_clips(shot_id)? } catch { _ => {} }
     }
     get_take_by_id(tid)?
 }
@@ -2273,7 +2708,7 @@ pub fn patch_staged_generation_full(gid: str, b: PatchGenBody) -> GenRow needs {
     let prompt = if g.kind == "video" {
         if b.prompt.is_some() || b.motion_prompt.is_some() || b.duration_s.is_some() {
             let s_opt: Option<ShotRow> = if !g.shot_id.is_empty() { .Some(get_shot(g.shot_id)?) } else { .None }
-            video_item_prompt(mut_p, s_opt)
+            video_item_prompt_canon(mut_p, s_opt)?
         } else { g.prompt.clone() }
     } else { (b.prompt ?? g.prompt).clone() }
     let neg = if !model_supports_negative(catalog.view_of(), final_m) { "" } else { (b.negative_prompt ?? g.negative_prompt).clone() }

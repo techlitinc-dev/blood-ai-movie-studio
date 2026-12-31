@@ -38,6 +38,7 @@ pub struct PlaceholderBody {
     pub seed: i64 = -1,
     pub refs: Vec<StageRefIn> = [],
     pub anchor_node_id: str = "",
+    pub shot_id: str = "",
 }
 
 @derive(std.Json)
@@ -86,6 +87,7 @@ pub struct PanelRunBody {
     pub mention_map_json: str = "",
     pub param_overrides_json: str = "",
     pub ref_image_size: str = "",
+    pub shot_id: str = "",
 }
 
 @derive(std.Json)
@@ -116,6 +118,8 @@ pub struct StageEditBody {
     pub complexity: str = "medium",
     pub background: str = "auto",
     pub loras: Vec<StageLoraIn> = [],
+    pub param_overrides_json: str = "",
+    pub steps: i64 = 0,
 }
 
 pub fn pcat_max_refs(cat: [ModelInfoView], model: str) -> i64 {
@@ -126,6 +130,151 @@ pub fn pcat_max_refs(cat: [ModelInfoView], model: str) -> i64 {
         }
     }
     0
+}
+
+@derive(sql.Row)
+priv struct PanelShotIdRow {
+    pub id: str,
+}
+
+@derive(sql.Row)
+priv struct PanelTakeShotRow {
+    pub shot_id: str,
+}
+
+@derive(sql.Row)
+priv struct PanelNodeKindRefRow {
+    pub kind: str,
+    pub ref_id: str,
+}
+
+@derive(sql.Row)
+priv struct PanelShotSceneActRow {
+    pub scene_id: str,
+    pub act_id: str,
+}
+
+priv fn shot_id_from_panel_node(project_id: str, node_id: str) -> str needs { sql.Db } fails { ApiError } {
+    if node_id.is_empty() { return "" }
+    let n_opt = q_opt<PanelNodeKindRefRow>(sql"SELECT kind, ref_id FROM canvas_nodes WHERE id = ${node_id}")?
+    match n_opt {
+        .Some(nr) => {
+            if nr.ref_id.is_empty() { return "" }
+            if nr.kind == "shot_card" {
+                let s_hit = q_opt<PanelShotIdRow>(sql"SELECT id FROM shots WHERE id = ${nr.ref_id} AND project_id = ${project_id}")?
+                if s_hit.is_some() { return nr.ref_id }
+            }
+            let t_hit = q_opt<PanelTakeShotRow>(sql"SELECT shot_id FROM takes WHERE id = ${nr.ref_id} AND project_id = ${project_id}")?
+            match t_hit {
+                .Some(tr) => { if !tr.shot_id.is_empty() { return tr.shot_id } },
+                .None => (),
+            }
+            ""
+        },
+        .None => "",
+    }
+}
+
+priv fn resolve_panel_shot_id(project_id: str, explicit_shot_id: str, anchor_node_id: str, source_node_id: str, source_take_id: str) -> str needs { sql.Db } fails { ApiError } {
+    if !explicit_shot_id.is_empty() {
+        let s_hit = q_opt<PanelShotIdRow>(sql"SELECT id FROM shots WHERE id = ${explicit_shot_id} AND project_id = ${project_id}")?
+        return if s_hit.is_some() { explicit_shot_id.clone() } else { "" }
+    }
+    let a_id = shot_id_from_panel_node(project_id, anchor_node_id)?
+    if !a_id.is_empty() { return a_id }
+    let s_id = shot_id_from_panel_node(project_id, source_node_id)?
+    if !s_id.is_empty() { return s_id }
+    if !source_take_id.is_empty() {
+        let t_hit = q_opt<PanelTakeShotRow>(sql"SELECT shot_id FROM takes WHERE id = ${source_take_id} AND project_id = ${project_id}")?
+        match t_hit {
+            .Some(tr) => { if !tr.shot_id.is_empty() { return tr.shot_id } },
+            .None => (),
+        }
+    }
+    ""
+}
+
+priv fn preflight_panel_model_refs(project_id: str, kind: str, model_id: str, provider: str, explicit_ref_count: i64, shot_id: str) -> (str, str) needs { sql.Db } fails { ApiError } {
+    if kind != "frame" || provider == "local" { return (model_id.clone(), provider.clone()) }
+    if shot_id.is_empty() && explicit_ref_count == 0 { return (model_id.clone(), provider.clone()) }
+    let cat = models_catalog()?
+    let max_refs: i64 = if is_public_image_slug(model_id) { public_model_max_refs(model_id) } else { pcat_max_refs(cat.view_of(), model_id) }
+    let prefs = load_director_prefs(project_id)?
+    let locked_face_count: i64 = 0
+    if !shot_id.is_empty() && prefs.character_lock {
+        match q_opt<PanelShotSceneActRow>(sql"SELECT scene_id, act_id FROM shots WHERE id = ${shot_id}")? {
+            .Some(sra) => {
+                let face_items = build_cast_face_refs_for_shot(shot_id, project_id, sra.scene_id, sra.act_id)?
+                locked_face_count = face_items.len().to_i64()
+            },
+            .None => (),
+        }
+    }
+    let trigger = (max_refs <= 0 && (explicit_ref_count > 0 || locked_face_count > 0)) || locked_face_count > max_refs
+    if !trigger { return (model_id.clone(), provider.clone()) }
+    let min_req = if locked_face_count > 1 { locked_face_count } else { 1 }
+    let priority_ids = ["google-nano-banana-2-edit", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "nano-banana-pro-edit", "seedream-v4-edit", "minimax-h3-image", "h3-pod-image", "p-image-edit", "qwen-image-edit-2511"]
+    for want_id in priority_ids {
+        for m in cat {
+            if m.id == want_id && m.kind == "frame" && m.available && m.provider != "local" && !m.id.starts_with("podwf_") && m.max_identity_refs > 0 && m.max_identity_refs >= min_req {
+                return (m.id.clone(), m.provider.clone())
+            }
+        }
+    }
+    let needed = if locked_face_count > explicit_ref_count { locked_face_count } else if explicit_ref_count > 0 { explicit_ref_count } else { 1 }
+    fail api_err(400, "identity_refs_unfit", "This model cannot carry ${needed} character face reference(s). Remove references or choose a multi-reference edit model such as Google Nano Banana 2 Edit.")
+}
+
+priv fn role_priority_of(role: str) -> i64 {
+    if role == "base" || role == "edit_target" || role == "start_frame" { return 0 }
+    if role == "character" || role == "face" || role == "identity" { return 1 }
+    if role == "scene" || role == "environment" { return 2 }
+    if role == "costume" || role == "outfit" { return 3 }
+    if role == "style" { return 9 }
+    4
+}
+
+priv fn sort_ref_indices_for_cap(roles: [str], cap: i64) -> Vec<u64> {
+    let idxs: Vec<u64> = Vec.new()
+    for i in 0..roles.len() { idxs.push(i) }
+    let n = idxs.len()
+    if n > 1 {
+        for i in 1..n {
+            let cur = idxs[i]
+            let j: u64 = i
+            while j > 0 {
+                let prev = idxs[j - 1]
+                if role_priority_of(roles[prev]) <= role_priority_of(roles[cur]) { break }
+                idxs[j] = prev
+                j -= 1
+            }
+            idxs[j] = cur
+        }
+    }
+    let out: Vec<u64> = Vec.new()
+    for k in 0..n {
+        if cap > 0 && out.len().to_i64() >= cap { break }
+        out.push(idxs[k])
+    }
+    out
+}
+
+priv fn apply_ref_cap_priority(refs_in: Vec<StageRefIn>, cap: i64) -> Vec<StageRefIn> {
+    if cap <= 0 || refs_in.len().to_i64() <= cap { return refs_in.clone() }
+    let roles: Vec<str> = Vec.new()
+    for r in refs_in { roles.push(r.role.clone()) }
+    let order = sort_ref_indices_for_cap(roles.view_of(), 0)
+    let out: Vec<StageRefIn> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    for ix in order {
+        if out.len().to_i64() >= cap { break }
+        let r = refs_in[ix]
+        let key = if !r.node_id.is_empty() { "n:${r.node_id}" } else { "p:${r.path}" }
+        if seen.contains(key) { continue }
+        seen.push(key)
+        out.push(r.clone())
+    }
+    out
 }
 
 fn pcat_str_or(v: str, fallback: str) -> str {
@@ -258,9 +407,10 @@ pub fn create_placeholder_full(b: PlaceholderBody) -> PlaceholderOut needs { sql
     let src_take_ph = if !b.source_take_id.is_empty() { b.source_take_id.clone() } else { b.start_take_id.clone() }
     let ds_ph = if b.duration_s > 0 { core.clamp_i64(b.duration_s, 1, 60) } else { 0 }
     let va_ph: str = if !b.video_action.is_empty() { b.video_action.clone() } else if model == "h3-pod-ref-video" { "omni" } else { "" }
+    let shot_id_eff = resolve_panel_shot_id(pid, b.shot_id.clone(), b.anchor_node_id.clone(), b.source_node_id.clone(), src_take_ph.clone())?
 
     let p = StageItemIn {
-        kind: kind_v.clone(), scene_id: scene_id.clone(), model: model.clone(), provider: prov.clone(),
+        kind: kind_v.clone(), shot_id: shot_id_eff.clone(), scene_id: scene_id.clone(), model: model.clone(), provider: prov.clone(),
         width: w, height: h, aspect_ratio: ar.clone(), resolution: b.resolution.clone(), format: fmt_ph.clone(),
         source_node_id: b.source_node_id.clone(), source_take_id: src_take_ph.clone(), edit_mode: b.edit_mode.clone(), seed: if kind_v == "video" { b.seed } else { -1 },
         prompt: b.prompt.clone(), motion_prompt: b.motion_prompt.clone(), refs: b.refs.clone(),
@@ -271,7 +421,7 @@ pub fn create_placeholder_full(b: PlaceholderBody) -> PlaceholderOut needs { sql
     }
     let tid = new_id("tk")
     let trow = TakeRow {
-        id: tid.clone(), project_id: pid.clone(), shot_id: "", kind: if kind_v == "video" { "video" } else { "frame" }, status: "staged",
+        id: tid.clone(), project_id: pid.clone(), shot_id: shot_id_eff.clone(), kind: if kind_v == "video" { "video" } else { "frame" }, status: "staged",
         label: b.title.clone(), asset_path: "", thumb_path: "", prompt: b.prompt.clone(), negative_prompt: "",
         seed: 0, model: model.clone(), provider: prov.clone(), cost_cents: 0, duration_ms: dur_ms_ph, in_use: 0, error: "", created_ns: now,
     }
@@ -349,7 +499,7 @@ pub fn create_placeholder_full(b: PlaceholderBody) -> PlaceholderOut needs { sql
 
     let gid = new_id("gn")
     let grow = GenRow {
-        id: gid.clone(), project_id: pid, scene_id, shot_id: "", node_id: nid.clone(),
+        id: gid.clone(), project_id: pid, scene_id, shot_id: shot_id_eff.clone(), node_id: nid.clone(),
         kind: kind_v.clone(), provider: prov, model, status: "staged", prompt: b.prompt.clone(),
         negative_prompt: "", params_json: jenc(p), ref_paths_json: "[]", seed: seed_grow,
         est_cost_cents: cost_c, cost_cents: 0, provider_job_id: "", take_id: tid, error: "", progress: 0,
@@ -365,6 +515,20 @@ fn count_role_refs(refs: [StageRefIn], role: str) -> i64 {
     tmp_n
 }
 
+priv fn merge_panel_run_extras(b_po: str, p_po: str, b_steps: i64, p_steps: i64, b_ris: str, p_ris: str) -> (str, i64, str) {
+    let po = if !b_po.is_empty() { b_po.clone() } else { p_po.clone() }
+    let st = if b_steps > 0 { b_steps } else { p_steps }
+    let ris = if !b_ris.is_empty() { b_ris.clone() } else { p_ris.clone() }
+    (po, st, ris)
+}
+
+priv fn model_wf_has_prompt(cat: [ModelInfoView], model: str) -> bool {
+    for m in cat {
+        if m.id == model { return m.wf_has_prompt }
+    }
+    true
+}
+
 fn run_video_panel_full(g0: GenRow, p0: StageItemIn, b: PanelRunBody) -> StageBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let model = if !b.model.is_empty() { b.model.clone() } else { g0.model.clone() }
     let prov = catalog_provider_for(model, if !b.provider.is_empty() { b.provider.clone() } else { g0.provider.clone() })?
@@ -374,10 +538,12 @@ fn run_video_panel_full(g0: GenRow, p0: StageItemIn, b: PanelRunBody) -> StageBa
     let cat = models_catalog()?
     let found_vm = false
     let audio_mult_v = 1000
+    let max_img_refs_v: i64 = 0
     for m in cat {
         if m.id == model {
             found_vm = true
             audio_mult_v = m.video_audio_cost_mult_permille
+            max_img_refs_v = m.max_image_refs
             if m.kind != "video" { fail api_err(400, "model_kind_mismatch", "Model ${model} cannot generate video") }
             if m.provider != prov { fail api_err(400, "model_provider_mismatch", "Model ${model} belongs to provider ${m.provider}, not ${prov}") }
             if !m.available { fail api_err(400, "model_unavailable", "Model ${m.label} is unavailable — check RunPod API key / video endpoint or HF token in Settings") }
@@ -409,16 +575,38 @@ fn run_video_panel_full(g0: GenRow, p0: StageItemIn, b: PanelRunBody) -> StageBa
     let end_nid_v = if !b.end_frame_node_id.is_empty() { b.end_frame_node_id.clone() } else { p0.end_frame_node_id.clone() }
     let end_rp_v = if !b.end_ref_path.is_empty() { b.end_ref_path.clone() } else { p0.end_ref_path.clone() }
     let start_rp_v = if !b.start_ref_path.is_empty() { b.start_ref_path.clone() } else { p0.start_ref_path.clone() }
-    let loras_v: Vec<StageLoraIn> = if prov == "runpod_pod" || b.loras.len() > 0 { b.loras.clone() } else { p0.loras.clone() }
+    let loras_v: Vec<StageLoraIn> = if model.starts_with("podwf_") { Vec.new() } else if prov == "runpod_pod" || b.loras.len() > 0 { b.loras.clone() } else { p0.loras.clone() }
     let child_refs: Vec<StageRefIn> = b.refs.clone()
+    if model == "h3-pod-ref-video" {
+        let ic_v = if max_img_refs_v > 0 { max_img_refs_v } else { 9 }
+        let img_count_v: i64 = 0
+        for cr0 in child_refs {
+            let info0 = stage_ref_info_sql(cr0)?
+            if info0.0 != "video" && info0.0 != "audio" { img_count_v += 1 }
+        }
+        for wr_v in wired_image_refs_for_node(place_anchor)? {
+            if img_count_v >= ic_v { break }
+            let dup_v: bool = false
+            for cr_v in child_refs {
+                if !wr_v.node_id.is_empty() && cr_v.node_id == wr_v.node_id { dup_v = true }
+            }
+            if !dup_v {
+                child_refs.push(wr_v.clone())
+                img_count_v += 1
+            }
+        }
+    }
     let po_v = if !b.param_overrides_json.is_empty() { b.param_overrides_json.clone() } else { p0.param_overrides_json.clone() }
     let ris_v = if !b.ref_image_size.is_empty() { b.ref_image_size.clone() } else { p0.ref_image_size.clone() }
+    let explicit_sh_v = if !b.shot_id.is_empty() { b.shot_id.clone() } else if !p0.shot_id.is_empty() { p0.shot_id.clone() } else { g0.shot_id.clone() }
+    let shot_id_eff = resolve_panel_shot_id(g0.project_id, explicit_sh_v, place_anchor.clone(), src_vid_node.clone(), src_take_v.clone())?
 
+    if prov == "runpod_pod" { pc_check_pod_model_gates(model)? }
     let cost_mic = video_cost_micros_quote(prov, model, w, h, dur_ms_v, gen_audio_v, audio_mult_v)
     let cost_c = cost_cents_ceil_micros(cost_mic)
     let now = now_ns()
     let p_tmpl = StageItemIn {
-        kind: "video", scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
+        kind: "video", shot_id: shot_id_eff.clone(), scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
         prompt: vprompt.clone(), motion_prompt: vmotion.clone(), width: w, height: h, aspect_ratio: ar.clone(), resolution: res.clone(), format: fmt_v.clone(),
         edit_mode: mode.clone(), negative_prompt: neg_v.clone(), source_node_id: src_vid_node.clone(), source_take_id: src_take_v.clone(),
         refs: child_refs.clone(), loras: loras_v.clone(), duration_s: ds_v, end_take_id: end_tid_v.clone(),
@@ -430,11 +618,11 @@ fn run_video_panel_full(g0: GenRow, p0: StageItemIn, b: PanelRunBody) -> StageBa
     let p_tmpl_j = jenc(p_tmpl)
     let gid_u = g0.id.clone()
     let tid_u = g0.take_id.clone()
-    let _ = q_exec(sql"UPDATE generations SET prompt = ${vprompt}, model = ${model}, provider = ${prov}, width = ${w}, height = ${h}, duration_ms = ${dur_ms_v}, negative_prompt = ${neg_v}, est_cost_cents = ${cost_c}, params_json = ${p_tmpl_j}, updated_ns = ${now} WHERE id = ${gid_u} AND status = 'staged'")?
-    let _ = q_exec(sql"UPDATE takes SET prompt = ${vprompt}, model = ${model}, provider = ${prov}, negative_prompt = ${neg_v}, duration_ms = ${dur_ms_v} WHERE id = ${tid_u} AND status = 'staged'")?
+    let _ = q_exec(sql"UPDATE generations SET prompt = ${vprompt}, model = ${model}, provider = ${prov}, shot_id = ${shot_id_eff}, width = ${w}, height = ${h}, duration_ms = ${dur_ms_v}, negative_prompt = ${neg_v}, est_cost_cents = ${cost_c}, params_json = ${p_tmpl_j}, updated_ns = ${now} WHERE id = ${gid_u} AND status = 'staged'")?
+    let _ = q_exec(sql"UPDATE takes SET prompt = ${vprompt}, model = ${model}, provider = ${prov}, shot_id = ${shot_id_eff}, negative_prompt = ${neg_v}, duration_ms = ${dur_ms_v} WHERE id = ${tid_u} AND status = 'staged'")?
 
     let child = StageItemIn {
-        kind: "video", scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
+        kind: "video", shot_id: shot_id_eff.clone(), scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
         prompt: vprompt, motion_prompt: vmotion, width: w, height: h, aspect_ratio: ar, resolution: res, format: fmt_v,
         count: b.count, refs: child_refs, edit_mode: mode, negative_prompt: neg_v,
         source_node_id: src_vid_node, source_take_id: src_take_v,
@@ -500,6 +688,7 @@ priv fn bind_first_candidate_to_anchor(g0: GenRow, res: StageBatchResult) -> Sta
             for nid in res.node_ids {
                 if nid != child_nid && nid != anchor_nid { eff_nodes.push(nid.clone()) }
             }
+            // Candidate 0's take already carries it.shot_id from stage_items_full; rebinding only moves node_id/ref_id.
             StageBatchResult { staged: res.staged, enqueued: res.enqueued, approval_id: res.approval_id.clone(), gen_ids: res.gen_ids.clone(), total_cost_cents: res.total_cost_cents, node_ids: eff_nodes }
         },
     }
@@ -511,35 +700,47 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
     if g0.kind == "video" {
         return run_video_panel_full(g0, p0, b)?
     }
+    let cat = models_catalog()?
     let mode = if b.edit_mode == "inherit" { p0.edit_mode.clone() } else { b.edit_mode.clone() }
     let user_p = b.prompt.trim()
-    if user_p.is_empty() && mode != "camera_angle" && mode != "remove_bg" {
+    let req_model = if !b.model.is_empty() { b.model.clone() } else { g0.model.clone() }
+    let promptless_wf = model_wf_has_prompt(cat.view_of(), req_model) == false
+    if user_p.is_empty() && mode != "camera_angle" && mode != "remove_bg" && !promptless_wf {
         fail api_err(400, "empty_prompt", "Write a prompt first")
     }
-    let model = if !b.model.is_empty() { b.model.clone() } else { g0.model.clone() }
+    let src_img_node = if !b.source_node_id.is_empty() { b.source_node_id.clone() } else { p0.source_node_id.clone() }
+    let place_anchor = if !g0.node_id.is_empty() { g0.node_id.clone() } else { src_img_node.clone() }
+    let explicit_sh_p = if !b.shot_id.is_empty() { b.shot_id.clone() } else if !p0.shot_id.is_empty() { p0.shot_id.clone() } else { g0.shot_id.clone() }
+    let src_take_p = if !b.source_take_id.is_empty() { b.source_take_id.clone() } else { p0.source_take_id.clone() }
+    let shot_id_eff = resolve_panel_shot_id(g0.project_id, explicit_sh_p, place_anchor.clone(), src_img_node.clone(), src_take_p)?
+
+    let model = req_model.clone()
     let prov = catalog_provider_for(model, if !b.provider.is_empty() { b.provider.clone() } else { g0.provider.clone() })?
+    let orig_model_id = model.clone()
+    if !model.starts_with("podwf_") {
+        let sw_pair = preflight_panel_model_refs(g0.project_id, "frame", model, prov, b.refs.len().to_i64(), shot_id_eff)?
+        model = sw_pair.0
+        prov = sw_pair.1
+    }
     if model == "minimax-h3-image" && !h3_image_terms_accepted()? {
         fail api_err(400, "h3_image_terms_required", "Accept MiniMax H3 Image licence terms in the Image panel first")
     }
     if prov == "local" && mode != "" && mode != "generate" {
         fail api_err(400, "local_cannot_edit", "Local Concept Art preview cannot edit images — choose a RunPod Public edit model and add your RunPod API key in Settings")
     }
-    let cat = models_catalog()?
     let max_ref_cap = pcat_max_refs(cat.view_of(), model)
     if mode != "" && mode != "generate" && max_ref_cap == 0 {
         fail api_err(400, "model_not_editable", "Model ${model} cannot use reference images — pick an Edit model for edits and references")
     }
+    if prov == "runpod_pod" { pc_check_pod_model_gates(model)? }
     let ar = if !b.aspect_ratio.is_empty() { b.aspect_ratio.clone() } else if !p0.aspect_ratio.is_empty() { p0.aspect_ratio.clone() } else { get_project(g0.project_id)?.aspect_ratio }
     let res = if !b.resolution.is_empty() { b.resolution.clone() } else { p0.resolution.clone() }
     let fmt = if !b.format.is_empty() { b.format.clone() } else { p0.format.clone() }
     let dims_p = public_dims_for_aspect(ar, res)
     let wh_pn = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims_p }
-    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_pn.0, wh_pn.1) } else { wh_pn }
+    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_pn.0, wh_pn.1) } else if model == "h3-pod-image" && p0.sheet_preset != "three_panel_ghost" { h3_image_dims_4mp(ar) } else { wh_pn }
     let neg = if !model_supports_negative(cat.view_of(), model) { "" } else if !b.negative_prompt.is_empty() { b.negative_prompt.clone() } else { p0.negative_prompt.clone() }
     let seed_v = b.seed ?? -1
-
-    let src_img_node = if !b.source_node_id.is_empty() { b.source_node_id.clone() } else { p0.source_node_id.clone() }
-    let place_anchor = if !g0.node_id.is_empty() { g0.node_id.clone() } else { src_img_node.clone() }
 
     let child_refs: Vec<StageRefIn> = Vec.new()
     let child_src_node: str = ""
@@ -565,26 +766,27 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
         for cr in child_refs { if cr.node_id == wr.node_id { has_wr = true } }
         if !has_wr { child_refs.push(wr.clone()) }
     }
-    if max_ref_cap > 0 && child_refs.len().to_i64() > max_ref_cap {
-        child_refs = child_refs.slice(0, max_ref_cap.to_u64())
-    }
+    child_refs = apply_ref_cap_priority(child_refs, max_ref_cap)
     let _ = child_src_node
 
     let q_panel = if !b.quality.is_empty() { b.quality.clone() } else { pcat_str_or(p0.quality, "medium") }
     let cx_panel = if !b.complexity.is_empty() { b.complexity.clone() } else { pcat_str_or(p0.complexity, "medium") }
     let bg_panel = if !b.background.is_empty() { b.background.clone() } else { pcat_str_or(p0.background, "auto") }
     // Pod runs always send the full LoRA stack from the panel; other providers keep prior stack unless new LoRAs given.
-    let loras_panel: Vec<StageLoraIn> = if prov == "runpod_pod" || b.loras.len() > 0 { b.loras.clone() } else { p0.loras.clone() }
+    let loras_panel: Vec<StageLoraIn> = if model.starts_with("podwf_") { Vec.new() } else if prov == "runpod_pod" || b.loras.len() > 0 { b.loras.clone() } else { p0.loras.clone() }
+    let (po_p, steps_p, ris_p) = merge_panel_run_extras(b.param_overrides_json, p0.param_overrides_json, b.steps, p0.steps, b.ref_image_size, p0.ref_image_size)
+    let edit_mode_p = if promptless_wf && mode.is_empty() { "generate" } else { mode.clone() }
 
     // Update the placeholder template so next Run remembers model, ratio, resolution, format, refs.
     let tmpl_refs: Vec<StageRefIn> = child_refs.clone()
     let p_tmpl = StageItemIn {
-        kind: "frame", scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
+        kind: "frame", shot_id: shot_id_eff.clone(), scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
         prompt: user_p.clone(), width: w, height: h, aspect_ratio: ar.clone(), resolution: res.clone(), format: fmt.clone(),
-        edit_mode: mode.clone(), negative_prompt: neg.clone(), source_node_id: src_img_node.clone(),
+        edit_mode: edit_mode_p.clone(), negative_prompt: neg.clone(), source_node_id: src_img_node.clone(),
         refs: if mode == "camera_angle" { Vec.new() } else { tmpl_refs },
         rotation: b.rotation, tilt: b.tilt, forward: b.forward, strength: b.strength, seed: -1,
         quality: q_panel.clone(), complexity: cx_panel.clone(), background: bg_panel.clone(), loras: loras_panel.clone(),
+        param_overrides_json: po_p.clone(), steps: steps_p, ref_image_size: ris_p.clone(),
     }
     let cost_mic = image_cost_micros_for_params(prov, model, w, h, res, q_panel, user_p.len().to_i64())
     let cost_c = cost_cents_ceil_micros(cost_mic)
@@ -592,21 +794,26 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
     let p_tmpl_j = jenc(p_tmpl)
     let gid_u = g0.id.clone()
     let tid_u = g0.take_id.clone()
-    let _ = q_exec(sql"UPDATE generations SET prompt = ${user_p}, model = ${model}, provider = ${prov}, width = ${w}, height = ${h}, negative_prompt = ${neg}, est_cost_cents = ${cost_c}, params_json = ${p_tmpl_j}, updated_ns = ${now} WHERE id = ${gid_u} AND status = 'staged'")?
-    let _ = q_exec(sql"UPDATE takes SET prompt = ${user_p}, model = ${model}, provider = ${prov}, negative_prompt = ${neg} WHERE id = ${tid_u} AND status = 'staged'")?
+    let _ = q_exec(sql"UPDATE generations SET prompt = ${user_p}, model = ${model}, provider = ${prov}, shot_id = ${shot_id_eff}, width = ${w}, height = ${h}, negative_prompt = ${neg}, est_cost_cents = ${cost_c}, params_json = ${p_tmpl_j}, updated_ns = ${now} WHERE id = ${gid_u} AND status = 'staged'")?
+    let _ = q_exec(sql"UPDATE takes SET prompt = ${user_p}, model = ${model}, provider = ${prov}, shot_id = ${shot_id_eff}, negative_prompt = ${neg} WHERE id = ${tid_u} AND status = 'staged'")?
     put_kv("last_aspect_${g0.project_id}", ar)?
 
     let child_src_id: str = if mode == "camera_angle" || mode == "edit" || mode == "style" || mode == "remove_bg" || mode == "inpaint" { src_img_node.clone() } else { "" }
     let child = StageItemIn {
-        kind: "frame", scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
+        kind: "frame", shot_id: shot_id_eff.clone(), scene_id: g0.scene_id.clone(), model: model.clone(), provider: prov.clone(),
         prompt: user_p.clone(), width: w, height: h, aspect_ratio: ar, resolution: res, format: fmt,
-        count: b.count, refs: child_refs, edit_mode: mode, negative_prompt: neg,
+        count: b.count, refs: child_refs, edit_mode: edit_mode_p, negative_prompt: neg,
         style_prompt_override: b.style_prompt_override.clone(), rotation: b.rotation, tilt: b.tilt, forward: b.forward, strength: b.strength,
         source_node_id: child_src_id,
         place_anchor_id: place_anchor, seed: seed_v,
         quality: q_panel, complexity: cx_panel, background: bg_panel, loras: loras_panel,
+        param_overrides_json: po_p, steps: steps_p, ref_image_size: ris_p,
     }
-    bind_first_candidate_to_anchor(g0, stage_items_full(g0.project_id, [child], "")?)?
+    let out_res = bind_first_candidate_to_anchor(g0, stage_items_full(g0.project_id, [child], "")?)?
+    if model != orig_model_id {
+        out_res.model_switch_notice = "Switched from ${orig_model_id} to ${model} to preserve locked character faces"
+    }
+    out_res
 }
 
 pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
@@ -624,11 +831,6 @@ pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std
         fail api_err(400, "local_cannot_edit", "Local Concept Art preview cannot edit images — choose a RunPod Public edit model and add your RunPod API key in Settings")
     }
     let cat = models_catalog()?
-    let max_ref_cap = pcat_max_refs(cat.view_of(), model)
-    if max_ref_cap == 0 {
-        fail api_err(400, "model_not_editable", "Model ${model} is a text-to-image model that cannot use reference images — pick an Edit model such as P-Image Edit, Qwen Image Edit or Nano Banana Edit")
-    }
-
     let pid = if !b.project_id.is_empty() { b.project_id.clone() } else {
         if !b.source_node_id.is_empty() {
             let sn = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${b.source_node_id}")?
@@ -639,6 +841,19 @@ pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std
         let sn2 = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${b.source_node_id}")?
         sn2.scene_id
     } else { get_project(pid)?.active_scene_id }
+
+    let shot_id_eff = resolve_panel_shot_id(pid, "", b.anchor_node_id.clone(), b.source_node_id.clone(), b.source_take_id.clone())?
+    let orig_model_id = model.clone()
+    if !shot_id_eff.is_empty() && !model.starts_with("podwf_") {
+        let sw_pair = preflight_panel_model_refs(pid, "frame", model, prov, b.refs.len().to_i64(), shot_id_eff)?
+        model = sw_pair.0
+        prov = sw_pair.1
+    }
+    let max_ref_cap = pcat_max_refs(cat.view_of(), model)
+    if max_ref_cap == 0 {
+        fail api_err(400, "model_not_editable", "Model ${model} is a text-to-image model that cannot use reference images — pick an Edit model such as P-Image Edit, Qwen Image Edit or Nano Banana Edit")
+    }
+    if prov == "runpod_pod" { pc_check_pod_model_gates(model)? }
 
     let refs_out: Vec<StageRefIn> = Vec.new()
     if mode == "character_ref" {
@@ -669,7 +884,8 @@ pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std
         tmp_mask_path = mp
     }
 
-    if mode != "camera_angle" && mode != "remove_bg" && mode != "character_ref" {
+    let se_promptless_wf = model_wf_has_prompt(cat.view_of(), model) == false
+    if mode != "camera_angle" && mode != "remove_bg" && mode != "character_ref" && !se_promptless_wf {
         if b.prompt.trim().is_empty() && b.style_prompt_override.trim().is_empty() {
             fail api_err(400, "empty_prompt", "Describe what to change first")
         }
@@ -678,19 +894,26 @@ pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std
     let ar = if !b.aspect_ratio.is_empty() { b.aspect_ratio.clone() } else { get_project(pid)?.aspect_ratio }
     let dims = public_dims_for_aspect(ar, b.resolution)
     let wh_se = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims }
-    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_se.0, wh_se.1) } else { wh_se }
-    if max_ref_cap > 0 && refs_out.len().to_i64() > max_ref_cap { refs_out = refs_out.slice(0, max_ref_cap.to_u64()) }
+    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_se.0, wh_se.1) } else if model == "h3-pod-image" { h3_image_dims_4mp(ar) } else { wh_se }
+    refs_out = apply_ref_cap_priority(refs_out, max_ref_cap)
 
     let item = StageItemIn {
-        kind: "frame", shot_id: "", scene_id: scene_id.clone(), prompt: b.prompt.trim(), model: model.clone(), provider: prov.clone(),
+        kind: "frame", shot_id: shot_id_eff, scene_id: scene_id.clone(), prompt: b.prompt.trim(), model: model.clone(), provider: prov.clone(),
         place_node: true, width: w, height: h, source_node_id: if mode == "character_ref" { "" } else { b.source_node_id.clone() },
         place_anchor_id: if !b.anchor_node_id.is_empty() { b.anchor_node_id.clone() } else { b.source_node_id.clone() },
         aspect_ratio: ar, resolution: b.resolution.clone(), format: b.format.clone(), count: b.count,
         refs: refs_out, edit_mode: mode, style_prompt_override: b.style_prompt_override.clone(),
         mask_path: tmp_mask_path, rotation: b.rotation, tilt: b.tilt, forward: b.forward,
-        quality: pcat_str_or(b.quality, "medium"), complexity: pcat_str_or(b.complexity, "medium"), background: pcat_str_or(b.background, "auto"), loras: b.loras.clone(),
+        quality: pcat_str_or(b.quality, "medium"), complexity: pcat_str_or(b.complexity, "medium"), background: pcat_str_or(b.background, "auto"),
+        loras: if model.starts_with("podwf_") { Vec.new() } else { b.loras.clone() },
+        param_overrides_json: pcat_str_or(b.param_overrides_json, "{}"),
+        steps: b.steps,
     }
-    stage_items_full(pid, [item], "")?
+    let sbr = stage_items_full(pid, [item], "")?
+    if model != orig_model_id {
+        sbr.model_switch_notice = "Switched from ${orig_model_id} to ${model} to preserve locked character faces"
+    }
+    sbr
 }
 
 pub fn dispatch_images_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {

@@ -1,6 +1,8 @@
-import { api, esc, icon, toast, openModal, closeModal, mediaUrl, fmtDur } from './api.js';
+import { api, esc, icon, toast, openModal, closeModal, mediaUrl, fmtDur, readFileAsB64 } from './api.js';
 import { S } from './state.js';
 import { openPlanModal } from './views_storyboard.js';
+import { openOverlay } from './pod_common.js';
+import { runScriptImportForProject } from './story_import.js';
 
 export async function renderStudioHome() {
   const host = document.getElementById('view');
@@ -18,6 +20,7 @@ export async function renderStudioHome() {
           <button class="btn primary" id="home-open-canvas">${icon('canvas', 14)} Open active Scene Canvas</button>
           <button class="btn" id="home-open-story">${icon('story', 14)} Write in Story</button>
           <button class="btn" id="home-new-film">${icon('plus', 14)} New Film</button>
+          <button class="btn" id="sh-import-script-btn">${icon('export', 14)} Import screenplay</button>
           <button class="btn ghost" id="home-style-btn">Style: ${esc(p.style_name || 'Default')}</button>
         </div>
         <div class="stat-strip">
@@ -52,8 +55,9 @@ export async function renderStudioHome() {
 
   document.getElementById('home-open-canvas').onclick = () => window.__appActions.openScene(S.activeSceneId);
   document.getElementById('home-open-story').onclick = () => window.__appActions.switchTab('story');
-  document.getElementById('home-new-film').onclick = openCreateProjectModal;
-  document.getElementById('film-add-card').onclick = openCreateProjectModal;
+  document.getElementById('home-new-film').onclick = () => openCreateProjectModal();
+  document.getElementById('sh-import-script-btn').onclick = () => openCreateProjectModal({ initialMode: 'import' });
+  document.getElementById('film-add-card').onclick = () => openCreateProjectModal();
   document.getElementById('home-style-btn').onclick = () => { S.bibleTab = 'styles'; window.__appActions.switchTab('bibles'); };
   host.querySelectorAll('[data-film]').forEach(el => {
     el.onclick = async () => {
@@ -140,8 +144,114 @@ export const NEW_STYLE_PRESETS = [
   { name: 'Pastoral Soft 35mm', prompt: 'Pastoral natural light 35mm, warm wheat and sage palette, gentle highlight roll-off, soft diffusion filter, airy pastoral realism', colors: ['#2b3323', '#8aa368', '#e4d9b5', '#b88b4a', '#5b6e4f'] },
 ];
 
-export function openCreateProjectModal() {
+function openPostImportNextOverlay({ importRes = {}, bootRes = null, bootstrapError = '' } = {}) {
+  const ov = openOverlay({
+    title: 'Script imported — build your world next',
+    subtitle: 'Script, cast and locations are saved. Choose how to continue — nothing auto-runs generation jobs.',
+    zIndex: 980,
+    width: 'min(680px, 96vw)',
+    maxWidth: '680px',
+  });
+  const charsCreated = bootRes ? (bootRes.characters_created || 0) : 0;
+  const locsCreated = bootRes ? (bootRes.locations_created || 0) : 0;
+  ov.body.innerHTML = `
+    <div style="background:#ffffff;border:1px solid #e5e7eb;border-radius:11px;padding:14px 16px;margin-bottom:12px">
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;text-align:center">
+        <div style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:9px;padding:10px">
+          <div style="font-size:20px;font-weight:650;color:#1f2937">${importRes.scenes_created || 0}</div>
+          <div class="muted" style="font-size:11.5px">scenes imported (${importRes.lines_created || 0} lines)</div>
+        </div>
+        <div style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:9px;padding:10px">
+          <div style="font-size:20px;font-weight:650;color:#1f2937">${bootRes ? `${bootRes.characters_total ?? 0}` : '—'}</div>
+          <div class="muted" style="font-size:11.5px">characters in Bibles${charsCreated ? ` (+${charsCreated} new)` : ''}</div>
+        </div>
+        <div style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:9px;padding:10px">
+          <div style="font-size:20px;font-weight:650;color:#1f2937">${bootRes ? `${bootRes.locations_total ?? 0}` : '—'}</div>
+          <div class="muted" style="font-size:11.5px">locations in Bibles${locsCreated ? ` (+${locsCreated} new)` : ''}</div>
+        </div>
+      </div>
+      ${importRes.blocks_created ? `<div class="muted" style="font-size:12px;margin-top:10px">Also imported ${importRes.blocks_created} story block(s) as Markdown notes.</div>` : ''}
+      ${bootstrapError ? `<div style="margin-top:10px;font-size:12px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:7px;padding:8px 10px">Script imported, but automatic cast/location creation hit an error: ${esc(bootstrapError)}</div>` : ''}
+    </div>
+    <div class="muted" style="font-size:12px;line-height:1.55;margin-bottom:14px">Next steps run one at a time with your approval. Reference generation uses your default image model and opens a review batch before rendering.</div>
+    <div style="display:flex;flex-direction:column;gap:8px">
+      <button type="button" class="btn primary" id="pi-next-refs" style="justify-content:flex-start;padding:10px 14px">${icon('cast', 15)} Generate cast &amp; location references</button>
+      <button type="button" class="btn" id="pi-next-plan" style="justify-content:flex-start;padding:10px 14px">${icon('spark', 15)} Plan shots across script</button>
+      <button type="button" class="btn" id="pi-next-story" style="justify-content:flex-start;padding:10px 14px">${icon('story', 15)} Open script (Story)</button>
+    </div>
+    <div style="display:flex;justify-content:flex-end;margin-top:14px;border-top:1px solid #e5e7eb;padding-top:12px">
+      <button type="button" class="btn ghost" id="pi-next-close">Close</button>
+    </div>`;
+
+  const rBtn = ov.body.querySelector('#pi-next-refs');
+  rBtn.onclick = async () => {
+    ov.close('refs');
+    try {
+      const m = await import('./sb_entities.js');
+      m.openMakeReferencesModal(async () => {
+        try { if (window.__appActions && window.__appActions.refreshBundle) await window.__appActions.refreshBundle(); } catch {}
+      });
+    } catch (e) { toast(e.message || 'Could not open reference generator', true, 5000); }
+  };
+  const pBtn = ov.body.querySelector('#pi-next-plan');
+  pBtn.onclick = async () => {
+    ov.close('plan');
+    try {
+      if (window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('storyboard');
+      const m = await import('./views_storyboard.js');
+      if (typeof m.openPlanAllModal === 'function') m.openPlanAllModal();
+    } catch (e) { toast(e.message || 'Could not open shot planner', true, 5000); }
+  };
+  const sBtn = ov.body.querySelector('#pi-next-story');
+  sBtn.onclick = async () => {
+    ov.close('story');
+    if (window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('story');
+  };
+  ov.body.querySelector('#pi-next-close').onclick = () => ov.close('close');
+  return ov;
+}
+
+export function openCreateProjectModal(opts = {}) {
+  const initialMode = (opts && typeof opts.initialMode === 'string' && ['import', 'blank', 'quick'].includes(opts.initialMode))
+    ? opts.initialMode : 'import';
+  let mode = initialMode;
+
   openModal('New Feature Film or Web Series', `
+    <div class="seg-control" id="npj-mode-tabs" style="display:flex;margin-bottom:12px">
+      <button type="button" class="seg-btn ${mode === 'import' ? 'active' : ''}" data-nf-mode="import" style="flex:1">Import screenplay</button>
+      <button type="button" class="seg-btn ${mode === 'blank' ? 'active' : ''}" data-nf-mode="blank" style="flex:1">Write from blank</button>
+      <button type="button" class="seg-btn ${mode === 'quick' ? 'active' : ''}" data-nf-mode="quick" style="flex:1">Quick first scene</button>
+    </div>
+    <div id="npj-import-panel" style="display:${mode === 'import' ? 'block' : 'none'};margin-bottom:12px;padding:12px;background:#fafbfc;border:1px solid var(--line);border-radius:10px">
+      <div class="st-dropzone" id="npj-drop" style="cursor:pointer">
+        ${icon('export', 22)}
+        <div class="st-drop-title" id="npj-drop-title">Drop a screenplay here, or click to browse</div>
+        <div class="st-drop-sub">.fountain · .fdx · .txt · .pdf · .docx · .md</div>
+        <input type="file" id="npj-file" accept=".fountain,.fdx,.txt,.pdf,.docx,.md" style="display:none">
+      </div>
+      <div id="npj-file-row" style="display:none;margin-top:6px" class="st-file-pill"><span id="npj-file-name"></span><button type="button" id="npj-clear-file" title="Remove file">×</button></div>
+      <div id="npj-md-warn" style="display:none;margin-top:8px;padding:8px 10px;border-radius:7px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:11.5px;line-height:1.45">
+        Markdown files import as Story blocks (headings, lists, tables) rather than screenplay scenes. To import scenes, convert to Fountain (.fountain/.txt) with INT./EXT. headings first.
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px">
+        <div>
+          <label class="field-label" for="npj-import-act">Target act</label>
+          <select class="sel" id="npj-import-act" style="width:100%"><option value="">Auto (map ACT lines from script, else Act I)</option></select>
+        </div>
+        <div>
+          <label class="field-label" for="npj-paste-fmt">Paste format</label>
+          <select class="sel" id="npj-paste-fmt" style="width:100%">
+            <option value="auto">Auto (Fountain screenplay)</option>
+            <option value="fountain">Fountain</option>
+            <option value="txt">Plain text layout (indented PDF text)</option>
+            <option value="fdx">Final Draft XML (.fdx)</option>
+            <option value="md">Markdown (story blocks)</option>
+          </select>
+        </div>
+      </div>
+      <label class="field-label" for="npj-paste-text" style="margin-top:8px">Or paste screenplay text (used when no file is chosen)</label>
+      <textarea class="txt" id="npj-paste-text" style="width:100%;min-height:110px" placeholder="INT. PLATFORM 9 - NIGHT&#10;&#10;Rain needles the canopy.&#10;&#10;ADA&#10;(low)&#10;We are late."></textarea>
+    </div>
     <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;padding:10px 12px;background:var(--bg-2);border:1px solid var(--line);border-radius:10px">
       <div class="seg-control" id="npj-pkind" style="margin:0">
         <button type="button" class="seg-btn active" data-pk="feature">Feature film</button>
@@ -172,16 +282,130 @@ export function openCreateProjectModal() {
         <div class="swatch-strip" style="height:18px;margin-bottom:7px">${sp.colors.map(c => `<div style="background:${c}"></div>`).join('')}</div>
         <b style="font-size:11px">${esc(sp.name)}</b></div>`).join('')}
     </div>
-  `, `<button class="btn ghost" id="npj-cancel">Cancel</button><button class="btn primary" id="npj-create">Create Film & Open Canvas</button>`, 'wide');
+  `, `<button class="btn ghost" id="npj-cancel">Cancel</button><button class="btn primary" id="npj-create">Create Film &amp; Import Script</button>`, 'wide');
 
   let am = 'preset3', styleIdx = 0, pk = 'feature';
+  let importFile = null, importFileB64 = '', importFileText = '';
+
+  const root = document.getElementById('modal-root');
+  const scope = root.querySelector('.modal') || root;
+
+  const updatePrimaryLabel = () => {
+    const noun = pk === 'series' ? 'Series' : 'Film';
+    const btn = document.getElementById('npj-create');
+    if (!btn) return;
+    if (mode === 'import') btn.textContent = `Create ${noun} & Import Script`;
+    else if (mode === 'blank') btn.textContent = `Create ${noun} & Open Story`;
+    else btn.textContent = `Create ${noun} & Add First Scene`;
+  };
+
+  const syncModeUi = () => {
+    scope.querySelectorAll('[data-nf-mode]').forEach(b => b.classList.toggle('active', b.dataset.nfMode === mode));
+    const panel = document.getElementById('npj-import-panel');
+    if (panel) panel.style.display = mode === 'import' ? 'block' : 'none';
+    updatePrimaryLabel();
+  };
+
+  const syncMdWarn = () => {
+    const fmt = document.getElementById('npj-paste-fmt')?.value || 'auto';
+    const isMd = (importFile && importFile.name.toLowerCase().endsWith('.md')) || (!importFile && fmt === 'md');
+    const warn = document.getElementById('npj-md-warn');
+    if (warn) warn.style.display = isMd ? 'block' : 'none';
+  };
+
+  const renderImportActOptions = () => {
+    const sel = document.getElementById('npj-import-act');
+    if (!sel) return;
+    const prev = sel.value || '';
+    let titles = [];
+    if (am === 'titles') {
+      const ta = document.getElementById('npj-acttitles');
+      titles = (ta ? ta.value : '').split('\n').map(s => s.trim()).filter(Boolean);
+    } else if (am === 'preset3') {
+      titles = ['Act I', 'Act II', 'Act III'];
+    } else {
+      const cnt = Math.min(20, Math.max(1, parseInt(document.getElementById('npj-actcount')?.value || '8', 10) || 8));
+      for (let i = 0; i < cnt; i++) titles.push(`Act ${i + 1}`);
+    }
+    sel.innerHTML = `<option value="">Auto (map ACT lines from script, else Act I)</option>` +
+      titles.map((t, i) => `<option value="${i}">Place all in ${esc(t)}</option>`).join('');
+    if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+  };
+
+  const onPickWizardFile = async (f) => {
+    if (!f) return;
+    const lower = f.name.toLowerCase();
+    if (!['.fountain', '.fdx', '.txt', '.pdf', '.docx', '.md'].some(x => lower.endsWith(x))) {
+      toast('Choose a .fountain, .fdx, .txt, .pdf, .docx or .md file', true);
+      return;
+    }
+    try {
+      importFile = f;
+      importFileB64 = '';
+      importFileText = '';
+      if (lower.endsWith('.pdf') || lower.endsWith('.docx')) importFileB64 = await readFileAsB64(f);
+      else importFileText = await f.text();
+      if (importFile !== f) return;
+      const dropTitle = document.getElementById('npj-drop-title');
+      if (dropTitle) dropTitle.textContent = f.name;
+      const row = document.getElementById('npj-file-row');
+      const fn = document.getElementById('npj-file-name');
+      if (row) row.style.display = 'inline-flex';
+      if (fn) fn.textContent = `${f.name} · ${(f.size / 1024).toFixed(1)} KB`;
+      syncMdWarn();
+    } catch (e) { toast(e.message || 'Could not read file', true, 5000); }
+  };
+
+  const buildWizardImportBody = () => {
+    if (importFile) {
+      return { text: importFileText, filename: importFile.name, format: 'auto', file_b64: importFileB64 };
+    }
+    const ta = document.getElementById('npj-paste-text');
+    const txt = ta ? ta.value : '';
+    if (!txt.trim()) return null;
+    const pf = document.getElementById('npj-paste-fmt').value || 'auto';
+    const fn = pf === 'md' ? 'pasted.md' : pf === 'fdx' ? 'pasted.fdx' : pf === 'txt' ? 'pasted.txt' : 'pasted.fountain';
+    return { text: txt, filename: fn, format: pf, file_b64: '' };
+  };
+
+  scope.querySelectorAll('[data-nf-mode]').forEach(b => {
+    b.onclick = () => { mode = b.dataset.nfMode || 'import'; syncModeUi(); };
+  });
+
+  const drop = document.getElementById('npj-drop');
+  const fi = document.getElementById('npj-file');
+  if (drop && fi) {
+    drop.onclick = () => fi.click();
+    fi.onchange = () => { if (fi.files && fi.files[0]) onPickWizardFile(fi.files[0]); };
+    drop.ondragover = e => { e.preventDefault(); drop.classList.add('drag'); };
+    drop.ondragleave = () => drop.classList.remove('drag');
+    drop.ondrop = e => {
+      e.preventDefault(); drop.classList.remove('drag');
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) onPickWizardFile(f);
+    };
+  }
+  const clrFile = document.getElementById('npj-clear-file');
+  if (clrFile) clrFile.onclick = (e) => {
+    e.stopPropagation();
+    importFile = null; importFileB64 = ''; importFileText = '';
+    if (fi) fi.value = '';
+    const row = document.getElementById('npj-file-row');
+    if (row) row.style.display = 'none';
+    const dropTitle = document.getElementById('npj-drop-title');
+    if (dropTitle) dropTitle.textContent = 'Drop a screenplay here, or click to browse';
+    syncMdWarn();
+  };
+  const fmtSel = document.getElementById('npj-paste-fmt');
+  if (fmtSel) fmtSel.onchange = syncMdWarn;
+
   document.querySelectorAll('[data-pk]').forEach(b => {
     b.onclick = () => {
       pk = b.dataset.pk;
       document.querySelectorAll('[data-pk]').forEach(x => x.classList.toggle('active', x === b));
       document.getElementById('npj-eps-wrap').style.display = pk === 'series' ? 'flex' : 'none';
       document.getElementById('npj-target-min').value = pk === 'series' ? '45' : '120';
-      document.getElementById('npj-create').textContent = pk === 'series' ? 'Create Series & Open' : 'Create Film & Open Canvas';
+      updatePrimaryLabel();
     };
   });
   const renderActDetail = () => {
@@ -189,8 +413,14 @@ export function openCreateProjectModal() {
     if (am === 'preset3') box.innerHTML = `<div class="muted" style="font-size:12px">Act I — Setup & Inciting Incident · Act II — Confrontation & Reversal · Act III — Resolution</div>`;
     else if (am === 'count') box.innerHTML = `<input type="number" class="inp" id="npj-actcount" min="1" max="200" value="8" style="width:140px"><div class="muted" style="font-size:11px;margin-top:4px">Supports 1–200 acts (e.g. chaptered films with 50+ acts).</div>`;
     else box.innerHTML = `<textarea class="txt" id="npj-acttitles" style="width:100%;min-height:72px" placeholder="One act title per line:&#10;Act I — Arrival&#10;Act II — The Crossing&#10;Act III — Return"></textarea>`;
+    renderImportActOptions();
+    const countEl = document.getElementById('npj-actcount');
+    if (countEl) countEl.oninput = renderImportActOptions;
+    const titlesEl = document.getElementById('npj-acttitles');
+    if (titlesEl) titlesEl.oninput = renderImportActOptions;
   };
   renderActDetail();
+  syncModeUi();
   document.querySelectorAll('[data-am]').forEach(b => {
     b.onclick = () => { am = b.dataset.am; document.querySelectorAll('[data-am]').forEach(x => x.classList.toggle('active', x === b)); renderActDetail(); };
   });
@@ -204,6 +434,18 @@ export function openCreateProjectModal() {
     let act_count = 3, act_titles = [];
     if (am === 'count') act_count = Math.min(200, Math.max(1, parseInt(document.getElementById('npj-actcount').value || '5', 10)));
     if (am === 'titles') act_titles = document.getElementById('npj-acttitles').value.split('\n').map(s => s.trim()).filter(Boolean);
+
+    let importBody = null;
+    let targetActId = '';
+    if (mode === 'import') {
+      importBody = buildWizardImportBody();
+      if (!importBody) { toast('Choose a script file or paste text to import — or switch to Write from blank', true, 5500); return; }
+      const actSelVal = document.getElementById('npj-import-act')?.value || '';
+      if (actSelVal !== '') targetActId = actSelVal;
+    }
+
+    const createBtn = document.getElementById('npj-create');
+    if (createBtn) { createBtn.disabled = true; createBtn.textContent = 'Creating…'; }
     try {
       const row = await api('/api/v1/projects', 'POST', {
         name, logline: document.getElementById('npj-logline').value, genre: document.getElementById('npj-genre').value,
@@ -221,9 +463,45 @@ export function openCreateProjectModal() {
       }
       closeModal();
       await window.__appActions.switchProject(row.id);
-      openAddSceneModal('', pk === 'series' ? `Create scene in Episode 1 of ${name}` : `Create first scene in ${name}`);
-      toast(pk === 'series' ? `Series "${name}" created with ${epCount} episode(s)` : `Film "${name}" created`);
-    } catch (e) { toast(e.message, true, 5000); }
+      const createdToast = pk === 'series' ? `Series "${name}" created with ${epCount} episode(s)` : `Film "${name}" created`;
+
+      if (mode === 'blank') {
+        toast(createdToast);
+        if (window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('story');
+        return;
+      }
+      if (mode === 'quick') {
+        openAddSceneModal('', pk === 'series' ? `Create scene in Episode 1 of ${name}` : `Create first scene in ${name}`);
+        toast(createdToast);
+        return;
+      }
+
+      let resolvedTargetAct = '';
+      if (targetActId !== '') {
+        const acts = (S.bundle && S.bundle.acts) || [];
+        const a = acts[parseInt(targetActId, 10)];
+        if (a) resolvedTargetAct = (a.row ? a.row.id : a.id) || '';
+      }
+      let out;
+      try {
+        out = await runScriptImportForProject(row.id, importBody, { targetActId: resolvedTargetAct, skipPreview: false, bootstrap: true });
+      } catch (impErr) {
+        toast(`Film created, but script import failed: ${impErr.message || impErr} — use Story → Import script to retry`, true, 8500);
+        return;
+      }
+      const r = out.result || {};
+      try { if (window.__appActions && window.__appActions.refreshBundle) await window.__appActions.refreshBundle(); } catch {}
+      window.dispatchEvent(new CustomEvent('flick:refresh-story'));
+      window.dispatchEvent(new CustomEvent('flick:refresh-canvas'));
+      const sumMsg = r.blocks_created
+        ? `Imported ${r.blocks_created} story blocks${out.bootstrap ? ` · ${out.bootstrap.characters_total || 0} cast, ${out.bootstrap.locations_total || 0} locations in Bibles` : ''}`
+        : `Imported ${r.scenes_created || 0} scenes, ${r.lines_created || 0} lines${out.bootstrap ? ` · Found ${out.bootstrap.characters_total || 0} cast, ${out.bootstrap.locations_total || 0} locations` : ''}`;
+      toast(sumMsg, false, 6500);
+      openPostImportNextOverlay({ importRes: r, bootRes: out.bootstrap, bootstrapError: out.bootstrapError });
+    } catch (e) {
+      if (createBtn) { createBtn.disabled = false; updatePrimaryLabel(); }
+      toast(e.message, true, 5000);
+    }
   };
 }
 

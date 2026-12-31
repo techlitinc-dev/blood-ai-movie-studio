@@ -53,7 +53,7 @@ fn route_b_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
     if rid == 109 { return ok_json(takes_for_shot(param_or(req, 0), query_param(req, "kind"))?) }
     if rid == 110 {
         let b = req_json<SelectTakeBody>(req)?
-        return ok_json(select_take_for_shot(param_or(req, 0), b.kind, b.take_id)?)
+        return ok_json(select_take_for_shot_opts(param_or(req, 0), b.kind, b.take_id, b.lock, b.reassign)?)
     }
     if rid == 111 { return ok_json(coverage_for_scene_full(param_or(req, 0))?) }
     if rid == 112 {

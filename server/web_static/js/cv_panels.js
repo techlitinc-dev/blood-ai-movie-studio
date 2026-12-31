@@ -17,7 +17,7 @@ function escAttr(v) { return esc(v); }
 const COPY_IC = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
 
 function inspTabsValid(t) {
-  if (t === 'refs' || t === 'info' || t === 'direction') return t;
+  if (t === 'shot' || t === 'refs' || t === 'info' || t === 'direction') return t;
   return 'direction';
 }
 
@@ -54,20 +54,30 @@ export function toggleInspector(force) {
   if (CV.hooks.drawMinimap) CV.hooks.drawMinimap();
 }
 
+let lastInspRenderNodeId = '';
+
 export function renderInspector(opts = {}) {
   syncInspectorVisibility();
   const box = document.getElementById('cv-inspector');
   if (!box || !S.inspectorOpen) return;
   const body = document.getElementById('cv-insp-body');
+  const selIds = Array.from(S.canvasSel);
+  const n = selIds.length ? CV.nodes.get(selIds[0]) : null;
+  if ((n ? n.id : '') !== lastInspRenderNodeId) {
+    lastInspRenderNodeId = n ? n.id : '';
+    if (n && n.kind === 'shot_card') S.inspTab = 'shot';
+    else if (S.inspTab === 'shot') S.inspTab = 'direction';
+  }
+  if (S.inspTab === 'shot' && (!n || n.kind !== 'shot_card')) S.inspTab = 'direction';
   if (body && !opts.force) {
     const ae = document.activeElement;
     if (ae && body.contains(ae) && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT')) return;
   }
   S.inspTab = inspTabsValid(S.inspTab);
-  const selIds = Array.from(S.canvasSel);
-  const n = selIds.length ? CV.nodes.get(selIds[0]) : null;
   const t = n ? takeForNode(n) : null;
   const g = n ? genForNode(n) : null;
+  const inspSv = n && n.kind === 'shot_card' ? CV.shots.get(n.ref_id) : null;
+  const inspSr = inspSv ? (inspSv.row || inspSv) : null;
   const sig = JSON.stringify([
     selIds.join(','), S.inspTab, n ? n.kind : '', n ? n.title : '', n ? n.ref_id : '',
     n ? Math.round(n.x) : 0, n ? Math.round(n.y) : 0, n ? Math.round(n.w) : 0, n ? Math.round(n.h) : 0, n ? n.locked : 0,
@@ -75,6 +85,7 @@ export function renderInspector(opts = {}) {
     t ? [t.status, t.model, t.error, t.seed, t.width, t.height] : '', g ? [g.id, g.status, g.prompt, g.model, g.negative_prompt, g.width, g.height, g.seed, g.est_cost_cents] : '',
     n ? edgesForNode(n.id).map(e => e.id + ':' + e.role).join('|') : '',
     n && S.inspTab === 'refs' ? CV.allNodes.length : 0,
+    inspSr ? [inspSr.rev, inspSr.status, inspSr.size, inspSr.angle, inspSr.focal_mm, inspSr.move_kind, inspSr.duration_ms, inspSr.key_dir, inspSr.kelvin, inspSr.subject, inspSr.action, inspSr.description, inspSr.prompt_override, inspSr.lock_frame, inspSr.video_take_id, inspSr.frame_take_id] : '',
   ]);
   if (!opts.force && box.dataset.isig === sig && body) return;
   box.dataset.isig = sig;
@@ -88,6 +99,7 @@ export function renderInspector(opts = {}) {
       <button type="button" class="cv-tb-btn" data-insp-act="close" title="Close inspector">${icon('x', 15)}</button>
     </div>
     <div class="insp-tabs cv-insp-tabs">
+      ${n && n.kind === 'shot_card' ? `<button type="button" class="insp-tab ${S.inspTab === 'shot' ? 'active' : ''}" data-insp-tab="shot">Shot</button>` : ''}
       <button type="button" class="insp-tab ${S.inspTab === 'direction' ? 'active' : ''}" data-insp-tab="direction">Prompt</button>
       <button type="button" class="insp-tab ${S.inspTab === 'refs' ? 'active' : ''}" data-insp-tab="refs">Refs${n ? ` <span class="cv-tab-cnt">${edgesForNode(n.id).length}</span>` : ''}</button>
       <button type="button" class="insp-tab ${S.inspTab === 'info' ? 'active' : ''}" data-insp-tab="info">Details</button>
@@ -112,9 +124,128 @@ function inspectorEmptyHtml() {
 }
 
 function inspectorBodyHtml(n) {
+  if (S.inspTab === 'shot' && n.kind === 'shot_card') return shotDirectionTabHtml(n);
   if (S.inspTab === 'refs') return refsTabHtml(n);
   if (S.inspTab === 'info') return infoTabHtml(n);
   return promptTabHtml(n);
+}
+
+function shotSelKindForTake(t) {
+  if (!t) return 'frame';
+  return t.kind === 'video' ? 'video' : (t.kind === 'sketch' ? 'sketch' : 'frame');
+}
+
+function shotSelectedPointer(r, kind) {
+  if (!r) return '';
+  if (kind === 'video') return r.video_take_id || '';
+  if (kind === 'sketch') return r.sketch_take_id || '';
+  return r.frame_take_id || '';
+}
+
+function shotDirectionTabHtml(n) {
+  const sv = CV.shots.get(n.ref_id) || null;
+  const r = sv ? (sv.row || sv) : null;
+  if (!r) return `<div class="cv-muted-hint">Shot data is not loaded on this canvas yet. <button type="button" class="btn sm" data-insp-act="refresh-shot-view">Reload</button></div>`;
+  const shotId = r.id || n.ref_id;
+  const sc = (S.sceneTiles || []).map(x => x.row || x).find(s => s.id === r.scene_id)
+    || (CV.bundles.map(b => b.scene).find(s => s && s.id === r.scene_id) || null);
+  const sceneTxt = sc ? `Sc ${sc.scene_num} · ${(sc.heading || '').slice(0, 32)}` : (r.scene_id || n.scene_id || '');
+  const optsHtml = (opts, cur) => opts.map(o => `<option value="${esc(o[0])}" ${cur === o[0] ? 'selected' : ''}>${esc(o[1])}</option>`).join('');
+  const statusHtml = Object.entries(STATUS_META).map(([k, m]) => `<option value="${esc(k)}" ${r.status === k ? 'selected' : ''}>${esc(m.label)}</option>`).join('');
+  const inpStyle = 'width:100%;margin-top:2px';
+  const fSel = (label, field, optionsHtml) => `<div><label class="cv-insp-label">${label}</label><select class="sel cv-insp-sel" style="${inpStyle}" data-shot-patch="${field}" data-shot-id="${esc(shotId)}">${optionsHtml}</select></div>`;
+  const fNum = (label, field, val, attrs = '') => `<div><label class="cv-insp-label">${label}</label><input type="number" class="inp" style="${inpStyle}" data-shot-patch="${field}" data-shot-id="${esc(shotId)}" value="${esc(String(val ?? ''))}" ${attrs} /></div>`;
+  const fTxt = (label, field, val, full = false) => `<div${full ? ' style="grid-column:1/-1"' : ''}><label class="cv-insp-label">${label}</label><input type="text" class="inp" style="${inpStyle}" data-shot-patch="${field}" data-shot-id="${esc(shotId)}" value="${esc(val || '')}" /></div>`;
+  const takes = [];
+  for (const t of CV.takes.values()) {
+    if (t && t.shot_id === shotId && t.status === 'succeeded') takes.push(t);
+  }
+  takes.sort((a, b) => Number(b.created_ns || 0) - Number(a.created_ns || 0));
+  const topTakes = takes.slice(0, 8);
+  const takeRows = topTakes.map(t => {
+    const k = shotSelKindForTake(t);
+    const ptr = shotSelectedPointer(r, k);
+    const selected = ptr ? ptr === t.id : !!(t.in_use === 1 || t.in_use === true);
+    const thRaw = t.thumb_path || (t.kind !== 'video' ? t.asset_path : '') || '';
+    return `<div style="display:flex;align-items:center;gap:7px;padding:5px;border:1px solid #e5e7eb;border-radius:6px;background:#ffffff">
+      <span style="width:48px;height:28px;flex:none;border-radius:4px;background:#f8fafc;overflow:hidden;display:flex;align-items:center;justify-content:center;color:#6b7280">${thRaw ? `<img src="${esc(mediaUrl(thRaw))}" alt="" style="width:100%;height:100%;object-fit:cover" />` : icon(t.kind === 'video' ? 'video' : 'image', 14)}</span>
+      <span style="min-width:0;flex:1;font-size:10.5px;color:#374151"><b>${esc(k)}</b> · ${esc(modelLabel(t.model) || t.label || t.id.slice(0, 8))}${selected ? ' <span style="color:#b45309" title="In use">★ In use</span>' : ''}</span>
+      ${selected ? `<button type="button" class="btn sm" disabled style="font-size:10px;padding:2px 6px">In use</button>` : `<button type="button" class="btn sm" data-insp-act="use-shot-take" data-shot-id="${esc(shotId)}" data-take-id="${esc(t.id)}" data-take-kind="${esc(k)}" style="font-size:10px;padding:2px 6px">Use</button>`}
+    </div>`;
+  }).join('');
+  return `
+    <div style="padding:8px;border:1px solid #e5e7eb;border-radius:7px;background:#f8fafc;margin-bottom:10px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><b style="font-size:12.5px;color:#111827">Shot ${esc(String(r.shot_number ?? ''))}</b><select class="sel" data-shot-patch="status" data-shot-id="${esc(shotId)}" style="font-size:11px;width:auto;padding:3px 6px">${statusHtml}</select></div>
+      <div style="font-size:10.5px;color:#6b7280;margin-top:3px">${esc(sceneTxt)}</div>
+      <div style="font-size:10px;color:#6b7280;margin-top:4px">${takes.length} finished take${takes.length === 1 ? '' : 's'} · changes save on blur / select</div>
+    </div>
+    <div class="cv-insp-2col" style="row-gap:8px">
+      ${fSel('Shot size', 'size', optsHtml(SIZE_OPTS, r.size))}
+      ${fSel('Angle', 'angle', optsHtml(ANGLE_OPTS, r.angle))}
+      ${fNum('Focal length (mm)', 'focal_mm', r.focal_mm, 'min="8" max="400" step="1"')}
+      ${fSel('Camera move', 'move_kind', optsHtml(MOVE_OPTS, r.move_kind))}
+      ${fNum('Duration (s)', 'duration_ms', (Number(r.duration_ms || 0) / 1000), 'min="0.5" max="120" step="0.5"')}
+      ${fNum('Kelvin', 'kelvin', r.kelvin, 'min="0" max="20000" step="100"')}
+      ${fTxt('Key light direction', 'key_dir', r.key_dir, true)}
+      ${fTxt('Subject', 'subject', r.subject, true)}
+      ${fTxt('Action', 'action', r.action, true)}
+      <div style="grid-column:1/-1"><label class="cv-insp-label">Description</label><textarea class="inp cv-insp-textarea" style="${inpStyle}" rows="2" data-shot-patch="description" data-shot-id="${esc(shotId)}">${esc(r.description || '')}</textarea></div>
+      <div style="grid-column:1/-1"><label class="cv-insp-label">Prompt override <button type="button" class="cv-link-mini" data-insp-act="clear-shot-prompt-override" data-shot-id="${esc(shotId)}">Clear override</button></label><textarea class="inp cv-insp-textarea" style="${inpStyle}" rows="3" placeholder="Auto-compiled prompt (leave empty to use canon)" data-shot-patch="prompt_override" data-shot-id="${esc(shotId)}">${esc(r.prompt_override || '')}</textarea></div>
+    </div>
+    <div style="margin-top:10px;padding:8px;border:1px solid #e5e7eb;border-radius:7px;background:#f8fafc">
+      <div style="font-size:11px;font-weight:600;color:#374151;margin-bottom:5px">Selection locks</div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:#1f2937;margin:4px 0;cursor:pointer"><input type="checkbox" data-shot-lock="lock_frame" data-shot-id="${esc(shotId)}" ${Number(r.lock_frame) ? 'checked' : ''} /> Lock frame selection</label>
+      <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:#1f2937;margin:4px 0;cursor:pointer"><input type="checkbox" data-shot-lock="lock_video" data-shot-id="${esc(shotId)}" ${Number(r.lock_video) ? 'checked' : ''} /> Lock video selection</label>
+      <div style="font-size:10px;color:#6b7280;line-height:1.35">Locked slots stay on the chosen take when newer takes finish.</div>
+    </div>
+    <div class="cv-insp-row-btns" style="margin-top:10px;flex-wrap:wrap">
+      <button type="button" class="btn sm primary" data-insp-act="open-takes">Open Takes</button>
+      <button type="button" class="btn sm" data-insp-act="stage-shot-frame">Stage Frame</button>
+      <button type="button" class="btn sm" data-insp-act="stage-shot-video">Stage Motion</button>
+    </div>
+    <div class="cv-ref-group-label" style="margin-top:12px;margin-bottom:6px">Takes &amp; selection</div>
+    <div style="display:flex;flex-direction:column;gap:5px">${takeRows || '<div class="cv-muted-hint">No finished takes yet — stage a frame above.</div>'}</div>`;
+}
+
+function applyInspectorShotUpdate(updated, shotId) {
+  if (!updated) return null;
+  const prev = CV.shots.get(shotId) || null;
+  const nextSv = updated.row ? updated : (prev ? Object.assign({}, prev, { row: Object.assign({}, prev.row || prev, updated) }) : null);
+  if (!nextSv) return null;
+  CV.shots.set(shotId, nextSv);
+  for (const b of CV.bundles || []) {
+    const list = (b.data && b.data.shots) || [];
+    const idx = list.findIndex(x => x && (x.row || x).id === shotId);
+    if (idx >= 0) list[idx] = nextSv;
+  }
+  if (Array.isArray(S.sbShots)) {
+    const s = S.sbShots.find(x => x && x.row && x.row.id === shotId);
+    if (s) { Object.assign(s, nextSv); s.row = Object.assign({}, s.row, nextSv.row); }
+  }
+  return nextSv;
+}
+
+async function patchInspectorShotField(t) {
+  const shotId = t.dataset.shotId || (Array.from(S.canvasSel)[0] ? (CV.nodes.get(Array.from(S.canvasSel)[0]) || {}).ref_id : '');
+  const field = t.dataset.shotPatch;
+  if (!shotId || !field) return;
+  let body = {};
+  if (field === 'duration_ms') body.duration_ms = Math.max(0, Math.round(Number(t.value || 0) * 1000));
+  else if (field === 'focal_mm' || field === 'kelvin') body[field] = Math.round(Number(t.value || 0));
+  else body[field] = t.value;
+  const prevDisabled = !!t.disabled;
+  t.disabled = true;
+  try {
+    const updated = await api(`/api/v1/shots/${encodeURIComponent(shotId)}`, 'PATCH', body);
+    applyInspectorShotUpdate(updated, shotId);
+    S.sbLoadedOnce = false;
+    if (CV.hooks.syncCardDom) CV.hooks.syncCardDom();
+    else if (CV.hooks.syncAll) CV.hooks.syncAll();
+  } catch (err) {
+    toast((err && err.message) || 'Could not save shot field', true, 4600);
+  } finally {
+    t.disabled = prevDisabled;
+  }
 }
 
 function promptTabHtml(n) {
@@ -328,8 +459,56 @@ export function bindInspectorEvents(box) {
     if (act === 'new-note' && CV.actions.createNoteAtCenter) CV.actions.createNoteAtCenter();
     else if (act === 'select-all' && CV.actions.selectAll) CV.actions.selectAll();
     else if (act === 'open-takes' && selN) import('./views_storyboard.js').then(m => m.openTakesModal(selN.ref_id));
-    else if (act === 'stage-shot-frame' && selN) stageItems([{ kind: 'frame', shot_id: selN.ref_id, scene_id: selN.scene_id }]);
-    else if (act === 'stage-shot-video' && selN) stageItems([{ kind: 'video', shot_id: selN.ref_id, scene_id: selN.scene_id }]);
+    else if (act === 'stage-shot-frame' && selN) {
+      const sv = CV.shots.get(selN.ref_id);
+      const scid = (sv && sv.row && sv.row.scene_id) || selN.scene_id || S.activeSceneId || '';
+      import('./sb_stage.js').then(m => m.stageItemsModal([{ kind: 'frame', shot_id: selN.ref_id, scene_id: scid }], 'Generate frame for shot')).catch(err => toast(err.message || 'Could not open frame review', true));
+    }
+    else if (act === 'stage-shot-video' && selN) {
+      const sv = CV.shots.get(selN.ref_id);
+      const scid = (sv && sv.row && sv.row.scene_id) || selN.scene_id || S.activeSceneId || '';
+      import('./sb_stage.js').then(m => m.stageItemsModal([{ kind: 'video', shot_id: selN.ref_id, scene_id: scid }], 'Generate video for shot')).catch(err => toast(err.message || 'Could not open video review', true));
+    }
+    else if (act === 'clear-shot-prompt-override') {
+      const sid = b.dataset.shotId || (selN ? selN.ref_id : '');
+      if (sid) {
+        b.disabled = true;
+        try {
+          const updated = await api(`/api/v1/shots/${encodeURIComponent(sid)}`, 'PATCH', { prompt_override: '' });
+          applyInspectorShotUpdate(updated, sid);
+          S.sbLoadedOnce = false;
+          const ta = box.querySelector('[data-shot-patch="prompt_override"]');
+          if (ta) ta.value = '';
+          if (CV.hooks.syncCardDom) CV.hooks.syncCardDom();
+          else if (CV.hooks.syncAll) CV.hooks.syncAll();
+          b.disabled = false;
+          toast('Prompt override cleared — canon prompt will be used');
+        } catch (err) { toast(err.message || 'Could not clear prompt override', true); b.disabled = false; }
+      }
+    }
+    else if (act === 'use-shot-take') {
+      const sid = b.dataset.shotId || (selN ? selN.ref_id : '');
+      const tid = b.dataset.takeId;
+      const kind = b.dataset.takeKind || 'frame';
+      if (sid && tid) {
+        b.disabled = true;
+        try {
+          const updated = await api(`/api/v1/shots/${encodeURIComponent(sid)}/select-take`, 'POST', { kind, take_id: tid, lock: true });
+          applyInspectorShotUpdate(updated, sid);
+          for (const ct of CV.takes.values()) {
+            if (ct && ct.shot_id === sid && shotSelKindForTake(ct) === kind) ct.in_use = ct.id === tid ? 1 : 0;
+          }
+          S.sbLoadedOnce = false;
+          if (CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true });
+          if (CV.hooks.syncAll) CV.hooks.syncAll();
+          renderInspector({ force: true });
+          toast('Take selected and locked in shot');
+        } catch (err) { toast(err.message || 'Could not select take', true, 4800); b.disabled = false; }
+      }
+    }
+    else if (act === 'refresh-shot-view') {
+      if (CV.hooks.loadCanvasData) { await CV.hooks.loadCanvasData({ quiet: true }); if (CV.hooks.syncAll) CV.hooks.syncAll(); renderInspector({ force: true }); }
+    }
     else if (act === 'retry-node' && selN) retryNodeGen(selN);
     else if (act === 'copy-insp-prompt' && selN) {
       const txt = (document.getElementById('cv-insp-prompt-ro') || {}).textContent || nodePrompt(selN);
@@ -399,6 +578,22 @@ export function bindInspectorEvents(box) {
 
   box.addEventListener('change', async e => {
     const t = e.target;
+    if (t.dataset && (t.dataset.shotPatch || t.dataset.shotLock)) {
+      if (t.dataset.shotLock) {
+        const shotId = t.dataset.shotId;
+        const field = t.dataset.shotLock;
+        t.disabled = true;
+        try {
+          const updated = await api(`/api/v1/shots/${encodeURIComponent(shotId)}`, 'PATCH', { [field]: t.checked ? 1 : 0 });
+          applyInspectorShotUpdate(updated, shotId);
+          S.sbLoadedOnce = false;
+          if (CV.hooks.syncCardDom) CV.hooks.syncCardDom();
+          else if (CV.hooks.syncAll) CV.hooks.syncAll();
+          toast(`${field === 'lock_video' ? 'Video' : 'Frame'} selection ${t.checked ? 'locked' : 'unlocked'}`);
+        } catch (err) { toast(err.message || 'Could not update lock', true); renderInspector({ force: true }); }
+      } else await patchInspectorShotField(t);
+      return;
+    }
     if (t.dataset.inspEdgeRole) {
       const eid = t.dataset.inspEdgeRole;
       const ed = CV.edges.find(x => x.id === eid);

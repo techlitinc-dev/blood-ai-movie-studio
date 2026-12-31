@@ -61,6 +61,8 @@ pub fn h3_image_dims_4mp(aspect: str) -> (i64, i64) {
     if aspect == "4:3" { return (2368, 1760) }
     if aspect == "3:4" { return (1760, 2368) }
     if aspect == "21:9" { return (3136, 1344) }
+    if aspect == "2.39:1" || aspect == "2.39" { return (3088, 1280) }
+    if aspect == "2.35:1" || aspect == "2.35" { return (3072, 1312) }
     (2720, 1536)
 }
 
@@ -129,17 +131,19 @@ pub fn build_h3_pod_image_graph(prompt: str, width: i64, height: i64, seed: i64,
     pg_graph(nodes)
 }
 
-pub fn build_h3_pod_still_graph(prompt: str, width: i64, height: i64, seed: i64, loras: [PodGraphLora]) -> str {
+pub fn build_h3_pod_still_graph(prompt: str, width: i64, height: i64, seed: i64, loras: [PodGraphLora], steps: i64) -> str {
     let nodes: Vec<str> = Vec.new()
+    let st = if steps <= 0 { 8 } else { core.clamp_i64(steps, 1, 32) }
     pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"Minimax H3/minimax_h3_fl2va_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"}")
     pg_push(mut nodes, "lora", "LoraLoaderModelOnly", "{\"model\":[\"unet\",0],\"lora_name\":\"MiniMax H3/Turbo/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors\",\"strength_model\":1.0}")
     let model = pg_lora_chain(mut nodes, pg_link("lora", 0), loras)
     pg_push(mut nodes, "clip", "CLIPLoader", "{\"clip_name\":\"qwen3vl_32b_minimax_h3_int4_convrot.safetensors\",\"type\":\"minimax\",\"device\":\"default\"}")
     pg_push(mut nodes, "vae", "VAELoader", "{\"vae_name\":\"minimax_h3_video_vae_int8_convrot.safetensors\"}")
+    // 22 frames = 17*1+5 on the H3 grid; batch_index 11 extracts the middle decoded frame.
     pg_push(mut nodes, "cond", "MiniMaxH3ImageToVideo", "{\"clip\":[\"clip\",0],\"vae\":[\"vae\",0],\"prompt\":${std.json.encode(prompt)},\"width\":${width},\"height\":${height},\"length\":22}")
     pg_push(mut nodes, "guider", "BasicGuider", "{\"model\":${model},\"conditioning\":[\"cond\",0]}")
     pg_push(mut nodes, "sampler", "KSamplerSelect", "{\"sampler_name\":\"er_sde\"}")
-    pg_push(mut nodes, "sched", "BasicScheduler", "{\"model\":${model},\"scheduler\":\"beta\",\"steps\":8,\"denoise\":1.0}")
+    pg_push(mut nodes, "sched", "BasicScheduler", "{\"model\":${model},\"scheduler\":\"beta\",\"steps\":${st},\"denoise\":1.0}")
     pg_push(mut nodes, "noise", "RandomNoise", "{\"noise_seed\":${seed}}")
     pg_push(mut nodes, "samp", "SamplerCustomAdvanced", "{\"noise\":[\"noise\",0],\"guider\":[\"guider\",0],\"sampler\":[\"sampler\",0],\"sigmas\":[\"sched\",0],\"latent_image\":[\"cond\",1]}")
     pg_push(mut nodes, "split", "LTXVSeparateAVLatent", "{\"av_latent\":[\"samp\",0]}")
@@ -400,6 +404,43 @@ priv fn pg_ltx_sigmas_refine() -> str {
     "0.85, 0.7250, 0.4219, 0.0"
 }
 
+priv fn pg_ltx_sigma_text(v: f64) -> str {
+    let scaled = (v * 1000000.0).round().to_i64()
+    let whole = scaled / 1000000
+    let frac = scaled % 1000000
+    if frac == 0 { return "${whole}.0" }
+    let raw = "${frac}"
+    let padded = "000000${raw}"
+    let six = padded[(padded.len() - 6)..].clone()
+    let end = six.len()
+    while end > 0 && six.byte(end - 1) == 48u8 {
+        end -= 1
+    }
+    if end == 0 { return "${whole}.0" }
+    "${whole}.${six[0..end].clone()}"
+}
+
+priv fn pg_ltx_sigmas_for_steps(steps_in: i64) -> str {
+    let steps = if steps_in <= 0 { 8 } else { core.clamp_i64(steps_in, 1, 128) }
+    if steps == 8 { return pg_ltx_sigmas_take() }
+    let anchors: [f64; 9] = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0]
+    let parts: Vec<str> = Vec.new()
+    for i in 0..(steps + 1) {
+        let u = (i.to_f64() / steps.to_f64()) * 8.0
+        let j0 = u.to_i64()
+        let j = if i == steps { 8 } else if j0 > 7 { 7 } else { j0 }
+        let j_idx = j.to_u64()
+        let val = if i == steps || i == 0 {
+            anchors[j_idx]
+        } else {
+            let frac = u - j.to_f64()
+            anchors[j_idx] + (anchors[j_idx + 1] - anchors[j_idx]) * frac
+        }
+        parts.push(pg_ltx_sigma_text(val))
+    }
+    std.text.join(parts, ", ")
+}
+
 priv fn pg_ltx_frame_pre(mut nodes: Vec<str>, key: str, w: i64, h: i64) -> str {
     let scale_id = "${key}_${w}"
     let pre_id = "${scale_id}_pre"
@@ -476,11 +517,11 @@ priv fn pg_ltx_save(mut nodes: Vec<str>, key: str, av: PgLtxAV, prefix: str, gen
     pg_push(mut nodes, key, "VHS_VideoCombine", "{\"images\":${pg_link(dec_id, 0)}${audio_frag},\"frame_rate\":24.0,\"loop_count\":0,\"filename_prefix\":${std.json.encode(prefix)},\"format\":\"video/h264-mp4\",\"pix_fmt\":\"yuv420p\",\"crf\":16,\"save_metadata\":true,\"trim_to_audio\":false,\"pingpong\":false,\"save_output\":true}")
 }
 
-priv fn build_ltx25_video_graph(prompt: str, negative: str, width: i64, height: i64, length: i64, seed: i64, first_frame_name: str, last_frame_name: str, loras: [PodGraphLora], finish_pass: bool) -> str {
-    build_ltx25_video_graph_opts(prompt, negative, width, height, length, seed, first_frame_name, last_frame_name, loras, finish_pass, true)
+priv fn build_ltx25_video_graph(prompt: str, negative: str, width: i64, height: i64, length: i64, seed: i64, first_frame_name: str, last_frame_name: str, loras: [PodGraphLora], finish_pass: bool, steps: i64) -> str {
+    build_ltx25_video_graph_opts(prompt, negative, width, height, length, seed, first_frame_name, last_frame_name, loras, finish_pass, true, steps)
 }
 
-pub fn build_ltx25_video_graph_opts(prompt: str, negative: str, width: i64, height: i64, length: i64, seed: i64, first_frame_name: str, last_frame_name: str, loras: [PodGraphLora], finish_pass: bool, generate_audio: bool) -> str {
+pub fn build_ltx25_video_graph_opts(prompt: str, negative: str, width: i64, height: i64, length: i64, seed: i64, first_frame_name: str, last_frame_name: str, loras: [PodGraphLora], finish_pass: bool, generate_audio: bool, steps: i64) -> str {
     let s_seed = core.clamp_i64(seed, 0, 9007199254740991)
     let nodes: Vec<str> = Vec.new()
     pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors\",\"weight_dtype\":\"default\"}")
@@ -492,7 +533,7 @@ pub fn build_ltx25_video_graph_opts(prompt: str, negative: str, width: i64, heig
     pg_push(mut nodes, "neg", "CLIPTextEncode", "{\"clip\":[\"clip\",0],\"text\":${std.json.encode(negative)}}")
     pg_push(mut nodes, "cond", "LTXVConditioning", "{\"positive\":[\"pos\",0],\"negative\":[\"neg\",0],\"frame_rate\":24}")
     pg_push(mut nodes, "sampler", "KSamplerSelect", "{\"sampler_name\":\"euler_ancestral\"}")
-    pg_push(mut nodes, "sigmas1", "ManualSigmas", "{\"sigmas\":${std.json.encode(pg_ltx_sigmas_take())}}")
+    pg_push(mut nodes, "sigmas1", "ManualSigmas", "{\"sigmas\":${std.json.encode(pg_ltx_sigmas_for_steps(steps))}}")
     pg_push(mut nodes, "emptyV", "EmptyLTXVLatentVideo", "{\"width\":${width},\"height\":${height},\"length\":${length},\"batch_size\":1}")
     pg_push(mut nodes, "emptyA", "LTXVEmptyLatentAudio", "{\"frames_number\":${length},\"frame_rate\":24,\"batch_size\":1,\"audio_vae\":[\"avae\",0]}")
 

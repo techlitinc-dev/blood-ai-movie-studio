@@ -1,0 +1,72 @@
+namespace server
+
+test "Public name-bound legends bind faces and costumes by name and prevent face swaps" {
+    let roles = ["character", "character"].to_vec()
+    let labels = ["Neha (face)", "Arjun (face)"].to_vec()
+    let lp = public_prompt_with_ref_roles_labels("Neha and Arjun talk at the ferry pier", roles.view_of(), labels.view_of(), "edit")
+    assert lp.contains("Image 1 = the face and identity of Neha")
+    assert lp.contains("Image 2 = the face and identity of Arjun")
+    assert lp.contains("Put each named character's exact face and hair on that character only — never swap faces between characters.")
+
+    let roles_c = ["outfit"].to_vec()
+    let labels_c = ["Neha (costume)"].to_vec()
+    let lp_c = public_prompt_with_ref_roles_labels("Neha at the pier", roles_c.view_of(), labels_c.view_of(), "")
+    assert lp_c.contains("Image 1 = the outfit and costume of Neha")
+    assert lp_c.contains("provided outfit reference")
+
+    let p = StageItemIn { prompt: "Neha and Arjun talk at the ferry pier", edit_mode: "edit" }
+    let send_lp = compose_public_send_prompt_with_labels("Neha and Arjun talk at the ferry pier", p, "Kodachrome reds", roles.view_of(), labels.view_of())
+    assert send_lp.contains("the face and identity of Neha") && send_lp.contains("the face and identity of Arjun")
+    assert send_lp.contains("never swap faces between characters")
+
+    let legacy_roles = ["character", "outfit"].to_vec()
+    let legacy = compose_public_send_prompt("girl at station", p, "Kodachrome reds", legacy_roles.view_of())
+    let wrapped = compose_public_send_prompt_with_labels("girl at station", p, "Kodachrome reds", legacy_roles.view_of(), [])
+    assert legacy == wrapped
+    assert public_prompt_with_ref_roles("girl at station", legacy_roles.view_of(), "") == public_prompt_with_ref_roles_labels("girl at station", legacy_roles.view_of(), [], "")
+    assert !public_prompt_with_ref_roles("two faces", ["character", "character"], "").contains("never swap faces")
+
+    let preset_body = three_panel_sheet_prompt()
+    let p3 = StageItemIn { prompt: preset_body.clone(), sheet_preset: three_panel_sheet_preset_id(), edit_mode: "" }
+    let p3_out = compose_public_send_prompt_with_labels(preset_body, p3, "NEON STYLE", roles.view_of(), labels.view_of())
+    assert p3_out == three_panel_public_prompt(preset_body, roles.view_of(), p3)
+}
+
+test "H3 name-bound legends map Picture tags to names with outfit and face-swap rules" {
+    let roles = ["character", "face", "outfit"].to_vec()
+    let labels = ["Neha (face)", "Arjun (face)", "Neha (costume)"].to_vec()
+    let hp = h3_prompt_with_legend_labels("Neha and Arjun at the ferry rail", roles.view_of(), labels.view_of(), "edit")
+    assert hp.contains("<Picture 1> = the face and identity of Neha")
+    assert hp.contains("<Picture 2> = the face and identity of Arjun")
+    assert hp.contains("<Picture 3> = the outfit and costume of Neha")
+    assert hp.contains("Keep the outfit design")
+    assert hp.contains("never swap faces between characters")
+
+    let legacy_roles = ["base", "character", "style"].to_vec()
+    assert h3_prompt_with_legend("Make the coat crimson", legacy_roles.view_of(), "edit") == h3_prompt_with_legend_labels("Make the coat crimson", legacy_roles.view_of(), [], "edit")
+    let no_lbl_two = h3_prompt_with_legend_labels("two faces", ["character", "character"], [], "")
+    assert !no_lbl_two.contains("never swap faces")
+}
+
+test "OpenAI prompt with labels carries character names in ref order and negative tail" {
+    let roles = ["character", "character"].to_vec()
+    let labels = ["Neha (face)", "Arjun (face)"].to_vec()
+    let p = StageItemIn { prompt: "Neha and Arjun board the ferry", edit_mode: "edit", negative_prompt: "blurry faces" }
+    let op = openai_prompt_for_labels(p.prompt, "", p, "Kodachrome reds", roles.view_of(), labels.view_of())
+    assert op.contains("Image 1 = the face and identity of Neha")
+    assert op.contains("Image 2 = the face and identity of Arjun")
+    assert op.contains("never swap faces between characters")
+    assert op.contains("Avoid: blurry faces")
+    assert openai_prompt_for(p.prompt, "", p, "Kodachrome reds", roles.view_of()) == openai_prompt_for_labels(p.prompt, "", p, "Kodachrome reds", roles.view_of(), [])
+}
+
+test "ensure_canon_blocks_in_prompt appends missing canon and costume idempotently" {
+    let blocks = ["Maya has a sharp jawline, short black bob, and a pale crescent scar on her left cheek"].to_vec()
+    let costume = "crimson hand-knit wool fisherman's sweater with brass ferry buttons"
+    let once = ensure_canon_blocks_in_prompt("Maya stands at the ferry wheel in heavy rain", blocks.view_of(), costume)
+    assert once.contains("Character & costume canon")
+    assert once.contains("crimson hand-knit wool fisherman's sweater")
+    assert once.contains("pale crescent scar")
+    let twice = ensure_canon_blocks_in_prompt(once, blocks.view_of(), costume)
+    assert once == twice
+}

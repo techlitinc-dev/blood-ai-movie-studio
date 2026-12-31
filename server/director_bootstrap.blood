@@ -1,0 +1,348 @@
+namespace server
+
+@derive(std.Json)
+priv struct BootstrapSummary {
+    pub characters_created: i64 = 0,
+    pub characters_total: i64 = 0,
+    pub locations_created: i64 = 0,
+    pub locations_total: i64 = 0,
+    pub props_created: i64 = 0,
+    pub scene_count: i64 = 0,
+    pub line_count: i64 = 0,
+    pub prop_candidates_json: str = "[]",
+    pub message: str = "",
+}
+
+@derive(sql.Row)
+priv struct BootSpeakerRow {
+    pub speaker: str,
+}
+
+@derive(sql.Row)
+priv struct BootLocNameRow {
+    pub location_name: str,
+}
+
+@derive(sql.Row)
+priv struct BootTextRow {
+    pub text: str,
+}
+
+@derive(std.Json)
+priv struct BootPropCand {
+    pub name: str,
+    pub count: i64,
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn title_case_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let new_word = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            if new_word { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+            new_word = false
+        } else if b >= 65u8 && b <= 90u8 {
+            if new_word { out.push_byte(b) } else { out.push_byte(b + 32u8) }
+            new_word = false
+        } else {
+            out.push_byte(b)
+            if b == 32u8 || b == 45u8 || b == 39u8 || b == 46u8 { new_word = true } else { new_word = false }
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn cue_stoplist() -> Vec<str> {
+    ["CUT TO", "FADE IN", "FADE OUT", "FADE TO BLACK", "SMASH CUT TO", "MATCH CUT TO", "CONTINUED", "END OF ACT", "INT", "EXT", "INT./EXT."].to_vec()
+}
+
+priv fn clean_character_cue(raw: str) -> str {
+    let t = raw.trim().clone()
+    let pidx = t.find("(") ?? std.u64.MAX
+    let stripped = if pidx != std.u64.MAX { t[0..t.floor_char_boundary(pidx)].trim().clone() } else { t }
+    let s = stripped.trim().clone()
+    if s.is_empty() || s.len() > 60 { return "" }
+    let up = ascii_upper_str(s)
+    if cue_stoplist().contains(up) { return "" }
+    s
+}
+
+priv fn clean_location_for_bootstrap(raw: str) -> (str, str) {
+    let t = raw.trim().clone()
+    let low = core.low(t)
+    let mut_len: u64 = 0
+    let mut_kind: str = "INT"
+    if low.starts_with("int./ext.") {
+        mut_len = 9
+        mut_kind = "INT"
+    } else if low.starts_with("int/ext.") {
+        mut_len = 8
+        mut_kind = "INT"
+    } else if low.starts_with("i/e.") {
+        mut_len = 4
+        mut_kind = "INT"
+    } else if low.starts_with("int.") {
+        mut_len = 4
+        mut_kind = "INT"
+    } else if low.starts_with("ext.") {
+        mut_len = 4
+        mut_kind = "EXT"
+    }
+    if t.len() < mut_len { return ("", mut_kind) }
+    let rest = t[mut_len..].trim().clone()
+    let parts = rest.split(" - ")
+    let head = if parts.len() > 0 { parts[0].trim().clone() } else { rest }
+    if head.is_empty() { return ("", mut_kind) }
+    (title_case_name(head), mut_kind)
+}
+
+priv fn script_cue_speakers_for_project(project_id: str) -> Vec<str> needs { sql.Db } fails { ApiError } {
+    let rows = q_all<BootSpeakerRow>(sql"SELECT DISTINCT speaker FROM script_lines WHERE project_id = ${project_id} AND speaker != ''")?
+    let out: Vec<str> = Vec.new()
+    let seen_low: Vec<str> = Vec.new()
+    for r in rows {
+        let cleaned = clean_character_cue(r.speaker)
+        if cleaned.is_empty() { continue }
+        let nm = title_case_name(cleaned)
+        if nm.is_empty() { continue }
+        let low = core.low(nm)
+        if seen_low.contains(low) { continue }
+        seen_low.push(low)
+        out.push(nm)
+    }
+    out
+}
+
+priv fn character_appearance_draft(project_id: str, name: str) -> str needs { sql.Db } fails { ApiError } {
+    let up_name = ascii_upper_str(name)
+    let like_p = "%${up_name}%"
+    let rows = q_all<BootTextRow>(sql"SELECT text FROM script_lines WHERE project_id = ${project_id} AND kind = 'action' AND text LIKE ${like_p} LIMIT 2")?
+    for r in rows {
+        let t = r.text.replace("\r", " ").replace("\n", " ").trim().clone()
+        if !t.is_empty() {
+            let lim = if t.len() > 180 { t.floor_char_boundary(180) } else { t.len() }
+            return t[0..lim].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn is_alnum_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn count_whole_word(text_low: str, word: str) -> i64 {
+    if word.is_empty() { return 0 }
+    let cnt: i64 = 0
+    let pos: u64 = 0
+    while pos < text_low.len() {
+        let idx = text_low.find_from(word, pos) ?? std.u64.MAX
+        if idx == std.u64.MAX { break }
+        let end_idx = idx + word.len()
+        let left_ok = if idx == 0 { true } else { !is_alnum_byte(text_low.byte(idx - 1)) }
+        let right_ok = if end_idx >= text_low.len() { true } else { !is_alnum_byte(text_low.byte(end_idx)) }
+        if left_ok && right_ok { cnt += 1 }
+        pos = end_idx
+    }
+    cnt
+}
+
+priv fn extract_prop_candidates(action_texts: [str]) -> Vec<BootPropCand> {
+    let nouns = ["gun", "knife", "ring", "bag", "suitcase", "satchel", "glasses", "watch", "letter", "book", "key", "keys", "phone", "lamp", "sword", "camera", "umbrella", "hat", "coat", "compass", "bottle", "cup"]
+    let out: Vec<BootPropCand> = Vec.new()
+    for noun in nouns {
+        if out.len() >= 20 { break }
+        let cnt: i64 = 0
+        for t in action_texts {
+            cnt += count_whole_word(core.low(t), noun)
+        }
+        if cnt > 0 { out.push(BootPropCand { name: title_case_name(noun), count: cnt }) }
+    }
+    for t in action_texts {
+        if out.len() >= 20 { break }
+        let q1 = t.find("\"") ?? std.u64.MAX
+        if q1 == std.u64.MAX { continue }
+        let q2 = t.find_from("\"", q1 + 1) ?? std.u64.MAX
+        if q2 == std.u64.MAX { continue }
+        let phrase = t[q1 + 1..q2].trim().clone()
+        if phrase.len() < 2 || phrase.len() > 40 { continue }
+        let low = core.low(phrase)
+        let exists = false
+        for c in out {
+            if core.low(c.name) == low { exists = true }
+        }
+        if !exists { out.push(BootPropCand { name: phrase, count: 1 }) }
+    }
+    out
+}
+
+priv fn bootstrap_project_from_script_full(project_id: str, create_props: bool) -> BootstrapSummary needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = get_project(project_id)?
+    let existing_chars = list_characters(project_id)?
+    let char_lows: Vec<str> = Vec.new()
+    for c in existing_chars { char_lows.push(core.low(c.name)) }
+
+    let speakers = script_cue_speakers_for_project(project_id)?
+    let palette = ["#c98a3d", "#6a8d73", "#8c5a83", "#5a7d9a", "#b06a4f", "#7d8c4a"]
+    let characters_created: i64 = 0
+    let created_names: Vec<str> = Vec.new()
+    for name in speakers {
+        let low = core.low(name)
+        if char_lows.contains(low) { continue }
+        let cid = new_id("ch")
+        let pi = (characters_created % 6).to_u64()
+        let col = palette[pi]
+        let appearance = character_appearance_draft(project_id, name)?
+        let _ = q_exec(sql"INSERT INTO characters(id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev) VALUES(${cid}, ${project_id}, ${name}, 'supporting', '', ${col}, ${appearance}, ${appearance}, '', '', '', '', '', 1)")?
+        char_lows.push(low)
+        created_names.push(name.clone())
+        characters_created += 1
+    }
+    let all_chars_after = list_characters(project_id)?
+    let characters_total = all_chars_after.len().to_i64()
+
+    let loc_rows = q_all<BootLocNameRow>(sql"SELECT DISTINCT location_name FROM scenes WHERE project_id = ${project_id}")?
+    let existing_locs = list_locations(project_id)?
+    let loc_lows: Vec<str> = Vec.new()
+    for l in existing_locs { loc_lows.push(core.low(l.name)) }
+    let locations_created: i64 = 0
+    for lr in loc_rows {
+        let pair = clean_location_for_bootstrap(lr.location_name)
+        let lname = pair.0
+        let lkind = pair.1
+        if lname.is_empty() { continue }
+        let low = core.low(lname)
+        if loc_lows.contains(low) { continue }
+        let lid = new_id("loc")
+        let _ = q_exec(sql"INSERT INTO locations(id, project_id, name, kind, canonical_block, palette, rev) VALUES(${lid}, ${project_id}, ${lname}, ${lkind}, ${lname}, '', 1)")?
+        loc_lows.push(low)
+        locations_created += 1
+    }
+    let all_locs_after = list_locations(project_id)?
+    let locations_total = all_locs_after.len().to_i64()
+
+    let action_rows = q_all<BootTextRow>(sql"SELECT text FROM script_lines WHERE project_id = ${project_id} AND kind = 'action' ORDER BY line_ord ASC")?
+    let action_texts: Vec<str> = Vec.new()
+    for r in action_rows { action_texts.push(r.text.clone()) }
+    let cands = extract_prop_candidates(action_texts.view_of())
+    let prop_candidates_json = jenc(cands)
+
+    let props_created: i64 = 0
+    if create_props {
+        let existing_props = list_props(project_id)?
+        let prop_lows: Vec<str> = Vec.new()
+        for pr in existing_props { prop_lows.push(core.low(pr.name)) }
+        for c in cands {
+            let low = core.low(c.name)
+            if prop_lows.contains(low) { continue }
+            let ppid = new_id("pp")
+            let pname = c.name.clone()
+            let _ = q_exec(sql"INSERT INTO props(id, project_id, name, description, asset_path) VALUES(${ppid}, ${project_id}, ${pname}, ${pname}, '')")?
+            prop_lows.push(low)
+            props_created += 1
+        }
+    }
+
+    let sc_cnt = q_one<CountRow>(sql"SELECT count(*) AS n FROM scenes WHERE project_id = ${project_id}")?.n
+    let ln_cnt = q_one<CountRow>(sql"SELECT count(*) AS n FROM script_lines WHERE project_id = ${project_id}")?.n
+    let names_summary = std.text.join(created_names, ", ")
+    let message = if created_names.len() > 0 { "Script bootstrap: added ${characters_created} characters (${names_summary}), ${locations_created} locations, ${props_created} props." } else { "Script bootstrap: cast and locations up to date (${characters_created} new characters, ${locations_created} new locations, ${props_created} new props)." }
+    BootstrapSummary {
+        characters_created, characters_total, locations_created, locations_total,
+        props_created, scene_count: sc_cnt, line_count: ln_cnt, prop_candidates_json, message,
+    }
+}
+
+priv fn first_token_lower(s: str) -> str {
+    let low = core.low(s)
+    let parts = low.split(" ")
+    if parts.len() == 0 { "" } else { parts[0].clone() }
+}
+
+priv fn sync_scene_reference_cards_for_scene(scene_id: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let sc_opt = q_opt<SceneRow>(sql"SELECT id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev FROM scenes WHERE id = ${scene_id}")?
+    let .Some(sc) = sc_opt else { return }
+    let cv_opt = q_opt<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE scene_id = ${scene_id}")?
+    let .Some(cv) = cv_opt else { return }
+    let sec_opt = q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${cv.id} AND kind = 'section' AND title = 'Scene References' ORDER BY id ASC LIMIT 1")?
+    let .Some(sec) = sec_opt else { return }
+
+    let empty_locs = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${cv.id} AND parent_id = ${sec.id} AND kind = 'location_card' AND ref_id = ''")?
+    if empty_locs.len() > 0 && !sc.location_name.is_empty() {
+        let loc_opt = q_opt<LocationRow>(sql"SELECT id, project_id, name, kind, canonical_block, palette, rev FROM locations WHERE project_id = ${sc.project_id} AND name = ${sc.location_name} LIMIT 1")?
+        if loc_opt is .Some(loc_row) {
+            for lc in empty_locs {
+                let _ = q_exec(sql"UPDATE canvas_nodes SET ref_id = ${loc_row.id}, rev = rev + 1 WHERE id = ${lc.id}")?
+            }
+        }
+    }
+
+    let chars = list_characters(sc.project_id)?
+    let lines = list_scene_lines(scene_id)?
+    let cast_ids: Vec<str> = Vec.new()
+    let cast_names: Vec<str> = Vec.new()
+    for ln in lines {
+        if cast_ids.len() >= 4 { break }
+        if ln.speaker.is_empty() { continue }
+        let cleaned = clean_character_cue(ln.speaker)
+        if cleaned.is_empty() { continue }
+        let sp_low = core.low(cleaned)
+        let sp_tok = first_token_lower(cleaned)
+        let found_idx: i64 = -1
+        for ci in 0..chars.len() {
+            let ch = chars[ci]
+            let ch_low = core.low(ch.name)
+            if ch_low == sp_low || (!sp_tok.is_empty() && first_token_lower(ch.name) == sp_tok) {
+                found_idx = ci.to_i64()
+                break
+            }
+        }
+        if found_idx >= 0 {
+            let ch0 = chars[found_idx.to_u64()]
+            if !cast_ids.contains(ch0.id.clone()) {
+                cast_ids.push(ch0.id.clone())
+                cast_names.push(ch0.name.clone())
+            }
+        }
+    }
+    if cast_ids.len() == 0 { return }
+
+    let cards = q_all<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE canvas_id = ${cv.id} AND parent_id = ${sec.id} AND kind = 'character_card' ORDER BY x ASC, id ASC")?
+    let lim = if cards.len() < cast_ids.len() { cards.len() } else { cast_ids.len() }
+    for i in 0..lim {
+        let old_card = cards[i]
+        let new_ref = cast_ids[i].clone()
+        let new_title = cast_names[i].clone()
+        let _ = q_exec(sql"UPDATE canvas_nodes SET ref_id = ${new_ref}, title = ${new_title}, rev = rev + 1 WHERE id = ${old_card.id}")?
+    }
+    if cast_ids.len() > cards.len() {
+        let ny: f64 = if cards.len() > 0 { cards[0].y } else { 100.0 }
+        let nw: f64 = if cards.len() > 0 { cards[0].w } else { 250.0 }
+        let nh: f64 = if cards.len() > 0 { cards[0].h } else { 270.0 }
+        let next_x: f64 = if cards.len() > 0 {
+            let last_card = cards[cards.len() - 1]
+            last_card.x + last_card.w + 40.0
+        } else { 340.0 }
+        for i in cards.len()..cast_ids.len() {
+            let nid = new_id("nd")
+            let cref = cast_ids[i].clone()
+            let ctitle = cast_names[i].clone()
+            let _ = q_exec(sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES(${nid}, ${cv.id}, ${scene_id}, 'character_card', ${cref}, ${sec.id}, ${next_x}, ${ny}, ${nw}, ${nh}, 0, ${ctitle}, '', 1)")?
+            next_x += nw + 40.0
+        }
+    }
+}

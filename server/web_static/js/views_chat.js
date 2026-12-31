@@ -5,6 +5,7 @@ import { openGlobalMemoryModal } from './share_shell.js';
 import { modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, modelUnavailableHint, openExploreStylesModal } from './cv_image_studio.js';
 import { CURATED_STYLES } from './curated_styles.js';
 import { CV, imageUrlForNode } from './cv_util.js';
+import { openSceneInCanvas, openSceneInStoryboard, openSceneInStory } from './scene_links.js';
 
 let chatFetchBusy = false;
 let lastMsgSig = '';
@@ -261,7 +262,16 @@ function composerHtml(isSide, mode) {
   const taStyle = isSide
     ? 'width:100%;background:transparent;border:none;color:#e8e5df;font-size:12.5px;min-height:38px;max-height:110px;resize:none;outline:none;font-family:inherit'
     : 'width:100%;background:transparent;border:none;color:var(--text-0);font-size:12.5px;min-height:44px;max-height:110px;resize:none;outline:none;font-family:inherit';
+  const quickChipsHtml = isSide ? '' : `<div class="chat-quick-row" role="group" aria-label="Quick actions">
+      <button type="button" class="chat-qa-chip" data-qa="cast-script" title="Create Character and Location bible rows from script speakers and scene headings">Build cast from script</button>
+      <button type="button" class="chat-qa-chip" data-qa="sync-cards" title="Fix Scene References character cards on the active scene canvas to actual scene cast">Sync cast cards on canvas</button>
+      <button type="button" class="chat-qa-chip" data-qa="sync-cut" title="Non-destructively sync the active scene's cut in the timeline">Sync scene cut</button>
+      <button type="button" class="chat-qa-chip" data-qa="continuity" title="Open Continuity & 180° Axis report">Check continuity</button>
+      <button type="button" class="chat-qa-chip" data-qa="plan-shots" title="Ask Director to plan shots for this scene">Plan shots</button>
+      <button type="button" class="chat-qa-chip" data-qa="make-frames" title="Ask Director to make storyboard frames">Make frames</button>
+    </div>`;
   return `<div id="chat-composer-zone" class="ag-composer-zone ${isSide ? 'flick-side-input' : 'chat-input-area'}">
+    ${quickChipsHtml}
     <div id="chat-chips-strip" class="ag-chips-strip"></div>
     ${changeStyleMode ? changeStyleBannerHtml() : ''}
     <div class="chat-box ${isSide ? 'flick-chat-box' : ''}">
@@ -326,6 +336,58 @@ function bindStyleModeControls() {
     e.stopPropagation();
     openExploreStylesModal({ projectId: S.projectId, onApplied: async () => { toast('Project style updated'); } });
   };
+}
+
+async function runQuickAction(kind, btn) {
+  if (!S.projectId && kind !== 'continuity') { toast('Open a project first', true); return; }
+  const setBusy = (on) => { if (btn) { btn.disabled = on; btn.classList.toggle('busy', on); } };
+  if (kind === 'cast-script') {
+    setBusy(true);
+    try {
+      const r = await api(`/api/v1/projects/${S.projectId}/bootstrap-from-script`, 'POST', { create_props: false });
+      toast(r.message || `Cast & locations ready: ${r.characters_created || 0} new characters, ${r.locations_created || 0} new locations`, false, 6000);
+      if (window.__appActions && window.__appActions.refreshBundle) await window.__appActions.refreshBundle();
+      else S.bundle = await api(`/api/v1/projects/${S.projectId}`);
+      window.dispatchEvent(new CustomEvent('flick:refresh-canvas'));
+    } catch (e) { toast(e.message || 'Cast bootstrap failed', true, 5000); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (kind === 'sync-cards') {
+    if (!S.activeSceneId) { toast('Select an active scene first', true); return; }
+    setBusy(true);
+    try {
+      await api(`/api/v1/scenes/${S.activeSceneId}/sync-reference-cards`, 'POST');
+      toast('Updated scene reference cards to actual scene cast');
+      window.dispatchEvent(new CustomEvent('flick:refresh-canvas'));
+      if (window.__appActions && window.__appActions.triggerPoll) window.__appActions.triggerPoll();
+    } catch (e) { toast(e.message || 'Could not sync cast cards', true, 5000); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (kind === 'sync-cut') {
+    if (!S.activeSceneId) { toast('Select an active scene first', true); return; }
+    setBusy(true);
+    try {
+      const r = await api(`/api/v1/projects/${S.projectId}/timeline/sync`, 'POST', {
+        scope: 'scene', scope_id: S.activeSceneId, use_sketches: true, include_manually_trimmed_media: false,
+      });
+      toast(`Cut synced: ${r.updated || 0} updated, ${r.added || 0} added — manual tracks kept${r.skipped_manual ? ` (${r.skipped_manual} manual skipped)` : ''}`, false, 5500);
+    } catch (e) { toast(e.message || 'Could not sync scene cut', true, 5000); }
+    finally { setBusy(false); }
+    return;
+  }
+  if (kind === 'continuity') {
+    try {
+      const m = await import('./scene_manager.js');
+      await m.openContinuityModalV2();
+    } catch {
+      if (window.__appActions && window.__appActions.openContinuityModal) await window.__appActions.openContinuityModal();
+    }
+    return;
+  }
+  if (kind === 'plan-shots') { await sendChatText('Plan shots for this scene'); return; }
+  if (kind === 'make-frames') { await sendChatText('Make storyboard frames'); return; }
 }
 
 function approvalModeOpts(mode) {
@@ -552,6 +614,9 @@ function bindDockEvents(dock) {
     openMentionMenu(ta, '', pos);
   };
   bindStyleModeControls();
+  dock.querySelectorAll('[data-qa]').forEach(btn => {
+    btn.onclick = (e) => { e.stopPropagation(); runQuickAction(btn.dataset.qa, btn).catch(err => toast(err.message || 'Quick action failed', true, 4500)); };
+  });
   const mb = document.getElementById('chat-memory-btn');
   if (mb) mb.onclick = (e) => {
     e.stopPropagation();
@@ -850,8 +915,9 @@ function drawMessages(forceScroll) {
     if (lnk) {
       const m = msgMap.get(lnk.dataset.mid);
       if (!m) return;
-      const l = (parseMeta(m).links || [])[parseInt(lnk.dataset.lnkIdx, 10)];
-      if (l) handleMetaLink(l);
+      const mm = parseMeta(m);
+      const l = (mm.links || [])[parseInt(lnk.dataset.lnkIdx, 10)];
+      if (l) handleMetaLink(l, mm).catch(e => toast(e.message || 'Could not open link', true, 4500));
       return;
     }
     const pillBtn = e.target.closest('[data-pill-i]');
@@ -970,30 +1036,46 @@ export async function locateNodeOnCanvas(nodeId, sceneId = '', canvasId = '') {
   window.dispatchEvent(new CustomEvent('flick:locate-node', { detail }));
 }
 
-function handleMetaLink(l) {
+async function handleMetaLink(l, meta = {}) {
   const kind = l.kind || '';
-  if (kind === 'storyboard') window.__appActions?.switchTab('storyboard');
-  else if (kind === 'editor') window.__appActions?.switchTab('editor');
-  else if (kind === 'continuity') window.__appActions?.openContinuityModal();
-  else if (kind === 'story') {
-    if (l.id && scenesList().some(s => s.id === l.id)) S.activeSceneId = l.id;
-    window.__appActions?.switchTab('story');
-  } else if (kind === 'node') locateNodeOnCanvas(l.id, l.scene_id || '', '');
-  else if (kind === 'shot') {
+  const sceneId = l.scene_id || l.sceneId || (l.id && scenesList().some(s => s.id === l.id) ? l.id : '');
+  const shotId = l.shot_id || l.shotId || '';
+  const timelineKey = l.timeline_key || l.timelineKey || (meta && meta.timeline_key) || '';
+  if (kind === 'storyboard') {
+    if (sceneId) await openSceneInStoryboard(sceneId, shotId);
+    else await window.__appActions?.switchTab('storyboard');
+  } else if (kind === 'editor') {
+    const m = await import('./views_editor.js');
+    if (typeof m.openEditorWithTimelineKey === 'function') {
+      await m.openEditorWithTimelineKey(timelineKey || '', 'scene', sceneId || l.id || '');
+    } else {
+      if (S.tab !== 'editor') await window.__appActions?.switchTab('editor');
+      const key = timelineKey || (sceneId ? `scene:${sceneId}` : '');
+      if (key && typeof m.loadTimeline === 'function') { await m.loadTimeline(key); await m.renderEditorView(); }
+    }
+    if (S.tab !== 'editor') await window.__appActions?.switchTab('editor');
+  } else if (kind === 'continuity') {
+    window.__appActions?.openContinuityModal();
+  } else if (kind === 'story') {
+    if (sceneId) await openSceneInStory(sceneId, l.line_id || '');
+    else await window.__appActions?.switchTab('story');
+  } else if (kind === 'node') {
+    await locateNodeOnCanvas(l.id, sceneId || l.scene_id || '', '');
+  } else if (kind === 'shot') {
     const sv = (S.sbShots || []).find(s => (s.row || s).id === l.id);
-    const scid = (sv && (sv.row || sv).scene_id) || l.scene_id || '';
-    if (scid) { S.activeSceneId = scid; window.__appActions?.openScene(scid); }
-    else window.__appActions?.switchTab('storyboard');
-  } else if (kind === 'bibles') window.__appActions?.switchTab('bibles');
-  else if (kind === 'library') window.__appActions?.switchTab('library');
-  else if (kind === 'studio') window.__appActions?.switchTab('studio');
-  else if (kind === 'audio') window.__appActions?.switchTab('audio');
+    const scid = sceneId || (sv && (sv.row || sv).scene_id) || '';
+    if (scid) await openSceneInCanvas({ sceneId: scid, shotId: shotId || l.id || '' });
+    else await window.__appActions?.switchTab('storyboard');
+  } else if (kind === 'bibles') await window.__appActions?.switchTab('bibles');
+  else if (kind === 'library') await window.__appActions?.switchTab('library');
+  else if (kind === 'studio') await window.__appActions?.switchTab('studio');
+  else if (kind === 'audio') await window.__appActions?.switchTab('audio');
   else if (kind === 'scene' || kind === 'canvas') {
-    if (l.id) S.activeSceneId = l.id;
-    window.__appActions?.openScene(l.id || S.activeSceneId);
+    if (sceneId) await openSceneInCanvas({ sceneId, shotId });
+    else await window.__appActions?.switchTab('canvas');
   } else {
-    if (l.id) S.activeSceneId = l.id;
-    window.__appActions?.openScene(l.id || S.activeSceneId);
+    if (sceneId) await openSceneInCanvas({ sceneId, shotId });
+    else if (l.id) window.__appActions?.openScene(l.id);
   }
 }
 
@@ -1030,10 +1112,13 @@ function drawInlineApproval(el, av) {
     return;
   }
   const items = av.items || [];
+  const modelOk = (it) => { const m = (S.models || []).find(x => x.id === it.model); return !!(m && m.available); };
+  const anyUnavail = items.some(it => it.checked !== false && !modelOk(it));
   el.innerHTML = `
     <div class="approval-head"><span>Staged generation (${items.length})</span><span class="mono" style="font-size:11px">${esc(formatMoneyMicros(Number(av.row.est_cost_cents || items.reduce((s, i) => s + i.est_cost_cents, 0)) * 10000))}</span></div>
-    ${items.slice(0, 7).map(it => `<label class="appr-item"><input type="checkbox" data-ia-chk="${esc(it.gen_id)}" ${it.checked ? 'checked' : ''}><span style="flex:1">${esc(it.label || it.kind)}</span><span class="muted mono" style="font-size:10px">${esc(it.model)}</span></label>`).join('')}
+    ${items.slice(0, 7).map(it => `<label class="appr-item"><input type="checkbox" data-ia-chk="${esc(it.gen_id)}" ${it.checked ? 'checked' : ''}><span style="flex:1">${esc(it.label || it.kind)}</span>${!modelOk(it) ? '<span class="badge" style="background:#fef3c7;color:#92400e;font-size:9.5px" title="Model needs API keys or endpoint setup — click Edit models…">model unavailable</span>' : ''}<span class="muted mono" style="font-size:10px">${esc(it.model)}</span></label>`).join('')}
     ${items.length > 7 ? `<div class="muted" style="font-size:10.5px;padding-top:4px">+${items.length - 7} more in full review</div>` : ''}
+    ${anyUnavail ? '<div style="font-size:10.5px;color:#92400e;margin-top:5px">Some selected items use unavailable models — use Edit models… to choose available ones.</div>' : ''}
     <div style="display:flex;gap:6px;margin-top:9px;justify-content:flex-end">
       <button class="btn ghost sm" data-ia-review="${esc(av.row.id)}">Edit models…</button>
       <button class="btn primary sm" data-ia-run="${esc(av.row.id)}">Run selected</button>
@@ -1046,10 +1131,18 @@ async function runInlineApproval(aid, el) {
   if (!cached) { openApprovalsModal(aid); return; }
   const items = cached.items || [];
   const checkedIds = new Set(Array.from(el.querySelectorAll('[data-ia-chk]:checked')).map(c => c.dataset.iaChk));
-  const decisions = items.map(it => {
-    const sel = modelSelectionForItem(it);
-    return { gen_id: it.gen_id, checked: checkedIds.has(it.gen_id), model: sel.selected, prompt: it.prompt || '' };
+  const badItem = items.find(it => {
+    if (!checkedIds.has(it.gen_id)) return false;
+    const m = (S.models || []).find(x => x.id === it.model);
+    return !m || !m.available;
   });
+  if (badItem) {
+    toast(`Model "${badItem.model || 'unset'}" on ${badItem.label || 'a selected item'} is unavailable — use Edit models… to choose an available model`, true, 5500);
+    return;
+  }
+  const decisions = items.map(it => ({
+    gen_id: it.gen_id, checked: checkedIds.has(it.gen_id), model: it.model || '', prompt: it.prompt || '',
+  }));
   try {
     await api(`/api/v1/approvals/${aid}/decide`, 'POST', { decisions, skip_all: false });
     await afterApprovalDecided(aid, false);
@@ -1093,28 +1186,24 @@ let approvalModalIdx = 0;
 let approvalModalBusy = false;
 
 export async function openApprovalsModal(approvalId = '') {
-  let views = [];
   try {
-    if (approvalId) {
-      const one = await api(`/api/v1/approvals/${approvalId}`);
-      if (one && one.row && one.row.status === 'pending') views = [one];
-    } else {
-      const res = await api(`/api/v1/projects/${S.projectId}/approvals?pending=1`);
-      views = Array.isArray(res) ? res : [];
-    }
-  } catch (e) { toast(e.message, true); return; }
-  if (!views.length) {
-    toast(approvalId ? 'This approval batch was already resolved' : 'No pending approvals — batches will run automatically per policy');
-    return;
-  }
-  approvalModalViews = views;
-  approvalModalIdx = 0;
-  openModal(`Pending Approvals (${views.length})`, `<div id="ag-appr-modal-body"></div>`, `
-    <span class="mono" id="appr-total" style="margin-right:auto;font-size:12px;color:var(--text-1)"></span>
-    <button class="btn ghost" id="appr-skip-all">Skip all</button>
-    <button class="btn primary" id="appr-run-sel">Run selected</button>
-  `, 'wide');
-  renderApprovalModalBatch();
+    const m = await import('./director_review.js');
+    await m.openDirectorReview({
+      approvalId: approvalId || '',
+      title: 'Approvals',
+      onDone: async () => {
+        if (approvalId) delete approvalDetailCache[approvalId];
+        try { S.approvals = await api(`/api/v1/projects/${S.projectId}/approvals?pending=1`); } catch {}
+        lastBadgeCount = -1;
+        updateApprovalBadges();
+        document.querySelectorAll('.approval-card[data-appr-id]').forEach(el => {
+          const aid = el.dataset.apprId;
+          delete approvalDetailCache[aid];
+          hydrateInlineApproval(el, aid).catch(() => {});
+        });
+      },
+    });
+  } catch (e) { toast(e.message || 'Could not open approvals', true, 5000); }
 }
 
 function renderApprovalModalBatch() {

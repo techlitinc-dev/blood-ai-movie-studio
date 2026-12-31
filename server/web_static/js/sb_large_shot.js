@@ -4,6 +4,7 @@ import { showExtMenu, closeExtMenus, downloadUrl, downloadTextFile } from './ui_
 import { stageItemsModal, submitStageBatch, loadAllGensCache, findGenForTake, defaultModelId, modelOptionsHtml, ensureModelsLoaded, modelKindForStageKind, stageVideoDurationsHtml } from './sb_stage.js';
 import { openVideoGuide } from './video_guide.js';
 import { modelCostRangeLabel, formatMoneyMicros, estimateModelCostMicros, videoDurationsFor, videoUnavailableReason } from './cv_image_studio.js';
+import { openSceneInCanvas } from './scene_links.js';
 
 let ls = null;
 let hooks = { onClose: null, getOrderedShots: null, getScenes: null };
@@ -97,13 +98,12 @@ function selKindForTake(t) {
   return t.kind === 'video' ? 'video' : (t.kind === 'sketch' ? 'sketch' : 'frame');
 }
 function isTakeInUse(t, r) {
-  if (!t) return false;
-  if (t.in_use === 1 || t.in_use === true) return true;
-  if (!r) return false;
+  if (!t || !r) return false;
   const k = selKindForTake(t);
-  if (k === 'video') return !!r.video_take_id && r.video_take_id === t.id;
-  if (k === 'sketch') return !!r.sketch_take_id && r.sketch_take_id === t.id;
-  return !!r.frame_take_id && r.frame_take_id === t.id;
+  const slotId = k === 'video' ? r.video_take_id : (k === 'sketch' ? r.sketch_take_id : r.frame_take_id);
+  const hasSlotPtrs = r.frame_take_id !== undefined || r.video_take_id !== undefined || r.sketch_take_id !== undefined;
+  if (slotId || hasSlotPtrs) return !!slotId && slotId === t.id;
+  return t.in_use === 1 || t.in_use === true;
 }
 
 function takeStatusBadge(t) {
@@ -380,9 +380,9 @@ function bindShellEvents() {
         const r = ls.sv && ls.sv.row;
         if (!r) return;
         const sid = r.scene_id;
+        const shotId = ls.shotId || '';
         closeLargeShot();
-        if (window.__appActions && window.__appActions.openScene) window.__appActions.openScene(sid);
-        else window.__appActions.switchTab('canvas');
+        openSceneInCanvas(sid, shotId);
       } else if (act === 'stage-frame') {
         if (!ls.sv) return;
         const r = ls.sv.row;
@@ -397,7 +397,8 @@ function bindShellEvents() {
 
 function takesSignature() {
   if (!ls) return '';
-  return `${ls.selectedTakeId}|${ls.kindFilter}|${ls.sv ? ls.sv.takes_count : 0}|` + ls.takes.map(t => `${t.id}:${t.status}:${t.in_use}:${t.asset_path}:${t.thumb_path}:${t.progress || ''}`).join(',');
+  const r = (ls.sv && ls.sv.row) || {};
+  return `${ls.selectedTakeId}|${r.frame_take_id || ''}:${r.video_take_id || ''}:${r.sketch_take_id || ''}|${ls.kindFilter}|${ls.sv ? ls.sv.takes_count : 0}|` + ls.takes.map(t => `${t.id}:${t.status}:${t.in_use}:${t.asset_path}:${t.thumb_path}:${t.progress || ''}`).join(',');
 }
 
 function renderFilmstripIfChanged(forceScroll) {
@@ -589,7 +590,7 @@ function renderUnderstage() {
   const t = selectedTake();
   const d = currentStageDescriptor();
   const metaTake = (d && d.take && isVideoTake(d.take)) ? d.take : (t && isVideoTake(t) ? t : null);
-  const showInUse = ls.tab === 'takes' ? (t && isTakeInUse(t, r)) : (r.video_take_id || r.frame_take_id || r.sketch_take_id || ls.takes.some(x => x.in_use === 1));
+  const showInUse = ls.tab === 'takes' ? (t && isTakeInUse(t, r)) : (r.video_take_id || r.frame_take_id || r.sketch_take_id || ls.takes.some(x => isTakeInUse(x, r)));
   el.innerHTML = `
     <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;width:100%">
       <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -918,10 +919,18 @@ async function refreshLsAfterDelay(ms = 450) {
 async function selectTakeForShot(t) {
   if (!ls || !t) return;
   try {
-    const sv = await api(`/api/v1/shots/${ls.shotId}/select-take`, 'POST', { kind: selKindForTake(t), take_id: t.id });
+    const kind = selKindForTake(t);
+    const sv = await api(`/api/v1/shots/${ls.shotId}/select-take`, 'POST', { kind, take_id: t.id, lock: true, reassign: false });
     ls.sv = sv;
+    if (ls.sv && ls.sv.row) {
+      if (kind === 'video') ls.sv.row.video_take_id = t.id;
+      else if (kind === 'sketch') ls.sv.row.sketch_take_id = t.id;
+      else ls.sv.row.frame_take_id = t.id;
+    }
+    ls.takes.forEach(x => { if (selKindForTake(x) === kind) x.in_use = x.id === t.id ? 1 : 0; });
     syncSbShot(sv);
     toast('Take selected in use');
+    renderAllInner();
     await fetchCurrentData();
     renderAllInner();
   } catch (e) { toast(e.message, true, 5000); }

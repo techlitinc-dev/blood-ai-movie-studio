@@ -198,6 +198,19 @@ priv fn oa_t_prep_job_dir(gid: str, mode: str, fixture_path: str) -> str needs {
     jd
 }
 
+priv fn oa_t_rm_project_tree(root: str, gid: str, depth: u64) -> () needs { std.sys.Fs } {
+    if depth == 0 { return }
+    let entries = std.sys.Fs.list(root) catch { _ => Vec.new() }
+    for e in entries {
+        let full = std.path.join(root, e.name)
+        if e.name.starts_with("oa_${gid}") {
+            oa_t_rm(full.clone())
+        } else {
+            oa_t_rm_project_tree(full, gid, depth - 1)
+        }
+    }
+}
+
 priv fn oa_t_cleanup_job(gid: str, script_path: str, fixture_path: str) -> () needs { std.sys.Fs, std.sys.Process } {
     let jd = "data/tmp/oa_jobs/${gid}"
     for f in [
@@ -213,6 +226,7 @@ priv fn oa_t_cleanup_job(gid: str, script_path: str, fixture_path: str) -> () ne
     oa_t_rm("data/media/oa_${gid}_thumb.png")
     oa_t_rm("data/media/oa_${gid}.jpg")
     oa_t_rm("data/media/oa_${gid}_thumb.jpg")
+    oa_t_rm_project_tree("data/media/projects", gid, 4)
     oa_t_rm("data/media/tmp/oa_raw_${gid}.bin")
     oa_t_rm(script_path)
     oa_t_rm(fixture_path)
@@ -342,16 +356,16 @@ test "OpenAI job Mode A async spawn once, non-blocking progress, native PNG loss
         let ti = oa_t_take_info(g0.take_id)?
         assert ti.status == "succeeded"
         assert ti.cost_cents == 5
-        assert ti.asset_path == "/media/oa_${gid}.png"
-        assert ti.thumb_path == "/media/oa_${gid}_thumb.png"
+        assert ti.asset_path.starts_with("/media/projects/") && ti.asset_path.ends_with("/oa_${gid}.png")
+        assert ti.thumb_path.starts_with("/media/projects/") && ti.thumb_path.ends_with("/oa_${gid}_thumb.png")
         assert ti.meta_json.contains("openai_usage_actual") && ti.meta_json.contains("req_test_123")
         assert oa_t_cost_micros(g0.take_id)? == 44370
         assert get_project(proj_id)?.spent_cents == spent0 + 5
 
-        let saved_png: Vec<u8> = std.sys.Fs.read("data/media/oa_${gid}.png") ?? Vec.new()
+        let saved_png: Vec<u8> = std.sys.Fs.read(local_path_from_url(ti.asset_path)) ?? Vec.new()
         let orig_png: Vec<u8> = std.sys.Fs.read(fixture) ?? Vec.new()
         assert saved_png.len() > 0 && oa_t_bytes_eq(saved_png, orig_png)
-        assert oa_t_exists("data/media/oa_${gid}_thumb.png")
+        assert oa_t_exists(local_path_from_url(ti.thumb_path))
 
         let echo_raw = oa_t_read_text("${jd}/echo_req.json")
         let echo_req: OpenAiWorkerReq = jdec<OpenAiWorkerReq>(echo_raw)?
@@ -389,7 +403,7 @@ test "OpenAI job JPEG output writes jpg directly and falls back to token estimat
 
         assert get_gen(gid)?.status == "succeeded"
         let ti = oa_t_take_info(g0.take_id)?
-        assert ti.asset_path == "/media/oa_${gid}.jpg" && ti.thumb_path == "/media/oa_${gid}_thumb.jpg"
+        assert ti.asset_path.starts_with("/media/projects/") && ti.asset_path.ends_with("/oa_${gid}.jpg") && ti.thumb_path.starts_with("/media/projects/") && ti.thumb_path.ends_with("/oa_${gid}_thumb.jpg")
         assert ti.meta_json.contains("openai_token_estimate_no_usage")
 
         let p_dec = jdec<StageItemIn>(g0.params_json)?
@@ -402,7 +416,7 @@ test "OpenAI job JPEG output writes jpg directly and falls back to token estimat
         let echo_req: OpenAiWorkerReq = jdec<OpenAiWorkerReq>(echo_raw)?
         assert echo_req.output_format == "jpeg" && (echo_req.output_compression ?? 0) == 95
 
-        let saved_jpg: Vec<u8> = std.sys.Fs.read("data/media/oa_${gid}.jpg") ?? Vec.new()
+        let saved_jpg: Vec<u8> = std.sys.Fs.read(local_path_from_url(ti.asset_path)) ?? Vec.new()
         let orig_jpg: Vec<u8> = std.sys.Fs.read(fixture_jpg) ?? Vec.new()
         assert oa_t_bytes_eq(saved_jpg, orig_jpg)
 

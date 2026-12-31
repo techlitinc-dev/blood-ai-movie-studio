@@ -84,6 +84,65 @@ pub fn list_folders_for_project(project_id: str) -> Vec<AssetFolderRow> needs { 
     q_all<AssetFolderRow>(sql"SELECT id, project_id, name, created_ns FROM asset_folders WHERE project_id = ${project_id} ORDER BY name ASC, id ASC")?
 }
 
+priv fn sys_folder_sanitize(raw: str) -> str {
+    let low = core.low(raw)
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    out.to_str() ?? "sys"
+}
+
+priv fn system_asset_folder_id(project_id: str, sys_key: str) -> str {
+    let sp = sys_folder_sanitize(project_id)
+    let sk = sys_folder_sanitize(sys_key)
+    let start: u64 = if sp.len() > 12 { sp.len() - 12 } else { 0 }
+    let tail = sp[start..].clone()
+    "afld_sys_${tail}_${sk}"
+}
+
+priv fn system_asset_folder_name(sys_key: str) -> str {
+    if sys_key == "uploads" { return "Uploads" }
+    if sys_key == "sheets" { return "Character Sheets" }
+    if sys_key == "refs" { return "Faces & Character Refs" }
+    if sys_key == "costumes" { return "Costumes" }
+    if sys_key == "props" { return "Props" }
+    if sys_key == "audio" { return "Audio" }
+    if sys_key == "exports" { return "Exports" }
+    sys_key.clone()
+}
+
+priv fn ensure_system_asset_folder(project_id: str, sys_key: str) -> str needs { sql.Db } fails { ApiError } {
+    let id = system_asset_folder_id(project_id, sys_key)
+    let name = system_asset_folder_name(sys_key)
+    let _ = q_exec(sql"INSERT OR IGNORE INTO asset_folders(id, project_id, name, created_ns) VALUES(${id}, ${project_id}, ${name}, 0)")?
+    id
+}
+
+priv fn asset_category_sys_key_for_take_or_kind(kind: str, model: str, label: str, prompt: str) -> str {
+    let _ = prompt
+    if kind == "audio" { return "audio" }
+    let label_low = core.low(label)
+    let model_low = core.low(model)
+    if model_low.starts_with("upload") || label.starts_with("Upload") { return "uploads" }
+    if kind == "frame" && (label_low.contains("3-panel sheet") || label_low.contains("sheet")) { return "sheets" }
+    if label_low.contains("face") { return "refs" }
+    if label_low.contains("costume") || label_low.contains("outfit") { return "costumes" }
+    if label_low.contains("prop") { return "props" }
+    ""
+}
+
+priv fn auto_file_asset_into_category(asset_id: str, project_id: str, sys_key: str) -> () needs { sql.Db } fails { ApiError } {
+    if sys_key.is_empty() { return }
+    let fid = ensure_system_asset_folder(project_id, sys_key)?
+    let _ = q_exec(sql"UPDATE reference_assets SET folder_id = ${fid} WHERE id = ${asset_id} AND folder_id = ''")?
+}
+
 pub fn strip_b64_prefix(s: str) -> str {
     if s.starts_with("data:") {
         let idx = s.find("base64,") ?? std.u64.MAX
@@ -231,33 +290,32 @@ pub fn upload_reference_asset(b: AssetUploadBody) -> AssetRow needs { sql.Db, st
     let id = new_id("as")
     let file_ext = ext_of_name(b.filename)
     let ext = if file_ext.is_empty() { if kind == "image" { "jpg" } else if kind == "video" { "mp4" } else { "wav" } } else { file_ext }
-    let orig_rel = "data/media/assets/asset_${id}.${ext}"
+    let up_cat = if kind == "audio" { "audio" } else { "uploads" }
+    let up_dir = project_media_dir(b.project_id, up_cat)?
+    let orig_rel = std.path.join(up_dir, "asset_${id}.${ext}")
     write_file_bytes(orig_rel, bytes)?
-    let url_path = "/media/assets/asset_${id}.${ext}"
+    let url_path = project_media_url_for(orig_rel)
     let size_b = bytes.len().to_i64()
     let thumb_rel = url_path.clone()
-    let thumb_disk = orig_rel.clone()
     let peaks_js = "[]"
 
     let dims = probe_media_info(orig_rel)
     let pd0 = dims.2
     if kind == "image" {
-        let th_disk = "data/media/assets/thumb_${id}.jpg"
+        let th_disk = std.path.join(up_dir, "thumb_${id}.jpg")
         let args: Vec<str> = Vec.new()
         for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", orig_rel.clone(), "-frames:v", "1", "-vf", "scale='min(1600,iw)':-2", "-q:v", "3", th_disk.clone()] { args.push(a.clone()) }
         let ok_th = run_ffmpeg_try(args)
         if ok_th {
-            thumb_disk = th_disk
-            thumb_rel = "/media/assets/thumb_${id}.jpg"
+            thumb_rel = project_media_url_for(th_disk)
         } else if ext != "jpg" && ext != "jpeg" && ext != "png" && ext != "webp" {
             thumb_rel = ""
         }
     } else if kind == "video" {
-        let th_disk = "data/media/assets/thumb_${id}.jpg"
+        let th_disk = std.path.join(up_dir, "thumb_${id}.jpg")
         let ok_p = extract_video_frame_jpg(orig_rel, th_disk, "first", 0)
         if ok_p {
-            thumb_disk = th_disk
-            thumb_rel = "/media/assets/thumb_${id}.jpg"
+            thumb_rel = project_media_url_for(th_disk)
         } else {
             thumb_rel = ""
         }
@@ -278,11 +336,11 @@ pub fn upload_reference_asset(b: AssetUploadBody) -> AssetRow needs { sql.Db, st
             remove_file_quiet_local(pcm_disk)
         }
     }
-    let _ = thumb_disk
+    let eff_folder_id = if b.folder_id.is_empty() { ensure_system_asset_folder(b.project_id, "uploads")? } else { b.folder_id.clone() }
     let row = AssetRow {
         id: id.clone(), project_id: b.project_id.clone(), kind: kind.clone(), name: b.filename.clone(),
         asset_path: url_path, thumb_path: thumb_rel, mime: mime_for_asset(b.filename, kind), width: dims.0, height: dims.1,
-        duration_ms: pd0, size_bytes: size_b, sha256: "", folder_id: b.folder_id.clone(),
+        duration_ms: pd0, size_bytes: size_b, sha256: "", folder_id: eff_folder_id,
         favorite: 0, archived: 0, saved: 0, peaks_json: peaks_js, created_ns: now_ns(),
     }
     insert_asset_row(row.clone())?
@@ -344,7 +402,7 @@ pub fn detach_take_from_shot(take_id: str) -> () needs { sql.Db, std.sys.Clock }
         let s = get_shot(t.shot_id)?
         steps.push(UndoStep { kind: "restore", table: "shots", id: s.id.clone(), data_json: jenc(s), target_rev: s.rev + 1 })
     }
-    qs.push(sql"UPDATE shots SET frame_take_id = CASE WHEN frame_take_id = ${take_id} THEN '' ELSE frame_take_id END, video_take_id = CASE WHEN video_take_id = ${take_id} THEN '' ELSE video_take_id END, sketch_take_id = CASE WHEN sketch_take_id = ${take_id} THEN '' ELSE sketch_take_id END, rev = rev + 1 WHERE frame_take_id = ${take_id} OR video_take_id = ${take_id} OR sketch_take_id = ${take_id}")
+    qs.push(sql"UPDATE shots SET frame_take_id = CASE WHEN frame_take_id = ${take_id} THEN '' ELSE frame_take_id END, lock_frame = CASE WHEN frame_take_id = ${take_id} THEN 0 ELSE lock_frame END, video_take_id = CASE WHEN video_take_id = ${take_id} THEN '' ELSE video_take_id END, lock_video = CASE WHEN video_take_id = ${take_id} THEN 0 ELSE lock_video END, sketch_take_id = CASE WHEN sketch_take_id = ${take_id} THEN '' ELSE sketch_take_id END, lock_sketch = CASE WHEN sketch_take_id = ${take_id} THEN 0 ELSE lock_sketch END, rev = rev + 1 WHERE frame_take_id = ${take_id} OR video_take_id = ${take_id} OR sketch_take_id = ${take_id}")
     qs.push(sql"UPDATE takes SET shot_id = '', in_use = 0 WHERE id = ${take_id}")
     run_queries_tx(qs)?
     if steps.len() > 0 { let _ = save_undo_group(t.project_id, "Remove take from shot", steps)? }
@@ -524,6 +582,10 @@ pub fn save_take_as_asset_full(take_id: str, b: SaveTakeAssetBody) -> AssetRow n
         duration_ms: t.duration_ms, size_bytes: 0, sha256: "", folder_id: b.folder_id.clone(),
         favorite: 0, archived: 0, saved: 1, peaks_json: "[]", created_ns: now_ns(),
     }
-    insert_asset_row(row)?
+    insert_asset_row(row.clone())?
+    if b.folder_id.is_empty() {
+        let sys_key = asset_category_sys_key_for_take_or_kind(kind, t.model, name, t.prompt)
+        auto_file_asset_into_category(id, row.project_id, sys_key)?
+    }
     asset_select_by_id(id)?
 }

@@ -485,7 +485,8 @@ function toolbarHtml(scenesCount, shotsCount) {
     </div>
     <input type="text" class="inp sb-search-inp" id="sb-search-inp" placeholder="${isSbPaged() ? 'Search all scenes & shots…' : 'Filter shots…'}" value="${esc(sbSearch)}" title="Search description, dialogue, sound or size">
     <button type="button" class="btn ghost sm" id="sb-manage-scenes-btn" data-sb-open-manager title="Manage scenes, episodes and bulk status">Scenes</button>
-    <button type="button" class="btn sm" id="sb-plan-top-btn" title="Plan shots across all script scenes">${icon('spark', 12)} Plan shots</button>
+    <button type="button" class="btn sm" id="sb-plan-top-btn" title="Plan shots across all script scenes">${icon('spark', 12)} Plan all scenes</button>
+    <button type="button" class="btn ghost sm" id="sb-plan-scene-top-btn" title="Plan shots for the active or first visible scene">Plan scene shots</button>
     <button type="button" class="btn ghost sm" id="sb-export-top-btn" title="Export visible shots as CSV">${icon('download', 13)}</button>
     <button type="button" class="btn ghost sm" id="sb-refresh-btn" title="Refresh storyboard">${icon('undo', 13)}</button>
   </div>`;
@@ -1077,6 +1078,12 @@ function onRootClick(e) {
   }
 
   if (t.closest('#sb-plan-top-btn')) { openPlanAllModal(); return; }
+  if (t.closest('#sb-plan-scene-top-btn')) {
+    const visScenes = orderedScenes().filter(sc => !S.activeActFilter || sc.act_id === S.activeActFilter);
+    const sid = S.activeSceneId || (visScenes[0] && visScenes[0].id) || (orderedScenes()[0] && orderedScenes()[0].id) || '';
+    openPlanModal(sid);
+    return;
+  }
   if (t.closest('#sb-export-top-btn')) { exportShotsCsv(visibleShotIds()); return; }
   if (t.closest('#sb-refresh-btn')) {
     const wasPaged = sbLastPaged;
@@ -1688,7 +1695,7 @@ function openSceneMenu(x, y, sid) {
     { label: 'Plan shots with Director…', icon: 'spark', action: () => openPlanModal(sid) },
     { label: '+ Add shot', icon: 'plus', action: () => { const l = shotsInScene(sid); addShotToScene(sid, l.length ? l[l.length - 1].row.id : '', {}, true); } },
     { label: 'Make storyboard frames', icon: 'image', action: () => makeSceneStoryboard(sid) },
-    { label: 'Open scene canvas', icon: 'canvas', action: () => { if (window.__appActions && window.__appActions.openScene) window.__appActions.openScene(sid); } },
+    { label: 'Open scene canvas', icon: 'canvas', action: () => { openSceneInCanvas(sid); } },
     { divider: true },
     { label: 'Expand all scenes', action: () => { collapsedScenes.clear(); renderTableArea(); } },
     { label: 'Collapse all scenes', action: () => { orderedScenes().forEach(s => collapsedScenes.add(s.id)); renderTableArea(); } },
@@ -1740,6 +1747,7 @@ function openRowMenu(x, y, shotId, sceneId) {
   showExtMenu(x, y, [
     { label: 'Open shot details', icon: 'frame', action: () => openShotDetailsModal(shotId) },
     { label: 'Open takes', icon: 'layers', action: () => openTakesModal(shotId) },
+    { label: 'Open on canvas', icon: 'canvas', action: () => { openSceneInCanvas(sceneId || (sv.row && sv.row.scene_id) || '', shotId); } },
     { divider: true },
     { label: 'Insert shot above', icon: 'plus', action: insertAbove },
     { label: 'Insert shot below', icon: 'plus', action: insertBelow },
@@ -1969,7 +1977,7 @@ export function openPlanModal(sid, onDone) {
       Replace existing ${existingCount} shots (undoable) — planned shots will atomically replace this scene's current shots. Press Ctrl+Z to undo.
     </div>
     <label style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:12.5px;color:#333;cursor:pointer">
-      <input type="checkbox" class="sb-check" id="sb-plan-make-frames"> Also stage storyboard frames for the planned shots
+      <input type="checkbox" class="sb-check" id="sb-plan-make-frames"> Also stage storyboard frames for the newly planned shots
     </label>
     <div class="muted" style="font-size:11.5px;margin-top:8px;line-height:1.5">The film-literate planner reads script beats, dialogue and action and lays out coverage with lens, angle, lighting and sound. Storyboard frames follow your approval policy.</div>
   `, `<button type="button" class="btn ghost" id="sb-plan-cancel">Cancel</button><button type="button" class="btn primary sb-btn-dark" id="sb-plan-go">Plan shots</button>`, 'wide light-modal sb-light-modal');
@@ -2015,7 +2023,7 @@ export function openPlanModal(sid, onDone) {
   };
 }
 
-function openPlanAllModal(preset = null) {
+export function openPlanAllModal(preset = null) {
   const scenes = orderedScenes();
   const p = preset || {};
   const initMode = p.mode || 'append';

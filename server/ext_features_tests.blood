@@ -88,6 +88,10 @@ test "text note prompt link syncs staged generation until Disconnect" {
     provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
         run_migrations()?
         let p = create_project_with_structure(CreateProjectBody { name: "Note Prompt Film", act_mode: "preset3" })?
+        let dpn = load_director_prefs(p.id)?
+        dpn.approve_free_local = false
+        save_director_prefs(p.id, dpn)?
+        let _ = q_exec(sql"UPDATE projects SET approval_mode = 'manual' WHERE id = ${p.id}")?
         let acts = list_acts(p.id)?
         let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. PIER - DUSK" }, Vec.new())?
         let cv = get_canvas_by_scene(sc.id)?
@@ -354,6 +358,9 @@ test "run-panel auto-inserts wired image nodes into refs, dedups, and avoids dup
         run_migrations()?
         let p = create_project_with_structure(CreateProjectBody { name: "Wire Ref Auto Film", act_mode: "preset3" })?
         let _ = q_exec(sql"UPDATE projects SET approval_mode = 'manual' WHERE id = ${p.id}")?
+        let test_prefs = load_director_prefs(p.id)?
+        test_prefs.approve_free_local = false
+        save_director_prefs(p.id, test_prefs)?
         let acts = list_acts(p.id)?
         let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. STUDIO - DAY" }, Vec.new())?
         let cv = get_canvas_by_scene(sc.id)?

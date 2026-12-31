@@ -1,5 +1,15 @@
 namespace server
 
+@derive(std.Json)
+priv struct AutoEditSyncRouteBody {
+    pub project_id: str = "",
+    pub timeline_key: str = "",
+    pub scope: str = "scene",
+    pub scope_id: str = "",
+    pub use_sketches: bool = true,
+    pub mode: str = "rebuild",
+}
+
 pub fn route_c(mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } {
     route_c_inner(mut req) catch { e => http.Response.json(e.status, e) }
 }
@@ -48,8 +58,8 @@ fn route_c_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
         return ok_json(get_timeline_payload(key)?)
     }
     if rid == 204 {
-        let b = req_json<AutoEditRouteBody>(req)?
-        let ab = AutoEditBody { scope: b.scope.clone(), scope_id: b.scope_id.clone(), use_sketches: b.use_sketches }
+        let b = req_json<AutoEditSyncRouteBody>(req)?
+        let ab = AutoEditBody { scope: b.scope.clone(), scope_id: b.scope_id.clone(), use_sketches: b.use_sketches, mode: b.mode.clone() }
         let key = if b.timeline_key.is_empty() { timeline_key_str(b.scope, b.scope_id) } else { b.timeline_key }
         return ok_json(auto_edit_timeline_full(key, ab, b.project_id)?)
     }

@@ -1,0 +1,454 @@
+namespace server
+
+@derive(std.Json)
+priv struct CanonRefItem {
+    pub path: str = "",
+    pub role: str = "character",
+    pub label: str = "",
+    pub character_id: str = "",
+    pub locked: bool = false,
+}
+
+@derive(std.Json)
+priv struct DirectorPrefs {
+    pub character_lock: bool = true,
+    pub auto_select_new_takes: bool = false,
+    pub keep_chat_open: bool = true,
+    pub approve_free_local: bool = true,
+    pub auto_refine_before_generate: bool = false,
+    pub max_auto_batch: i64 = 4,
+    pub max_auto_cost_cents: i64 = 200,
+    pub ask_for_videos: bool = true,
+    pub overcap_to_approval: bool = true,
+    pub max_autopilot_batch: i64 = 12,
+    pub view_mode: str = "full",
+}
+
+@derive(sql.Row)
+priv struct CanonLockRow {
+    pub locked: i64,
+}
+
+@derive(sql.Row)
+priv struct CanonCharProjRow {
+    pub project_id: str,
+}
+
+@derive(sql.Row)
+priv struct CanonAssetPathRow {
+    pub asset_path: str,
+}
+
+@derive(sql.Row)
+priv struct CanonBodyRefRow {
+    pub body_ref_path: str,
+}
+
+@derive(sql.Row)
+priv struct CanonCostumeIdRow {
+    pub costume_id: str,
+}
+
+@derive(sql.Row)
+priv struct CanonActIdRow {
+    pub act_id: str,
+}
+
+@derive(sql.Row)
+priv struct CanonSpeakerRow {
+    pub speaker: str,
+}
+
+@derive(sql.Row)
+priv struct CanonCharIdRow {
+    pub character_id: str,
+}
+
+priv fn load_director_prefs(project_id: str) -> DirectorPrefs needs { sql.Db } fails { ApiError } {
+    let raw = get_kv("director_prefs_${project_id}")?
+    let p: DirectorPrefs = if raw.is_empty() { DirectorPrefs {} } else { jdec<DirectorPrefs>(raw) catch { _ => DirectorPrefs {} } }
+    if p.max_auto_batch < 1 { p.max_auto_batch = 1 }
+    if p.max_autopilot_batch < 1 { p.max_autopilot_batch = 1 }
+    p
+}
+
+priv fn save_director_prefs(project_id: str, p: DirectorPrefs) -> () needs { sql.Db } fails { ApiError } {
+    put_kv("director_prefs_${project_id}", jenc(p))?
+}
+
+priv fn character_canon_locked(character_id: str) -> bool needs { sql.Db } fails { ApiError } {
+    let row = q_opt<CanonLockRow>(sql"SELECT locked FROM character_canon WHERE character_id = ${character_id}")?
+    match row {
+        .Some(r) => r.locked != 0,
+        .None => true,
+    }
+}
+
+priv fn set_character_canon_lock_full(character_id: str, locked: bool) -> () needs { sql.Db } fails { ApiError } {
+    let crow = q_opt<CanonCharProjRow>(sql"SELECT project_id FROM characters WHERE id = ${character_id}")?
+    let pid = match crow {
+        .Some(r) => r.project_id.clone(),
+        .None => "",
+    }
+    let li: i64 = if locked { 1 } else { 0 }
+    let _ = q_exec(sql"INSERT INTO character_canon(character_id, project_id, locked) VALUES(${character_id}, ${pid}, ${li}) ON CONFLICT(character_id) DO UPDATE SET locked = excluded.locked")?
+}
+
+priv fn set_character_body_ref_full(character_id: str, body_ref_path: str) -> () needs { sql.Db } fails { ApiError } {
+    let crow = q_opt<CanonCharProjRow>(sql"SELECT project_id FROM characters WHERE id = ${character_id}")?
+    let pid = match crow {
+        .Some(r) => r.project_id.clone(),
+        .None => "",
+    }
+    let _ = q_exec(sql"INSERT INTO character_canon(character_id, project_id, body_ref_path, body_ref_kind) VALUES(${character_id}, ${pid}, ${body_ref_path}, 'body') ON CONFLICT(character_id) DO UPDATE SET body_ref_path = ${body_ref_path}, body_ref_kind = 'body'")?
+}
+
+priv fn canonical_face_for_character(c: CharacterRow) -> str needs { sql.Db } fails { ApiError } {
+    if !c.face_path.trim().is_empty() { return c.face_path.clone() }
+    let row = q_opt<CanonAssetPathRow>(sql"SELECT asset_path FROM character_refs WHERE character_id = ${c.id} AND kind = 'face_closeup' ORDER BY created_ns DESC LIMIT 1")?
+    match row {
+        .Some(r) => {
+            if !r.asset_path.trim().is_empty() { r.asset_path.clone() } else { "" }
+        },
+        .None => "",
+    }
+}
+
+priv fn canonical_body_for_character(c: CharacterRow) -> str needs { sql.Db } fails { ApiError } {
+    let crow = q_opt<CanonBodyRefRow>(sql"SELECT body_ref_path FROM character_canon WHERE character_id = ${c.id}")?
+    match crow {
+        .Some(r) => {
+            if !r.body_ref_path.trim().is_empty() { return r.body_ref_path.clone() }
+        },
+        .None => (),
+    }
+    let ref_row = q_opt<CanonAssetPathRow>(sql"SELECT asset_path FROM character_refs WHERE character_id = ${c.id} AND kind = 'body' ORDER BY created_ns DESC LIMIT 1")?
+    match ref_row {
+        .Some(r) => {
+            if !r.asset_path.trim().is_empty() { r.asset_path.clone() } else { "" }
+        },
+        .None => "",
+    }
+}
+
+priv fn effective_costume_for_scene(scene_id: str, character_id: str, act_id: str) -> Option<CostumeRow> needs { sql.Db } fails { ApiError } {
+    if !scene_id.is_empty() {
+        let sw = q_opt<CanonCostumeIdRow>(sql"SELECT costume_id FROM scene_wardrobe WHERE scene_id = ${scene_id} AND character_id = ${character_id}")?
+        match sw {
+            .Some(r) => {
+                if !r.costume_id.is_empty() {
+                    let cos = q_opt<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE id = ${r.costume_id}")?
+                    if cos.is_some() { return cos }
+                }
+            },
+            .None => (),
+        }
+    }
+    let eff_act = if !act_id.is_empty() {
+        act_id.clone()
+    } else if !scene_id.is_empty() {
+        let sc = q_opt<CanonActIdRow>(sql"SELECT act_id FROM scenes WHERE id = ${scene_id}")?
+        match sc {
+            .Some(r) => r.act_id.clone(),
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    if !eff_act.is_empty() {
+        let wd = q_opt<CanonCostumeIdRow>(sql"SELECT costume_id FROM wardrobe WHERE act_id = ${eff_act} AND character_id = ${character_id}")?
+        match wd {
+            .Some(r) => {
+                if !r.costume_id.is_empty() {
+                    let cos = q_opt<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE id = ${r.costume_id}")?
+                    if cos.is_some() { return cos }
+                }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn effective_costume_prompt_for_scene(scene_id: str, character_id: str, act_id: str) -> str needs { sql.Db } fails { ApiError } {
+    match effective_costume_for_scene(scene_id, character_id, act_id)? {
+        .Some(cos) => cos.prompt.clone(),
+        .None => "",
+    }
+}
+
+priv fn set_scene_wardrobe_full(scene_id: str, character_id: str, costume_id: str) -> () needs { sql.Db } fails { ApiError } {
+    if costume_id.trim().is_empty() {
+        let _ = q_exec(sql"DELETE FROM scene_wardrobe WHERE scene_id = ${scene_id} AND character_id = ${character_id}")?
+        return
+    }
+    let cos = q_opt<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE id = ${costume_id}")?
+    if cos.is_none() {
+        fail api_err(404, "costume_not_found", "Costume ${costume_id} was not found")
+    }
+    let _ = q_exec(sql"INSERT INTO scene_wardrobe(scene_id, character_id, costume_id) VALUES(${scene_id}, ${character_id}, ${costume_id}) ON CONFLICT(scene_id, character_id) DO UPDATE SET costume_id = ${costume_id}")?
+}
+
+priv fn canon_word_boundary_ok(b: u8) -> bool {
+    if b >= 128u8 { return false }
+    if b >= 65u8 && b <= 90u8 { return false }
+    if b >= 97u8 && b <= 122u8 { return false }
+    if b >= 48u8 && b <= 57u8 { return false }
+    if b == 95u8 { return false }
+    true
+}
+
+priv fn word_boundary_match(hay_lower: str, needle_lower: str) -> bool {
+    if needle_lower.is_empty() || hay_lower.is_empty() { return false }
+    let cursor: u64 = 0
+    while cursor < hay_lower.len() {
+        let pos = hay_lower.find_from(needle_lower, cursor) ?? std.u64.MAX
+        if pos == std.u64.MAX { return false }
+        let end = pos + needle_lower.len()
+        if end <= hay_lower.len() {
+            let before_ok = pos == 0 || canon_word_boundary_ok(hay_lower.byte(pos - 1))
+            let after_ok = end == hay_lower.len() || canon_word_boundary_ok(hay_lower.byte(end))
+            if before_ok && after_ok { return true }
+        }
+        cursor = pos + 1
+    }
+    false
+}
+
+priv fn canon_first_token(text: str) -> str {
+    for part in text.split(" ") {
+        let t = part.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    ""
+}
+
+priv fn character_mentioned_in_text(c_name: str, text_lower: str) -> bool {
+    let full = core.low(c_name.trim())
+    if full.is_empty() { return false }
+    let hay = core.low(text_lower)
+    if word_boundary_match(hay, full) { return true }
+    let first = canon_first_token(full)
+    if first.len() >= 3 && word_boundary_match(hay, first) { return true }
+    false
+}
+
+priv fn canon_speaker_matches(c_name: str, speaker_raw: str) -> bool {
+    let cname = core.low(c_name.trim())
+    let spk = core.low(speaker_raw.trim())
+    if cname.is_empty() || spk.is_empty() { return false }
+    if spk == cname { return true }
+    let first = canon_first_token(cname)
+    if first.is_empty() { return false }
+    if spk == first { return true }
+    canon_first_token(spk) == first
+}
+
+priv fn resolve_shot_cast_characters(shot: ShotRow) -> Vec<CharacterRow> needs { sql.Db } fails { ApiError } {
+    let all_chars = q_all<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE project_id = ${shot.project_id} ORDER BY name ASC, id ASC")?
+    let manual_rows = q_all<CanonCharIdRow>(sql"SELECT character_id FROM shot_cast WHERE shot_id = ${shot.id}")?
+    if manual_rows.len() > 0 {
+        let manual_ids: Vec<str> = Vec.new()
+        for m in manual_rows { manual_ids.push(m.character_id.clone()) }
+        let out_manual: Vec<CharacterRow> = Vec.new()
+        for c in all_chars {
+            if manual_ids.contains(c.id.clone()) { out_manual.push(c.clone()) }
+        }
+        return out_manual
+    }
+    let line_ids: Vec<str> = jdec<Vec<str>>(shot.line_ids_json) catch { _ => Vec.new() }
+    let speakers: Vec<str> = Vec.new()
+    for lid in line_ids {
+        if lid.is_empty() { continue }
+        let lrow = q_opt<CanonSpeakerRow>(sql"SELECT speaker FROM script_lines WHERE id = ${lid}")?
+        match lrow {
+            .Some(r) => {
+                if !r.speaker.trim().is_empty() { speakers.push(core.low(r.speaker.trim())) }
+            },
+            .None => (),
+        }
+    }
+    let hay = core.low("${shot.subject} ${shot.description} ${shot.action} ${shot.dialogue}")
+    let out: Vec<CharacterRow> = Vec.new()
+    for c in all_chars {
+        let matched = false
+        for sp in speakers {
+            if canon_speaker_matches(c.name, sp) {
+                matched = true
+                break
+            }
+        }
+        if !matched && character_mentioned_in_text(c.name, hay) {
+            matched = true
+        }
+        if matched { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn populate_shot_cast_for_scene(scene_id: str, project_id: str) -> () needs { sql.Db } fails { ApiError } {
+    let shots = q_all<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE scene_id = ${scene_id} ORDER BY film_ord ASC")?
+    for shot in shots {
+        let manual_flag = get_kv("shot_cast_manual_${shot.id}")?
+        if manual_flag == "1" { continue }
+        let cast = resolve_shot_cast_characters(shot)?
+        let _ = q_exec(sql"DELETE FROM shot_cast WHERE shot_id = ${shot.id}")?
+        for c in cast {
+            let _ = q_exec(sql"INSERT OR IGNORE INTO shot_cast(shot_id, character_id) VALUES(${shot.id}, ${c.id})")?
+        }
+    }
+}
+
+priv fn build_cast_face_refs_for_shot(shot_id: str, project_id: str, scene_id: str, act_id: str) -> Vec<CanonRefItem> needs { sql.Db } fails { ApiError } {
+    if shot_id.is_empty() { return Vec.new() }
+    let sopt = q_opt<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${shot_id}")?
+    let shot = match sopt {
+        .Some(s) => s.clone(),
+        .None => return Vec.new(),
+    }
+    let cast = resolve_shot_cast_characters(shot)?
+    let out: Vec<CanonRefItem> = Vec.new()
+    for c in cast {
+        let canon_locked = character_canon_locked(c.id)?
+        if canon_locked || !c.face_path.is_empty() {
+            let path = canonical_face_for_character(c)?
+            if !path.trim().is_empty() {
+                out.push(CanonRefItem { path: path, role: "character", label: "${c.name} (face)", character_id: c.id.clone(), locked: canon_locked })
+            }
+        }
+    }
+    out
+}
+
+priv fn build_costume_refs_for_shot(shot_id: str, project_id: str, scene_id: str, act_id: str) -> Vec<CanonRefItem> needs { sql.Db } fails { ApiError } {
+    if shot_id.is_empty() { return Vec.new() }
+    let sopt = q_opt<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${shot_id}")?
+    let shot = match sopt {
+        .Some(s) => s.clone(),
+        .None => return Vec.new(),
+    }
+    let eff_scene = if scene_id.is_empty() { shot.scene_id.clone() } else { scene_id.clone() }
+    let eff_act = if act_id.is_empty() { shot.act_id.clone() } else { act_id.clone() }
+    let cast = resolve_shot_cast_characters(shot)?
+    let out: Vec<CanonRefItem> = Vec.new()
+    for c in cast {
+        let cos_opt = effective_costume_for_scene(eff_scene, c.id, eff_act)?
+        match cos_opt {
+            .Some(cos) => {
+                if !cos.sheet_path.trim().is_empty() {
+                    out.push(CanonRefItem { path: cos.sheet_path.clone(), role: "costume", label: "${c.name} (costume)", character_id: c.id.clone(), locked: false })
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn canon_ref_priority(role: str) -> i64 {
+    if role == "base" || role == "edit_target" || role == "start_frame" { return 0 }
+    if role == "character" || role == "face" || role == "identity" { return 1 }
+    if role == "scene" || role == "environment" { return 2 }
+    if role == "costume" || role == "outfit" { return 3 }
+    if role == "style" { return 9 }
+    4
+}
+
+priv fn order_refs_for_cap(items: Vec<CanonRefItem>, max_refs: i64) -> (Vec<CanonRefItem>, Vec<CanonRefItem>) {
+    let work: Vec<CanonRefItem> = Vec.new()
+    for item in items {
+        work.push(item.clone())
+    }
+    let i: u64 = 1
+    while i < work.len() {
+        let key = work[i].clone()
+        let key_prio = canon_ref_priority(key.role)
+        let j: u64 = i
+        while j > 0 && canon_ref_priority(work[j - 1].role) > key_prio {
+            work[j] = work[j - 1].clone()
+            j -= 1
+        }
+        work[j] = key
+        i += 1
+    }
+    let deduped: Vec<CanonRefItem> = Vec.new()
+    let seen: Vec<str> = Vec.new()
+    for item in work {
+        if !item.path.is_empty() {
+            if seen.contains(item.path.clone()) { continue }
+            seen.push(item.path.clone())
+        }
+        deduped.push(item.clone())
+    }
+    let kept: Vec<CanonRefItem> = Vec.new()
+    let dropped: Vec<CanonRefItem> = Vec.new()
+    let cap: u64 = if max_refs <= 0 { 0 } else { max_refs.to_u64() }
+    let idx: u64 = 0
+    while idx < deduped.len() {
+        if idx < cap {
+            kept.push(deduped[idx].clone())
+        } else {
+            dropped.push(deduped[idx].clone())
+        }
+        idx += 1
+    }
+    (kept, dropped)
+}
+
+priv fn canon_prompt_has_piece(prompt: str, piece: str) -> bool {
+    let p = piece.trim()
+    if p.is_empty() { return false }
+    if p.len() <= 160 { return prompt.contains(p) }
+    let words: Vec<str> = Vec.new()
+    for w in p.split(" ") {
+        let wt = w.trim()
+        if !wt.is_empty() {
+            words.push(wt.clone())
+            if words.len() >= 3 { break }
+        }
+    }
+    if words.is_empty() { return false }
+    prompt.contains(std.text.join(words, " "))
+}
+
+priv fn ensure_canon_blocks_in_prompt(prompt: str, canonical_blocks: [str], costume_text: str) -> str {
+    let missing: Vec<str> = Vec.new()
+    for cb_raw in canonical_blocks {
+        let cb = cb_raw.trim()
+        if cb.is_empty() { continue }
+        if !canon_prompt_has_piece(prompt, cb) {
+            missing.push(cb.clone())
+        }
+    }
+    let ct = costume_text.trim()
+    if !ct.is_empty() && !canon_prompt_has_piece(prompt, ct) {
+        missing.push(ct.clone())
+    }
+    if missing.is_empty() { return prompt.clone() }
+    let joined_missing = std.text.join(missing, "; ")
+    "${prompt}\n\nCharacter & costume canon: ${joined_missing}; preserve exact face identity, hairstyle, skin tone and outfit consistently."
+}
+
+priv fn apply_canon_guard_to_prompt(prompt: str, shot_id: str, enabled: bool) -> str needs { sql.Db } fails { ApiError } {
+    if !enabled || shot_id.is_empty() { return prompt.clone() }
+    let sopt = q_opt<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${shot_id}")?
+    match sopt {
+        .None => prompt.clone(),
+        .Some(s) => {
+            let cast = resolve_shot_cast_characters(s)?
+            let cblocks: Vec<str> = Vec.new()
+            let cparts: Vec<str> = Vec.new()
+            for c in cast {
+                let cb = if !c.canonical_block.trim().is_empty() { c.canonical_block.clone() } else { c.appearance.clone() }
+                if !cb.trim().is_empty() { cblocks.push(cb) }
+                let cp = effective_costume_prompt_for_scene(s.scene_id, c.id, s.act_id)?
+                let cpt = cp.trim()
+                if !cpt.is_empty() && !cparts.contains(cpt.clone()) {
+                    cparts.push(cpt.clone())
+                }
+            }
+            let costume_text = std.text.join(cparts, "; ")
+            ensure_canon_blocks_in_prompt(prompt, cblocks.view_of(), costume_text)
+        },
+    }
+}

@@ -1,0 +1,168 @@
+namespace server
+
+@derive(sql.Row)
+priv struct CanonClipMetaTestRow {
+    pub take_id: str,
+}
+
+priv fn canon_test_ref(path: str, role: str, locked: bool) -> CanonRefItem {
+    CanonRefItem { path: path.clone(), role: role.clone(), label: role.clone(), character_id: "", locked }
+}
+
+test "project media slugs, folder names, safe filenames and media urls" {
+    assert project_media_slug("  The Last Ferry! ") == "the-last-ferry"
+    assert project_media_slug("A / B\\C--D") == "a-b-c-d"
+    assert project_media_slug("!!!") == "item"
+    let long_slug = project_media_slug("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu")
+    assert long_slug.len() <= 40
+    assert !long_slug.ends_with("-")
+
+    let f1 = project_media_folder_name_for_title("My Film / Part 2", "prj_aaaabbbb")
+    let f2 = project_media_folder_name_for_title("My Film / Part 2", "prj_aaaacccc")
+    assert f1 != f2
+    assert !f1.contains(" ") && !f1.contains("/") && !f1.contains("..") && !f1.contains("\\")
+    assert project_media_folder_name_for_title("Film", "ab").ends_with("_ab")
+
+    assert project_media_subfolder("costumes") == "costumes"
+    assert project_media_subfolder("unknown") == "uploads"
+    assert project_media_url_for("data/media/projects/a/b.png") == "/media/projects/a/b.png"
+    assert project_media_url_for("/media/already.png") == "/media/already.png"
+    assert project_media_url_for("other/path.png") == "other/path.png"
+
+    assert safe_media_filename("../../evil.png") == "evil.png"
+    assert safe_media_filename("..\\..\\evil.png") == "evil.png"
+    assert safe_media_filename("C:\\fakepath\\my photo.png") == "myphoto.png"
+    let dotty = safe_media_filename("...hidden..png")
+    assert !dotty.starts_with(".") && !dotty.contains("..")
+    assert safe_media_filename(".") == "image.png"
+    assert safe_media_filename("...") == "image.png"
+}
+
+test "word boundary match and character mention inference" {
+    assert !word_boundary_match("cannon", "ann")
+    assert !word_boundary_match("marianne smiled", "ann")
+    assert !word_boundary_match("ann_jones", "ann")
+    assert word_boundary_match("ann said hello", "ann")
+    assert word_boundary_match("hello, ann.", "ann")
+    assert word_boundary_match("ann", "ann")
+
+    assert !character_mentioned_in_text("Ann", "cannon fire")
+    assert character_mentioned_in_text("Ann", "then ann waved")
+    assert character_mentioned_in_text("Ada Lovelace", "ada entered the room")
+    assert character_mentioned_in_text("Ada Lovelace", "ada lovelace entered")
+    assert !character_mentioned_in_text("Jo", "jordan entered")
+}
+
+test "order_refs_for_cap prioritizes base and faces, dedupes after sort and reports drops" {
+    let items: Vec<CanonRefItem> = [
+        canon_test_ref("style1.png", "style", false),
+        canon_test_ref("base.png", "style", false),
+        canon_test_ref("cos1.png", "costume", false),
+        canon_test_ref("face1.png", "character", true),
+        canon_test_ref("face2.png", "character", true),
+        canon_test_ref("base.png", "base", true),
+        canon_test_ref("style2.png", "style", false),
+        canon_test_ref("cos2.png", "costume", false),
+        canon_test_ref("style3.png", "style", false),
+    ]
+    let (kept, dropped) = order_refs_for_cap(items, 3)
+    assert kept.len() == 3
+    assert kept[0].path == "base.png" && kept[0].role == "base"
+    assert kept[1].path == "face1.png" && kept[2].path == "face2.png"
+    assert dropped.len() == 5
+    for d in dropped {
+        assert d.path != "base.png" && d.path != "face1.png" && d.path != "face2.png"
+    }
+    let style_count: i64 = 0
+    for d in dropped {
+        if d.role == "style" { style_count += 1 }
+    }
+    assert style_count == 3
+
+    let (none_kept, all_dropped) = order_refs_for_cap(items, 0)
+    assert none_kept.is_empty()
+    assert all_dropped.len() == 8
+}
+
+test "ensure_canon_blocks_in_prompt is idempotent and DirectorPrefs JSON round-trips" {
+    let blocks = ["Red scarf and weathered grey coat", "Short cropped silver hair"].to_vec()
+    let costume = "Navy wool coat with brass buttons"
+    let once = ensure_canon_blocks_in_prompt("Medium close-up at dawn", blocks.view_of(), costume)
+    assert once.contains("Red scarf and weathered grey coat") && once.contains(costume)
+    let twice = ensure_canon_blocks_in_prompt(once, blocks.view_of(), costume)
+    assert once == twice
+    let single_block = ["Red scarf and weathered grey coat"].to_vec()
+    let already = ensure_canon_blocks_in_prompt("Shot has Red scarf and weathered grey coat and Navy wool coat with brass buttons", single_block.view_of(), costume)
+    assert already == "Shot has Red scarf and weathered grey coat and Navy wool coat with brass buttons"
+
+    let def_prefs = DirectorPrefs {}
+    let def_dec = jdec<DirectorPrefs>(jenc(def_prefs)) catch { _ => DirectorPrefs { max_auto_batch: -1 } }
+    assert def_dec.character_lock && !def_dec.auto_select_new_takes
+    assert def_dec.keep_chat_open && def_dec.approve_free_local && !def_dec.auto_refine_before_generate
+    assert def_dec.max_auto_batch == 4 && def_dec.max_auto_cost_cents == 200
+    assert def_dec.ask_for_videos && def_dec.overcap_to_approval && def_dec.max_autopilot_batch == 12
+
+    let custom_prefs = DirectorPrefs { character_lock: false, max_auto_batch: 9, max_autopilot_batch: 30 }
+    let custom_dec = jdec<DirectorPrefs>(jenc(custom_prefs)) catch { _ => DirectorPrefs {} }
+    assert !custom_dec.character_lock && custom_dec.max_auto_batch == 9 && custom_dec.max_autopilot_batch == 30
+}
+
+test "migration v14 canon body, lock and scene wardrobe resolution work in sqlite" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let pid = "p_canon_b1"
+        let aid = "a_canon_b1"
+        let scid = "sc_canon_b1"
+        let cid = "c_canon_b1"
+        let cos_act = "cos_act_b1"
+        let cos_scene = "cos_scene_b1"
+        let _ = q_exec(sql"INSERT INTO projects(id, name, logline, genre, aspect_ratio, fps, style_name, style_prompt, style_negative, lens_kit, world_summary, palette, memory_text, approval_mode, daily_cap_cents, spent_cents, active_act_id, active_scene_id, provider, image_model, video_model, rev, created_ns) VALUES(${pid}, 'Canon Film', 'log', 'noir', '2.39:1', 24, 'Noir', '', '', 'Cooke', '', '', '', 'manual', 5000, 0, '', '', 'local', 'local_cinema', 'local_cinema', 1, 0)")?
+        let _ = q_exec(sql"INSERT INTO acts(id, project_id, ord, title, logline, mood, target_minutes, rev) VALUES(${aid}, ${pid}, 1, 'Act I', '', '', 90, 1)")?
+        let _ = q_exec(sql"INSERT INTO scenes(id, project_id, act_id, ord, scene_num, heading, int_ext, location_name, location_id, time_of_day, weather, synopsis, mood, status, cont_note, rev) VALUES(${scid}, ${pid}, ${aid}, 1, 1, 'INT. CABIN - DAY', 'INT', 'Cabin', '', 'day', '', '', '', 'draft', '', 1)")?
+        let _ = q_exec(sql"INSERT INTO characters(id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev) VALUES(${cid}, ${pid}, 'Mara', 'lead', '30', '#ffffff', 'Weathered sailor', 'Red scarf and grey coat', '', '', '/media/three_panel_sheet_only.png', '', '', 1)")?
+
+        let crow = q_one<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE id = ${cid}")?
+        assert canonical_face_for_character(crow)? == ""
+        let _ = q_exec(sql"INSERT INTO character_refs(id, character_id, project_id, kind, asset_path, take_id, label, created_ns) VALUES('cr_face_old', ${cid}, ${pid}, 'face_closeup', '/media/face_old.png', '', '', 10)")?
+        let _ = q_exec(sql"INSERT INTO character_refs(id, character_id, project_id, kind, asset_path, take_id, label, created_ns) VALUES('cr_face_new', ${cid}, ${pid}, 'face_closeup', '/media/face_new.png', '', '', 20)")?
+        let _ = q_exec(sql"INSERT INTO character_refs(id, character_id, project_id, kind, asset_path, take_id, label, created_ns) VALUES('cr_body', ${cid}, ${pid}, 'body', '/media/body_gallery.png', '', '', 15)")?
+        assert canonical_face_for_character(crow)? == "/media/face_new.png"
+        assert canonical_body_for_character(crow)? == "/media/body_gallery.png"
+
+        let _ = q_exec(sql"INSERT INTO costumes(id, character_id, name, prompt, sheet_path, rev) VALUES(${cos_act}, ${cid}, 'Oilskin', 'Act oilskin coat', '/media/cos_act.png', 1)")?
+        let _ = q_exec(sql"INSERT INTO costumes(id, character_id, name, prompt, sheet_path, rev) VALUES(${cos_scene}, ${cid}, 'Sweater', 'Scene wool sweater', '/media/cos_scene.png', 1)")?
+        let _ = q_exec(sql"INSERT INTO wardrobe(act_id, character_id, costume_id) VALUES(${aid}, ${cid}, ${cos_act})")?
+        assert effective_costume_prompt_for_scene(scid, cid, "")? == "Act oilskin coat"
+
+        assert character_canon_locked(cid)?
+        set_character_canon_lock_full(cid, false)?
+        assert !character_canon_locked(cid)?
+        set_character_body_ref_full(cid, "/media/body_custom.png")?
+        assert canonical_body_for_character(crow)? == "/media/body_custom.png"
+        assert !character_canon_locked(cid)?
+        set_character_canon_lock_full(cid, true)?
+        set_character_body_ref_full(cid, "/media/body_custom2.png")?
+        assert character_canon_locked(cid)?
+        assert canonical_body_for_character(crow)? == "/media/body_custom2.png"
+
+        set_scene_wardrobe_full(scid, cid, cos_scene)?
+        let sc_cos = effective_costume_for_scene(scid, cid, "")?
+        match sc_cos {
+            .Some(c) => assert c.id == cos_scene,
+            .None => assert false,
+        }
+        assert effective_costume_prompt_for_scene(scid, cid, "")? == "Scene wool sweater"
+        set_scene_wardrobe_full(scid, cid, "")?
+        assert effective_costume_prompt_for_scene(scid, cid, "")? == "Act oilskin coat"
+
+        save_director_prefs(pid, DirectorPrefs { max_auto_batch: 0, max_autopilot_batch: -2 })?
+        let loaded = load_director_prefs(pid)?
+        assert loaded.max_auto_batch >= 1 && loaded.max_autopilot_batch >= 1
+        let defaults = load_director_prefs("p_missing_prefs")?
+        assert defaults.character_lock && defaults.max_auto_batch == 4
+
+        let _ = q_exec(sql"INSERT INTO timeline_clip_meta(clip_id, take_id, auto_managed, manually_edited) VALUES('clip_b1', 'take_b1', 1, 0)")?
+        let clip_row = q_opt<CanonClipMetaTestRow>(sql"SELECT take_id FROM timeline_clip_meta WHERE clip_id = 'clip_b1'")?
+        assert clip_row.is_some()
+    }
+}

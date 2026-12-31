@@ -1,0 +1,425 @@
+namespace server
+
+priv fn rsf_rm(path: str) -> () needs { std.sys.Fs } {
+    let _ = remove_quiet(path)
+}
+
+priv fn rsf_insert_test_pair(pid: str, model: str, prov: str, kind: str, status: str, est_cents: i64) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let gid = new_id("gn")
+    let tid = new_id("tk")
+    let now = now_ns()
+    let ar_t = if kind == "video" { "video" } else { "frame" }
+    let trow = TakeRow {
+        id: tid.clone(), project_id: pid.clone(), shot_id: "", kind: ar_t.clone(), status: status.clone(),
+        label: "RSF test", asset_path: "", thumb_path: "", prompt: "rsf prompt", negative_prompt: "",
+        seed: 11, model: model.clone(), provider: prov.clone(), cost_cents: 0, duration_ms: 5000, in_use: 0, error: "", created_ns: now,
+    }
+    let _ = q_exec(take_insert_q(trow))?
+    let params = jenc(StageItemIn { kind: ar_t, model: model.clone(), provider: prov.clone(), prompt: "rsf prompt", place_node: false })
+    let grow = GenRow {
+        id: gid.clone(), project_id: pid.clone(), scene_id: "", shot_id: "", node_id: "",
+        kind: kind.clone(), provider: prov.clone(), model: model.clone(), status: status.clone(), prompt: "rsf prompt",
+        negative_prompt: "", params_json: params, ref_paths_json: "[]", seed: 11,
+        est_cost_cents: est_cents, cost_cents: 0, provider_job_id: "", take_id: tid, error: "", progress: 0,
+        width: 1024, height: 1024, duration_ms: 5000, created_ns: now, updated_ns: now,
+    }
+    let _ = q_exec(gen_insert_q(grow))?
+    gid
+}
+
+priv fn rsf_set_pjid(gid: str, status: str, pjid: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"UPDATE generations SET status = ${status}, provider_job_id = ${pjid} WHERE id = ${gid}")?
+    let g = get_gen(gid)?
+    let _ = q_exec(sql"UPDATE takes SET status = ${status} WHERE id = ${g.take_id}")?
+}
+
+priv fn rsf_wf_row(id: str, kind: str, bindings: str, extra_json: str) -> PodWorkflowRow {
+    PodWorkflowRow {
+        id: id.clone(), name: "RSF WF ${id}", project_id: "", kind: kind.clone(), capability: "general",
+        graph_template: "{\"1\":{\"class_type\":\"Test\",\"inputs\":{\"text\":\"__FLK_STR_prompt__\"}}}",
+        bindings_json: bindings.clone(), extra_params_json: extra_json.clone(), models_json: "[]",
+        filename_aliases_json: "{}", node_packs_json: "[]", static_images_json: "[]",
+        max_refs: 2, frame_mode: "literal", enabled: 1, created_ns: 100, updated_ns: 100,
+    }
+}
+
+test "RunPod handle_gen_step_error never requeues running submitted job and backs off pre-submit retries" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "RSF Retry Film", act_mode: "preset3" })?
+        let gid_run = rsf_insert_test_pair(p.id, "black-forest-labs-flux-1-schnell", "runpod", "frame", "running", 3)?
+        rsf_set_pjid(gid_run, "running", "remote-job-abc")?
+
+        let _ = handle_gen_step_error(gid_run, api_err(502, "runpod_poll_status", "transient poll 503"))?
+        let g_run1 = get_gen(gid_run)?
+        assert g_run1.status == "running" && g_run1.provider_job_id == "remote-job-abc"
+        assert get_kv("gen_poll_next_${gid_run}")? != ""
+        assert get_kv("gen_retry_${gid_run}")? == ""
+
+        assert !is_transient_gen_err(api_err(504, "runpod_serverless_timeout", "timeout"))
+        assert !is_transient_gen_err(api_err(400, "end_frame_requires_start_frame", "end without start"))
+        assert !is_transient_gen_err(api_err(400, "end_frame_unsupported_on_workflow", "podwf end"))
+        assert is_transient_gen_err(api_err(429, "runpod_rate_limited", "429"))
+
+        let _ = handle_gen_step_error(gid_run, api_err(504, "runpod_serverless_timeout", "runpod_serverless_timeout: exceeded"))?
+        assert get_gen(gid_run)?.status == "failed"
+        assert get_kv("gen_poll_next_${gid_run}")? == ""
+
+        let gid_q = rsf_insert_test_pair(p.id, "black-forest-labs-flux-1-schnell", "runpod", "frame", "queued", 3)?
+        let now_w0 = std.time.wall_ns()
+        for attempt in 0..4 {
+            let _ = handle_gen_step_error(gid_q, api_err(502, "runpod_status", "HTTP 502 before submit"))?
+            assert get_gen(gid_q)?.status == "queued"
+            assert get_gen(gid_q)?.provider_job_id == ""
+            assert get_kv("gen_retry_${gid_q}")? == "${attempt + 1}"
+            let next_ns = std.num.parse_i64(get_kv("gen_next_attempt_${gid_q}")?) ?? 0
+            let want_s: i64 = if attempt == 0 { 15 } else if attempt == 1 { 30 } else if attempt == 2 { 60 } else { 120 }
+            assert next_ns >= now_w0 + (want_s - 2) * 1_000_000_000
+            assert next_ns <= std.time.wall_ns() + (want_s + 30) * 1_000_000_000
+        }
+        assert advance_jobs(p.id, 4)? == 0
+        assert get_gen(gid_q)?.status == "queued"
+
+        let _ = handle_gen_step_error(gid_q, api_err(502, "runpod_status", "HTTP 502 fifth"))?
+        let g_q5 = get_gen(gid_q)?
+        assert g_q5.status == "failed"
+        assert get_kv("gen_next_attempt_${gid_q}")? == "" && get_kv("gen_retry_${gid_q}")? == ""
+
+        let gid_429 = rsf_insert_test_pair(p.id, "black-forest-labs-flux-1-schnell", "runpod", "frame", "queued", 3)?
+        let rl_until_want = std.time.wall_ns() + 45_000_000_000
+        put_kv("runpod_rl_until_ns", "${rl_until_want}")?
+        let _ = handle_gen_step_error(gid_429, api_err(429, "runpod_rate_limited", "rate limited"))?
+        let next_429 = std.num.parse_i64(get_kv("gen_next_attempt_${gid_429}")?) ?? 0
+        assert next_429 >= rl_until_want
+        assert get_gen(gid_429)?.status == "queued"
+        assert advance_jobs(p.id, 4)? == 0
+    }
+}
+
+test "daily_spent_cents_for_budget counts today micros across wall and monotonic created_ns and enqueue budget uses it" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_budget_daily_test" })?
+        let p = create_project_with_structure(CreateProjectBody { name: "RSF Budget Film", act_mode: "preset3" })?
+        let wall_now = std.time.wall_ns()
+        let day_start_wall = ((wall_now / 1_000_000_000 / 86400) * 86400) * 1_000_000_000
+        let day_mid = if day_start_wall + 3_600_000_000_000 < wall_now { day_start_wall + 3_600_000_000_000 } else { wall_now }
+
+        let t_old = rsf_insert_test_pair(p.id, "p-image-edit", "runpod", "frame", "succeeded", 90)?
+        let t_w = rsf_insert_test_pair(p.id, "p-image-edit", "runpod", "frame", "succeeded", 4)?
+        let t_m = rsf_insert_test_pair(p.id, "p-image-edit", "runpod", "frame", "succeeded", 5)?
+        let old_tid = get_gen(t_old)?.take_id
+        let w_tid = get_gen(t_w)?.take_id
+        let m_tid = get_gen(t_m)?.take_id
+
+        let _ = q_exec(sql"UPDATE takes SET created_ns = ${wall_now - 2 * 86400 * 1_000_000_000}, cost_cents = 50 WHERE id = ${old_tid}")?
+        let _ = q_exec(sql"UPDATE takes SET created_ns = ${day_mid}, cost_cents = 4 WHERE id = ${w_tid}")?
+        let _ = q_exec(sql"UPDATE takes SET created_ns = ${now_ns()}, cost_cents = 5 WHERE id = ${m_tid}")?
+
+        let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height, references_json, is_draft, script_line_id, cost_micros) VALUES(${old_tid}, 0, 0, '[]', 0, '', 500000) ON CONFLICT(take_id) DO UPDATE SET cost_micros = 500000")?
+        let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height, references_json, is_draft, script_line_id, cost_micros) VALUES(${w_tid}, 0, 0, '[]', 0, '', 45000) ON CONFLICT(take_id) DO UPDATE SET cost_micros = 45000")?
+        let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height, references_json, is_draft, script_line_id, cost_micros) VALUES(${m_tid}, 0, 0, '[]', 0, '', 55000) ON CONFLICT(take_id) DO UPDATE SET cost_micros = 55000")?
+
+        assert daily_spent_cents_for_budget()? == 10
+
+        let gid_b = rsf_insert_test_pair(p.id, "black-forest-labs-flux-1-schnell", "runpod", "frame", "staged", 45)?
+        let _ = q_exec(sql"UPDATE projects SET daily_cap_cents = 50, spent_cents = 99999 WHERE id = ${p.id}")?
+        let cap_err = try {
+            enqueue_generation_ids([gid_b.clone()])?
+            false
+        } catch {
+            e => e.code == "budget_cap_exceeded" && e.status == 400u16
+        }
+        assert cap_err && get_gen(gid_b)?.status == "staged"
+
+        let _ = q_exec(sql"UPDATE projects SET daily_cap_cents = 100 WHERE id = ${p.id}")?
+        enqueue_generation_ids([gid_b.clone()])?
+        assert get_gen(gid_b)?.status == "queued"
+    }
+}
+
+test "Stubbed public serverless poll 5xx keeps provider_job_id and wall timeout cancels without resubmitting /run" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let secret_key = "sk-test-runpod-secret-99"
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: secret_key.clone() })?
+        let p = create_project_with_structure(CreateProjectBody { name: "RSF Poll Film", act_mode: "preset3" })?
+        let _ = q_exec(sql"UPDATE projects SET approval_mode = 'auto' WHERE id = ${p.id}")?
+
+        let slug = "black-forest-labs-flux-1-schnell"
+        let run_url = "https://api.runpod.ai/v2/${slug}/run"
+        let st_url = "https://api.runpod.ai/v2/${slug}/status/pub-job-keep-1"
+        let cancel_url = "https://api.runpod.ai/v2/${slug}/cancel/pub-job-keep-1"
+
+        http.ClientStubCtrl.on(.Post, .Url { url: run_url.clone() }, 200, "{\"id\":\"pub-job-keep-1\",\"status\":\"IN_QUEUE\"}")
+        http.ClientStubCtrl.on(.Get, .Url { url: st_url }, 503, "{\"error\":\"upstream busy secret=${secret_key}\"}")
+
+        let st = stage_items_full(p.id, [StageItemIn {
+            kind: "frame", model: slug.clone(), provider: "runpod", prompt: "lighthouse in storm", aspect_ratio: "16:9", place_node: false, count: 1,
+        }], "")?
+        assert st.gen_ids.len() == 1
+        let gid = st.gen_ids[0].clone()
+
+        let _ = advance_jobs(p.id, 4)?
+        let g_after_sub = get_gen(gid)?
+        assert g_after_sub.status == "running" && g_after_sub.provider_job_id == "pub-job-keep-1"
+        assert get_kv("gen_submit_wall_${gid}")? != ""
+
+        let _ = advance_jobs(p.id, 4)?
+        let g_after_503 = get_gen(gid)?
+        assert g_after_503.status == "running" && g_after_503.provider_job_id == "pub-job-keep-1"
+        assert get_kv("gen_poll_next_${gid}")? != "" && get_kv("gen_poll_fails_${gid}")? != ""
+        assert g_after_503.error.contains("503") && !g_after_503.error.contains(secret_key)
+        assert advance_jobs(p.id, 4)? == 0
+        assert get_gen(gid)?.status == "running"
+
+        let mut_run_posts: i64 = 0
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.url == run_url { mut_run_posts += 1 }
+        }
+        assert mut_run_posts == 1
+
+        http.ClientStubCtrl.clear_requests()
+        runpod_kv_del("gen_poll_next_${gid}")?
+        put_kv("gen_submit_wall_${gid}", "${std.time.wall_ns() - 3700_000_000_000}")?
+        http.ClientStubCtrl.on(.Post, .Url { url: cancel_url.clone() }, 200, "{\"status\":\"CANCELLED\"}")
+
+        let _ = advance_jobs(p.id, 4)?
+        let g_to = get_gen(gid)?
+        assert g_to.status == "failed"
+        assert g_to.error.contains("runpod_serverless_timeout") && g_to.error.contains("cancel succeeded")
+        assert get_gen(gid)?.provider_job_id == "pub-job-keep-1"
+
+        let mut_to_runs: i64 = 0
+        let mut_cancels: i64 = 0
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.url == run_url { mut_to_runs += 1 }
+            if rq.url == cancel_url { mut_cancels += 1 }
+        }
+        assert mut_to_runs == 0 && mut_cancels == 1
+
+        let gid_c2 = rsf_insert_test_pair(p.id, slug, "runpod", "frame", "running", 3)?
+        rsf_set_pjid(gid_c2, "running", "pub-job-cancel-fail")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.ai/v2/${slug}/cancel/pub-job-cancel-fail" }, 500, "{\"error\":\"cancel boom\"}")
+        let c_err = try {
+            let _ = cancel_generation_full(gid_c2)?
+            false
+        } catch {
+            e => e.code == "cancel_failed" && e.status == 502u16
+        }
+        assert c_err
+        assert get_gen(gid_c2)?.status == "running"
+        let mut_c_fail_posts: i64 = 0
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.url.ends_with("/cancel/pub-job-cancel-fail") { mut_c_fail_posts += 1 }
+        }
+        assert mut_c_fail_posts == 2
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.ai/v2/${slug}/run" }, 429, "{\"error\":\"quota secret=${secret_key}\"}")
+        let gid_rl = rsf_insert_test_pair(p.id, slug, "runpod", "frame", "queued", 3)?
+        let _ = advance_jobs(p.id, 4)?
+        let g_rl = get_gen(gid_rl)?
+        assert g_rl.status == "queued" && g_rl.provider_job_id == ""
+        assert !g_rl.error.contains(secret_key)
+        assert get_kv("runpod_rl_until_ns")? != ""
+        assert (std.num.parse_i64(get_kv("runpod_rl_until_ns")?) ?? 0) > std.time.wall_ns()
+        let _ = advance_jobs(p.id, 4)?
+        assert get_gen(gid_rl)?.provider_job_id == ""
+        let mut_rl_runs: i64 = 0
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.url == run_url { mut_rl_runs += 1 }
+        }
+        assert mut_rl_runs == 1
+    }
+}
+
+test "RunPod 429 poll throws runpod_rate_limited and health JSON keeps jobs/workers plus detail_summary" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody {
+            runpod_key: "rk_health_secret_123", runpod_h3_ep: "h3-ep-health", runpod_vid_ep: "vid-ep-health",
+        })?
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.ai/v2/black-forest-labs-flux-1-schnell/health" }, 200, "{\"jobs\":{\"inQueue\":2,\"inProgress\":1},\"workers\":{\"running\":3},\"status\":\"HEALTHY\"}")
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/network-volumes" }, 200, "{\"networkVolumes\":[]}")
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.ai/v2/h3-ep-health/health" }, 200, "{\"jobs\":{\"inQueue\":0}}")
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.ai/v2/vid-ep-health/health" }, 200, "{\"jobs\":{\"inQueue\":0}}")
+
+        let htxt = runpod_health_json("black-forest-labs-flux-1-schnell", "rk_health_secret_123")?
+        assert htxt.contains("\"ok\":true")
+        assert htxt.contains("\"inQueue\":2") && !htxt.contains("\"jobs\":\"{")
+        assert htxt.contains("\"detail_summary\":") && htxt.contains("pod_v2 volumes: ok")
+        assert htxt.contains("h3 serverless") && htxt.contains("wan serverless")
+        assert !htxt.contains("rk_health_secret_123")
+
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.ai/v2/qwen-image-edit/status/job-q429" }, 429, "{\"message\":\"rate limit for rk_health_secret_123\"}")
+        let p429 = try {
+            let _ = runpod_pub_poll("qwen-image-edit", "job-q429", "rk_health_secret_123")?
+            false
+        } catch {
+            e => e.code == "runpod_rate_limited" && e.status == 429u16 && !e.detail.contains("rk_health_secret_123")
+        }
+        assert p429
+        assert (std.num.parse_i64(get_kv("runpod_rl_until_ns")?) ?? 0) > std.time.wall_ns()
+    }
+}
+
+test "Stage rejects LTX end without start, podwf end frame, T2I refs, podwf missing refs; h3-pod-image stages 4MP and edit-only no_ref at enqueue" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_stage_fixes", hf_token: "hf_stage_fixes" })?
+        let p = create_project_with_structure(CreateProjectBody { name: "RSF Stage Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. STAGE FIX - DAY" }, Vec.new())?
+
+        let ltx_end_only = try {
+            let _ = stage_items_full(p.id, [StageItemIn {
+                kind: "video", scene_id: sc.id.clone(), model: "ltx-pod-video", provider: "runpod_pod", prompt: "ltx pan", end_ref_path: "/tmp/rsf_end.jpg",
+            }], "")?
+            false
+        } catch {
+            e => e.code == "end_frame_requires_start_frame" && e.status == 400u16
+        }
+        assert ltx_end_only
+
+        let ltx_both = stage_items_full(p.id, [StageItemIn {
+            kind: "video", scene_id: sc.id.clone(), model: "ltx-pod-video", provider: "runpod_pod", prompt: "ltx pan",
+            start_ref_path: "/tmp/rsf_start.jpg", end_ref_path: "/tmp/rsf_end.jpg", place_node: false,
+        }], "")?
+        assert ltx_both.staged == 1
+
+        let bindings_vid = r#"{"image_slots":[{"node_id":"10","input_key":"image","token":"img_0","bound":true,"required":false}],"prompt_nodes":[{"node_id":"4","input_key":"text","token":"prompt","bound":true}],"audio_mux":true}"#
+        let extra_j = "[{\"key\":\"denoise\"}]"
+        let w_vid = rsf_wf_row("wf_vid_fix1", "video", bindings_vid, extra_j)
+        insert_pod_workflow_row(w_vid)?
+        let wf_vid_model = "podwf_wf_vid_fix1"
+        let cat = models_catalog()?
+        let found_wf = false
+        for m in cat {
+            if m.id == wf_vid_model {
+                found_wf = true
+                assert m.wf_has_prompt && !m.supports_end_frame && m.supports_start_frame
+                assert m.wf_extra_params == extra_j && m.video_audio_mode == "toggle_default_on"
+            }
+        }
+        assert found_wf
+
+        let podwf_end = try {
+            let _ = stage_items_full(p.id, [StageItemIn {
+                kind: "video", scene_id: sc.id.clone(), model: wf_vid_model, provider: "runpod_pod", prompt: "custom wf", end_ref_path: "/tmp/rsf_end.jpg",
+            }], "")?
+            false
+        } catch {
+            e => e.code == "end_frame_unsupported_on_workflow" && e.status == 400u16
+        }
+        assert podwf_end
+
+        let bindings_img = r#"{"image_slots":[{"node_id":"10","input_key":"image","token":"img_0","bound":true,"required":true}],"prompt_nodes":[{"node_id":"4","input_key":"text","token":"prompt","bound":true}]}"#
+        insert_pod_workflow_row(rsf_wf_row("wf_img_req1", "frame", bindings_img, "[]"))?
+        let podwf_missing = try {
+            let _ = stage_items_full(p.id, [StageItemIn {
+                kind: "frame", scene_id: sc.id.clone(), model: "podwf_wf_img_req1", provider: "runpod_pod", prompt: "need ref", place_node: false,
+            }], "")?
+            false
+        } catch {
+            e => e.code == "workflow_input_missing" && e.status == 400u16
+        }
+        assert podwf_missing
+
+        let podwf_ok = stage_items_full(p.id, [StageItemIn {
+            kind: "frame", scene_id: sc.id.clone(), model: "podwf_wf_img_req1", provider: "runpod_pod", prompt: "has ref", place_node: false,
+            refs: [StageRefIn { path: "/tmp/rsf_ref_a.png", role: "reference", kind: "image" }].to_vec(),
+        }], "")?
+        assert podwf_ok.staged == 1
+
+        let t2i_st = stage_items_full(p.id, [StageItemIn {
+            kind: "frame", scene_id: sc.id.clone(), model: "black-forest-labs-flux-1-schnell", provider: "runpod", prompt: "t2i with ref",
+            refs: [StageRefIn { path: "/tmp/rsf_ref_a.png", role: "reference" }].to_vec(), place_node: false,
+        }], "")?
+        assert t2i_st.staged == 1
+        let g_t2i = get_gen(t2i_st.gen_ids[0])?
+        let eff_cap = pcat_max_refs(cat.view_of(), g_t2i.model)
+        let g_t2i_params = jdec<StageItemIn>(g_t2i.params_json)?
+        assert eff_cap > 0 && g_t2i_params.refs.len() > 0
+
+        let h3_pod_st = stage_items_full(p.id, [StageItemIn {
+            kind: "frame", scene_id: sc.id.clone(), model: "h3-pod-image", provider: "runpod_pod", prompt: "portrait", aspect_ratio: "9:16", place_node: false,
+        }], "")?
+        let g_h3p = get_gen(h3_pod_st.gen_ids[0])?
+        assert g_h3p.width == 1536 && g_h3p.height == 2720
+        let (ew4, eh4) = h3_image_dims_4mp("9:16")
+        assert g_h3p.width == ew4 && g_h3p.height == eh4
+
+        let _ = q_exec(sql"UPDATE projects SET approval_mode = 'manual' WHERE id = ${p.id}")?
+        let st_edit0 = stage_items_full(p.id, [StageItemIn {
+            kind: "frame", scene_id: sc.id.clone(), model: "p-image-edit", provider: "runpod", prompt: "edit nothing", place_node: false,
+        }], "")?
+        assert st_edit0.staged == 1 && st_edit0.enqueued == 0
+        let gid_e0 = st_edit0.gen_ids[0].clone()
+        let nr_err = try {
+            enqueue_generation_ids([gid_e0.clone()])?
+            false
+        } catch {
+            e => e.code == "no_ref_image" && e.status == 400u16
+        }
+        assert nr_err && get_gen(gid_e0)?.status == "staged"
+
+        let pe = StageItemIn { kind: "frame", model: "p-image-edit", provider: "runpod", prompt: "edit with ref", refs: [StageRefIn { path: "/tmp/rsf_ref_a.png", role: "base" }].to_vec() }
+        let pj_new = jenc(pe)
+        let _ = q_exec(sql"UPDATE generations SET params_json = ${pj_new} WHERE id = ${gid_e0}")?
+        enqueue_generation_ids([gid_e0.clone()])?
+        assert get_gen(gid_e0)?.status == "queued"
+    }
+}
+
+test "resolve_video_media_refs merges canvas motion_ref and audio_ref wires excluding image identity wires and deduping" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "RSF Media Refs", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. REFS - DAY" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+        let uid = new_id("rsf")
+        let vid_path = "/tmp/rsf_vid_${uid}.mp4"
+        let img_path = "/tmp/rsf_img_${uid}.png"
+        let aud_path = "/tmp/rsf_aud_${uid}.wav"
+        write_file_text(vid_path, "fake video bytes")?
+        write_file_text(img_path, "fake image bytes")?
+        write_file_text(aud_path, "fake audio bytes")?
+
+        let vid_node = node_seed_row(cv.id, sc.id, NodeSeed { kind: "video_ref", title: "Vid", ref_id: vid_path.clone(), x: 10.0, y: 10.0, w: 300.0, h: 200.0 })
+        let img_node = node_seed_row(cv.id, sc.id, NodeSeed { kind: "image_ref", title: "Img", ref_id: img_path.clone(), x: 10.0, y: 250.0, w: 300.0, h: 200.0 })
+        let aud_node = node_seed_row(cv.id, sc.id, NodeSeed { kind: "audio_ref", title: "Aud", ref_id: aud_path.clone(), x: 10.0, y: 490.0, w: 300.0, h: 120.0 })
+        let _ = q_exec(node_insert_q(vid_node.clone()))?
+        let _ = q_exec(node_insert_q(img_node.clone()))?
+        let _ = q_exec(node_insert_q(aud_node.clone()))?
+
+        let st = stage_items_full(p.id, [StageItemIn {
+            kind: "video", scene_id: sc.id.clone(), model: "studio_animatic", provider: "local", motion_prompt: "push in", place_node: true,
+        }], "")?
+        let g0 = get_gen(st.gen_ids[0])?
+        assert !g0.node_id.is_empty()
+
+        for e in [
+            EdgeRow { id: new_id("ed"), canvas_id: cv.id.clone(), src_id: vid_node.id.clone(), dst_id: g0.node_id.clone(), role: "motion_ref", label: "" },
+            EdgeRow { id: new_id("ed"), canvas_id: cv.id.clone(), src_id: vid_node.id.clone(), dst_id: g0.node_id.clone(), role: "motion_ref", label: "" },
+            EdgeRow { id: new_id("ed"), canvas_id: cv.id.clone(), src_id: img_node.id.clone(), dst_id: g0.node_id.clone(), role: "identity", label: "" },
+            EdgeRow { id: new_id("ed"), canvas_id: cv.id.clone(), src_id: aud_node.id.clone(), dst_id: g0.node_id.clone(), role: "audio_ref", label: "" },
+        ] {
+            let _ = q_exec(edge_insert_q(e))?
+        }
+
+        let p0 = jdec<StageItemIn>(g0.params_json)?
+        let vrefs = resolve_video_media_refs(g0, p0, "video")?
+        let arefs = resolve_video_media_refs(g0, p0, "audio")?
+        assert vrefs.len() == 1 && vrefs[0] == vid_path
+        assert arefs.len() == 1 && arefs[0] == aud_path
+
+        rsf_rm(vid_path)
+        rsf_rm(img_path)
+        rsf_rm(aud_path)
+    }
+}

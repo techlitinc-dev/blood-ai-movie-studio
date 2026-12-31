@@ -1,0 +1,163 @@
+namespace server
+
+priv fn slt_ins_take(tid: str, pid: str, sid: str, kind: str) -> () needs { sql.Db } fails { ApiError } {
+    let t = TakeRow {
+        id: tid.clone(), project_id: pid.clone(), shot_id: sid.clone(), kind: kind.clone(), status: "succeeded",
+        label: "T", asset_path: "/media/${tid}.jpg", thumb_path: "", prompt: "", negative_prompt: "",
+        seed: 1, model: "studio_concept", provider: "local", cost_cents: 0, duration_ms: 4000, in_use: 0, error: "", created_ns: 1,
+    }
+    let _ = q_exec(take_insert_q(t))?
+}
+
+priv fn slt_mk_prefs() -> DirectorPrefs {
+    DirectorPrefs {
+        character_lock: true, auto_select_new_takes: false, keep_chat_open: true, approve_free_local: true,
+        auto_refine_before_generate: false, max_auto_batch: 4, max_auto_cost_cents: 200, ask_for_videos: true,
+        overcap_to_approval: true, max_autopilot_batch: 12,
+    }
+}
+
+test "select_take_for_shot_opts relinks loose takes in place and apply_shot_slot_selection_sql keeps in_use and slot pointer aligned" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Slot Link Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. QUAY - DAY" }, Vec.new())?
+        let sv1 = create_manual_shot_full(sc.id, ShotInput { description: "Wide of the quay" }, "")?
+        let sv2 = create_manual_shot_full(sc.id, ShotInput { description: "Close of the bell" }, "")?
+        let s1 = sv1.row.id.clone()
+        let s2 = sv2.row.id.clone()
+
+        let t_loose = new_id("tk")
+        slt_ins_take(t_loose, p.id, "", "frame")?
+        let before_n = q_one<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE project_id = ${p.id}")?.n
+
+        let v1 = select_take_for_shot_opts(s1, "image", t_loose, true, false)?
+        assert v1.row.frame_take_id == t_loose
+        assert v1.row.lock_frame == 1
+        let after_n = q_one<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE project_id = ${p.id}")?.n
+        assert before_n == after_n
+        assert get_take_by_id(t_loose)?.shot_id == s1
+        assert get_take_by_id(t_loose)?.in_use == 1
+
+        let t_second = new_id("tk")
+        slt_ins_take(t_second, p.id, s1, "frame")?
+        let v2 = select_take_for_shot_opts(s1, "frame", t_second, false, false)?
+        assert v2.row.frame_take_id == t_second
+        assert v2.row.lock_frame == 0
+        assert get_take_by_id(t_second)?.in_use == 1
+        assert get_take_by_id(t_loose)?.in_use == 0
+
+        apply_shot_slot_selection_sql(s1, "frame", t_loose, 1)?
+        let s_now = get_shot(s1)?
+        assert s_now.frame_take_id == t_loose
+        assert s_now.lock_frame == 1
+        let in_use_n = q_one<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE shot_id = ${s1} AND kind IN ('frame', 'image') AND in_use = 1")?
+        assert in_use_n.n == 1
+        assert get_take_by_id(t_loose)?.in_use == 1
+        assert get_take_by_id(t_second)?.in_use == 0
+
+        apply_shot_slot_selection_sql(s1, "image", t_second, 0)?
+        assert get_shot(s1)?.frame_take_id == t_second
+        assert get_shot(s1)?.lock_frame == 0
+        assert get_take_by_id(t_second)?.in_use == 1
+        assert get_take_by_id(t_loose)?.in_use == 0
+
+        let t_other = new_id("tk")
+        slt_ins_take(t_other, p.id, s2, "frame")?
+        let _ = select_take_for_shot_opts(s2, "frame", t_other, true, false)?
+        assert get_shot(s2)?.frame_take_id == t_other
+        let mismatch_err = try {
+            let _ = select_take_for_shot_opts(s1, "frame", t_other, true, false)?
+            false
+        } catch { e => e.code == "take_mismatch" }
+        assert mismatch_err
+        let v3 = select_take_for_shot_opts(s1, "frame", t_other, true, true)?
+        assert v3.row.frame_take_id == t_other
+        assert get_shot(s2)?.frame_take_id == ""
+        assert get_take_by_id(t_other)?.shot_id == s1
+        let total_takes = q_one<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE project_id = ${p.id}")?
+        assert total_takes.n == 3
+        assert q_one<CountRow>(sql"SELECT count(*) AS n FROM takes WHERE shot_id = ${s1} AND kind IN ('frame', 'image') AND in_use = 1")?.n == 1
+    }
+}
+
+test "policy_requires_approval_with_prefs applies free local bypass and auto thresholds from prefs" {
+    let dp = slt_mk_prefs()
+    assert !policy_requires_approval_with_prefs("manual", false, 1, 0, 200, "local", dp)
+    assert policy_requires_approval_with_prefs("manual", false, 1, 5, 200, "local", dp)
+    assert policy_requires_approval_with_prefs("manual", false, 1, 0, 200, "runpod", dp)
+
+    let mut_no_bypass = slt_mk_prefs()
+    mut_no_bypass.approve_free_local = false
+    assert policy_requires_approval_with_prefs("manual", false, 1, 0, 200, "local", mut_no_bypass)
+
+    let mut_auto = slt_mk_prefs()
+    mut_auto.max_auto_batch = 2
+    mut_auto.max_auto_cost_cents = 500
+    mut_auto.ask_for_videos = false
+    assert !policy_requires_approval_with_prefs("auto", false, 2, 499, 200, "runpod", mut_auto)
+    assert policy_requires_approval_with_prefs("auto", false, 3, 0, 200, "runpod", mut_auto)
+    assert policy_requires_approval_with_prefs("auto", false, 1, 500, 200, "runpod", mut_auto)
+    assert !policy_requires_approval_with_prefs("auto", true, 1, 10, 200, "runpod", mut_auto)
+    mut_auto.ask_for_videos = true
+    assert policy_requires_approval_with_prefs("auto", true, 1, 10, 200, "runpod", mut_auto)
+    mut_auto.max_auto_cost_cents = 0
+    assert policy_requires_approval_with_prefs("auto", false, 1, 200, 200, "runpod", mut_auto)
+
+    let mut_ap = slt_mk_prefs()
+    mut_ap.max_autopilot_batch = 10
+    assert !policy_requires_approval_with_prefs("autopilot", true, 10, 9999, 200, "runpod", mut_ap)
+    assert policy_requires_approval_with_prefs("autopilot", false, 11, 0, 200, "runpod", mut_ap)
+}
+
+test "shot_prompt_compose uses word boundaries, uncapped canon and scene wardrobe override" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Canon Prompt Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. DECK - DAY" }, Vec.new())?
+        let c_ann = create_character_full(p.id, CharacterBody { name: "Ann", appearance: "copper bob pilot", canonical_block: "copper bob pilot with freckles" })?
+        let _ = create_character_full(p.id, CharacterBody { name: "Mara", appearance: "m", canonical_block: "mara tall braid marker" })?
+        let _ = create_character_full(p.id, CharacterBody { name: "Rio", appearance: "r", canonical_block: "rio green scarf marker" })?
+        let _ = create_character_full(p.id, CharacterBody { name: "Theo", appearance: "t", canonical_block: "theo grey cap marker" })?
+
+        let cs_act = create_costume_full(c_ann.id, "Deck Coat", "olive canvas deck jacket")?
+        let _ = set_wardrobe_cell_full(acts[0].id, c_ann.id, cs_act.id)?
+        let cs_sc = create_costume_full(c_ann.id, "Rain Poncho", "yellow rubber rain poncho")?
+
+        let chars = list_characters(p.id)?
+        let locs = list_locations(p.id)?
+        let wm: Map<str, str> = Map.new()
+        let cm: Map<str, str> = Map.new()
+
+        let sv_cannon = create_manual_shot_full(sc.id, ShotInput { description: "The cannon fires loudly on the deck" }, "")?
+        let s_cannon = get_shot(sv_cannon.row.id)?
+        let scene = get_scene(sc.id)?
+        let proj = get_project(p.id)?
+        let p_cannon = shot_prompt_compose(s_cannon, proj, scene, chars.view_of(), locs.view_of(), wm, cm)?
+        assert !p_cannon.contains("copper bob pilot with freckles")
+        assert !p_cannon.contains("yellow rubber rain poncho")
+        assert !p_cannon.contains("olive canvas deck jacket")
+
+        let _ = q_exec(sql"INSERT INTO scene_wardrobe(scene_id, character_id, costume_id) VALUES(${sc.id}, ${c_ann.id}, ${cs_sc.id})")?
+        let sv_ann = create_manual_shot_full(sc.id, ShotInput { description: "Ann stands beside the cannon" }, "")?
+        let s_ann = get_shot(sv_ann.row.id)?
+        let p_ann = shot_prompt_compose(s_ann, proj, scene, chars.view_of(), locs.view_of(), wm, cm)?
+        assert p_ann.contains("copper bob pilot with freckles")
+        assert p_ann.contains("yellow rubber rain poncho")
+        assert !p_ann.contains("olive canvas deck jacket")
+
+        let _ = q_exec(sql"DELETE FROM scene_wardrobe WHERE scene_id = ${sc.id} AND character_id = ${c_ann.id}")?
+        let p_ann_act = shot_prompt_compose(s_ann, proj, scene, chars.view_of(), locs.view_of(), wm, cm)?
+        assert p_ann_act.contains("olive canvas deck jacket")
+
+        let sv_four = create_manual_shot_full(sc.id, ShotInput { description: "Ann and Mara and Rio and Theo walk" }, "")?
+        let s_four = get_shot(sv_four.row.id)?
+        let p_four = shot_prompt_compose(s_four, proj, scene, chars.view_of(), locs.view_of(), wm, cm)?
+        assert p_four.contains("copper bob pilot with freckles")
+        assert p_four.contains("mara tall braid marker")
+        assert p_four.contains("rio green scarf marker")
+        assert p_four.contains("theo grey cap marker")
+    }
+}

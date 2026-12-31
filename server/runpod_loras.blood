@@ -34,6 +34,8 @@ pub struct LoraImportBody {
     pub name: str = "",
     pub trigger_words: Vec<str> = [],
     pub auto_civitai: bool = true,
+    pub sha256: str = "",
+    pub size_bytes: i64 = 0,
 }
 
 @derive(std.Json)
@@ -150,6 +152,8 @@ pub struct LoraUpdateBody {
     pub auto_trigger: Option<bool> = .None,
     pub trigger_words: Option<Vec<str>> = .None,
     pub action: str = "",
+    pub family: str = "",
+    pub remove_file: bool = false,
 }
 
 @derive(std.Json)
@@ -681,23 +685,68 @@ priv fn sanitize_lora_filename(name: str) -> str {
     b.to_str() ?? "lora.safetensors"
 }
 
-priv fn civitai_site_base(site: str) -> str fails { ApiError } {
-    if site == "safe" { return "https://civitai.com" }
-    if site == "mature" { return "https://civitai.red" }
+priv fn normalize_civitai_site(site: str) -> str fails { ApiError } {
+    let s = core.low(site.trim())
+    if s == "safe" || s == "civitai.com" || s == "www.civitai.com" || s == "https://civitai.com" || s == "https://www.civitai.com" {
+        return "safe"
+    }
+    if s == "mature" || s == "civitai.red" || s == "www.civitai.red" || s == "https://civitai.red" || s == "https://www.civitai.red" {
+        return "mature"
+    }
     fail api_err(400, "invalid_civitai_site", "site must be 'safe' (civitai.com) or 'mature' (civitai.red), got '${site}'")
 }
 
-priv fn check_site_mature(site: str, mature_confirm: bool) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
-    let _ = civitai_site_base(site)?
-    if site != "mature" { return }
+priv fn civitai_site_base(site: str) -> str fails { ApiError } {
+    let ns = normalize_civitai_site(site)?
+    if ns == "safe" { return "https://civitai.com" }
+    "https://civitai.red"
+}
+
+priv fn check_site_mature(site: str, mature_confirm: bool) -> () needs { sql.Db } fails { ApiError } {
+    let ns = normalize_civitai_site(site)?
+    let _ = mature_confirm
+    if ns != "mature" { return }
     let keys = load_gen_keys()?
     if !keys.civitai_mature {
         fail api_err(400, "mature_mode_off", "Mature mode (civitai.red / 18+) is off — enable the 18+ Civitai toggle in Settings before using mature LoRAs")
     }
-    let confirmed = get_kv("civitai_mature_confirmed")?
-    if confirmed.is_empty() || mature_confirm {
-        put_kv("civitai_mature_confirmed", "${now_ns()}")?
+}
+
+priv fn parse_commercial_use_json(txt: str) -> str {
+    if txt.trim().is_empty() { return "" }
+    let buf = std.bytes.of_str(txt)
+    let root = std.json.Cursor.new(buf.view_of())
+    let f1 = root.get_field("allowCommercialUse") catch { _ => .None }
+    let f2 = if f1.is_some() { f1 } else { root.get_field("commercialUse") catch { _ => .None } }
+    let .Some(c0) = f2 else { return "" }
+    let c = c0
+    let k = c.kind() catch { _ => .Null }
+    if k == .Str {
+        let s = c.as_str() catch { _ => "" }
+        return s.trim().clone()
     }
+    if k == .Bool {
+        let b = c.as_bool() catch { _ => false }
+        return if b { "Commercial use allowed" } else { "" }
+    }
+    if k != .Array { return "" }
+    let out: Vec<str> = Vec.new()
+    while true {
+        let nx = c.next_elem() catch { _ => .None }
+        let .Some(el) = nx else { break }
+        let es = el.as_str() catch { _ => "" }
+        let et = es.trim()
+        if !et.is_empty() { out.push(et.clone()) }
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn lora_volume_full_path(rel_path: str) -> str {
+    "models/loras/${clean_rel_lora_path(rel_path)}"
+}
+
+priv fn build_lora_list_out() -> Vec<PodLoraRow> needs { sql.Db } fails { ApiError } {
+    list_pod_lora_rows()?
 }
 
 priv fn civitai_http_get(url: str, key: str, timeout_ms: u64) -> (u16, str) needs { http.Client } fails { ApiError } {
@@ -775,7 +824,7 @@ priv fn upstream_detail(txt: str, fallback: str, keys: GenKeys) -> str {
     redact_civitai_token(chosen, keys.civitai_key)
 }
 
-priv fn fetch_civitai_model(site: str, model_id: i64, keys: GenKeys) -> CvModelDetail needs { http.Client } fails { ApiError } {
+priv fn fetch_civitai_model(site: str, model_id: i64, keys: GenKeys) -> (CvModelDetail, str) needs { http.Client } fails { ApiError } {
     let base = civitai_site_base(site)?
     let url = "${base}/api/v1/models/${model_id}"
     let (code, txt) = civitai_http_get(url, keys.civitai_key, 30_000)?
@@ -786,7 +835,8 @@ priv fn fetch_civitai_model(site: str, model_id: i64, keys: GenKeys) -> CvModelD
         fail api_err(st, "civitai_model_fetch_failed", "Civitai model ${model_id} HTTP ${code}: ${msg}")
     }
     let m = jdec<CvModelDetail>(txt) catch { _ => fail api_err(502, "civitai_bad_json", "Civitai returned unexpected model JSON for ${model_id}") }
-    m
+    let comm = parse_commercial_use_json(txt)
+    (m, comm)
 }
 
 priv fn fetch_model_id_for_version(site: str, version_id: i64, keys: GenKeys) -> i64 needs { http.Client } fails { ApiError } {
@@ -829,19 +879,67 @@ priv fn route_row_id(req: http.Request) -> str {
     ""
 }
 
-priv fn gate_files_text(pc: PodCloudRow) -> str needs { sql.Db, std.sys.Clock, http.Client } {
+priv fn gate_files_map(pc: PodCloudRow, allow_cache: bool) -> (bool, str) needs { sql.Db, std.sys.Clock, http.Client } {
     let now = now_ns()
     let cached = get_kv("lora_files_cache_txt") catch { _ => "" }
     let ts_s = get_kv("lora_files_cache_ns") catch { _ => "" }
     let ts = std.num.parse_i64(ts_s) ?? 0
-    if now - ts < 30_000_000_000 && !cached.is_empty() { return cached }
+    if allow_cache && now - ts < 30_000_000_000 && !cached.is_empty() { return (true, cached) }
     let (code, txt) = gate_get_req("${gate_root(pc)}/flk/files", pc.pod_token, true, 15_000)
     if code >= 200 && code < 300 && !txt.is_empty() {
         let _ = put_kv("lora_files_cache_txt", txt) catch { _ => () }
         let _ = put_kv("lora_files_cache_ns", "${now}") catch { _ => () }
-        return txt
+        return (true, txt)
     }
-    cached
+    if allow_cache && !cached.is_empty() { return (true, cached) }
+    (false, "")
+}
+
+priv fn lora_files_map_size(files_txt: str, rel_path: str) -> i64 {
+    if files_txt.trim().is_empty() { return -1 }
+    let rel_clean = clean_rel_lora_path(rel_path)
+    let buf = std.bytes.of_str(files_txt)
+    let root = std.json.Cursor.new(buf.view_of())
+    let fopt = root.get_field("files") catch { _ => .None }
+    let fc = match fopt {
+        .Some(c) => c,
+        .None => root,
+    }
+    let k1 = "loras/${rel_clean}"
+    let s1 = fc.i64_or(k1, -2) catch { _ => -2 }
+    if s1 >= 0 { return s1 }
+    let k2 = "models/loras/${rel_clean}"
+    let s2 = fc.i64_or(k2, -2) catch { _ => -2 }
+    if s2 >= 0 { return s2 }
+    let s3 = fc.i64_or(rel_clean, -1) catch { _ => -1 }
+    if s3 >= 0 { return s3 }
+    -1
+}
+
+priv fn lora_files_map_keys_under_loras(files_txt: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if files_txt.trim().is_empty() { return out }
+    let buf = std.bytes.of_str(files_txt)
+    let root = std.json.Cursor.new(buf.view_of())
+    let fopt = root.get_field("files") catch { _ => .None }
+    let fc = match fopt {
+        .Some(c) => c,
+        .None => root,
+    }
+    let mut_c = fc
+    while true {
+        let nf = mut_c.next_field() catch { _ => .None }
+        let .Some(fld) = nf else { break }
+        let k = fld.key_str() catch { _ => "" }
+        let ks = k.trim()
+        if ks.starts_with("loras/") && core.low(ks).ends_with(".safetensors") {
+            let rel = ks[6..].clone()
+            if !rel.is_empty() && !rel.starts_with(".") && !out.contains(rel) {
+                out.push(rel.clone())
+            }
+        }
+    }
+    out
 }
 
 priv fn search_item_for_version(m: CvSearchModel, v: CvLoraVersion, vfam: str, compatible: bool, site: str, creator: str) -> LoraSearchItem {
@@ -870,7 +968,7 @@ priv fn handle_lora_search(req: http.Request) -> http.Response needs { sql.Db, s
     let q = query_param(req, "q")
     let family = query_param(req, "family")
     let site_raw = query_param(req, "site")
-    let site = if site_raw.is_empty() { "safe" } else { site_raw }
+    let site = normalize_civitai_site(if site_raw.is_empty() { "safe" } else { site_raw })?
     if !family.is_empty() && !is_supported_lora_family(family) {
         fail api_err(400, "invalid_lora_family", "family must be '', 'h3', 'h3image' or 'ltx'")
     }
@@ -921,7 +1019,7 @@ priv fn handle_lora_search(req: http.Request) -> http.Response needs { sql.Db, s
 
 priv fn handle_lora_list(req: http.Request) -> http.Response needs { sql.Db } fails { ApiError } {
     let family = query_param(req, "family")
-    let rows = list_pod_lora_rows()?
+    let rows = build_lora_list_out()?
     if family.is_empty() || family == "all" { return ok_json(rows) }
     let out: Vec<PodLoraRow> = Vec.new()
     for r in rows {
@@ -994,18 +1092,22 @@ priv fn find_lora_version_by_id(versions: [CvLoraVersion], version_id: i64) -> O
 }
 
 priv fn download_lora_common(model_id: i64, version_id_req: i64, family_param: str, family_override: str, site: str, mature_confirm: bool, auto_start_pod: bool) -> PodLoraRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
-    check_site_mature(site, mature_confirm)?
+    let nsite = normalize_civitai_site(site)?
+    check_site_mature(nsite, mature_confirm)?
     let keys = load_gen_keys()?
-    let model = fetch_civitai_model(site, model_id, keys)?
+    if keys.civitai_key.is_empty() {
+        fail api_err(400, "civitai_key_missing", "Add a Civitai API key in Settings to download LoRAs to the pod")
+    }
+    let (model, comm_use) = fetch_civitai_model(nsite, model_id, keys)?
     let (v, target_family, f, rel_path, eff_mid) = resolve_download_plan(model, model_id, version_id_req, family_param, family_override)?
-    let row_id = "cv_${site}_${v.id}"
+    let row_id = "cv_${nsite}_${v.id}"
     let now = now_ns()
     let existing = find_pod_lora_opt(row_id)?
     if existing is .Some(e) {
-        if e.status == "ready" && e.on_volume == 1 {
+        if e.status == "ready" && e.on_volume == 1 && e.family != "unknown" {
             let pc = get_pod_cloud_row()?
-            let ft = if gate_ready(pc) { gate_files_text(pc) } else { "" }
-            if !gate_ready(pc) || ft.is_empty() || ft.contains(e.rel_path) {
+            let (fok, ft) = if gate_ready(pc) { gate_files_map(pc, true) } else { (false, "") }
+            if !gate_ready(pc) || !fok || lora_files_map_size(ft, e.rel_path) > 0 {
                 return get_pod_lora_row(row_id)?
             }
         }
@@ -1013,7 +1115,7 @@ priv fn download_lora_common(model_id: i64, version_id_req: i64, family_param: s
     let had_existing = existing.is_some()
     let r: PodLoraRow = if existing is .Some(e0) { e0.clone() } else { empty_pod_lora_row(row_id, now) }
     let fname = basename_of(rel_path)
-    r.site = site.clone()
+    r.site = nsite.clone()
     r.model_id = eff_mid
     r.version_id = v.id
     r.name = if model.name.trim().is_empty() { filename_stem(fname) } else { model.name.clone() }
@@ -1024,6 +1126,7 @@ priv fn download_lora_common(model_id: i64, version_id_req: i64, family_param: s
     r.file_name = fname
     r.size_bytes = if f.size_kb > 0.0 { (f.size_kb * 1024.0 + 0.5).to_i64() } else { 0 }
     r.sha256 = std.text.ascii_lower_str(f.hashes.sha256.trim())
+    if !comm_use.is_empty() { r.commercial_use = comm_use.clone() }
     if !had_existing {
         r.default_strength = 0.8
         r.auto_trigger = 1
@@ -1035,9 +1138,10 @@ priv fn download_lora_common(model_id: i64, version_id_req: i64, family_param: s
     r.progress = 0
     r.error = ""
     r.updated_ns = now
+    set_lora_retry_count(row_id, 0)?
     let pc = get_pod_cloud_row()?
     if gate_ready(pc) {
-        let started = start_row_on_gate(r, pc, keys)
+        let started = start_row_on_gate(r, pc, keys)?
         upsert_pod_lora_row(started)?
         return started
     }
@@ -1053,7 +1157,7 @@ priv fn download_lora_common(model_id: i64, version_id_req: i64, family_param: s
 priv fn handle_lora_download(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let body = req_body_or(req, move LoraDownloadBody {})?
     if body.model_id <= 0 { fail api_err(400, "model_id_required", "model_id must be a positive Civitai model ID") }
-    let site = if body.site.is_empty() { "safe" } else { body.site }
+    let site = normalize_civitai_site(if body.site.is_empty() { "safe" } else { body.site })?
     let row = download_lora_common(body.model_id, body.version_id, body.family, body.family_override, site, body.mature_confirm, body.auto_start_pod)?
     ok_json(row)
 }
@@ -1063,13 +1167,17 @@ priv fn handle_lora_import_url(req: http.Request) -> http.Response needs { sql.D
     let rref = parse_civitai_url(body.url)?
     let url_site = civitai_site_for_url(body.url)
     if !body.site.is_empty() {
-        let _ = civitai_site_base(body.site)?
-        if body.site != url_site {
+        let bsite = normalize_civitai_site(body.site)?
+        if bsite != url_site {
             fail api_err(400, "invalid_civitai_site", "site '${body.site}' does not match pasted URL domain — use '${url_site}' for this link (or leave site empty to auto-detect)")
         }
     }
     let site = url_site
     check_site_mature(site, body.mature_confirm)?
+    let url_keys = load_gen_keys()?
+    if url_keys.civitai_key.is_empty() {
+        fail api_err(400, "civitai_key_missing", "Add a Civitai API key in Settings to download LoRAs to the pod")
+    }
     if rref.is_download_url || (rref.version_id > 0 && rref.model_id == 0) {
         let vid = if rref.version_id > 0 { rref.version_id } else { body.version_id }
         if vid <= 0 { fail api_err(400, "invalid_civitai_url", "URL did not include a numeric model version ID") }
@@ -1083,7 +1191,33 @@ priv fn handle_lora_import_url(req: http.Request) -> http.Response needs { sql.D
     ok_json(row)
 }
 
-priv fn handle_lora_update(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { ApiError } {
+@derive(std.Json)
+priv struct GateFsDeleteBody {
+    pub path: str = "",
+    pub is_dir: bool = false,
+}
+
+priv fn best_effort_gate_lora_cancel(pc: PodCloudRow) -> () needs { http.Client } {
+    if pc.gate_url.is_empty() { return }
+    let _ = gate_post_req("${gate_root(pc)}/flk/lora/cancel", pc.pod_token, "{}", 10_000)
+}
+
+priv fn best_effort_gate_delete_file(pc: PodCloudRow, full_path: str) -> () needs { http.Client } {
+    if !gate_ready(pc) { return }
+    let b = GateFsDeleteBody { path: full_path.clone(), is_dir: false }
+    let _ = gate_post_req("${gate_root(pc)}/flk/fs/delete", pc.pod_token, jenc(b), 15_000)
+}
+
+priv fn lora_s3_cfg(keys: GenKeys) -> (bool, str, str) needs { sql.Db } fails { ApiError } {
+    let vol_opt = q_opt<PodVolumeRow>(sql"SELECT id, volume_id, volume_name, data_center, volume_type, size_gb, std_price_per_gb_month_micros, created_ns, updated_ns FROM pod_volume WHERE id = 'shared'")?
+    if vol_opt is .Some(v) {
+        let ok = !v.volume_id.is_empty() && !v.data_center.is_empty() && !keys.runpod_s3_access_key.is_empty() && !keys.runpod_s3_secret_key.is_empty()
+        return (ok, v.volume_id.clone(), v.data_center.clone())
+    }
+    (false, "", "")
+}
+
+priv fn handle_lora_update(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let id = route_row_id(req)
     if id.is_empty() { fail api_err(400, "lora_id_required", "LoRA id is required") }
     let existing = find_pod_lora_opt(id)?
@@ -1092,12 +1226,105 @@ priv fn handle_lora_update(req: http.Request) -> http.Response needs { sql.Db, s
     }
     let body = req_body_or(req, move LoraUpdateBody {})?
     if body.action == "forget" {
+        let pc = get_pod_cloud_row()?
+        if ex.status == "downloading" || ex.status == "importing" || get_kv("pod_lora_active_row")? == id {
+            best_effort_gate_lora_cancel(pc)
+        }
+        clear_active_lora_row_kv(id)?
+        set_lora_retry_count(id, 0)?
+        if body.remove_file {
+            let full_p = lora_volume_full_path(ex.rel_path)
+            best_effort_gate_delete_file(pc, full_p)
+            let keys = load_gen_keys()?
+            let (s3_ok, vol_id, dc) = lora_s3_cfg(keys)?
+            if s3_ok && !gate_ready(pc) {
+                let _ = try {
+                    s3_delete_file(vol_id, dc, full_p)?
+                    true
+                } catch { _ => false }
+            }
+        }
         let _ = q_exec(sql"DELETE FROM pod_lora_library WHERE id = ${id}")?
         return ok_json(LoraOkView { ok: true })
     }
+    if body.action == "cancel" {
+        let pc = get_pod_cloud_row()?
+        best_effort_gate_lora_cancel(pc)
+        clear_active_lora_row_kv(id)?
+        set_lora_retry_count(id, 0)?
+        let r = ex.clone()
+        r.status = "cancelled"
+        r.error = ""
+        r.progress = 0
+        r.updated_ns = now_ns()
+        update_pod_lora_all(r)?
+        return ok_json(get_pod_lora_row(id)?)
+    }
+    if body.action == "retry" {
+        if !(ex.status == "error" || ex.status == "cancelled" || ex.status == "missing") {
+            fail api_err(400, "lora_retry_not_allowed", "Only error, cancelled or missing LoRAs can be retried (current status '${ex.status}')")
+        }
+        set_lora_retry_count(id, 0)?
+        clear_active_lora_row_kv(id)?
+        if ex.version_id <= 0 {
+            let fam = if is_supported_lora_family(ex.family) { ex.family.clone() } else { "" }
+            let ib = LoraImportBody {
+                path: lora_volume_full_path(ex.rel_path), family: fam, name: "",
+                trigger_words: [], auto_civitai: true,
+            }
+            let res = import_volume_lora(ib)?
+            if !res.ok && res.id.is_empty() {
+                fail api_err(400, "lora_retry_import_failed", "${res.message}")
+            }
+            let target_id = if res.id.is_empty() { id.clone() } else { res.id.clone() }
+            return ok_json(get_pod_lora_row(target_id)?)
+        }
+        if !is_supported_lora_family(ex.family) {
+            fail api_err(400, "lora_family_unsupported", "Assign family h3, h3image or ltx before retrying this download")
+        }
+        let keys = load_gen_keys()?
+        if keys.civitai_key.is_empty() {
+            fail api_err(400, "civitai_key_missing", "Add a Civitai API key in Settings to download LoRAs to the pod")
+        }
+        let r = ex.clone()
+        r.status = "waiting_pod"
+        r.error = ""
+        r.progress = 0
+        r.on_volume = 0
+        r.updated_ns = now_ns()
+        upsert_pod_lora_row(r)?
+        let pc = get_pod_cloud_row()?
+        if !gate_ready(pc) {
+            let now = now_ns()
+            put_kv("pod_wake_request_ns", "${now}")?
+            put_kv("pod_wake_for_lora", "${id}")?
+        }
+        return ok_json(get_pod_lora_row(id)?)
+    }
+    if body.action == "retag" {
+        let full_p = lora_volume_full_path(ex.rel_path)
+        let ib = LoraImportBody { path: full_p, family: "", name: "", trigger_words: [], auto_civitai: true }
+        let res = import_volume_lora(ib)?
+        if res.id.is_empty() {
+            fail api_err(400, "lora_retag_failed", "${res.message}")
+        }
+        return ok_json(get_pod_lora_row(res.id)?)
+    }
     let mut_r = ex
+    if !body.family.is_empty() && (body.action == "set_family" || body.action.is_empty() || body.action == "update") {
+        if !is_supported_lora_family(body.family) {
+            fail api_err(400, "invalid_lora_family", "family must be 'h3', 'h3image' or 'ltx'")
+        }
+        mut_r.family = body.family.clone()
+        if mut_r.status == "needs_tag" && mut_r.on_volume == 1 {
+            mut_r.status = "ready"
+            mut_r.error = ""
+        }
+    } else if body.action == "set_family" {
+        fail api_err(400, "invalid_lora_family", "family must be 'h3', 'h3image' or 'ltx' for set_family")
+    }
     if body.default_strength is .Some(v) {
-        let c: f64 = if v < 0.0 { 0.0 } else if v > 2.0 { 2.0 } else { v }
+        let c: f64 = if v < -2.0 { -2.0 } else if v > 2.0 { 2.0 } else { v }
         mut_r.default_strength = c
     }
     if body.auto_trigger is .Some(b) {
@@ -1122,57 +1349,130 @@ priv fn handle_lora_sync(req: http.Request) -> http.Response needs { sql.Db, std
     let body = req_body_or(req, move LoraSyncBody {})?
     let keys = load_gen_keys()?
     let pc = get_pod_cloud_row()?
-    let out: Vec<PodLoraRow> = Vec.new()
-    if body.id.trim().is_empty() {
-        let rows = q_all<PodLoraRow>(sql"SELECT id, site, model_id, version_id, name, version_name, base_model, family, rel_path, file_name, size_bytes, sha256, local_cache_path, on_volume, trigger_words_json, default_strength, auto_trigger, status, progress, error, commercial_use, created_ns, updated_ns FROM pod_lora_library WHERE status IN ('waiting_pod', 'downloading') OR on_volume = 0 ORDER BY created_ns ASC LIMIT 30")?
-        for r in rows { out.push(r.clone()) }
-    } else {
-        let r0 = find_pod_lora_opt(body.id)?
-        let .Some(r) = r0 else { fail api_err(404, "lora_not_found", "LoRA '${body.id}' was not found") }
-        out.push(r.clone())
+    let gate_up = gate_ready(pc)
+    let now = now_ns()
+    let target_only = body.id.trim().clone()
+
+    if !target_only.is_empty() {
+        let one = find_pod_lora_opt(target_only)?
+        let .Some(_) = one else { fail api_err(404, "lora_not_found", "LoRA '${body.id}' was not found") }
     }
-    if !gate_ready(pc) {
-        let mut_rows: Vec<PodLoraRow> = Vec.new()
-        for r in out {
-            let mut_r = r.clone()
-            if mut_r.status != "ready" && mut_r.status != "downloading" && mut_r.version_id > 0 {
-                mut_r.status = "waiting_pod"
-                mut_r.error = ""
-                mut_r.updated_ns = now_ns()
-                upsert_pod_lora_row(mut_r)?
+
+    let all_rows = build_lora_list_out()?
+    let (fmap_ok, fmap_txt) = if gate_up { gate_files_map(pc, false) } else { (false, "") }
+
+    let missing_n: i64 = 0
+    let present_n: i64 = 0
+    let retried_n: i64 = 0
+    let queued_n: i64 = 0
+    let skipped_key_n: i64 = 0
+
+    for r0 in all_rows {
+        if !target_only.is_empty() && r0.id != target_only { continue }
+        if r0.status == "missing" || r0.status == "cancelled" { continue }
+        if r0.status == "downloading" || r0.status == "importing" { continue }
+
+        if r0.status == "ready" {
+            if fmap_ok {
+                let sz = lora_files_map_size(fmap_txt, r0.rel_path)
+                if sz > 0 {
+                    if !is_supported_lora_family(r0.family) {
+                        let rr = r0.clone()
+                        rr.status = "needs_tag"
+                        rr.on_volume = 1
+                        rr.updated_ns = now
+                        upsert_pod_lora_row(rr)?
+                    } else if r0.on_volume != 1 {
+                        let rr = r0.clone()
+                        rr.on_volume = 1
+                        rr.updated_ns = now
+                        upsert_pod_lora_row(rr)?
+                    }
+                } else {
+                    let rr = r0.clone()
+                    rr.on_volume = 0
+                    rr.status = "missing"
+                    rr.progress = 0
+                    rr.error = ""
+                    rr.updated_ns = now
+                    upsert_pod_lora_row(rr)?
+                    missing_n += 1
+                }
             }
-            mut_rows.push(mut_r)
-        }
-        return ok_json(LoraSyncResult { items: mut_rows, message: "Minimax pod gate is not ready — rows stay queued until the pod is awake" })
-    }
-    let ft = gate_files_text(pc)
-    let mut_result: Vec<PodLoraRow> = Vec.new()
-    for r in out {
-        let mut_r = r.clone()
-        if !ft.is_empty() && ft.contains(mut_r.rel_path) && mut_r.status != "importing" {
-            mut_r.on_volume = 1
-            if mut_r.status != "ready" && mut_r.version_id > 0 {
-                mut_r.status = "ready"
-                mut_r.progress = 100
-                mut_r.error = ""
-            }
-            mut_r.updated_ns = now_ns()
-            upsert_pod_lora_row(mut_r)?
-            mut_result.push(mut_r)
             continue
         }
-        if mut_r.version_id > 0 && mut_r.status != "importing" && mut_r.status != "downloading" {
-            if keys.civitai_key.is_empty() {
-                fail api_err(400, "civitai_key_missing", "Civitai API key is required to download missing LoRAs to the volume — add it in Settings")
-            }
-            let started = start_row_on_gate(mut_r, pc, keys)
-            upsert_pod_lora_row(started)?
-            mut_result.push(started)
+
+        if !is_supported_lora_family(r0.family) {
             continue
         }
-        mut_result.push(mut_r)
+        if fmap_ok && r0.status != "needs_tag" {
+            let sz = lora_files_map_size(fmap_txt, r0.rel_path)
+            if sz > 0 {
+                let rr = r0.clone()
+                rr.on_volume = 1
+                rr.status = "ready"
+                rr.progress = 100
+                rr.error = ""
+                rr.updated_ns = now
+                upsert_pod_lora_row(rr)?
+                set_lora_retry_count(rr.id, 0)?
+                present_n += 1
+                continue
+            }
+        }
+
+        let verr = lora_row_validation_error(r0, keys)
+        if !verr.is_empty() {
+            if r0.status == "waiting_pod" {
+                let rr = r0.clone()
+                rr.status = "error"
+                rr.error = verr
+                rr.updated_ns = now
+                upsert_pod_lora_row(rr)?
+            }
+            if keys.civitai_key.is_empty() { skipped_key_n += 1 }
+            continue
+        }
+        if r0.status == "error" {
+            let rr = r0.clone()
+            rr.status = "waiting_pod"
+            rr.error = ""
+            rr.progress = 0
+            rr.updated_ns = now
+            upsert_pod_lora_row(rr)?
+            set_lora_retry_count(rr.id, 0)?
+            retried_n += 1
+            queued_n += 1
+        } else if r0.status == "waiting_pod" {
+            queued_n += 1
+        }
     }
-    ok_json(LoraSyncResult { items: mut_result, message: "LoRA volume sync checked/queued on pod" })
+
+    if queued_n > 0 && !gate_up {
+        put_kv("pod_wake_request_ns", "${now}")?
+        put_kv("pod_wake_for_lora", "lora_sync")?
+    }
+
+    let imported_new: i64 = 0
+    if gate_up && fmap_ok {
+        let vol_keys = lora_files_map_keys_under_loras(fmap_txt)
+        for rel in vol_keys {
+            if imported_new >= 8 { break }
+            let exists = find_pod_lora_by_rel(rel)?
+            if exists.is_some() { continue }
+            let full_p = "models/loras/${rel}"
+            let ok_imp = try {
+                let imp_res = import_volume_lora(LoraImportBody { path: full_p.clone(), family: "", name: "", trigger_words: [], auto_civitai: true })?
+                imp_res.ok || !imp_res.id.is_empty()
+            } catch { _ => false }
+            if ok_imp { imported_new += 1 }
+        }
+    }
+
+    let mode_note = if gate_up { "Pod volume checked" } else { "Pod offline — queued items stay waiting for pod wake" }
+    let key_note = if skipped_key_n > 0 { " (${skipped_key_n} skipped: Civitai API key missing)" } else { "" }
+    let msg = "${mode_note}: ${present_n} file(s) verified on volume, ${missing_n} missing on volume marked Missing, ${imported_new} new volume LoRA(s) importing, ${retried_n} error row(s) requeued${key_note}. Missing and cancelled rows left untouched."
+    ok_json(LoraSyncResult { items: build_lora_list_out()?, message: msg })
 }
 
 pub fn runpod_loras_api(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
@@ -1198,24 +1498,61 @@ priv fn sha_token(s: str) -> str {
     std.text.ascii_lower_str(raw)
 }
 
-priv fn start_row_on_gate(row: PodLoraRow, pc: PodCloudRow, keys: GenKeys) -> PodLoraRow needs { std.sys.Clock, http.Client } {
-    let r = row.clone()
-    if keys.civitai_key.is_empty() {
-        r.status = "error"
-        r.error = "Civitai API key required — add it in Settings"
-        r.updated_ns = now_ns()
-        return r
-    }
+priv fn lora_row_validation_error(r: PodLoraRow, keys: GenKeys) -> str {
     if !is_supported_lora_family(r.family) {
-        r.status = "error"
-        r.error = "Unsupported LoRA family '${r.family}' — assign h3, h3image or ltx first"
-        r.updated_ns = now_ns()
-        return r
+        return "Unsupported LoRA family '${r.family}' — assign h3, h3image or ltx first"
     }
     if r.version_id <= 0 {
+        return "LoRA has no Civitai version_id so the pod downloader cannot fetch it"
+    }
+    if keys.civitai_key.is_empty() {
+        return "Civitai API key required — add a Civitai API key in Settings to download LoRAs to the pod"
+    }
+    ""
+}
+
+priv fn get_lora_retry_count(row_id: str) -> i64 needs { sql.Db } fails { ApiError } {
+    let s = get_kv("lora_dl_retry_${row_id}")?
+    std.num.parse_i64(s) ?? 0
+}
+
+priv fn set_lora_retry_count(row_id: str, n: i64) -> () needs { sql.Db } fails { ApiError } {
+    put_kv("lora_dl_retry_${row_id}", "${n}")?
+}
+
+priv fn clear_active_lora_row_kv(row_id: str) -> () needs { sql.Db } fails { ApiError } {
+    let cur = get_kv("pod_lora_active_row")?
+    if cur == row_id || row_id.is_empty() {
+        put_kv("pod_lora_active_row", "")?
+    }
+}
+
+priv fn requeue_or_error_stale_lora_row(row: PodLoraRow, reason: str, now: i64) -> PodLoraRow needs { sql.Db } fails { ApiError } {
+    let r = row.clone()
+    let n = get_lora_retry_count(r.id)?
+    clear_active_lora_row_kv(r.id)?
+    if n >= 3 {
         r.status = "error"
-        r.error = "LoRA has no Civitai version_id so the pod downloader cannot fetch it"
+        r.error = "${reason} — failed after 3 restart attempts (use Retry after checking Civitai key/network)"
+    } else {
+        set_lora_retry_count(r.id, n + 1)?
+        r.status = "waiting_pod"
+        r.progress = 0
+        r.error = ""
+    }
+    r.updated_ns = now
+    upsert_pod_lora_row(r)?
+    r
+}
+
+priv fn start_row_on_gate(row: PodLoraRow, pc: PodCloudRow, keys: GenKeys) -> PodLoraRow needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    let r = row.clone()
+    let verr = lora_row_validation_error(r, keys)
+    if !verr.is_empty() {
+        r.status = "error"
+        r.error = verr
         r.updated_ns = now_ns()
+        clear_active_lora_row_kv(r.id)?
         return r
     }
     let rel_folder = rel_folder_of(r.rel_path)
@@ -1230,22 +1567,27 @@ priv fn start_row_on_gate(row: PodLoraRow, pc: PodCloudRow, keys: GenKeys) -> Po
         r.status = "downloading"
         r.progress = 0
         r.error = ""
+        put_kv("pod_lora_active_row", r.id.clone())?
     } else if code == 409 {
         let st: GateLoraStatus = jdec<GateLoraStatus>(txt) catch { _ => GateLoraStatus {} }
         if st.job_key.is_empty() || st.job_key == r.id {
             r.status = "downloading"
             r.error = ""
+            put_kv("pod_lora_active_row", r.id.clone())?
         } else {
             r.status = "waiting_pod"
             r.error = ""
+            clear_active_lora_row_kv(r.id)?
         }
     } else if code == 0 {
         r.status = "waiting_pod"
         r.error = ""
+        clear_active_lora_row_kv(r.id)?
     } else {
         let fallback = "Pod gate rejected LoRA fetch (HTTP ${code})"
         r.status = "error"
         r.error = redact_secrets(upstream_detail(txt, fallback, keys), keys, pc.pod_token)
+        clear_active_lora_row_kv(r.id)?
     }
     r.updated_ns = now_ns()
     r
@@ -1257,14 +1599,27 @@ priv fn complete_volume_import_row(row: PodLoraRow, sha: str, body: LoraImportBo
     if !low_sha.is_empty() { r.sha256 = low_sha.clone() }
     let fam_override = if is_supported_lora_family(body.family) { body.family.clone() } else { "" }
     if body.auto_civitai && !low_sha.is_empty() {
-        let url = "https://civitai.com/api/v1/model-versions/by-hash/${std.text.ascii_lower_str(low_sha)}"
-        let (code, txt) = try { civitai_http_get(url, keys.civitai_key, 20_000)? } catch { _ => (0u16, "") }
-        let info_opt: Option<CvByHashVersion> = if code == 200 { try { .Some(jdec<CvByHashVersion>(txt)?) } catch { _ => .None } } else { .None }
+        let sha_l = std.text.ascii_lower_str(low_sha)
+        let url = "https://civitai.com/api/v1/model-versions/by-hash/${sha_l}"
+        let (code0, txt0) = try { civitai_http_get(url, keys.civitai_key, 20_000)? } catch { _ => (0u16, "") }
+        let mut_code = code0
+        let mut_txt = txt0
+        if code0 == 404 && keys.civitai_mature && !keys.civitai_key.is_empty() {
+            let (rc, rt) = try { civitai_http_get("https://civitai.red/api/v1/model-versions/by-hash/${sha_l}", keys.civitai_key, 20_000)? } catch { _ => (0u16, "") }
+            if rc == 200 {
+                mut_code = rc
+                mut_txt = rt
+                r.site = "mature"
+            }
+        }
+        let info_opt: Option<CvByHashVersion> = if mut_code == 200 { try { .Some(jdec<CvByHashVersion>(mut_txt)?) } catch { _ => .None } } else { .None }
         if info_opt is .Some(info) {
             r.version_id = info.id
             r.model_id = info.model_id
             r.base_model = info.base_model.clone()
             r.version_name = info.name.clone()
+            let comm = parse_commercial_use_json(mut_txt)
+            if !comm.is_empty() { r.commercial_use = comm }
             let model_nm: str = if info.model is .Some(m) { m.name.clone() } else { "" }
             if !body.name.is_empty() {
                 r.name = body.name.clone()
@@ -1282,7 +1637,7 @@ priv fn complete_volume_import_row(row: PodLoraRow, sha: str, body: LoraImportBo
             } else if body.trigger_words.len() > 0 {
                 r.trigger_words_json = jenc(body.trigger_words)
             }
-            r.status = "ready"
+            r.status = if is_supported_lora_family(r.family) { "ready" } else { "needs_tag" }
             r.on_volume = 1
             r.progress = 100
             r.error = ""
@@ -1298,7 +1653,7 @@ priv fn complete_volume_import_row(row: PodLoraRow, sha: str, body: LoraImportBo
         r.name = filename_stem(r.file_name)
     }
     if body.trigger_words.len() > 0 { r.trigger_words_json = jenc(body.trigger_words) }
-    r.status = "ready"
+    r.status = if is_supported_lora_family(r.family) { "ready" } else { "needs_tag" }
     r.on_volume = 1
     r.progress = 100
     r.error = ""
@@ -1353,11 +1708,22 @@ pub fn import_volume_lora(body: LoraImportBody) -> LoraImportResult needs { sql.
             message: "Hashing LoRA on pod — identification and family tagging finish automatically in the background",
         }
     }
-    let vol_opt = q_opt<PodVolumeRow>(sql"SELECT id, volume_id, volume_name, data_center, volume_type, size_gb, std_price_per_gb_month_micros, created_ns, updated_ns FROM pod_volume WHERE id = 'shared'")?
-    let sha_found = ""
-    if vol_opt is .Some(v) {
-        let s3_ready = !v.volume_id.is_empty() && !v.data_center.is_empty() && !keys.runpod_s3_access_key.is_empty() && !keys.runpod_s3_secret_key.is_empty()
-        let bytes: Vec<u8> = if s3_ready { try { s3_get_range(v.volume_id, v.data_center, "${path}.sha256", 0, 127)? } catch { _ => Vec.new() } } else { Vec.new() }
+    let has_up_hint = !body.sha256.trim().is_empty()
+    let (s3_ready, vol_id, dc) = lora_s3_cfg(keys)?
+    let sha_found = if has_up_hint { sha_token(body.sha256) } else { "" }
+    let s3_size: i64 = if has_up_hint && body.size_bytes > 0 {
+        body.size_bytes
+    } else if s3_ready {
+        try { s3_head_size(vol_id, dc, path)? } catch { _ => -2 }
+    } else { -2 }
+    if s3_size == -1 {
+        return LoraImportResult {
+            ok: false, id: "", status: "error",
+            message: "File was not found on the network volume via S3 — upload it to models/loras first or check the path",
+        }
+    }
+    if s3_ready && sha_found.is_empty() {
+        let bytes: Vec<u8> = try { s3_get_range(vol_id, dc, "${path}.sha256", 0, 127)? } catch { _ => Vec.new() }
         if !bytes.is_empty() {
             let s = std.text.from_utf8(bytes) catch { _ => "" }
             sha_found = sha_token(s)
@@ -1366,17 +1732,28 @@ pub fn import_volume_lora(body: LoraImportBody) -> LoraImportResult needs { sql.
     if !sha_found.is_empty() && body.auto_civitai {
         let fin = complete_volume_import_row(r, sha_found, body, keys)?
         upsert_pod_lora_row(fin)?
-        let msg = if fin.family == "unknown" { "Imported and hashed — base model is not in supported families; assign family manually to use" } else { "Imported and identified from volume sidecar hash" }
-        return LoraImportResult { ok: true, id: fin.id.clone(), status: "ready", message: msg }
+        let msg = if fin.status == "needs_tag" { "Imported and hashed — base model is not in supported families; assign family manually to use" } else { "Imported and identified from volume sidecar hash" }
+        return LoraImportResult { ok: true, id: fin.id.clone(), status: fin.status.clone(), message: msg }
     }
     if !body.family.is_empty() {
-        let manual_body = LoraImportBody {
-            path: body.path.clone(), family: body.family.clone(), name: body.name.clone(),
-            trigger_words: body.trigger_words.clone(), auto_civitai: false,
+        if s3_size > 0 {
+            let manual_body = LoraImportBody {
+                path: body.path.clone(), family: body.family.clone(), name: body.name.clone(),
+                trigger_words: body.trigger_words.clone(), auto_civitai: false,
+            }
+            let fin = complete_volume_import_row(r, sha_found, manual_body, keys)?
+            upsert_pod_lora_row(fin)?
+            return LoraImportResult { ok: true, id: fin.id.clone(), status: fin.status.clone(), message: "Imported with manual family (file verified on volume via S3)" }
         }
-        let fin = complete_volume_import_row(r, sha_found, manual_body, keys)?
-        upsert_pod_lora_row(fin)?
-        return LoraImportResult { ok: true, id: fin.id.clone(), status: "ready", message: "Imported with manual family (pod offline)" }
+        r.status = "importing"
+        r.progress = 0
+        r.error = "Unverified — pod offline (will verify file on volume when pod starts)"
+        r.updated_ns = now
+        upsert_pod_lora_row(r)?
+        return LoraImportResult {
+            ok: true, id: r.id.clone(), status: "importing",
+            message: "Unverified — pod offline and S3 not configured; LoRA will be verified automatically when the pod starts",
+        }
     }
     LoraImportResult {
         ok: false, id: "", status: "error",
@@ -1386,6 +1763,10 @@ pub fn import_volume_lora(body: LoraImportBody) -> LoraImportResult needs { sql.
 
 pub fn import_lora_from_body(body: LoraImportBody) -> LoraImportResult needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     import_volume_lora(body)?
+}
+
+priv fn clamp_lora_strength(v: f64) -> f64 {
+    if v < -2.0 { -2.0 } else if v > 2.0 { 2.0 } else { v }
 }
 
 pub fn resolve_loras_for_job(lora_in: [StageLoraIn], expected_family: str) -> Vec<ResolvedJobLora> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
@@ -1407,12 +1788,15 @@ pub fn resolve_loras_for_job(lora_in: [StageLoraIn], expected_family: str) -> Ve
             let em = redact_civitai_token(row.error, "")
             fail api_err(400, "lora_error", "LoRA '${row.name}' failed to download or import: ${em}")
         }
+        if row.status == "missing" || row.status == "cancelled" || row.status == "needs_tag" {
+            fail api_err(400, "lora_not_ready", "LoRA '${row.name}' has status '${row.status}' — open LoRA Studio to retry/tag it before generating")
+        }
         if row.status != "ready" || row.on_volume == 0 {
             if row.status == "ready" && row.on_volume == 0 {
                 let pc = get_pod_cloud_row()?
                 let keys = load_gen_keys()?
                 if gate_ready(pc) {
-                    let started = start_row_on_gate(row, pc, keys)
+                    let started = start_row_on_gate(row, pc, keys)?
                     upsert_pod_lora_row(started)?
                 } else {
                     let mut_w = row
@@ -1426,7 +1810,7 @@ pub fn resolve_loras_for_job(lora_in: [StageLoraIn], expected_family: str) -> Ve
             }
             fail api_err(503, "lora_syncing", "LoRA '${row.name}' is not yet on the network volume (status '${row.status}') — job stays queued and retries")
         }
-        let strength = if entry.strength < 0.0 { row.default_strength } else { entry.strength }
+        let strength = clamp_lora_strength(entry.strength)
         let trg: Vec<str> = if row.auto_trigger == 1 { jdec<Vec<str>>(row.trigger_words_json) catch { _ => Vec.new() } } else { Vec.new() }
         out.push(ResolvedJobLora {
             id: row.id.clone(), rel_path: row.rel_path.clone(), loader_name: row.rel_path.clone(),
@@ -1439,7 +1823,7 @@ pub fn resolve_loras_for_job(lora_in: [StageLoraIn], expected_family: str) -> Ve
 priv fn advance_importing_rows(root: str, pod_token: str, keys: GenKeys, now: i64) -> () needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
     let imp_rows = q_all<PodLoraRow>(sql"SELECT id, site, model_id, version_id, name, version_name, base_model, family, rel_path, file_name, size_bytes, sha256, local_cache_path, on_volume, trigger_words_json, default_strength, auto_trigger, status, progress, error, commercial_use, created_ns, updated_ns FROM pod_lora_library WHERE status = 'importing' ORDER BY updated_ns ASC LIMIT 4")?
     for row in imp_rows {
-        let path_full = "models/loras/${row.rel_path}"
+        let path_full = lora_volume_full_path(row.rel_path)
         let url = "${root}/flk/verify?path=${cv_url_encode(path_full)}"
         let (code, txt) = gate_get_req(url, pod_token, true, 15_000)
         if code < 200 || code >= 300 { continue }
@@ -1454,20 +1838,15 @@ priv fn advance_importing_rows(root: str, pod_token: str, keys: GenKeys, now: i6
             }
             let fin = complete_volume_import_row(row, sha, ib, keys)?
             upsert_pod_lora_row(fin)?
+            set_lora_retry_count(fin.id, 0)?
         } else if vs.state == "error" {
             let r = row.clone()
-            if is_supported_lora_family(r.family) {
-                r.status = "ready"
-                r.on_volume = 1
-                r.progress = 100
-                r.updated_ns = now
-                upsert_pod_lora_row(r)?
-            } else {
-                r.status = "error"
-                r.error = redact_secrets(if vs.error.is_empty() { vs.detail } else { vs.error }, keys, pod_token)
-                r.updated_ns = now
-                upsert_pod_lora_row(r)?
-            }
+            r.status = "error"
+            r.on_volume = 0
+            let raw_e = if vs.error.is_empty() { vs.detail } else { vs.error }
+            r.error = redact_secrets(if raw_e.is_empty() { "Volume LoRA hash verification failed — file may be missing or unreadable" } else { raw_e }, keys, pod_token)
+            r.updated_ns = now
+            upsert_pod_lora_row(r)?
         } else if vs.state == "idle" && now - row.updated_ns > 10_000_000_000 {
             let vb = GateVerifyBody { path: path_full.clone() }
             let _ = gate_post_req("${root}/flk/verify", pod_token, jenc(vb), 15_000)
@@ -1478,61 +1857,140 @@ priv fn advance_importing_rows(root: str, pod_token: str, keys: GenKeys, now: i6
     }
 }
 
+priv fn gate_lora_state_is_running(state: str) -> bool {
+    state == "running" || state == "downloading"
+}
+
 pub fn advance_pod_lora_downloads() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let pc = get_pod_cloud_row()?
-    if !gate_ready(pc) { return }
-    let root = gate_root(pc)
     let keys = load_gen_keys()?
     let now = now_ns()
+    if !gate_ready(pc) {
+        let wp_off = q_all<PodLoraRow>(sql"SELECT id, site, model_id, version_id, name, version_name, base_model, family, rel_path, file_name, size_bytes, sha256, local_cache_path, on_volume, trigger_words_json, default_strength, auto_trigger, status, progress, error, commercial_use, created_ns, updated_ns FROM pod_lora_library WHERE status = 'waiting_pod' ORDER BY created_ns ASC LIMIT 8")?
+        for rw in wp_off {
+            let verr = lora_row_validation_error(rw, keys)
+            if !verr.is_empty() {
+                let rr = rw.clone()
+                rr.status = "error"
+                rr.error = verr
+                rr.updated_ns = now
+                upsert_pod_lora_row(rr)?
+            }
+        }
+        return
+    }
+    let root = gate_root(pc)
     advance_importing_rows(root, pc.pod_token, keys, now)?
 
     let dl_rows = q_all<PodLoraRow>(sql"SELECT id, site, model_id, version_id, name, version_name, base_model, family, rel_path, file_name, size_bytes, sha256, local_cache_path, on_volume, trigger_words_json, default_strength, auto_trigger, status, progress, error, commercial_use, created_ns, updated_ns FROM pod_lora_library WHERE status = 'downloading' ORDER BY updated_ns ASC LIMIT 8")?
-    let w_rows = q_all<PodLoraRow>(sql"SELECT id, site, model_id, version_id, name, version_name, base_model, family, rel_path, file_name, size_bytes, sha256, local_cache_path, on_volume, trigger_words_json, default_strength, auto_trigger, status, progress, error, commercial_use, created_ns, updated_ns FROM pod_lora_library WHERE status = 'waiting_pod' ORDER BY created_ns ASC LIMIT 8")?
-    if dl_rows.len() == 0 && w_rows.len() == 0 { return }
+    let w_pre = q_all<PodLoraRow>(sql"SELECT id, site, model_id, version_id, name, version_name, base_model, family, rel_path, file_name, size_bytes, sha256, local_cache_path, on_volume, trigger_words_json, default_strength, auto_trigger, status, progress, error, commercial_use, created_ns, updated_ns FROM pod_lora_library WHERE status = 'waiting_pod' ORDER BY created_ns ASC LIMIT 8")?
+    if dl_rows.len() == 0 && w_pre.len() == 0 {
+        if get_kv("pod_lora_active_row")? != "" { put_kv("pod_lora_active_row", "")? }
+        return
+    }
 
     let (scode, stxt) = gate_get_req("${root}/flk/lora/fetch", pc.pod_token, true, 15_000)
     let st_ok = scode >= 200 && scode < 300
     let st: GateLoraStatus = if st_ok { jdec<GateLoraStatus>(stxt) catch { _ => GateLoraStatus {} } } else { GateLoraStatus {} }
+    let active_id0 = get_kv("pod_lora_active_row")?
 
     if st_ok {
-        for i in 0..dl_rows.len() {
-            let r = dl_rows[i].clone()
-            let key_matches = st.job_key.is_empty() || st.job_key == r.id
-            if st.state == "running" && key_matches {
-                let pct: i64 = if st.percent < 0 { 0 } else if st.percent > 100 { 100 } else { st.percent }
-                if pct != r.progress {
-                    r.progress = pct
+        if gate_lora_state_is_running(st.state) && !st.job_key.is_empty() {
+            let owner_opt = find_pod_lora_opt(st.job_key)?
+            if owner_opt is .Some(ow) {
+                if ow.status == "downloading" && active_id0 != st.job_key {
+                    put_kv("pod_lora_active_row", st.job_key.clone())?
+                }
+            }
+        }
+
+        if gate_lora_state_is_running(st.state) {
+            for row0 in dl_rows {
+                let is_target = if !st.job_key.is_empty() { st.job_key == row0.id } else { row0.id == active_id0 }
+                if is_target {
+                    let r = row0.clone()
+                    if get_kv("pod_lora_active_row")? != r.id {
+                        put_kv("pod_lora_active_row", r.id.clone())?
+                    }
+                    let pct: i64 = if st.percent < 0 { 0 } else if st.percent > 100 { 100 } else { st.percent }
+                    if pct != r.progress {
+                        r.progress = pct
+                        r.updated_ns = now
+                        upsert_pod_lora_row(r)?
+                    }
+                }
+            }
+        } else if st.state == "done" {
+            for row0 in dl_rows {
+                let is_target = if !st.job_key.is_empty() { st.job_key == row0.id } else { row0.id == active_id0 }
+                if !is_target { continue }
+                let st_rel = clean_rel_lora_path(st.rel_path)
+                let own_clean = clean_rel_lora_path(row0.rel_path)
+                let path_match = st_rel.is_empty() || st_rel == own_clean
+                let vol_has_file = false
+                if !path_match {
+                    let (fok, ftxt) = gate_files_map(pc, false)
+                    if fok && lora_files_map_size(ftxt, own_clean) > 0 { vol_has_file = true }
+                }
+                if path_match || vol_has_file {
+                    let r = row0.clone()
+                    if r.sha256.is_empty() && !st.sha256.trim().is_empty() && st.job_key == r.id {
+                        r.sha256 = sha_token(st.sha256)
+                    }
+                    r.status = "ready"
+                    r.on_volume = 1
+                    r.progress = 100
+                    r.error = ""
                     r.updated_ns = now
                     upsert_pod_lora_row(r)?
+                    clear_active_lora_row_kv(r.id)?
+                    set_lora_retry_count(r.id, 0)?
+                } else {
+                    let _ = requeue_or_error_stale_lora_row(row0, "Pod gate reported done without LoRA file at expected volume path", now)?
                 }
-            } else if st.state == "done" && (key_matches || i == 0) {
-                let new_rel = clean_rel_lora_path(st.rel_path)
-                if !new_rel.is_empty() {
-                    r.rel_path = new_rel.clone()
-                    r.file_name = basename_of(new_rel)
+            }
+        } else if st.state == "error" {
+            for row0 in dl_rows {
+                let is_target = if !st.job_key.is_empty() { st.job_key == row0.id } else { row0.id == active_id0 }
+                if is_target {
+                    let r = row0.clone()
+                    r.status = "error"
+                    let raw_err = if st.error.is_empty() { st.detail } else { st.error }
+                    r.error = redact_secrets(if raw_err.is_empty() { "LoRA download failed on pod" } else { raw_err }, keys, pc.pod_token)
+                    r.updated_ns = now
+                    upsert_pod_lora_row(r)?
+                    clear_active_lora_row_kv(r.id)?
+                    set_lora_retry_count(r.id, 0)?
                 }
-                if r.sha256.is_empty() && !st.sha256.trim().is_empty() {
-                    r.sha256 = sha_token(st.sha256)
+            }
+        } else if st.state == "idle" {
+            put_kv("pod_lora_active_row", "")?
+            if dl_rows.len() > 0 {
+                let (fmap_ok, fmap_txt) = gate_files_map(pc, false)
+                for row0 in dl_rows {
+                    let sz = if fmap_ok { lora_files_map_size(fmap_txt, row0.rel_path) } else { -1 }
+                    if sz > 0 {
+                        let r = row0.clone()
+                        r.status = "ready"
+                        r.on_volume = 1
+                        r.progress = 100
+                        r.error = ""
+                        r.updated_ns = now
+                        upsert_pod_lora_row(r)?
+                        set_lora_retry_count(r.id, 0)?
+                    } else {
+                        let _ = requeue_or_error_stale_lora_row(row0, "Pod gate restarted or went idle before LoRA download completed and file is absent on volume", now)?
+                    }
                 }
-                r.status = "ready"
-                r.on_volume = 1
-                r.progress = 100
-                r.error = ""
-                r.updated_ns = now
-                upsert_pod_lora_row(r)?
-            } else if st.state == "error" && (key_matches || i == 0) {
-                r.status = "error"
-                let raw_err = if st.error.is_empty() { st.detail } else { st.error }
-                r.error = redact_secrets(if raw_err.is_empty() { "LoRA download failed on pod" } else { raw_err }, keys, pc.pod_token)
-                r.updated_ns = now
-                upsert_pod_lora_row(r)?
             }
         }
     }
-    if st.state != "running" && w_rows.len() > 0 {
-        let next = w_rows[0]
-        let started = start_row_on_gate(next, pc, keys)
-        if started.status != next.status || started.error != next.error || started.progress != next.progress {
+
+    if !gate_lora_state_is_running(st.state) {
+        let w_rows = q_all<PodLoraRow>(sql"SELECT id, site, model_id, version_id, name, version_name, base_model, family, rel_path, file_name, size_bytes, sha256, local_cache_path, on_volume, trigger_words_json, default_strength, auto_trigger, status, progress, error, commercial_use, created_ns, updated_ns FROM pod_lora_library WHERE status = 'waiting_pod' ORDER BY created_ns ASC LIMIT 8")?
+        if w_rows.len() > 0 {
+            let next = w_rows[0]
+            let started = start_row_on_gate(next, pc, keys)?
             upsert_pod_lora_row(started)?
         }
     }

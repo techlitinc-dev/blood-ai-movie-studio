@@ -82,6 +82,8 @@ pub struct ImportTextBody {
 pub struct SelectTakeBody {
     pub kind: str = "frame",
     pub take_id: str,
+    pub lock: bool = true,
+    pub reassign: bool = false,
 }
 
 @derive(std.Json)
@@ -213,21 +215,41 @@ pub fn preview_prompt_for_shot(shot_id: str, body: PatchShotBody, proj_id: str) 
     let s = get_shot(shot_id)?
     let scene = get_scene(s.scene_id)?
     let proj = get_project(proj_id)?
-    let size = body.size.clone() ?? s.size
-    let angle = body.angle.clone() ?? s.angle
-    let focal = body.focal_mm ?? s.focal_mm
-    let apt = body.aperture_tenths ?? s.aperture_tenths
-    let mv = body.move_kind.clone() ?? s.move_kind
-    let sp = body.move_speed.clone() ?? s.move_speed
-    let kd = body.key_dir.clone() ?? s.key_dir
-    let kel = body.kelvin ?? s.kelvin
-    let lm = body.light_mood.clone() ?? s.light_mood
-    let dur = body.duration_ms ?? s.duration_ms
-    let act_text: str = match body.description {
-        .Some(d) => d.clone(),
-        .None => s.action.clone(),
-    }
-    compute_prompt_preview(PromptPreviewIn { subject: s.subject.clone(), action: act_text, world: "${scene.location_name}, ${scene.time_of_day}, ${scene.weather}", style: proj.style_prompt.clone(), size, angle, focal_mm: focal, aperture_tenths: apt, move_kind: mv, move_speed: sp, key_dir: kd, kelvin: kel, light_mood: lm, light_quality: s.light_quality.clone(), negative_prompt: proj.style_negative.clone(), duration_ms: dur })
+    let size_v = body.size.clone() ?? s.size
+    let angle_v = body.angle.clone() ?? s.angle
+    let focal_v = body.focal_mm ?? s.focal_mm
+    let apt_v = body.aperture_tenths ?? s.aperture_tenths
+    let mv_v = body.move_kind.clone() ?? s.move_kind
+    let sp_v = body.move_speed.clone() ?? s.move_speed
+    let kd_v = body.key_dir.clone() ?? s.key_dir
+    let kel_v = body.kelvin ?? s.kelvin
+    let lm_v = body.light_mood.clone() ?? s.light_mood
+    let lq_v = body.light_quality.clone() ?? s.light_quality
+    let comp_v = body.composition.clone() ?? s.composition
+    let mood_v = body.mood.clone() ?? s.mood
+    let po_v = body.prompt_override.clone() ?? s.prompt_override
+    let dur_v = body.duration_ms ?? s.duration_ms
+    let desc_v = body.description.clone() ?? s.description
+    let subj_v = body.subject.clone() ?? s.subject
+    let act_v: str = body.action.clone() ?? (body.description.clone() ?? s.action.clone())
+    s.size = size_v
+    s.angle = angle_v
+    s.focal_mm = focal_v
+    s.aperture_tenths = apt_v
+    s.move_kind = mv_v
+    s.move_speed = sp_v
+    s.key_dir = kd_v
+    s.kelvin = kel_v
+    s.light_mood = lm_v
+    s.light_quality = lq_v
+    s.composition = comp_v
+    s.mood = mood_v
+    s.prompt_override = po_v
+    s.duration_ms = dur_v
+    s.description = desc_v
+    s.subject = subj_v
+    s.action = act_v
+    PromptPreviewOut { positive: shot_prompt_text(s, proj, scene)?, motion: shot_motion_text(s), negative: proj.style_negative.clone() }
 }
 
 pub fn project_summary_cards() -> Vec<ProjectSummaryCard> needs { sql.Db } fails { ApiError } {

@@ -331,11 +331,15 @@ priv fn oa_bg_valid(b: str) -> str {
     "auto"
 }
 
-pub fn openai_prompt_for(g_prompt: str, negative_prompt: str, p: StageItemIn, style_prompt: str, roles: [str]) -> str {
+priv fn openai_prompt_for(g_prompt: str, negative_prompt: str, p: StageItemIn, style_prompt: str, roles: [str]) -> str {
+    openai_prompt_for_labels(g_prompt, negative_prompt, p, style_prompt, roles, [])
+}
+
+priv fn openai_prompt_for_labels(g_prompt: str, negative_prompt: str, p: StageItemIn, style_prompt: str, roles: [str], labels: [str]) -> str {
     let base = if p.edit_mode == "remove_bg" {
-        public_prompt_with_ref_roles("Isolate the main subject cleanly with a transparent background and crisp subject edges. Keep the subject unchanged.", roles, "")
+        public_prompt_with_ref_roles_labels("Isolate the main subject cleanly with a transparent background and crisp subject edges. Keep the subject unchanged.", roles, labels, "")
     } else {
-        compose_public_send_prompt(g_prompt, p, style_prompt, roles)
+        compose_public_send_prompt_with_labels(g_prompt, p, style_prompt, roles, labels)
     }
     let neg = if !p.negative_prompt.is_empty() { p.negative_prompt } else { negative_prompt }
     let nt = neg.trim()
@@ -567,11 +571,13 @@ pub fn step_openai_gen_with_script(g: GenRow, script_path: str) -> () needs { sq
         let refs = resolve_refs_for_gen(g)?
         let image_paths: Vec<str> = Vec.new()
         let roles: Vec<str> = Vec.new()
+        let labels: Vec<str> = Vec.new()
         for r in refs {
             if image_paths.len().to_i64() >= 16 { break }
             if !image_paths.contains(r.path) {
                 image_paths.push(r.path.clone())
                 roles.push(r.role.clone())
+                labels.push(r.label.clone())
             }
         }
         for sr in p.refs {
@@ -580,7 +586,11 @@ pub fn step_openai_gen_with_script(g: GenRow, script_path: str) -> () needs { sq
             if !d.is_empty() && !image_paths.contains(d) {
                 image_paths.push(d)
                 roles.push(if sr.role.is_empty() { "reference" } else { sr.role.clone() })
+                labels.push(sr.label.clone())
             }
+        }
+        if is_three_panel_sheet(p) && image_paths.len() < 2 {
+            fail api_err(400, "three_panel_refs_unresolved", "3-panel sheet needs both reference images to resolve on disk — re-attach Reference 1 (full-body) and Reference 2 (headshot)")
         }
         let mut_editing = p.edit_mode == "edit" || p.edit_mode == "style" || p.edit_mode == "camera_angle" || p.edit_mode == "inpaint" || p.edit_mode == "remove_bg" || p.edit_mode == "character_ref"
         if image_paths.len() == 0 && (mut_editing || !p.mask_path.is_empty()) {
@@ -588,13 +598,14 @@ pub fn step_openai_gen_with_script(g: GenRow, script_path: str) -> () needs { sq
             if !base_disk.is_empty() {
                 image_paths.push(base_disk)
                 roles.push("base")
+                labels.push("")
             }
         }
         let mode = if image_paths.len() > 0 { "edit" } else { "generate" }
 
         let style_p = get_project(gen.project_id)?.style_prompt
         let user_prompt = if !gen.prompt.trim().is_empty() { gen.prompt } else { p.prompt }
-        let full_prompt = openai_prompt_for(user_prompt, gen.negative_prompt, p, style_p, roles.view_of())
+        let full_prompt = openai_prompt_for_labels(user_prompt, gen.negative_prompt, p, style_p, roles.view_of(), labels.view_of())
         if full_prompt.trim().is_empty() { fail api_err(400, "prompt_empty", "Prompt is required for OpenAI image generation") }
         if full_prompt.len() > 32000 { fail api_err(400, "prompt_too_long", "Prompt exceeds OpenAI's 32,000 character limit — shorten it and retry") }
 

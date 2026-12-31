@@ -4,6 +4,7 @@ namespace server
 pub struct RefInputItem {
     pub path: str,
     pub role: str = "reference",
+    pub label: str = "",
 }
 
 fn is_disk_image_file(p: str) -> bool needs { std.sys.Fs } {
@@ -21,7 +22,9 @@ fn node_image_ref_for_gen(node: NodeRow, scene_tod: str) -> str needs { sql.Db, 
         let c_opt = q_opt<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE id = ${node.ref_id}")?
         match c_opt {
             .Some(c) => {
-                let p = if !c.face_path.is_empty() { local_path_from_url(c.face_path) } else { local_path_from_url(c.sheet_path) }
+                let cf = canonical_face_for_character(c)?
+                if cf.is_empty() { return "" }
+                let p = local_path_from_url(cf)
                 return if is_disk_image_file(p) { p } else { "" }
             },
             .None => return "",
@@ -100,6 +103,37 @@ fn edge_role_to_ref_role(role: str) -> str {
     ""
 }
 
+@derive(sql.Row)
+priv struct RefShotActRow {
+    pub act_id: str,
+}
+
+@derive(sql.Row)
+priv struct RefPlateIdRow {
+    pub id: str,
+}
+
+@derive(sql.Row)
+priv struct RefCharNameRow {
+    pub name: str,
+}
+
+priv fn is_location_plate_ref(rp: str, disk: str) -> bool needs { sql.Db } fails { ApiError } {
+    let url = disk_path_to_media_url(disk)
+    let hit = q_opt<RefPlateIdRow>(sql"SELECT id FROM location_plates WHERE asset_path = ${rp} OR asset_path = ${url} LIMIT 1")?
+    hit.is_some()
+}
+
+priv fn character_name_for_ref_path(project_id: str, path: str) -> str needs { sql.Db } fails { ApiError } {
+    if project_id.is_empty() || path.is_empty() { return "" }
+    let url = disk_path_to_media_url(path)
+    let hit = q_opt<RefCharNameRow>(sql"SELECT name FROM characters WHERE project_id = ${project_id} AND (face_path = ${path} OR face_path = ${url} OR sheet_path = ${path} OR sheet_path = ${url}) LIMIT 1")?
+    match hit {
+        .Some(r) => r.name,
+        .None => "",
+    }
+}
+
 pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.sys.Fs } fails { ApiError } {
     let out: Vec<RefInputItem> = Vec.new()
     if g.provider == "local" || g.provider.is_empty() { return out }
@@ -108,21 +142,98 @@ pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.
     let max_refs: i64 = if is_public_image_slug(g.model) { public_model_max_refs(g.model) } else if g.provider == "openai" || g.provider == "runpod_pod" || g.model == "minimax-h3-image" { pcat_max_refs(cat_r.view_of(), g.model) } else { 8 }
     if max_refs <= 0 { return out }
 
-    let cand: Vec<RefInputItem> = Vec.new()
+    let preset3 = is_three_panel_sheet(p)
     let scene_tod = match get_scene_opt(g.scene_id) { .Some(sc) => sc.time_of_day, .None => "" }
 
+    if preset3 {
+        let cand3: Vec<RefInputItem> = Vec.new()
+        if p.edit_mode == "edit" || p.edit_mode == "style" || p.edit_mode == "camera_angle" || p.edit_mode == "remove_bg" || p.edit_mode == "inpaint" {
+            let base_disk3 = resolve_still_image_disk(p.source_node_id.clone(), "", p.source_take_id.clone())?
+            if !base_disk3.is_empty() { cand3.push(RefInputItem { path: base_disk3, role: "base" }) }
+        } else if p.edit_mode == "character_ref" && p.refs.len() == 0 && !p.source_node_id.is_empty() {
+            let char_disk3 = resolve_still_image_disk(p.source_node_id.clone(), "", "")?
+            if !char_disk3.is_empty() { cand3.push(RefInputItem { path: char_disk3, role: "character" }) }
+        }
+        for sr in p.refs {
+            if cand3.len() >= 16 { break }
+            let d = resolve_still_image_disk(sr.node_id.clone(), sr.path.clone(), "")?
+            let rl = if sr.role.is_empty() { "reference" } else { sr.role.clone() }
+            if !d.is_empty() { cand3.push(RefInputItem { path: d, role: rl }) }
+        }
+        let saved3 = jdec<Vec<str>>(g.ref_paths_json) catch { _ => Vec.new() }
+        for rp3 in saved3 {
+            let p3 = media_ref_to_disk(rp3)
+            if is_disk_image_file(p3) { cand3.push(RefInputItem { path: p3, role: "reference" }) }
+        }
+        let seen3: Vec<str> = Vec.new()
+        for c3 in cand3 {
+            if out.len().to_i64() >= max_refs { break }
+            if !c3.path.is_empty() && !seen3.contains(c3.path.clone()) {
+                seen3.push(c3.path.clone())
+                out.push(RefInputItem { path: c3.path.clone(), role: c3.role.clone() })
+            }
+        }
+        return out
+    }
+
+    let canon_cand: Vec<CanonRefItem> = Vec.new()
     if p.edit_mode == "edit" || p.edit_mode == "style" || p.edit_mode == "camera_angle" || p.edit_mode == "remove_bg" || p.edit_mode == "inpaint" {
         let base_disk = resolve_still_image_disk(p.source_node_id.clone(), "", p.source_take_id.clone())?
-        if !base_disk.is_empty() { cand.push(RefInputItem { path: base_disk, role: "base" }) }
+        if !base_disk.is_empty() { canon_cand.push(CanonRefItem { path: base_disk, role: "base" }) }
     } else if p.edit_mode == "character_ref" && p.refs.len() == 0 && !p.source_node_id.is_empty() {
         let char_disk = resolve_still_image_disk(p.source_node_id.clone(), "", "")?
-        if !char_disk.is_empty() { cand.push(RefInputItem { path: char_disk, role: "character" }) }
+        if !char_disk.is_empty() { canon_cand.push(CanonRefItem { path: char_disk, role: "character" }) }
     }
 
     for sr in p.refs {
         let d = resolve_still_image_disk(sr.node_id.clone(), sr.path.clone(), "")?
         let rl = if sr.role.is_empty() { "reference" } else { sr.role.clone() }
-        if !d.is_empty() { cand.push(RefInputItem { path: d, role: rl }) }
+        if !d.is_empty() {
+            let lbl = sr.label.clone()
+            if lbl.is_empty() && (rl == "character" || rl == "face") {
+                lbl = character_name_for_ref_path(g.project_id, d)?
+            }
+            canon_cand.push(CanonRefItem { path: d, role: rl, label: lbl })
+        }
+    }
+
+    let prefs = load_director_prefs(g.project_id)?
+    let add_canon_cast = prefs.character_lock && !g.shot_id.is_empty()
+    let shot_act_id = if add_canon_cast {
+        match q_opt<RefShotActRow>(sql"SELECT act_id FROM shots WHERE id = ${g.shot_id}")? {
+            .Some(sr_a) => sr_a.act_id,
+            .None => "",
+        }
+    } else { "" }
+
+    if add_canon_cast {
+        let face_items = build_cast_face_refs_for_shot(g.shot_id, g.project_id, g.scene_id, shot_act_id)?
+        for ci in face_items {
+            let d = local_path_from_url(ci.path)
+            if !ci.path.is_empty() && is_disk_image_file(d) {
+                let cr_role = if ci.role.is_empty() { "character" } else { ci.role.clone() }
+                canon_cand.push(CanonRefItem { path: d, role: cr_role, label: ci.label.clone(), character_id: ci.character_id.clone(), locked: ci.locked })
+            }
+        }
+    }
+
+    let saved_paths = jdec<Vec<str>>(g.ref_paths_json) catch { _ => Vec.new() }
+    for rp in saved_paths {
+        let p2 = media_ref_to_disk(rp)
+        if is_disk_image_file(p2) {
+            let sp_role = if is_location_plate_ref(rp, p2)? { "scene" } else { "reference" }
+            canon_cand.push(CanonRefItem { path: p2, role: sp_role })
+        }
+    }
+
+    if add_canon_cast {
+        let costume_items = build_costume_refs_for_shot(g.shot_id, g.project_id, g.scene_id, shot_act_id)?
+        for ci in costume_items {
+            let d = local_path_from_url(ci.path)
+            if !ci.path.is_empty() && is_disk_image_file(d) {
+                canon_cand.push(CanonRefItem { path: d, role: "outfit", label: ci.label.clone(), character_id: ci.character_id.clone(), locked: ci.locked })
+            }
+        }
     }
 
     if p.edit_mode != "remove_bg" {
@@ -134,18 +245,12 @@ pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.
                     let rps = jdec<Vec<str>>(st.ref_paths_json) catch { _ => Vec.new() }
                     for rp in rps {
                         let d3 = local_path_from_url(rp)
-                        if is_disk_image_file(d3) { cand.push(RefInputItem { path: d3, role: "style" }) }
+                        if is_disk_image_file(d3) { canon_cand.push(CanonRefItem { path: d3, role: "style" }) }
                     }
                 },
                 .None => (),
             }
         }
-    }
-
-    let saved_paths = jdec<Vec<str>>(g.ref_paths_json) catch { _ => Vec.new() }
-    for rp in saved_paths {
-        let p2 = media_ref_to_disk(rp)
-        if is_disk_image_file(p2) { cand.push(RefInputItem { path: p2, role: "reference" }) }
     }
 
     if p.refs.len() == 0 && p.edit_mode.is_empty() {
@@ -158,7 +263,7 @@ pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.
                 match n_opt {
                     .Some(n) => {
                         let np = node_image_ref_for_gen(n, scene_tod)?
-                        if !np.is_empty() { cand.push(RefInputItem { path: np, role: rr.clone() }) }
+                        if !np.is_empty() { canon_cand.push(CanonRefItem { path: np, role: rr.clone() }) }
                     },
                     .None => (),
                 }
@@ -175,7 +280,7 @@ pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.
                     match n_opt2 {
                         .Some(n2) => {
                             let np2 = node_image_ref_for_gen(n2, scene_tod)?
-                            if !np2.is_empty() { cand.push(RefInputItem { path: np2, role: rr2.clone() }) }
+                            if !np2.is_empty() { canon_cand.push(CanonRefItem { path: np2, role: rr2.clone() }) }
                         },
                         .None => (),
                     }
@@ -184,13 +289,10 @@ pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.
         }
     }
 
-    let seen: Vec<str> = Vec.new()
-    for c in cand {
-        if out.len().to_i64() >= max_refs { break }
-        if !c.path.is_empty() && !seen.contains(c.path.clone()) {
-            seen.push(c.path.clone())
-            out.push(RefInputItem { path: c.path.clone(), role: c.role.clone() })
-        }
+    let (kept, _) = order_refs_for_cap(canon_cand, max_refs)
+    for item in kept {
+        let r_out = if item.role == "costume" { "outfit" } else { item.role.clone() }
+        out.push(RefInputItem { path: item.path.clone(), role: r_out, label: item.label.clone() })
     }
     out
 }

@@ -1,0 +1,23 @@
+namespace server
+
+test "Panel run extras merge prefers non-empty body overrides and positive steps" {
+    let (po1, st1, ris1) = merge_panel_run_extras("{\"cfg\":5.5}", "{\"cfg\":3}", 12, 6, "max", "match")
+    assert po1 == "{\"cfg\":5.5}"
+    assert st1 == 12
+    assert ris1 == "max"
+
+    let (po2, st2, ris2) = merge_panel_run_extras("", "{\"sampler\":\"euler\"}", 0, 8, "", "match")
+    assert po2 == "{\"sampler\":\"euler\"}"
+    assert st2 == 8
+    assert ris2 == "match"
+
+    let (po3, st3, _) = merge_panel_run_extras("", "", 0, 0, "", "")
+    assert po3 == ""
+    assert st3 == 0
+}
+
+test "H3 image 4MP dims are 32-grid multiples" {
+    let (w, h) = h3_image_dims_4mp("16:9")
+    assert w > 0 && h > 0
+    assert w % 32 == 0 && h % 32 == 0
+}

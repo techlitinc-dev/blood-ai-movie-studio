@@ -46,6 +46,7 @@ export const S = {
 
   gens: [],
   approvals: [],
+  directorPrefs: null,
   models: [],
   settings: null,
   currencyDisplay: 'INR',

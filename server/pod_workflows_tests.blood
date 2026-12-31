@@ -113,6 +113,9 @@ test "PodWorkflow render substitutes special strings and numeric literals safely
     let neg_vals = ["-3.75"].to_vec()
     let neg_ok = render_pod_workflow_template(r#"{"x":"__FLK_NUM_n__"}"#, empty_s.view_of(), empty_s.view_of(), neg_keys.view_of(), neg_vals.view_of())?
     assert neg_ok.contains("-3.75")
+    let sci_v = ["1e-4"].to_vec()
+    let sci = render_pod_workflow_template(r#"{"x":"__FLK_NUM_n__"}"#, empty_s.view_of(), empty_s.view_of(), neg_keys.view_of(), sci_v.view_of())?
+    assert sci.contains("1e-4")
 }
 
 test "PodWorkflow render rejects unresolved tokens bad numbers and invalid JSON" {
@@ -130,7 +133,7 @@ test "PodWorkflow render rejects unresolved tokens bad numbers and invalid JSON"
     }
     assert unresolved_caught
 
-    for bad_num in ["abc", "1e5", "1}drop", "-", ".", "1.2.3", "1,2"] {
+    for bad_num in ["abc", "1}drop", "-", ".", "1.2.3", "1,2", "NaN", "inf", "1e", "1e+", "1e-", "--1"] {
         let nums_v = [bad_num.clone()].to_vec()
         let num_caught = try {
             let _ = render_pod_workflow_template(r#"{"n":"__FLK_NUM_seed__"}"#, ek.view_of(), ev.view_of(), seed_k.view_of(), nums_v.view_of())?
@@ -234,10 +237,11 @@ test "PodWorkflow build graph handles aliases defaults picture_n mentions and ex
     let empty_s: Vec<str> = Vec.new()
     let prompt = "Hello @Image1 and @image2 and @ImageX — keep old_unet.safetensors words"
 
-    let g1 = build_pod_workflow_graph(w, prompt, "bad, blur", -99, 1024, 768, 97, imgs.view_of(), empty_s.view_of(), empty_s.view_of(), "{}", false)?
+    let g1 = build_pod_workflow_graph(w, prompt, "bad, blur", -99, 1024, 768, 97, imgs.view_of(), empty_s.view_of(), empty_s.view_of(), "{}", false, "")?
     let p1 = jdec<PwftFullGraph>(g1)?
     assert p1.n1.inputs.text.contains("<Picture 1> and <Picture 2> and @ImageX")
     assert p1.n1.inputs.text.contains("keep old_unet.safetensors words")
+    assert !p1.n1.inputs.text.contains("new_unet.safetensors")
     assert !p1.n1.inputs.text.contains("@Image1")
     assert p1.n1.inputs.neg == "bad, blur"
     assert p1.n1.inputs.seed == 0
@@ -252,7 +256,7 @@ test "PodWorkflow build graph handles aliases defaults picture_n mentions and ex
     assert p1.n1.inputs.fixed_img == "fixed_default.png"
 
     let ov = r#"{"steps2":28,"lora_pick":"other style.safetensors"}"#
-    let g2 = build_pod_workflow_graph(w, "plain", "", 123456789012345678, 512, 512, 25, empty_s.view_of(), empty_s.view_of(), empty_s.view_of(), ov, false)?
+    let g2 = build_pod_workflow_graph(w, "plain", "", 123456789012345678, 512, 512, 25, empty_s.view_of(), empty_s.view_of(), empty_s.view_of(), ov, false, "")?
     let p2 = jdec<PwftFullGraph>(g2)?
     assert p2.n1.inputs.text == "plain"
     assert p2.n1.inputs.steps == 28
@@ -260,7 +264,7 @@ test "PodWorkflow build graph handles aliases defaults picture_n mentions and ex
     assert p2.n1.inputs.seed == 9007199254740991
 
     let bad_ov = try {
-        let _ = build_pod_workflow_graph(w, "p", "", 1, 64, 64, 10, empty_s.view_of(), empty_s.view_of(), empty_s.view_of(), r#"{"steps2":"bad"}"#, false)?
+        let _ = build_pod_workflow_graph(w, "p", "", 1, 64, 64, 10, empty_s.view_of(), empty_s.view_of(), empty_s.view_of(), r#"{"steps2":"bad"}"#, false, "")?
         false
     } catch {
         e => e.status == 400u16 && e.code == "bad_param_override" && e.detail.contains("steps2")
@@ -302,7 +306,7 @@ test "PodWorkflow SQLite insert list enabled model lookup routes and resolve hel
         let save_body = PwfSaveBody {
             name: "Template Only Save",
             kind: "frame",
-            template: tpl_only,
+            template: tpl_only.clone(),
             bindings_json: r#"{"prompt_nodes":[{"node_id":"1","input_key":"text"}]}"#
         }
         let save_json = jenc(save_body)
@@ -350,8 +354,335 @@ test "PodWorkflow SQLite insert list enabled model lookup routes and resolve hel
         update_pod_workflow_row(disabled_row)?
         let en_after = list_enabled_pod_workflows()?
         assert en_after.len() == 1 && en_after[0].id == "row_b"
+        put_kv("wf_src_graph_row_b", r#"{"5":{"class_type":"Len","inputs":{"frames":30}}}"#)?
+        let req510b = pwft_req(.Get, "/api/v1/pod/workflows", "")?
+        let resp510b = pod_workflows_api(510, mut req510b)?
+        let listed_b = jdec<PodWorkflowListOut>(pwft_resp_txt(resp510b))?
+        let src_found = false
+        for sg in listed_b.source_graphs {
+            if sg.id == "row_b" && sg.graph_json.contains("frames") { src_found = true }
+        }
+        assert src_found
+
+        let h3_save = PwfSaveBody {
+            name: "H3 Mode Save",
+            kind: "frame",
+            template: tpl_only.clone(),
+            frame_mode: "h3_grid",
+            extra_params_json: "[]",
+        }
+        let req_h3 = pwft_req(.Post, "/api/v1/pod/workflows", jenc(h3_save))?
+        let created_h3 = jdec<PodWorkflowRow>(pwft_resp_txt(pod_workflows_api(512, mut req_h3)?))?
+        assert created_h3.frame_mode == "h3_grid"
+        let h3_src_kv = get_kv("wf_src_graph_${created_h3.id}")?
+        assert h3_src_kv.is_empty()
+
+        let bad_tok_body = PwfSaveBody {
+            name: "Bad Tok",
+            kind: "frame",
+            template: r#"{"1":{"inputs":{}}}"#,
+            extra_params_json: r#"[{"token":"seed","kind":"num"}]"#,
+        }
+        let req_bt = pwft_req(.Post, "/api/v1/pod/workflows", jenc(bad_tok_body))?
+        let bad_tok_caught = try {
+            let _ = pod_workflows_api(512, mut req_bt)?
+            false
+        } catch {
+            e => e.status == 400u16 && e.code == "reserved_param_token"
+        }
+        assert bad_tok_caught
+
+        let bad_alias_ext = try {
+            let _ = pwf_resolve_model(created_h3, PwfResolveBody { filename: "x.ckpt", mode: "alias", target: "evil.ckpt" })?
+            false
+        } catch {
+            e => e.status == 400u16 && e.code == "bad_model_path"
+        }
+        assert bad_alias_ext
+        let good_alias = pwf_resolve_model(created_h3, PwfResolveBody { filename: "x.safetensors", mode: "alias", target: "sub/flux_alt.gguf" })?
+        assert (pwf_aliases_map(good_alias.filename_aliases_json).lookup("x.safetensors") ?? "") == "sub/flux_alt.gguf"
+
+        let local_url = pwf_resolve_model(good_alias, PwfResolveBody { filename: "loc.safetensors", mode: "url", url: "http://127.0.0.1:8188/loc.safetensors", folder: "loras", size: 10 })?
+        assert pwf_models_list(local_url.models_json).len() == 1
+
         let _ = q_exec(sql"DELETE FROM pod_workflows WHERE id = ${created.id}")?
         let gone = get_pod_workflow(created.id)?
         assert gone.is_none()
     }
+}
+
+@derive(std.Json)
+priv struct PwftOutVals {
+    pub b: bool = false,
+    pub s: str = "",
+    pub m: str = "",
+    pub n: f64 = 0.0,
+    pub tiny: f64 = 0.0,
+    pub ga_b: bool = false,
+    pub ga_s: str = "",
+    pub text: str = "",
+}
+
+test "PodWorkflow length_for_workflow h3 ltx fps and literal rules" {
+    let bindings = r#"{"length_default":81}"#
+    let h3 = pwft_row("w_len_h3", "{}", bindings, "[]", "{}")
+    h3.frame_mode = "h3_grid"
+    assert pwf_length_for_workflow(h3, 0, 5000) == 124
+    assert pwf_length_for_workflow(h3, 0, 8000) == 192
+    assert pwf_length_for_workflow(h3, 0, 10) == 22
+    assert pwf_length_for_workflow(h3, 0, 1000000) == 3600
+    assert pwf_length_for_workflow(h3, 100, 5000) == 107
+
+    let ltx = h3.clone()
+    ltx.frame_mode = "ltx_grid"
+    assert pwf_length_for_workflow(ltx, 0, 5000) == 121
+    assert pwf_length_for_workflow(ltx, 0, 50) == 9
+    assert pwf_length_for_workflow(ltx, 120, 9999) == 121
+    assert pwf_length_for_workflow(ltx, 5000, 5000) == 2401
+
+    let fps = h3.clone()
+    fps.frame_mode = "fps_grid"
+    assert pwf_length_for_workflow(fps, 0, 5000) == 120
+    assert pwf_length_for_workflow(fps, 0, 2500) == 60
+    assert pwf_length_for_workflow(fps, 77, 5000) == 77
+
+    let lit = h3.clone()
+    lit.frame_mode = "literal"
+    assert pwf_length_for_workflow(lit, 999, 50000) == 81
+    let lit_no_def = pwft_row("w_len_lit2", "{}", "{}", "[]", "{}")
+    lit_no_def.frame_mode = "literal"
+    assert pwf_length_for_workflow(lit_no_def, 5, 5000) == 24
+
+    let from_nodes = pwf_length_default_from_bindings(r#"{"length_nodes":[{"node_id":"5","input_key":"frames","default_value":33,"bound":true}]}"#)
+    assert from_nodes == 33
+    let from_graph = pwf_length_default_from_graph(r#"{"5":{"inputs":{"frames":37}}}"#, r#"{"length_nodes":[{"node_id":"5","input_key":"frames","bound":true}]}"#)
+    assert from_graph == 37
+}
+
+test "PodWorkflow frame_mode normalization PwfPatchBody default and number grammar" {
+    assert pwf_normalize_frame_mode("h3_grid") == "h3_grid"
+    assert pwf_normalize_frame_mode("ltx_grid") == "ltx_grid"
+    assert pwf_normalize_frame_mode("fps_grid") == "fps_grid"
+    assert pwf_normalize_frame_mode("literal") == "literal"
+    assert pwf_normalize_frame_mode("weird") == ""
+    assert pwf_normalize_frame_mode("") == ""
+
+    let pb_empty = jdec<PwfPatchBody>("{}")?
+    assert pb_empty.frame_mode == ""
+    let pb_h3 = jdec<PwfPatchBody>(r#"{"frame_mode":"h3_grid"}"#)?
+    assert pb_h3.frame_mode == "h3_grid"
+
+    assert pwf_is_clean_number("1e-4")
+    assert pwf_is_clean_number("-0.5")
+    assert pwf_is_clean_number("1E+4")
+    assert pwf_is_clean_number("-3.75")
+    assert !pwf_is_clean_number("NaN")
+    assert !pwf_is_clean_number("1,2")
+    assert !pwf_is_clean_number("1e")
+    assert !pwf_is_clean_number("--1")
+    assert !pwf_is_clean_number("")
+    assert pwf_valid_number_literal("1e-4")
+    assert !pwf_valid_number_literal("NaN")
+}
+
+test "PodWorkflow render bool embedded str and scientific numbers" {
+    let empty: Vec<str> = Vec.new()
+    let b_tpl = r#"{"b":"__FLK_BOOL_flag__"}"#
+    let b_keys = ["flag"].to_vec()
+    let b_true_v = ["true"].to_vec()
+    let b_false_v = ["false"].to_vec()
+    let b_yes_v = ["yes"].to_vec()
+    let b_true = render_pod_workflow_template(b_tpl, b_keys.view_of(), b_true_v.view_of(), empty.view_of(), empty.view_of())?
+    assert jdec<PwftOutVals>(b_true)?.b
+    let b_false = render_pod_workflow_template(b_tpl, b_keys.view_of(), b_false_v.view_of(), empty.view_of(), empty.view_of())?
+    assert !jdec<PwftOutVals>(b_false)?.b
+
+    let bad_bool = try {
+        let _ = render_pod_workflow_template(b_tpl, b_keys.view_of(), b_yes_v.view_of(), empty.view_of(), empty.view_of())?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "bad_workflow_bool"
+    }
+    assert bad_bool
+
+    let emb_tpl = r#"{"s":"prefix __FLK_STR_style__ suffix"}"#
+    let emb_sk = ["style"].to_vec()
+    let emb_sv = ["a\"b\n雪"].to_vec()
+    let emb = render_pod_workflow_template(emb_tpl, emb_sk.view_of(), emb_sv.view_of(), empty.view_of(), empty.view_of())?
+    assert jdec<PwftOutVals>(emb)?.s == "prefix a\"b\n雪 suffix"
+
+    let num_tpl = r#"{"n":"__FLK_NUM_n__"}"#
+    let num_keys = ["n"].to_vec()
+    let sci_vals = ["1e-4"].to_vec()
+    let sci_render = render_pod_workflow_template(num_tpl, empty.view_of(), empty.view_of(), num_keys.view_of(), sci_vals.view_of())?
+    assert (jdec<PwftOutVals>(sci_render)?.n - 0.0001) < 0.00000001
+    assert (jdec<PwftOutVals>(sci_render)?.n - 0.0001) > -0.00000001
+}
+
+test "PodWorkflow build extra_params bounds combo bool generate_audio and overrides" {
+    let tpl = r#"{
+        "b":"__FLK_BOOL_fast__",
+        "s":"prefix __FLK_STR_note__ end",
+        "m":"__FLK_STR_mode_pick__",
+        "n":"__FLK_NUM_steps2__",
+        "tiny":"__FLK_NUM_tiny__",
+        "ga_b":"__FLK_BOOL_generate_audio__",
+        "ga_s":"__FLK_STR_generate_audio__"
+    }"#
+    let extras = r#"[
+        {"token":"steps2","kind":"num","default_raw_json":"20","min":4.0,"max":40.0,"has_min":true,"has_max":true},
+        {"token":"note","kind":"str","default_raw_json":"\"orig\""},
+        {"token":"fast","kind":"bool","default_raw_json":"false"},
+        {"token":"mode_pick","kind":"combo","default_raw_json":"\"fast\"","options_json":"[\"fast\",\"slow\"]"},
+        {"token":"tiny","kind":"num","default_raw_json":"0.5"}
+    ]"#
+    let w = pwft_row("w_extra", tpl, "{}", extras, "{}")
+    let es: Vec<str> = Vec.new()
+
+    let g_def = build_pod_workflow_graph(w, "p", "", 1, 64, 64, 10, es.view_of(), es.view_of(), es.view_of(), "{}", false, "")?
+    let d = jdec<PwftOutVals>(g_def)?
+    assert !d.b && d.s == "prefix orig end" && d.m == "fast" && d.n == 20.0
+    assert !d.ga_b && d.ga_s == "false"
+
+    let g_on = build_pod_workflow_graph(w, "p", "", 1, 64, 64, 10, es.view_of(), es.view_of(), es.view_of(), r#"{"fast":true,"note":"x\"y","mode_pick":"slow","tiny":1e-4}"#, true, "")?
+    let on = jdec<PwftOutVals>(g_on)?
+    assert on.b && on.s == "prefix x\"y end" && on.m == "slow"
+    assert on.ga_b && on.ga_s == "true"
+    assert on.tiny > 0.00009 && on.tiny < 0.00011
+
+    let g_str_bool = build_pod_workflow_graph(w, "p", "", 1, 64, 64, 10, es.view_of(), es.view_of(), es.view_of(), r#"{"fast":"false","tiny":"-0.5"}"#, false, "")?
+    let sb = jdec<PwftOutVals>(g_str_bool)?
+    assert !sb.b && sb.tiny == -0.5
+
+    for bad_ov in [
+        r#"{"steps2":2}"#,
+        r#"{"steps2":41}"#,
+        r#"{"mode_pick":"turbo"}"#,
+        r#"{"fast":"yes"}"#,
+        r#"{"tiny":"NaN"}"#,
+        r#"{"tiny":"1}drop"}"#,
+        r#"{"tiny":"1,2"}"#,
+        r#"{"steps2":true}"#
+    ] {
+        let rejected = try {
+            let _ = build_pod_workflow_graph(w, "p", "", 1, 64, 64, 10, es.view_of(), es.view_of(), es.view_of(), bad_ov, false, "")?
+            false
+        } catch {
+            e => e.status == 400u16 && e.code == "bad_param_override"
+        }
+        assert rejected
+    }
+
+    let malformed = try {
+        let _ = build_pod_workflow_graph(w, "p", "", 1, 64, 64, 10, es.view_of(), es.view_of(), es.view_of(), "{not-json", false, "")?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "bad_param_overrides"
+    }
+    assert malformed
+}
+
+test "PodWorkflow mention_map_json picture_n and at_typed boundary safety" {
+    let tpl = r#"{"text":"__FLK_STR_prompt__"}"#
+    let mmap = r#"[
+        {"token":"@A","kind":"video","index":0},
+        {"token":"@Ada","kind":"image","index":2},
+        {"token":"@Au","kind":"audio","index":1}
+    ]"#
+    let prompt = "@A @Ada @Adam @Ada. @Au @Missing @Image2"
+    let es: Vec<str> = Vec.new()
+
+    let w_pic = pwft_row("w_m_pic", tpl, r#"{"ref_token_style":"picture_n"}"#, "[]", "{}")
+    let g_pic = build_pod_workflow_graph(w_pic, prompt, "", 1, 64, 64, 24, es.view_of(), es.view_of(), es.view_of(), "{}", false, mmap)?
+    assert jdec<PwftOutVals>(g_pic)?.text == "<Video 1> <Picture 3> @Adam <Picture 3>. <Audio 2> @Missing <Picture 2>"
+
+    let w_at = pwft_row("w_m_at", tpl, r#"{"ref_token_style":"at_typed"}"#, "[]", "{}")
+    let g_at = build_pod_workflow_graph(w_at, prompt, "", 1, 64, 64, 24, es.view_of(), es.view_of(), es.view_of(), "{}", false, mmap)?
+    assert jdec<PwftOutVals>(g_at)?.text == "@Video1 @Image3 @Adam @Image3. @Audio2 @Missing @Image2"
+}
+
+test "PodWorkflow contract helpers has_prompt prep mark missing classes and checksum" {
+    let w_hp = pwft_row("w_hp", "{}", r#"{"prompt_nodes":[{"node_id":"1","input_key":"text"}]}"#, "[]", "{}")
+    assert pwf_workflow_has_prompt(w_hp)
+    let w_hp2 = pwft_row("w_hp2", "{}", r#"{"prompt_nodes":[{"node_id":"1","input_key":"text","bound":false}]}"#, "[]", "{}")
+    assert !pwf_workflow_has_prompt(w_hp2)
+    let w_hp3 = pwft_row("w_hp3", "{}", "{}", "[]", "{}")
+    assert !pwf_workflow_has_prompt(w_hp3)
+
+    assert pwf_prep_mark_key("podA", "wfB") == "wf_prep_mark_podA_wfB"
+    assert pwf_checksum("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert pwf_checksum("abc") != pwf_checksum("abd")
+    assert pwf_checksum("").len() == 64
+
+    let tpl = r#"{"10":{"class_type":"LoadImage","inputs":{"note":"FakeNestedClass"}},"2":{"class_type":"KSampler"},"11":{"class_type":"KSampler"}}"#
+    let wg = pwft_row("w_mc", tpl, "{}", "[]", "{}")
+    assert pwf_missing_node_classes(wg, r#"{"KSampler":{"input":{}},"LoadImage":{}}"#).len() == 0
+    let m1 = pwf_missing_node_classes(wg, r#"{"KSampler":{}}"#)
+    assert m1.len() == 1 && m1[0] == "LoadImage"
+    let m_empty_obj = pwf_missing_node_classes(wg, "{}")
+    assert m_empty_obj.len() == 2 && m_empty_obj[0] == "KSampler" && m_empty_obj[1] == "LoadImage"
+    assert pwf_missing_node_classes(wg, "").len() == 2
+    assert pwf_missing_node_classes(wg, "{broken").len() == 2
+}
+
+test "PodWorkflow extra_params token validation and template token validation" {
+    let bindings = r#"{"image_slots":[{"token":"img_0","bound":true,"required":false,"default_value":"a.png"}]}"#
+    let w = pwft_row("w_vt", "{}", bindings, "[]", "{}")
+    let ok_extras = [PwfExtraParam { token: "steps2", kind: "num" }].to_vec()
+    pwf_validate_extra_params(w, ok_extras)?
+
+    for bad_tok in ["prompt", "length", "generate_audio", "img_0", "_lead", "bad-tok"] {
+        let ex = [PwfExtraParam { token: bad_tok.clone() }].to_vec()
+        let caught = try {
+            pwf_validate_extra_params(w, ex)?
+            false
+        } catch {
+            e => e.status == 400u16 && e.code == "reserved_param_token"
+        }
+        assert caught
+    }
+    let dup = [PwfExtraParam { token: "dup" }, PwfExtraParam { token: "dup" }].to_vec()
+    let dup_caught = try {
+        pwf_validate_extra_params(w, dup)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "duplicate_param_token"
+    }
+    assert dup_caught
+
+    let good_tpl = r#"{"a":"__FLK_STR_prompt__","b":"__FLK_STR_img_0__","c":"__FLK_NUM_steps2__","d":"__FLK_BOOL_fast__","e":"__FLK_NUM_length__","f":"__FLK_BOOL_generate_audio__"}"#
+    let extras_json = r#"[{"token":"steps2","kind":"num"},{"token":"fast","kind":"bool"}]"#
+    pwf_validate_template_tokens(good_tpl, bindings, extras_json)?
+
+    let bad_tpl = r#"{"a":"__FLK_NUM_mystery__"}"#
+    let tok_caught = try {
+        pwf_validate_template_tokens(bad_tpl, bindings, extras_json)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "workflow_token_unknown" && e.detail.contains("mystery")
+    }
+    assert tok_caught
+}
+
+test "PodWorkflow input validation enforces bound image refs and 32 cap" {
+    let opt_img = pwft_row("w_opt_img", "{}", r#"{"image_slots":[{"token":"img_0","bound":true,"required":false,"default_value":"a.png"}]}"#, "[]", "{}")
+    validate_pod_workflow_inputs(opt_img, 1, 0, 0)?
+    let miss = try {
+        validate_pod_workflow_inputs(opt_img, 0, 0, 0)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "workflow_input_missing"
+    }
+    assert miss
+
+    let w_wide = pwft_row("w_wide", "{}", "{}", "[]", "{}")
+    w_wide.max_refs = 100
+    let cap_caught = try {
+        validate_pod_workflow_inputs(w_wide, 33, 0, 0)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == "workflow_refs_too_many"
+    }
+    assert cap_caught
+    validate_pod_workflow_inputs(w_wide, 32, 0, 0)?
 }

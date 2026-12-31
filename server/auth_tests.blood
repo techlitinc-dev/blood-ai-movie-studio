@@ -1,0 +1,154 @@
+namespace server
+
+@derive(std.Json)
+priv struct AuthTestLoginOut {
+    pub ok: bool = false,
+    pub username: str = "",
+    pub token: str = "",
+}
+
+@derive(std.Json)
+priv struct AuthTestSessionOut {
+    pub authenticated: bool = false,
+    pub username: str = "",
+}
+
+@derive(std.Json)
+priv struct AuthTestErrOut {
+    pub code: str = "",
+}
+
+test "FLK auth hardcoded credentials exact and constant-time compare" {
+    assert auth_credentials_ok("TechLIT", "Welcome2027")
+    assert !auth_credentials_ok("techlit", "Welcome2027")
+    assert !auth_credentials_ok("Techlit", "Welcome2027")
+    assert !auth_credentials_ok("TechLIT", "welcome2027")
+    assert !auth_credentials_ok("TechLIT", "Welcome2027 ")
+    assert !auth_credentials_ok("TechLIT", "")
+    assert !auth_credentials_ok("", "")
+    assert auth_const_time_eq("same", "same")
+    assert !auth_const_time_eq("same", "samt")
+    assert !auth_const_time_eq("same", "sameX")
+    assert !auth_const_time_eq("sameX", "same")
+}
+
+test "FLK auth cookie parser and public/protected path matrix" {
+    assert auth_cookie_session_token("flk_session=abc123") == "abc123"
+    assert auth_cookie_session_token("foo=1; flk_session=tok_xyz ; bar=2") == "tok_xyz"
+    assert auth_cookie_session_token("xflk_session=evil") == ""
+    assert auth_cookie_session_token("other=1") == ""
+    assert auth_cookie_session_token("") == ""
+
+    assert !auth_path_requires_session("/")
+    assert !auth_path_requires_session("/landing")
+    assert !auth_path_requires_session("/login")
+    assert !auth_path_requires_session("/landing.css")
+    assert !auth_path_requires_session("/landing.js")
+    assert !auth_path_requires_session("/js/app.js")
+    assert !auth_path_requires_session("/styles.css")
+    assert !auth_path_requires_session("/styles_ext_shell.css")
+    assert !auth_path_requires_session("/style_thumbs/bleach-bypass-thriller.svg")
+    assert !auth_path_requires_session("/stage3d/fonts/instrument-sans-latin-E3ILVEXB.woff2")
+    assert !auth_path_requires_session("/healthz")
+    assert !auth_path_requires_session("/api/v1/auth/login")
+    assert !auth_path_requires_session("/api/v1/auth/session")
+    assert !auth_path_requires_session("/api/v1/auth/logout")
+
+    assert auth_path_requires_session("/studio")
+    assert auth_path_requires_session("/studio/")
+    assert auth_path_requires_session("/index.html")
+    assert auth_path_requires_session("/web_static/index.html")
+    assert auth_path_requires_session("/api/v1/projects")
+    assert auth_path_requires_session("/api/v1/settings")
+    assert auth_path_requires_session("/mcp")
+    assert auth_path_requires_session("/media/projects/secret/takes/a.mp4")
+}
+
+test "FLK auth session issue validate revoke and expiry in SQLite" {
+    provide { std.sys.Host, sql.sqlite.Memory } {
+        run_migrations()?
+        let t1 = auth_issue_session()?
+        let t2 = auth_issue_session()?
+        assert t1.len() == 64 && t2.len() == 64 && t1 != t2
+        assert auth_check_session_token(t1)
+        assert auth_check_session_token(t2)
+        assert !auth_check_session_token("")
+        assert !auth_check_session_token("short")
+        assert !auth_check_session_token("0000000000000000000000000000000000000000000000000000000000000000")
+
+        auth_revoke_session_token(t1)
+        assert !auth_check_session_token(t1)
+        assert auth_check_session_token(t2)
+
+        let k2 = auth_session_kv_key(t2)
+        let _ = q_exec(sql"UPDATE settings_kv SET v = '1' WHERE k = ${k2}")?
+        assert !auth_check_session_token(t2)
+        assert get_kv(k2)? == ""
+    }
+}
+
+test "FLK auth gate dispatch via HTTP login session bearer logout and default off in tests" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let off_projects = http.call(.Get, "/api/v1/projects")
+        assert off_projects.status == 200u16
+
+        put_kv("auth_gate_enabled", "1")?
+        let land = http.call(.Get, "/")
+        assert land.status == 200u16
+        let land_txt = std.text.from_utf8_slice(land.body.as_bytes()) ?? ""
+        assert land_txt.contains("Direct worlds") && land_txt.contains("id=\"login-form\"")
+
+        let land_assets = http.call(.Get, "/landing.css")
+        assert land_assets.status == 200u16
+        let health = http.call(.Get, "/healthz")
+        assert health.status == 200u16
+
+        let studio_redir = http.call(.Get, "/studio")
+        assert studio_redir.status == 302u16 && (studio_redir.header("Location") ?? "") == "/?login=1"
+        let idx_redir = http.call(.Get, "/index.html")
+        assert idx_redir.status == 302u16
+
+        let un_api = http.call(.Get, "/api/v1/projects")
+        assert un_api.status == 401u16
+        let un_err: AuthTestErrOut = jdec<AuthTestErrOut>(std.text.from_utf8_slice(un_api.body.as_bytes()) ?? "")?
+        assert un_err.code == "auth_required"
+        let un_media = http.call(.Get, "/media/projects/x/y.png")
+        assert un_media.status == 401u16
+        let un_mcp = http.call(.Post, "/mcp", "Content-Type: application/json", "{}")
+        assert un_mcp.status == 401u16
+
+        let bad_login = http.call(.Post, "/api/v1/auth/login", "Content-Type: application/json", "{\"username\":\"TechLIT\",\"password\":\"wrong\"}")
+        assert bad_login.status == 401u16
+        let bad_sess = http.call(.Get, "/api/v1/auth/session")
+        assert bad_sess.status == 200u16
+
+        let good_login = http.call(.Post, "/api/v1/auth/login", "Content-Type: application/json", "{\"username\":\"TechLIT\",\"password\":\"Welcome2027\"}")
+        assert good_login.status == 200u16
+        let sc_hdr = good_login.header("Set-Cookie") ?? ""
+        assert sc_hdr.contains("HttpOnly") && sc_hdr.contains("flk_session=")
+        let lo: AuthTestLoginOut = jdec<AuthTestLoginOut>(std.text.from_utf8_slice(good_login.body.as_bytes()) ?? "")?
+        assert lo.ok && lo.username == "TechLIT" && lo.token.len() == 64
+        let cookie_pair = sc_hdr.split(";")[0].trim().clone()
+        let chdr = "Cookie: ${cookie_pair}"
+
+        let s_ok = http.call(.Get, "/api/v1/auth/session", chdr)
+        let so: AuthTestSessionOut = jdec<AuthTestSessionOut>(std.text.from_utf8_slice(s_ok.body.as_bytes()) ?? "")?
+        assert s_ok.status == 200u16 && so.authenticated && so.username == "TechLIT"
+
+        let api_ok = http.call(.Get, "/api/v1/projects", chdr)
+        assert api_ok.status == 200u16
+        let studio_ok = http.call(.Get, "/studio", chdr)
+        assert studio_ok.status == 200u16
+
+        let bearer_hdr = "Authorization: Bearer ${lo.token}"
+        let s_bearer = http.call(.Get, "/api/v1/auth/session", bearer_hdr)
+        let sb: AuthTestSessionOut = jdec<AuthTestSessionOut>(std.text.from_utf8_slice(s_bearer.body.as_bytes()) ?? "")?
+        assert sb.authenticated
+
+        let logout_r = http.call(.Post, "/api/v1/auth/logout", chdr, "{}")
+        assert logout_r.status == 200u16 && (logout_r.header("Set-Cookie") ?? "").contains("Max-Age=0")
+        let after_logout = http.call(.Get, "/api/v1/projects", chdr)
+        assert after_logout.status == 401u16
+    }
+}

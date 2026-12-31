@@ -115,11 +115,15 @@ pub struct PublicSettings {
     pub currency_display: str = "INR",
     pub usd_inr_milli: i64 = 93631,
     pub fx_auto_update: bool = true,
+    pub pod_max_render_seconds: i64 = 1800,
+    pub runpod_serverless_timeout_seconds: i64 = 1800,
 }
 
 pub fn public_settings_view() -> str needs { sql.Db } fails { ApiError } {
     let k = load_gen_keys()?
     let s3_hint = if k.runpod_s3_access_key.is_empty() { "" } else if k.runpod_s3_access_key.len() > 6 { "${k.runpod_s3_access_key[0..6].clone()}…" } else { k.runpod_s3_access_key.clone() }
+    let pod_max_s = core.clamp_i64(std.num.parse_i64(get_kv("pod_max_render_seconds")?) ?? 1800, 60, 86400)
+    let rp_to_s = core.clamp_i64(std.num.parse_i64(get_kv("runpod_serverless_timeout_seconds")?) ?? 1800, 60, 86400)
     jenc(PublicSettings {
         has_runpod: k.runpod_key.len() > 0, runpod_mask: mask_key(k.runpod_key), runpod_img_ep: k.runpod_img_ep.clone(), runpod_vid_ep: k.runpod_vid_ep.clone(),
         has_openai: k.openai_key.len() > 0, openai_mask: mask_key(k.openai_key), openai_model: k.openai_model.clone(),
@@ -136,6 +140,7 @@ pub fn public_settings_view() -> str needs { sql.Db } fails { ApiError } {
         runpod_pod_max_hour_cents: k.runpod_pod_max_hour_cents, runpod_pod_volume_gb: k.runpod_pod_volume_gb,
         runpod_pod_max_running_pods: k.runpod_pod_max_running_pods, runpod_pod_setup_profile: k.runpod_pod_setup_profile.clone(),
         currency_display: k.currency_display.clone(), usd_inr_milli: k.usd_inr_milli, fx_auto_update: k.fx_auto_update,
+        pod_max_render_seconds: pod_max_s, runpod_serverless_timeout_seconds: rp_to_s,
     })
 }
 
@@ -179,6 +184,10 @@ pub struct SettingsPatchBody {
     pub civitai_mature: Option<bool> = .None,
     pub fx_auto_update: Option<bool> = .None,
     pub currency_display: str = "",
+    pub clear_runpod_img_ep: bool = false,
+    pub clear_runpod_vid_ep: bool = false,
+    pub pod_max_render_seconds: i64 = 0,
+    pub runpod_serverless_timeout_seconds: i64 = 0,
 }
 
 pub fn update_settings_patch(body: SettingsPatchBody) -> str needs { sql.Db } fails { ApiError } {
@@ -190,6 +199,10 @@ pub fn update_settings_patch(body: SettingsPatchBody) -> str needs { sql.Db } fa
         k.bfl_key = ""
         k.eleven_key = ""
         k.llm_key = ""
+        k.hf_token = ""
+        k.civitai_key = ""
+        k.runpod_s3_access_key = ""
+        k.runpod_s3_secret_key = ""
     }
     if !body.runpod_key.is_empty() { k.runpod_key = body.runpod_key.clone() }
     if !body.openai_key.is_empty() { k.openai_key = body.openai_key.clone() }
@@ -206,6 +219,8 @@ pub fn update_settings_patch(body: SettingsPatchBody) -> str needs { sql.Db } fa
     if !body.default_provider.is_empty() { k.default_provider = body.default_provider.clone() }
     if !body.runpod_image_template.is_empty() { k.runpod_image_template = body.runpod_image_template.clone() }
     if body.clear_runpod_h3_ep { k.runpod_h3_ep = "" }
+    if body.clear_runpod_img_ep { k.runpod_img_ep = "" }
+    if body.clear_runpod_vid_ep { k.runpod_vid_ep = "" }
     if !body.llm_mode.is_empty() {
         if body.llm_mode != "auto" && body.llm_mode != "ai_only" && body.llm_mode != "local_only" { fail api_err(400, "bad_llm_mode", "llm_mode must be auto, ai_only, or local_only") }
         k.llm_mode = body.llm_mode.clone()
@@ -216,6 +231,9 @@ pub fn update_settings_patch(body: SettingsPatchBody) -> str needs { sql.Db } fa
     if !body.runpod_s3_access_key.is_empty() { k.runpod_s3_access_key = body.runpod_s3_access_key.clone() }
     if !body.runpod_s3_secret_key.is_empty() { k.runpod_s3_secret_key = body.runpod_s3_secret_key.clone() }
     if body.clear_hf_token { k.hf_token = "" }
+    if body.clear_hf_token || body.clear_keys { put_kv("ltx_hf_license_confirmed", "")? }
+    if body.pod_max_render_seconds > 0 { put_kv("pod_max_render_seconds", "${core.clamp_i64(body.pod_max_render_seconds, 60, 86400)}")? }
+    if body.runpod_serverless_timeout_seconds > 0 { put_kv("runpod_serverless_timeout_seconds", "${core.clamp_i64(body.runpod_serverless_timeout_seconds, 60, 86400)}")? }
     if body.clear_civitai_key { k.civitai_key = "" }
     if body.clear_runpod_s3_keys {
         k.runpod_s3_access_key = ""
@@ -369,6 +387,8 @@ pub struct ModelInfoView {
     pub ref_token_style: str = "at_typed",
     pub supports_finish_pass: bool = false,
     pub wf_capability: str = "",
+    pub wf_extra_params: str = "[]",
+    pub wf_has_prompt: bool = true,
 }
 
 pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError } {
@@ -443,7 +463,7 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
         id: "h3-pod-ref-video", label: "MiniMax H3 Omni Reference (Pod · ref2va)", provider: "runpod_pod", kind: "video",
         est_cost_cents: cost_cents_ceil_micros(h3_ref_mic), max_identity_refs: 9, supports_start_frame: false, supports_end_frame: false,
         supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_pod_enabled,
-        note: "MiniMax H3 Omni Reference (ref2va) on your RunPod Pod with sound always on. First use lazily downloads the ref2va pack (~19.6 GB) plus turbo LoRA (~1.8 GB) once (total H3 volume storage ~41 GB; default volume 150 GB). Up to 9 image references, 3 video references (2–15s, soundtrack included when present) and 3 audio references (≤15s). Prompts cite <Picture 1>, <Video 1>, <Audio 1>. References guide appearance, motion and voice — they are NOT a pixel-locked Start Frame; choose Frame to Video for a locked start frame. MiniMax H3 video terms and territory required.",
+        note: "MiniMax H3 Omni Reference (ref2va) on your RunPod Pod with sound always on. First use lazily downloads the ref2va UNET (~20.97 GB) plus ref_turbo8 LoRA (~1.96 GB) once (~22.9 GB incremental; total H3 volume storage with H3 video core ~62.6 GB, default volume 150 GB). Up to 9 image references, 3 video references (2–15s, soundtrack included when present) and 3 audio references (≤15s). Prompts cite <Picture 1>, <Video 1>, <Audio 1>. References guide appearance, motion and voice — they are NOT a pixel-locked Start Frame; choose Frame to Video for a locked start frame. MiniMax H3 video terms and territory required.",
         eta_ms: 180000, cost_usd_micros: h3_ref_mic, price_detail: "Hourly pod GPU (${h3_hr_money}/hr default) · MiniMax H3 terms",
         supports_t2i: false, supports_edit: true, formats: "mp4", pricing_mode: "hourly_pod", est_job_gpu_seconds: 180,
         video_audio_mode: "always", video_durations_s: "[4,5,6,8,10,12,15]", video_resolutions: h3_vres.clone(), video_fps: 24,
@@ -463,7 +483,7 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
         id: "h3-pod-image", label: "MiniMax H3 Image (RunPod Pod · auto-stop)", provider: "runpod_pod", kind: "frame",
         est_cost_cents: 4, max_identity_refs: 16, supports_start_frame: false, supports_end_frame: false,
         supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_pod_enabled,
-        note: "MiniMax H3 Image T2I & multi-ref edit with up to 16 refs at 4 MP on your RunPod Pod (hourly GPU billing, auto-stop after 20 min idle). First use lazily downloads the 22.15 GB H3 Image pack. H3 Image terms required.",
+        note: "MiniMax H3 Image T2I & multi-ref edit with up to 16 reference images at 4 MP output plus LoRA stacks on your RunPod Pod (hourly GPU billing, auto-stop after 20 min idle). Lazy image weights h3image+VAE ~22.15 GB plus shared 14.95 GB text encoder (~37.10 GB total on a fresh volume). H3 Image terms required.",
         eta_ms: 90000, cost_usd_micros: 30000, price_detail: "Hourly pod GPU (auto-start/stop)",
         supports_t2i: true, supports_edit: true, formats: "png,jpeg", pricing_mode: "hourly_pod", est_job_gpu_seconds: 60,
     })
@@ -473,7 +493,7 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
         id: "ltx-pod-video", label: "LTX 2.5 Video (Pod · 2.5 audio)", provider: "runpod_pod", kind: "video",
         est_cost_cents: cost_cents_ceil_micros(ltx_vid_mic), max_identity_refs: 0, supports_start_frame: true, supports_end_frame: true,
         supports_negative: true, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_pod_enabled && k.hf_token.len() > 0,
-        note: "LTX 2.5 audio-video on your hourly-billed RunPod Pod (auto-stop). Sound toggle: generate_audio=false omits the audio mux for a clean silent MP4; true generates native LTX sound. Supports negative prompts, optional Start Frame (T2V also works), End Frame guide and optional 2-pass x2 latent finish (quality high). Needs RunPod API key PLUS a Hugging Face token with accepted Lightricks/LTX-2.5 license; first use downloads 39.71 GB weights once.",
+        note: "LTX 2.5 audio-video on your hourly-billed RunPod Pod (auto-stop). Sound toggle: generate_audio=false omits the audio mux for a clean silent MP4; true generates native LTX sound. Supports negative prompts, optional Start Frame (T2V also works), End Frame guide (End Frame requires Start Frame) and optional 2-pass x2 latent finish (quality high). Requires HF token + LTX license confirm in Pod Studio (needs RunPod API key PLUS a Hugging Face token with accepted Lightricks/LTX-2.5 license); first use downloads 39.71 GB weights once.",
         eta_ms: 160000, cost_usd_micros: ltx_vid_mic, price_detail: "Hourly pod GPU · HF gated weights",
         supports_t2i: true, supports_edit: false, formats: "mp4", pricing_mode: "hourly_pod", est_job_gpu_seconds: 160,
         video_audio_mode: "toggle_default_on", video_durations_s: "[2,3,4,5,6,8,10,12,15,20]",
@@ -507,6 +527,8 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
         let has_neg = w.graph_template.contains("__FLK_STR_negative__") || pod_wf_has_negative(w.bindings_json)
         let pod_c_mic = 1090000 * (if is_vid { 120 } else { 60 }) / 3600
         let can_t2 = caps.max_images == 0
+        let v_audio_mode = if caps.audio_mode == "always" { "toggle_default_on" } else { "none" }
+        let wf_extra_j = if w.extra_params_json.trim().is_empty() { "[]" } else { w.extra_params_json.clone() }
         out_list.push(ModelInfoView {
             id: "podwf_${w.id}", label: w.name.clone(), provider: "runpod_pod", kind: kind_s.clone(),
             est_cost_cents: cost_cents_ceil_micros(pod_c_mic), max_identity_refs: caps.max_images,
@@ -519,7 +541,7 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
             supports_t2i: can_t2, supports_edit: !is_vid && caps.max_images > 0, supports_resolution: false,
             formats: if is_vid { "mp4" } else { "png,jpeg" }, pricing_mode: "hourly_pod",
             est_job_gpu_seconds: if is_vid { 120 } else { 60 },
-            video_audio_mode: caps.audio_mode.clone(), video_fps: 24,
+            video_audio_mode: v_audio_mode, video_fps: 24,
             max_image_refs: caps.max_images, max_video_refs: caps.max_videos, max_audio_refs: caps.max_audios,
             supports_t2v: is_vid && can_t2, supports_video_ref: caps.max_videos > 0,
             supports_motion_ref: w.capability == "motion_ref" || caps.max_videos > 0,
@@ -527,6 +549,7 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
             supports_extend: w.capability == "extend",
             supports_dialogue_lipsync: w.capability == "dialogue" || w.capability == "lipsync",
             pod_hourly_rate_micros: 1090000, ref_token_style: caps.ref_token_style.clone(), wf_capability: w.capability.clone(),
+            wf_extra_params: wf_extra_j, wf_has_prompt: pwf_workflow_has_prompt(w),
         })
     }
     out_list

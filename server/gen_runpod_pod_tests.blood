@@ -61,6 +61,7 @@ priv fn pc_t_stub_common(gate: str) -> () needs { http.ClientStubCtrl } {
     http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/health" }, 200, r#"{"gate":"ok","stage":"ready","detail":"Ready","percent":100,"pod_id":"podabc123"}"#)
     http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/heartbeat" }, 200, r#"{"ok":true}"#)
     http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/status" }, 200, r#"{"gate":"ok","stage":"ready","queue_busy":false,"uploads_active":0,"fetch":{"state":"idle"},"lora_fetch":{"state":"idle"}}"#)
+    http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/object_info" }, 200, r#"{"UNETLoader":{},"CLIPLoader":{},"VAELoader":{},"MiniMaxH3ImageConditioning":{},"MiniMaxH3ImageToVideo":{},"ConditioningZeroOut":{},"KSampler":{},"VAEDecode":{},"SaveImage":{},"LoraLoaderModelOnly":{},"LTXVSeparateAVLatent":{},"VHS_VideoCombine":{}}"#)
     for cls in ["MiniMaxH3ImageConditioning", "MiniMaxH3ImageToVideo", "LTXVSeparateAVLatent", "VHS_VideoCombine"] {
         http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/object_info/${cls}" }, 200, "{\"${cls}\":{}}")
     }
@@ -70,7 +71,7 @@ priv fn pc_t_setup_ready_lane() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs,
     run_migrations()?
     http.ClientStubCtrl.clear_routes()
     let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_test_pod_key" })?
-    put_kv("h3_video_terms_version", "2026-11-10")?
+    put_kv("h3_video_terms_version", PC_H3_VIDEO_TERMS)?
     let now_wall = std.time.wall_ns()
     let pw = now_wall + 900_000_000_000
     let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'auto', status = 'idle', prewarm_until_ns = ${pw}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
@@ -274,7 +275,7 @@ test "PodCore H3 Image job submit serialization ingest cost and cancel" {
         run_migrations()?
         http.ClientStubCtrl.clear_routes()
         let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_pod_img_test" })?
-        put_kv("h3_image_terms_version", "2026-12-30")?
+        put_kv("h3_image_terms_version", h3_image_terms_current_version())?
 
         let proj = create_project_with_structure(CreateProjectBody { name: "Pod Core Unit Film", act_mode: "preset3" })?
         let gate = "https://podunit-8189.proxy.runpod.net"
@@ -283,6 +284,7 @@ test "PodCore H3 Image job submit serialization ingest cost and cancel" {
 
         http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":{"diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors":20979314802,"text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors":14952506624,"vae/minimax_h3_image_vae_fp16.safetensors":1168505312}}"#)
         http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/fetch" }, 200, r#"{"state":"idle","percent":100,"error":""}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/object_info" }, 200, r#"{"UNETLoader":{},"CLIPLoader":{},"VAELoader":{},"MiniMaxH3ImageConditioning":{},"ConditioningZeroOut":{},"KSampler":{},"VAEDecode":{},"SaveImage":{}}"#)
         http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/queue" }, 200, r#"{"queue_running":[],"queue_pending":[]}"#)
         http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/free" }, 200, r#"{"ok":true}"#)
         http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/prompt" }, 200, r#"{"prompt_id":"p_img_1","number":1,"node_errors":{}}"#)
@@ -319,7 +321,7 @@ test "PodCore H3 Image job submit serialization ingest cost and cancel" {
         let g1_done = get_gen(g1)?
         assert g1_done.status == "succeeded"
         let t1_done = get_take_by_id(t1)?
-        assert t1_done.status == "succeeded" && t1_done.asset_path.starts_with("/media/pod_")
+        assert t1_done.status == "succeeded" && (t1_done.asset_path.starts_with("/media/pod_") || t1_done.asset_path.starts_with("/media/projects/"))
         let cost_row = q_one<PcTestCostRow>(sql"SELECT cost_micros FROM take_extras WHERE take_id = ${t1}")?
         assert cost_row.cost_micros > 0 && cost_row.cost_micros == 21800
         let meta_row = q_one<PcTestMetaRow>(sql"SELECT meta_json FROM takes WHERE id = ${t1}")?
@@ -335,6 +337,8 @@ test "PodCore H3 Image job submit serialization ingest cost and cancel" {
         let _ = remove_quiet("data/media/pod_${g1}.png")
         let _ = remove_quiet("data/media/pod_${g1}_thumb.jpg")
         let _ = remove_quiet("data/media/pod_${g1}.jpg")
+        let _ = remove_quiet(disk_path.clone())
+        let _ = remove_quiet(local_path_from_url(t1_done.thumb_path))
         assert !(std.sys.Fs.exists(disk_path) ?? false)
 
         pc_t_insert_pod_job(g3, t3, proj.id, "h3-pod-image", "Cancel target prompt", "frame", 0)?

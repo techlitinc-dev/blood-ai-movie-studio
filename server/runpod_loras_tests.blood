@@ -201,7 +201,14 @@ test "PodLora list route, job resolver, update and forget routes" {
         assert res.len() == 2
         assert res[0].strength == 0.0 && res[0].loader_name == "Civitai/MiniMax H3/test-m1/a.safetensors"
         assert res[0].triggers.len() == 2 && res[0].triggers[0] == "herotok"
-        assert res[1].strength == 1.1 && res[1].triggers.len() == 0
+        assert res[1].strength == -1.0 && res[1].triggers.len() == 0
+
+        let neg_half = resolve_loras_for_job([StageLoraIn { lora_id: "l1", strength: -0.5 }], "h3")?
+        assert neg_half[0].strength == -0.5
+        let over_hi = resolve_loras_for_job([StageLoraIn { lora_id: "l1", strength: 3.5 }], "h3")?
+        assert over_hi[0].strength == 2.0
+        let over_lo = resolve_loras_for_job([StageLoraIn { lora_id: "l1", strength: -5.0 }], "h3")?
+        assert over_lo[0].strength == -2.0
 
         let fam_bad = try {
             let _ = resolve_loras_for_job([StageLoraIn { lora_id: "l1", strength: 1.0 }], "ltx")?
@@ -337,8 +344,13 @@ test "PodLora search route and mature gate rules" {
         let mr = pl_call_api(494, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras/search?site=mature&mature_confirm=true", ""))?
         assert mr.status == 200u16
         assert jdec<LoraSearchView>(pl_resp_txt(mr))?.site == "mature"
-        assert !get_kv("civitai_mature_confirmed")?.is_empty()
+        assert get_kv("civitai_mature_confirmed")?.is_empty()
         assert http.ClientStubCtrl.request_count() == before_cnt + 1
+
+        // Mature search works with civitai_mature toggle alone (no mature_confirm param needed)
+        let mr_plain = pl_call_api(494, mut pl_mk_req(.Get, "/api/v1/runpod-pod/loras/search?site=mature", ""))?
+        assert mr_plain.status == 200u16 && jdec<LoraSearchView>(pl_resp_txt(mr_plain))?.site == "mature"
+        assert http.ClientStubCtrl.request_count() == before_cnt + 2
     }
 }
 
@@ -500,7 +512,7 @@ test "PodLora import-url download link and volume import flows" {
         assert r_c.status == "importing"
         advance_pod_lora_downloads()?
         let row_c = get_pod_lora_row(r_c.id)?
-        assert row_c.status == "ready" && row_c.family == "unknown" && row_c.on_volume == 1
+        assert row_c.status == "needs_tag" && row_c.family == "unknown" && row_c.on_volume == 1
         let c_bad = try {
             let _ = resolve_loras_for_job([StageLoraIn { lora_id: row_c.id.clone(), strength: 1.0 }], "h3")?
             false
@@ -532,8 +544,9 @@ test "PodLora import-url download link and volume import flows" {
         assert not_st
 
         let off_manual = import_volume_lora(LoraImportBody { path: "models/loras/offline_h3.safetensors", family: "h3", trigger_words: ["off_tok"] })?
-        assert off_manual.ok && off_manual.status == "ready"
-        assert get_pod_lora_row(off_manual.id)?.on_volume == 1 && get_pod_lora_row(off_manual.id)?.family == "h3"
+        assert off_manual.ok && off_manual.status == "importing"
+        let off_row = get_pod_lora_row(off_manual.id)?
+        assert off_row.status == "importing" && off_row.on_volume == 1 && off_row.family == "h3" && off_row.error.contains("Unverified")
 
         let off_nofam = import_volume_lora(LoraImportBody { path: "models/loras/offline_unknown.safetensors" })?
         assert !off_nofam.ok && off_nofam.message.contains("family")
@@ -580,5 +593,404 @@ test "PodLora gate 409 busy queue, error redaction and missing key guard" {
         let err_row = get_pod_lora_row("q_nk")?
         assert err_row.status == "error" && err_row.error.contains("REDACTED")
         assert !err_row.error.contains("cv_queue_secret_444") && !jenc(err_row).contains("cv_queue_secret_444")
+    }
+}
+
+priv fn pl_count_posts(url: str) -> i64 needs { http.ClientStubCtrl } {
+    let n: i64 = 0
+    for rq in http.ClientStubCtrl.requests() {
+        if rq.method == .Post && rq.url == url { n += 1 }
+    }
+    n
+}
+
+priv fn pl_item_status(items: [PodLoraRow], id: str) -> str {
+    for it in items {
+        if it.id == id { return it.status.clone() }
+    }
+    "ABSENT_FROM_ITEMS"
+}
+
+priv fn pl_count_red_byhash(sha: str) -> i64 needs { http.ClientStubCtrl } {
+    let n: i64 = 0
+    let needle = "/by-hash/${sha}"
+    for rq in http.ClientStubCtrl.requests() {
+        if rq.url.contains("civitai.red") && rq.url.contains(needle) { n += 1 }
+    }
+    n
+}
+
+test "PodLora multi-row downloading gate status never marks non-active ready or rewrites rel_path" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let k = load_gen_keys()?
+        k.civitai_key = "cv_recon_key_1"
+        save_gen_keys(k)?
+        let gate = "https://pod-recon-a-8189.proxy.runpod.net"
+        pl_set_pod_gate("ready", gate)?
+
+        let p1 = "Civitai/MiniMax H3/recon/a.safetensors"
+        let p2 = "Civitai/MiniMax H3/recon/b.safetensors"
+        let p3 = "Civitai/MiniMax H3/recon/c.safetensors"
+        pl_insert_test_row("dl_a", "h3", "downloading", 0, "[]", 0.8, 1, p1)?
+        pl_insert_test_row("dl_b", "h3", "downloading", 0, "[]", 0.8, 1, p2)?
+        pl_insert_test_row("dl_c", "h3", "downloading", 0, "[]", 0.8, 1, p3)?
+
+        // Gate running dl_a updates only dl_a progress
+        put_kv("pod_lora_active_row", "dl_a")?
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"running","job_key":"dl_a","percent":61}"#)
+        advance_pod_lora_downloads()?
+        assert get_pod_lora_row("dl_a")?.progress == 61
+        assert get_pod_lora_row("dl_b")?.progress == 0 && get_pod_lora_row("dl_b")?.status == "downloading"
+        assert get_pod_lora_row("dl_c")?.status == "downloading"
+
+        // Gate running/done with a different non-empty job_key leaves all local downloading rows alone
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"done","job_key":"untracked_other_job","percent":100,"rel_path":"Civitai/MiniMax H3/recon/b.safetensors"}"#)
+        advance_pod_lora_downloads()?
+        for rid in ["dl_a", "dl_b", "dl_c"] {
+            assert get_pod_lora_row(rid)?.status == "downloading"
+        }
+        assert get_pod_lora_row("dl_b")?.rel_path == p2
+
+        // Gate done with empty job_key and active_row=dl_a whose st.rel_path points at b's path:
+        // never copy st.rel_path; b and c never marked ready; a marked ready only after file verified at its own path
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"done","job_key":"","percent":100,"rel_path":"Civitai/MiniMax H3/recon/b.safetensors","sha256":"ABCD"}"#)
+        let files_json = "{\"files\":{\"loras/${p1}\":12345}}"
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, files_json)
+        put_kv("pod_lora_active_row", "dl_a")?
+        advance_pod_lora_downloads()?
+        let ra = get_pod_lora_row("dl_a")?
+        assert ra.status == "ready" && ra.on_volume == 1
+        assert ra.rel_path == p1 && ra.file_name == p1
+        assert get_pod_lora_row("dl_b")?.status == "downloading" && get_pod_lora_row("dl_b")?.rel_path == p2
+        assert get_pod_lora_row("dl_c")?.status == "downloading" && get_pod_lora_row("dl_c")?.rel_path == p3
+        assert get_kv("pod_lora_active_row")? == ""
+
+        // Active row done mismatch without file at own path never becomes ready (bounded requeue instead)
+        pl_insert_test_row("dl_d", "h3", "downloading", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/recon/d.safetensors")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 4242 WHERE id = 'dl_d'")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"done","job_key":"dl_d","rel_path":"Civitai/MiniMax H3/recon/elsewhere.safetensors"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":{}}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/fetch" }, 409, r#"{"state":"running","job_key":"busy_unrelated"}"#)
+        put_kv("pod_lora_active_row", "dl_d")?
+        advance_pod_lora_downloads()?
+        let rd = get_pod_lora_row("dl_d")?
+        assert rd.status == "waiting_pod" && rd.rel_path == "Civitai/MiniMax H3/recon/d.safetensors"
+    }
+}
+
+test "PodLora gate idle stale downloading requeue file recovery and retry cap and offline validation" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let k = load_gen_keys()?
+        k.civitai_key = "cv_idle_key_77"
+        save_gen_keys(k)?
+        let gate = "https://pod-idle-b-8189.proxy.runpod.net"
+        pl_set_pod_gate("ready", gate)?
+
+        // File already on volume: idle gate marks ready with on_volume=1
+        let pr = "Civitai/MiniMax H3/idle/ready_already.safetensors"
+        pl_insert_test_row("idle_ready", "h3", "downloading", 0, "[]", 0.8, 1, pr)?
+        put_kv("pod_lora_active_row", "idle_ready")?
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"idle","job_key":""}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, "{\"files\":{\"loras/${pr}\":654321}}")
+        advance_pod_lora_downloads()?
+        let rr = get_pod_lora_row("idle_ready")?
+        assert rr.status == "ready" && rr.on_volume == 1 && rr.progress == 100 && rr.rel_path == pr
+
+        // File absent: single idle pass with busy gate requeues to waiting_pod and increments retry KV
+        let pa = "Civitai/MiniMax H3/idle/absent.safetensors"
+        pl_insert_test_row("idle_absent", "h3", "downloading", 0, "[]", 0.8, 1, pa)?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 4343 WHERE id = 'idle_absent'")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"idle","job_key":""}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":{}}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/fetch" }, 409, r#"{"state":"running","job_key":"other_busy_1"}"#)
+        put_kv("pod_lora_active_row", "idle_absent")?
+        advance_pod_lora_downloads()?
+        assert get_pod_lora_row("idle_absent")?.status == "waiting_pod"
+        assert get_kv("lora_dl_retry_idle_absent")? == "1"
+        assert get_kv("pod_lora_active_row")? == ""
+
+        // Repeated stale restarts hit retry cap -> terminal error (never infinite loop)
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"idle","job_key":""}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":{}}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/fetch" }, 202, r#"{"state":"running"}"#)
+        let _ = q_exec(sql"UPDATE pod_lora_library SET status = 'downloading' WHERE id = 'idle_absent'")?
+        put_kv("lora_dl_retry_idle_absent", "0")?
+        for step in 0..3 {
+            advance_pod_lora_downloads()?
+            assert get_kv("lora_dl_retry_idle_absent")? == "${step + 1}"
+            let mid = get_pod_lora_row("idle_absent")?
+            assert mid.status == "downloading" && mid.status != "ready"
+        }
+        advance_pod_lora_downloads()?
+        let capped = get_pod_lora_row("idle_absent")?
+        assert capped.status == "error" && capped.error.contains("3 restart attempts")
+        assert capped.rel_path == pa
+        advance_pod_lora_downloads()?
+        assert get_pod_lora_row("idle_absent")?.status == "error"
+
+        // Waiting rows failing validation transition to error immediately even while pod off
+        pl_set_pod_gate("idle", "")?
+        k.civitai_key = ""
+        save_gen_keys(k)?
+        pl_insert_test_row("wp_nokey", "h3", "waiting_pod", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/w/nk.safetensors")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 77 WHERE id = 'wp_nokey'")?
+        pl_insert_test_row("wp_badfam", "unknown", "waiting_pod", 0, "[]", 0.8, 1, "Civitai/unknown/u.safetensors")?
+        advance_pod_lora_downloads()?
+        assert get_pod_lora_row("wp_nokey")?.status == "error" && get_pod_lora_row("wp_nokey")?.error.contains("Civitai API key")
+        assert get_pod_lora_row("wp_badfam")?.status == "error" && get_pod_lora_row("wp_badfam")?.error.contains("family")
+    }
+}
+
+test "PodLora sync returns full library and respects missing unknown and missing key" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let k = load_gen_keys()?
+        k.civitai_key = "cv_sync_key_1"
+        save_gen_keys(k)?
+        let gate = "https://pod-sync2-8189.proxy.runpod.net"
+        pl_set_pod_gate("ready", gate)?
+
+        let keep_rel = "Civitai/MiniMax H3/sy/keep.safetensors"
+        let gone_rel = "Civitai/MiniMax H3/sy/gone.safetensors"
+        pl_insert_test_row("sy_keep", "h3", "ready", 1, "[]", 0.8, 1, keep_rel)?
+        pl_insert_test_row("sy_gone", "h3", "ready", 1, "[]", 0.8, 1, gone_rel)?
+        pl_insert_test_row("sy_missing", "h3", "missing", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/sy/miss.safetensors")?
+        pl_insert_test_row("sy_cancelled", "h3", "cancelled", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/sy/can.safetensors")?
+        pl_insert_test_row("sy_unknown", "unknown", "error", 0, "[]", 0.8, 1, "Civitai/sy/unk.safetensors")?
+        pl_insert_test_row("sy_err", "h3", "error", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/sy/err.safetensors")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 510 WHERE id = 'sy_missing'")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 511, error = 'orig unknown err' WHERE id = 'sy_unknown'")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 512 WHERE id = 'sy_err'")?
+
+        let fj = "{\"files\":{\"loras/${keep_rel}\":5000}}"
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, fj)
+
+        let sr = pl_call_api(499, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/sync-volume", "{}"))?
+        assert sr.status == 200u16
+        let sv = jdec<LoraSyncResult>(pl_resp_txt(sr))?
+        assert sv.items.len() == list_pod_lora_rows()?.len() && sv.items.len() == 6
+        assert pl_item_status(sv.items, "sy_keep") == "ready"
+        assert pl_item_status(sv.items, "sy_gone") == "missing"
+        assert pl_item_status(sv.items, "sy_missing") == "missing"
+        assert pl_item_status(sv.items, "sy_cancelled") == "cancelled"
+        assert pl_item_status(sv.items, "sy_unknown") == "error"
+        assert pl_item_status(sv.items, "sy_err") == "waiting_pod"
+        assert get_pod_lora_row("sy_gone")?.on_volume == 0
+        assert get_pod_lora_row("sy_unknown")?.error == "orig unknown err"
+
+        // Missing Civitai key on bulk sync must NOT abort request or overwrite ready rows; full list still returned
+        k.civitai_key = ""
+        save_gen_keys(k)?
+        pl_insert_test_row("sy_err2", "h3", "error", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/sy/err2.safetensors")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 513 WHERE id = 'sy_err2'")?
+        let sr2 = pl_call_api(499, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/sync-volume", "{}"))?
+        assert sr2.status == 200u16
+        let sv2 = jdec<LoraSyncResult>(pl_resp_txt(sr2))?
+        assert sv2.items.len() == 7
+        assert pl_item_status(sv2.items, "sy_keep") == "ready"
+        assert pl_item_status(sv2.items, "sy_missing") == "missing"
+        assert pl_item_status(sv2.items, "sy_cancelled") == "cancelled"
+        assert pl_item_status(sv2.items, "sy_err2") == "error"
+        assert sv2.message.contains("Civitai API key missing")
+        assert get_pod_lora_row("sy_missing")?.status == "missing"
+
+        // Single-row sync also returns full library list
+        let sr_one = pl_call_api(499, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/sync-volume", r#"{"id":"sy_keep"}"#))?
+        let sv_one = jdec<LoraSyncResult>(pl_resp_txt(sr_one))?
+        assert sv_one.items.len() == 7 && pl_item_status(sv_one.items, "sy_missing") == "missing"
+    }
+}
+
+test "PodLora cancel retry forget remove_file and set_family retag actions" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let k = load_gen_keys()?
+        k.civitai_key = "cv_actions_key_5"
+        save_gen_keys(k)?
+        let gate = "https://pod-act-8189.proxy.runpod.net"
+        pl_set_pod_gate("ready", gate)?
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/cancel" }, 200, r#"{"ok":true,"cancelled":true}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/lora/fetch" }, 202, r#"{"state":"running"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/lora/fetch" }, 200, r#"{"state":"idle","job_key":""}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/fs/delete" }, 200, r#"{"ok":true}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/verify" }, 202, r#"{"state":"running"}"#)
+
+        pl_insert_test_row("act_c", "h3", "downloading", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/act/c.safetensors")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 700 WHERE id = 'act_c'")?
+        put_kv("pod_lora_active_row", "act_c")?
+        put_kv("lora_dl_retry_act_c", "2")?
+
+        let cr = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/act_c/update", r#"{"action":"cancel"}"#))?
+        assert cr.status == 200u16 && jdec<PodLoraRow>(pl_resp_txt(cr))?.status == "cancelled"
+        assert get_pod_lora_row("act_c")?.status == "cancelled"
+        assert pl_count_posts("${gate}/flk/lora/cancel") == 1
+        assert get_kv("pod_lora_active_row")? == "" && get_kv("lora_dl_retry_act_c")? == "0"
+
+        let rr1 = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/act_c/update", r#"{"action":"retry"}"#))?
+        assert jdec<PodLoraRow>(pl_resp_txt(rr1))?.status == "waiting_pod"
+        assert get_pod_lora_row("act_c")?.status == "waiting_pod"
+
+        pl_insert_test_row("act_err", "h3", "error", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/act/e.safetensors")?
+        pl_insert_test_row("act_miss", "h3", "missing", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/act/m.safetensors")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 701 WHERE id = 'act_err'")?
+        let _ = q_exec(sql"UPDATE pod_lora_library SET version_id = 702 WHERE id = 'act_miss'")?
+        for rid in ["act_err", "act_miss"] {
+            let r_res = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/${rid}/update", r#"{"action":"retry"}"#))?
+            assert jdec<PodLoraRow>(pl_resp_txt(r_res))?.status == "waiting_pod"
+            assert get_pod_lora_row(rid)?.error.is_empty()
+        }
+        pl_insert_test_row("act_rdy", "h3", "ready", 1, "[]", 0.8, 1, "Civitai/MiniMax H3/act/r.safetensors")?
+        let retry_rdy_bad = try {
+            let _ = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/act_rdy/update", r#"{"action":"retry"}"#))?
+            false
+        } catch { e => e.status == 400u16 && e.code == "lora_retry_not_allowed" }
+        assert retry_rdy_bad
+
+        // Forget downloading row cancels gate first; default forget keeps volume file
+        let del_url = "${gate}/flk/fs/delete"
+        let del_before = pl_count_posts(del_url)
+        pl_insert_test_row("act_fg", "h3", "downloading", 0, "[]", 0.8, 1, "Civitai/MiniMax H3/act/fg.safetensors")?
+        let can_before = pl_count_posts("${gate}/flk/lora/cancel")
+        let fg = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/act_fg/update", r#"{"action":"forget"}"#))?
+        assert jdec<LoraOkView>(pl_resp_txt(fg))?.ok
+        assert pl_count_posts("${gate}/flk/lora/cancel") == can_before + 1
+        assert pl_count_posts(del_url) == del_before
+        let fg_gone = try {
+            let _ = get_pod_lora_row("act_fg")?
+            false
+        } catch { e => e.status == 404u16 }
+        assert fg_gone
+
+        // Forget with remove_file=true deletes file on volume via gate when gate ready
+        pl_insert_test_row("act_fgf", "h3", "ready", 1, "[]", 0.8, 1, "Civitai/MiniMax H3/act/fgf.safetensors")?
+        let fgf = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/act_fgf/update", r#"{"action":"forget","remove_file":true}"#))?
+        assert jdec<LoraOkView>(pl_resp_txt(fgf))?.ok
+        assert pl_count_posts(del_url) == del_before + 1
+
+        // set_family updates DB family only (no rel_path move, no gate fetch)
+        let rel_sf = "manual/keep_me.safetensors"
+        pl_insert_test_row("act_sf", "unknown", "needs_tag", 1, "[]", 0.8, 1, rel_sf)?
+        let fetch_posts_before = pl_count_posts("${gate}/flk/lora/fetch")
+        let sf = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/act_sf/update", r#"{"action":"set_family","family":"ltx"}"#))?
+        let sf_row = jdec<PodLoraRow>(pl_resp_txt(sf))?
+        assert sf_row.family == "ltx" && sf_row.rel_path == rel_sf && sf_row.status == "ready"
+        assert get_pod_lora_row("act_sf")?.rel_path == rel_sf
+        assert pl_count_posts("${gate}/flk/lora/fetch") == fetch_posts_before
+        let sf_neg = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/act_sf/update", r#"{"action":"update","family":"h3image","default_strength":-0.5}"#))?
+        assert jdec<PodLoraRow>(pl_resp_txt(sf_neg))?.family == "h3image"
+        assert get_pod_lora_row("act_sf")?.default_strength == -0.5 && get_pod_lora_row("act_sf")?.rel_path == rel_sf
+        let sf_bad = try {
+            let _ = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/act_sf/update", r#"{"action":"set_family","family":"flux"}"#))?
+            false
+        } catch { e => e.status == 400u16 && e.code == "invalid_lora_family" }
+        assert sf_bad
+
+        // retag action with family "" re-runs auto-identify via verify + by-hash without moving file
+        let rel_rt = "Civitai/manual_retag.safetensors"
+        pl_insert_test_row("act_rt", "unknown", "needs_tag", 1, "[]", 0.8, 1, rel_rt)?
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/verify?path=${cv_url_encode("models/loras/${rel_rt}")}" }, 200, r#"{"state":"done","sha256":"CAFE1234"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/model-versions/by-hash/cafe1234" }, 200, r#"{"id":9911,"modelId":4422,"name":"Retag H3I","baseModel":"MiniMax H3 Image","trainedWords":["rt_tok"]}"#)
+        let rt = pl_call_api(498, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/act_rt/update", r#"{"action":"retag","family":""}"#))?
+        let rt_row = jdec<PodLoraRow>(pl_resp_txt(rt))?
+        assert rt_row.status == "importing" && rt_row.rel_path == rel_rt
+        advance_pod_lora_downloads()?
+        let rt_done = get_pod_lora_row("act_rt")?
+        assert rt_done.family == "h3image" && rt_done.status == "ready" && rt_done.rel_path == rel_rt
+    }
+}
+
+test "PodLora early civitai_key_missing 400 inserts zero rows, site domains and commercial use" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let k0 = load_gen_keys()?
+        k0.civitai_key = ""
+        save_gen_keys(k0)?
+        let req_before = http.ClientStubCtrl.request_count()
+
+        let no_key_dl = try {
+            let _ = pl_call_api(496, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/download", r#"{"model_id":12345}"#))?
+            false
+        } catch { e => e.status == 400u16 && e.code == "civitai_key_missing" }
+        assert no_key_dl
+        let no_key_url = try {
+            let _ = pl_call_api(497, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/import-url", r#"{"url":"https://civitai.com/models/12345"}"#))?
+            false
+        } catch { e => e.status == 400u16 && e.code == "civitai_key_missing" }
+        assert no_key_url
+        assert list_pod_lora_rows()?.len() == 0
+        assert http.ClientStubCtrl.request_count() == req_before
+
+        assert civitai_site_base("civitai.com")? == "https://civitai.com"
+        assert civitai_site_base("civitai.red")? == "https://civitai.red"
+
+        let k = load_gen_keys()?
+        k.civitai_key = "cv_site_key_ok"
+        save_gen_keys(k)?
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/models/321" }, 200, r#"{"id":321,"name":"Comm LoRA","allowCommercialUse":["Sell","Image"],"modelVersions":[{"id":654,"name":"h3v","baseModel":"MiniMax H3","files":[{"name":"c.safetensors","type":"Model","primary":true,"sizeKB":100,"hashes":{"SHA256":"AB"}}]}]}"#)
+        let r_site = pl_call_api(496, mut pl_mk_req(.Post, "/api/v1/runpod-pod/loras/download", r#"{"model_id":321,"site":"civitai.com","auto_start_pod":false}"#))?
+        let srow = jdec<PodLoraRow>(pl_resp_txt(r_site))?
+        assert srow.site == "safe" && srow.commercial_use.contains("Sell") && srow.commercial_use.contains("Image")
+    }
+}
+
+test "PodLora by-hash mature red fallback respects NSFW gate and offline S3 verification" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        let k = load_gen_keys()?
+        k.civitai_key = "cv_byhash_key"
+        k.civitai_mature = true
+        save_gen_keys(k)?
+
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/model-versions/by-hash/aaaa1111" }, 404, r#"{"message":"Not found"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.red/api/v1/model-versions/by-hash/aaaa1111" }, 200, r#"{"id":8881,"modelId":777,"name":"Red Only","baseModel":"LTXV 2.5","trainedWords":["rtok"]}"#)
+        let rb = empty_pod_lora_row("bh_red_row", 0)
+        rb.file_name = "red_only.safetensors"
+        let fin_red = complete_volume_import_row(rb, "aaaa1111", LoraImportBody { path: "models/loras/red_only.safetensors", family: "", name: "", trigger_words: [], auto_civitai: true }, k)?
+        assert fin_red.family == "ltx" && fin_red.site == "mature" && fin_red.version_id == 8881 && fin_red.status == "ready"
+
+        k.civitai_mature = false
+        save_gen_keys(k)?
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.com/api/v1/model-versions/by-hash/bbbb2222" }, 404, r#"{"message":"Not found"}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://civitai.red/api/v1/model-versions/by-hash/bbbb2222" }, 200, r#"{"id":8882,"baseModel":"LTXV 2.5"}"#)
+        let rb2 = empty_pod_lora_row("bh_no_red_row", 0)
+        rb2.file_name = "plain_ltx.safetensors"
+        let fin_nored = complete_volume_import_row(rb2, "bbbb2222", LoraImportBody { path: "models/loras/plain_ltx.safetensors", family: "", name: "", trigger_words: [], auto_civitai: true }, k)?
+        assert fin_nored.family == "unknown" && fin_nored.status == "needs_tag"
+        assert pl_count_red_byhash("bbbb2222") == 0
+
+        // Pod offline + S3 configured: HEAD 404 rejects without creating on_volume=1 row; HEAD 200 verifies ready
+        pl_set_pod_gate("idle", "")?
+        let _ = q_exec(sql"UPDATE pod_volume SET volume_id = 'volS3Lora', data_center = 'US-NC-1' WHERE id = 'shared'")?
+        let ks = load_gen_keys()?
+        ks.runpod_s3_access_key = "s3_ak_test"
+        ks.runpod_s3_secret_key = "s3_sk_test"
+        save_gen_keys(ks)?
+
+        let miss_url = "https://s3api-us-nc-1.runpod.io/volS3Lora/models/loras/s3_missing.safetensors"
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: miss_url }, 404, http.ClientHeaders.new(), Vec.new()))
+        let off_miss = import_volume_lora(LoraImportBody { path: "models/loras/s3_missing.safetensors", family: "h3" })?
+        assert !off_miss.ok
+        assert find_pod_lora_by_rel("s3_missing.safetensors")?.is_none()
+
+        let ok_url = "https://s3api-us-nc-1.runpod.io/volS3Lora/models/loras/s3_present.safetensors"
+        let s3h = http.ClientHeaders.new()
+        s3h.set("Content-Length", "98765")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: ok_url }, 200, s3h, Vec.new()))
+        let off_ok = import_volume_lora(LoraImportBody { path: "models/loras/s3_present.safetensors", family: "h3", auto_civitai: false })?
+        assert off_ok.ok && off_ok.status == "ready"
+        assert get_pod_lora_row(off_ok.id)?.status == "ready" && get_pod_lora_row(off_ok.id)?.on_volume == 1
     }
 }

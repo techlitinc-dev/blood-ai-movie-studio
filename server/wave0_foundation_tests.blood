@@ -63,6 +63,32 @@ test "Wave0 GenKeys defaults remap secret masking and settings patch rules" {
         let cleared = update_settings_patch(SettingsPatchBody { clear_hf_token: true, clear_runpod_s3_keys: true })?
         let pv2 = jdec<PublicSettings>(cleared)?
         assert !pv2.has_hf_token && !pv2.has_runpod_s3_access && !pv2.has_runpod_s3_secret && pv2.has_civitai_key
+        assert get_kv("ltx_hf_license_confirmed")? == ""
+
+        put_kv("ltx_hf_license_confirmed", "1")?
+        let ep_and_to = update_settings_patch(SettingsPatchBody {
+            runpod_key: "rk_clear_me_later", hf_token: "hf_clear_me_later",
+            runpod_img_ep: "ep_img_clear_me", runpod_vid_ep: "ep_vid_clear_me",
+            clear_runpod_img_ep: true, clear_runpod_vid_ep: true,
+            pod_max_render_seconds: 10, runpod_serverless_timeout_seconds: 999999,
+        })?
+        let pv_ep = jdec<PublicSettings>(ep_and_to)?
+        assert pv_ep.runpod_img_ep == "" && pv_ep.runpod_vid_ep == ""
+        assert pv_ep.pod_max_render_seconds == 60 && pv_ep.runpod_serverless_timeout_seconds == 86400
+        assert pv_ep.has_runpod && pv_ep.has_hf_token
+
+        put_kv("ltx_hf_license_confirmed", "1")?
+        let clear_all = update_settings_patch(SettingsPatchBody { clear_keys: true })?
+        let pv_all = jdec<PublicSettings>(clear_all)?
+        assert !pv_all.has_runpod && !pv_all.has_hf_token && !pv_all.has_civitai_key && !pv_all.has_runpod_s3_access && !pv_all.has_runpod_s3_secret
+        let k_all = load_gen_keys()?
+        assert k_all.runpod_key.is_empty() && k_all.hf_token.is_empty() && k_all.civitai_key.is_empty()
+        assert k_all.runpod_s3_access_key.is_empty() && k_all.runpod_s3_secret_key.is_empty() && k_all.openai_key.is_empty()
+        assert get_kv("ltx_hf_license_confirmed")? == ""
+        assert !clear_all.contains("rk_clear_me_later") && !clear_all.contains("hf_clear_me_later")
+
+        let pv_def = jdec<PublicSettings>(update_settings_patch(SettingsPatchBody { pod_max_render_seconds: 0 })?)?
+        assert pv_def.pod_max_render_seconds == 60 && pv_def.runpod_serverless_timeout_seconds == 86400
 
         let fx1 = update_settings_patch(SettingsPatchBody { usd_inr_milli: 95000 })?
         let pv_fx1 = jdec<PublicSettings>(fx1)?

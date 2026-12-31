@@ -189,6 +189,9 @@ test "Video local duration cost params roundtrip and patch_staged_generation_ful
         run_migrations()?
         let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_patch", runpod_pod_enabled: .Some(true) })?
         let (p, sc) = vjt_mk_proj_scene("Video Patch Film")?
+        let dpv = load_director_prefs(p.id)?
+        dpv.approve_free_local = false
+        save_director_prefs(p.id, dpv)?
 
         let loc_it = StageItemIn { kind: "video", scene_id: sc.id.clone(), model: "studio_animatic", provider: "local", duration_s: 2, motion_prompt: "Slow push in on ferry", place_node: true, variant_role: "draft_preview" }
         let loc_res = stage_items_full(p.id, [loc_it], "")?

@@ -1,0 +1,715 @@
+{
+  "downloaded_at": "2026-12-30",
+  "source_root": "https://flick.art/docs",
+  "sidebar_group": "3D Stage",
+  "pages": [
+    {
+      "slug": "3D-stage-basic",
+      "title": "3D Stage basics",
+      "url": "https://flick.art/docs/3D-stage-basic",
+      "content_img_occurrences": 9,
+      "unique_images": 9,
+      "images": [
+        {
+          "occurrence_index": 1,
+          "local_file": "3d-basic-01.jpg",
+          "url": "https://flick.art/docs/assets/d67a3923be0c466a.jpg",
+          "alt": "The 3D Stage with a group selected: its Properties at the top left, the toolbar floating beside it, the handles on the selection, and the scene's components listed on the right.",
+          "bytes": 177706,
+          "width": 1506,
+          "height": 812,
+          "sha256": "50ac703f0503a5537fb10fca21f8ffebbcb9d86eb912f8656657d0bd0a777398",
+          "content_type": "image/jpeg",
+          "captions": [
+            "The 3D Stage with a group selected: its Properties at the top left, the toolbar floating beside it, the handles on the selection, and the scene's components listed on the right."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Full 3D Stage editor light theme: top scene tabs (Scene 1, Scene 2 active, Riverfront Skyline, etc.), Light/Rehearse/Record right controls, Scene|Cameras and 3D|2D toggles; Properties - Group at upper left with Name 'Elevated crenellated r\u2026', Position X 27.95 Y 45.041 Z -122.88, Rotation 0/0/0, Scale 1/1/1 linked, Color swatch; floating selection toolbar and RGB XYZ transform handles + white outline around selected gateway; white sphere orientation gizmo top-right; left vertical toolbar (+ black square button active, lasso, image/assets icon, gear, ?); right column tabs Add Component / My Component (My Component active) listing semantic group names ('Raised entrance terrace with dee\u2026', 'Tall central Gothic hall and lookout', 'Elevated crenellated rear gateway', 'portal_pier_-1_2', 'full_moon', etc.) with expand carets and icons; bottom timeline with Ruler (red 0.00 badge), Camera track with light-blue 'Spiral' segment, Tutorial button bottom-right."
+        },
+        {
+          "occurrence_index": 2,
+          "local_file": "3d-basic-02.png",
+          "url": "https://flick.art/docs/assets/41df458484bc81c1.png",
+          "alt": "The window asking how you want to move: Default and Unreal, Unity side by side, each with a short clip, and the Mouse and Trackpad toggle at the top.",
+          "bytes": 267994,
+          "width": 1250,
+          "height": 785,
+          "sha256": "106c52afa3992659832d73834f160c9bca863b9a18e9dd46cf5a77b9d53c8a80",
+          "content_type": "image/png",
+          "captions": [
+            "The window asking how you want to move: Default and Unreal, Unity side by side, each with a short clip, and the Mouse and Trackpad toggle at the top."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Modal 'New way to move' \u2014 subtitle 'Same moves, different hands.' Top-right Mouse / Trackpad toggle (Trackpad selected). Two side-by-side cards with video/preview thumbnails and hand icon: left 'Default' ('New' label, pills Move, Orbit, WASD Any time), right 'Unreal, Unity' ('What you had' label, simplified pills Move / Orbit on card). Bottom-left 'Change any time in Preferences', bottom-right black 'Use Default' button."
+        },
+        {
+          "occurrence_index": 3,
+          "local_file": "3d-basic-03.png",
+          "url": "https://flick.art/docs/assets/442f458484bc8152.png",
+          "alt": "Preferences: Input device (Mouse or Trackpad), Control mode (Default or Unreal, Unity) and Picture quality (Full or Faster).",
+          "bytes": 88724,
+          "width": 746,
+          "height": 796,
+          "sha256": "cabbef4e6305091357a4e0869c5bfbee9cd12a42d65b3fc6e4a1ea82f851a068",
+          "content_type": "image/png",
+          "captions": [
+            "Preferences: Input device (Mouse or Trackpad), Control mode (Default or Unreal, Unity) and Picture quality (Full or Faster)."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Preferences modal (white, close X): INPUT DEVICE Mouse / Trackpad (Trackpad active), CONTROL MODE Default / Unreal, Unity cards (Default active, 'Drag the ground to move, two fingers or the right button to orbit, and WASD any time. Tools are on Z, X, C.'), PICTURE QUALITY Full / Faster (Full active, 'Faster skips soft shading and edge lines while you work and in takes you fly by hand. Rendered takes always have them.')."
+        },
+        {
+          "occurrence_index": 4,
+          "local_file": "3d-basic-04.png",
+          "url": "https://flick.art/docs/assets/442f458484bc816c.png",
+          "alt": "The Controls window in Default mode: navigation, editing, timeline and playback shortcuts, with Watch tutorial at the top and Replay onboarding at the bottom.",
+          "bytes": 189424,
+          "width": 760,
+          "height": 1828,
+          "sha256": "f182c4fe0ab580fb24360ac12269754e6eb905dd54b2ebe2060035666a8166e3",
+          "content_type": "image/png",
+          "captions": [
+            "The Controls window in Default mode: navigation, editing, timeline and playback shortcuts, with Watch tutorial at the top and Replay onboarding at the bottom."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Tall Controls modal: Watch tutorial button; NAVIGATE (Drag Move around, Two-finger scroll Orbit, Pinch Zoom, WASD Fly through scene, Q/E Fly down/up, Shift Fly faster); EDIT (Click group, Click again part, Alt-click part straight away, Cmd-click add to selection, Double-click Center view there, Z/X/C Move/Rotate/Scale, Cmd C/V Copy/Paste, Cmd G Group/Ungroup, Cmd Z / Shift Z Undo/Redo, Del Delete, Esc Finish path/cancel); TIMELINE (Alt-drag Copy a segment to any track, Cmd-drag Ignore snap magnet); PLAYBACK (Space Rehearse play/stop); bottom 'Replay onboarding'."
+        },
+        {
+          "occurrence_index": 5,
+          "local_file": "3d-basic-05.jpg",
+          "url": "https://flick.art/docs/assets/1eb50684a993419a.jpg",
+          "alt": "The Add Component library beside a scene: a search box, the Basics and Library tabs, and cards for Figure, Human, Camera, Target, Spotlight and shapes.",
+          "bytes": 145120,
+          "width": 1506,
+          "height": 812,
+          "sha256": "58dd98390966d5acd213228addbe76cbb74dc2ecc1239f5028997f5fdb1107d8",
+          "content_type": "image/jpeg",
+          "captions": [
+            "The Add Component library beside a scene: a search box, the Basics and Library tabs, and cards for Figure, Human, Camera, Target, Spotlight and shapes."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Add Component tab in right column: search box, Basics / Library tabs (Basics active). Headers & cards visible: CAST (Figure orange block stand-in card, Human orange mannequin card), CREW (Camera, Target, Spotli\u2026 partly covered by dark pill), SHAPES (Cube, Sphere, Cylinder row 1; Plane, Pyramid, Capsule row 2), partial STRUCTURES header cut off at bottom. Prose groups these under Basics tab."
+        },
+        {
+          "occurrence_index": 6,
+          "local_file": "3d-basic-06.png",
+          "url": "https://flick.art/docs/assets/41cf458484bc8104.png",
+          "alt": "The 3D Stage in 2D with a camera selected: its shot across the top, the camera's settings beside it, and the plan with the camera's view cone below.",
+          "bytes": 146227,
+          "width": 1600,
+          "height": 1400,
+          "sha256": "1ff9d5f0083fcb3c25a5b19fb7054d91ed879bb3a9c32dd33075dc4b907bc347",
+          "content_type": "image/png",
+          "captions": [
+            "The 3D Stage in 2D with a camera selected: its shot across the top, the camera's settings beside it, and the plan with the camera's view cone below."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "2D plan mode: scene tabs '+ Wood Paneled Office | Scene 1'; Light, Rehearse, Record top-right. Upper-left live camera view with four dark aim arrow buttons and 'Drag to tune camera' label and 'Camera' tag bottom-left. Right settings: Camera pill + Add camera, Name Camera, Aspect ratio 16:9, Film with phone grey button, SHOT Height 1.4 m slider. Lower gridded 2D plan with blue view cone triangle, camera icon with blue rotation ring, 'Draw direction' pill callout, '93%' zoom control top-right."
+        },
+        {
+          "occurrence_index": 7,
+          "local_file": "3d-basic-07.jpg",
+          "url": "https://flick.art/docs/assets/e91de8f516cf4ab1.jpg",
+          "alt": "Day: the Light panel open over a castle in full daylight.",
+          "bytes": 185374,
+          "width": 1506,
+          "height": 812,
+          "sha256": "5de600fe16c403ded24c02e273179610452070cc506336f98ded4f5e2f7a5459",
+          "content_type": "image/jpeg",
+          "captions": [
+            "Day: the Light panel open over a castle in full daylight."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Day lighting: bright neutral daylight castle, Light dial popover (navy outer ring, warm inner circle, yellow sun dot near bottom-center), Day active / Golden / Dusk / Night buttons, black 'Lights on at night' toggle ON, 'Drag to move the light.' Group Properties and My Component visible."
+        },
+        {
+          "occurrence_index": 8,
+          "local_file": "3d-basic-08.jpg",
+          "url": "https://flick.art/docs/assets/549d254c4b9a465f.jpg",
+          "alt": "Dusk: the same castle under a warm sky, with its windows starting to glow.",
+          "bytes": 184387,
+          "width": 1506,
+          "height": 812,
+          "sha256": "b9411b377524f59370e5ed2cca42091f8755a6bc93e486555383685217dc5d01",
+          "content_type": "image/jpeg",
+          "captions": [
+            "Dusk: the same castle under a warm sky, with its windows starting to glow."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Dusk lighting: warm orange-pink sunset sky and warm directional light on castle, windows starting to glow yellow, Dusk button highlighted, Lights on at night toggle ON, sun dot moved lower-right on dial."
+        },
+        {
+          "occurrence_index": 9,
+          "local_file": "3d-basic-09.jpg",
+          "url": "https://flick.art/docs/assets/2d70540bee054015.jpg",
+          "alt": "Night: the same castle in moonlight, with its windows lit.",
+          "bytes": 187982,
+          "width": 1506,
+          "height": 812,
+          "sha256": "80771241b6886c648840c5614a98a48e5ffef46a3590ee9b82660946b9e90dc7",
+          "content_type": "image/jpeg",
+          "captions": [
+            "Night: the same castle in moonlight, with its windows lit."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Night lighting: dark blue moonlit sky, cool blue-grey lighting, windows glowing bright warm yellow with mullion cross bars, Night button highlighted, Lights on at night toggle ON. Selected group outline and gizmos still visible in editor view."
+        }
+      ],
+      "body_links": [
+        "https://flick.art/docs/3D-stage-animation",
+        "https://flick.art/docs/3D-stage-camera",
+        "https://flick.art/docs/3D-stage-canvas",
+        "https://flick.art/docs/3D-stage-export",
+        "https://flick.art/docs/3D-stage-phone"
+      ],
+      "mp4_urls_in_page": [],
+      "iframes": []
+    },
+    {
+      "slug": "3D-stage-camera",
+      "title": "3D Stage cameras",
+      "url": "https://flick.art/docs/3D-stage-camera",
+      "content_img_occurrences": 5,
+      "unique_images": 5,
+      "images": [
+        {
+          "occurrence_index": 1,
+          "local_file": "3d-camera-01.jpg",
+          "url": "https://flick.art/docs/assets/bdbc1101c69749bb.jpg",
+          "alt": "The 3D Stage in Scene 2 with Camera Properties open: Position, Rotation, Focal length, Aspect ratio 1.85:1, Handheld shake and Film with phone, over a castle.",
+          "bytes": 184506,
+          "width": 1506,
+          "height": 812,
+          "sha256": "7842fca1cd5a8857a19493b0fd84c0ed21c2855b4cf3a0c6ab02ca16f5a06da2",
+          "content_type": "image/jpeg",
+          "caption_matches_pixels": true,
+          "visual_notes": "Camera Properties panel: Name Camera, Position X -42.318 Y 48 Z 34 (positive Z shown), Rotation X 18.392 Y -9.511 Z 3.151, Focal length 59.663 mm, Aspect ratio 1.85:1 dropdown, Handheld shake Off dropdown, Film with phone grey button. Bottom-right camera preview window with 3 icon buttons bottom-left and pin top-right; mini floating toolbar above preview; My Component Camera row highlighted."
+        },
+        {
+          "occurrence_index": 2,
+          "local_file": "3d-camera-02.jpg",
+          "url": "https://flick.art/docs/assets/d575537918d3404a.jpg",
+          "alt": "The 3D Stage Actions panel on its Camera tab: Still, Path, Follow, Transform, Phone, Orbit, Dolly in, Dolly out, Dolly zoom, Crane up, Crane down, Spiral.",
+          "bytes": 191693,
+          "width": 1506,
+          "height": 812,
+          "sha256": "d67b9c0e5fce0b3e6219050c7b37ba7dd573b37c05656a71aaf0803df39a46e8",
+          "content_type": "image/jpeg",
+          "caption_matches_pixels": true,
+          "visual_notes": "Actions panel Camera tab: search box, Move/Animate/Camera tabs (Camera active), 'Cameras only' label, 3-COLUMN grid of cards: Still, Path, Follow (row1 icon cards); Transform, Phone, Orbit (row2); Dolly in, Dolly out, Dolly zoom (row3 mannequin thumbnails); Crane up, Crane down, Spiral (row4); Pan sweep (row5). Camera Properties beside it and camera preview bottom-right. Timeline Camera track has light-blue Spiral segment."
+        },
+        {
+          "occurrence_index": 3,
+          "local_file": "3d-camera-03.jpg",
+          "url": "https://flick.art/docs/assets/92cd2af1e7a94be1.jpg",
+          "alt": "The 3D Stage with a camera Path segment selected: Properties show Looks at Direction of travel, Frame offset and Speed, with numbered points around Human 1.",
+          "bytes": 121903,
+          "width": 1506,
+          "height": 812,
+          "sha256": "cd9ab66ea0fce294a54d23bf7acd1887caefc5ab75773ac7977913a72d7bc40a",
+          "content_type": "image/jpeg",
+          "caption_matches_pixels": true,
+          "visual_notes": "Camera Path painting: banner 'Tap the floor to add points, drag a point to move it, tap a point to shape its curve.   Done'. Properties SEGMENT Path (Camera 1): Looks at 'Direction of travel', Frame offset (m) '0', Speed '2', Remove. 3D floor has numbered waypoints 1..4 along purple curve (purple waypoint spheres, cyan/white point 4, yellow dots below curve), black camera model left with faint frustum lines, camera preview bottom-right showing Human 1. Timeline Camera 1 has Orbit and 'Painting\u2026' outlined segment; Camera 2 Phone and Human 1 Path purple + Rig Transform tan segments visible."
+        },
+        {
+          "occurrence_index": 4,
+          "local_file": "3d-camera-04.jpg",
+          "url": "https://flick.art/docs/assets/b30b073299364ff1.jpg",
+          "alt": "The 3D Stage with a camera Follow segment selected: Properties show Follows Human 1 and Duration 5, with a Follow clip on Camera 1's timeline track.",
+          "bytes": 110327,
+          "width": 1506,
+          "height": 812,
+          "sha256": "a3237424b61289148ed9f603692df76682e9d332a94c5004f596b2562b0711e1",
+          "content_type": "image/jpeg",
+          "caption_matches_pixels": true,
+          "visual_notes": "Camera Follow segment: Properties SEGMENT Follow (Camera 1) with Follows 'Human 1' and Duration (s) '5', Remove. Camera left aimed at orange mannequin with view cone lines. Timeline Camera 1 Orbit, Path and selected Follow segment (red outline at right), Camera 2 Phone pale-blue segment, Human 1 Path purple and Rig Transform tan."
+        },
+        {
+          "occurrence_index": 5,
+          "local_file": "3d-camera-05.jpg",
+          "url": "https://flick.art/docs/assets/5e5d9413152844e8.jpg",
+          "alt": "The 3D Stage with a camera Transform segment selected: Properties show Duration, Position, Rotation and Lens in mm, with the Transform clip on Camera 2's track.",
+          "bytes": 116782,
+          "width": 1506,
+          "height": 812,
+          "sha256": "63885697624b026869f6a1650bab3502009750cb4df506876843b1522f69064f",
+          "content_type": "image/jpeg",
+          "caption_matches_pixels": true,
+          "visual_notes": "Camera Transform segment: Properties SEGMENT Transform (Camera 2) Duration (s) 4, Position X -0.766 Y 1.676 Z 3.984, Rotation X -0.055 Y -0.018 Z -0.054, Lens (mm) '83.830430' (unrounded 6-decimal display quirk), keyframe '<' [diamond] '>' row and Remove. Timeline Camera 2 Transform selected with red outline."
+        }
+      ],
+      "body_links": [
+        "https://flick.art/docs/3D-stage-animation",
+        "https://flick.art/docs/3D-stage-basic",
+        "https://flick.art/docs/3D-stage-export",
+        "https://flick.art/docs/3D-stage-phone"
+      ],
+      "mp4_urls_in_page": [],
+      "iframes": []
+    },
+    {
+      "slug": "3D-stage-phone",
+      "title": "Film with your phone",
+      "url": "https://flick.art/docs/3D-stage-phone",
+      "content_img_occurrences": 6,
+      "unique_images": 6,
+      "images": [
+        {
+          "occurrence_index": 1,
+          "local_file": "3d-phone-01.png",
+          "url": "https://flick.art/docs/assets/442f458484bc8134.png",
+          "alt": "A selected camera's Properties, with Film with phone at the bottom.",
+          "bytes": 42293,
+          "width": 556,
+          "height": 676,
+          "sha256": "778e2917dc179de08d22cf3c1534f5502872be6796531bfc9bfb19aabdfed7ff",
+          "content_type": "image/png",
+          "captions": [
+            "A selected camera's Properties, with Film with phone at the bottom."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Properties - Camera card: Name Camera, Position X 0 Y 1.65 Z 3.6, Rotation X -9.358 Y 0 Z 0, Focal length 28 mm, Aspect ratio 16:9, Handheld shake Off, full-width grey Film with phone button with phone icon."
+        },
+        {
+          "occurrence_index": 2,
+          "local_file": "3d-phone-02.jpg",
+          "url": "https://flick.art/docs/assets/ce6ccd8860954ce8.jpg",
+          "alt": "The Not connected card: a QR code to film with your phone, or Use the keyboard. The code here is blurred.",
+          "bytes": 111385,
+          "width": 1506,
+          "height": 812,
+          "sha256": "56e9c0edb26bd25a19d848c636dcb2e7b474cf93e3794ef490b6aab9e263d916",
+          "content_type": "image/jpeg",
+          "captions": [
+            "The Not connected card: a QR code to film with your phone, or Use the keyboard. The code here is blurred."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Dark camera monitor with black top/bottom bars: HUD STATE STBY, TC 00:00:00:00, RIG Gimbal, SPEED 1.8 m/s, WEIGHT Preset, HEIGHT 48.00 m, LENS 60 mm, LINK Phone. Center dark translucent card with left 'Film with your phone' + blurred QR square and right 'Film with the keyboard' + QWE/ASD key diagram, WASD move / QE down up / OP zoom / Click look with mouse and white 'Use the keyboard' pill. Bottom bar Back to scene, RECORD R REC, ASPECT 1.85:1, GRID Off, LEVEL On (green). Monitor chrome is dark, not light."
+        },
+        {
+          "occurrence_index": 3,
+          "local_file": "3d-phone-03.jpg",
+          "url": "https://flick.art/docs/assets/af55e4ac77474093.jpg",
+          "alt": "The Camera tab: the live view with the stick, the zoom slider at 22 mm, the rig wheel and the record button.",
+          "bytes": 255677,
+          "width": 2622,
+          "height": 1206,
+          "sha256": "61ad443ec742086d83bcc15099634314b223f604e45c6ad9bb56126ca296d38e",
+          "content_type": "image/jpeg",
+          "captions": [
+            "The Camera tab: the live view with the stick, the zoom slider at 22 mm, the rig wheel and the record button."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Phone Safari browser (flick.art address bar): dark controller UI with Camera (active cream pill) and Gamepad tabs, fullscreen and \u22ef buttons right. Live grey castle render with white edge lines. Left virtual stick, vertical lens slider '22 mm', right vertical rig text stack HANDHELD / RUN / DRONE (DRONE highlighted) above dome selector, large coral record circle bottom-right."
+        },
+        {
+          "occurrence_index": 4,
+          "local_file": "3d-phone-04.jpg",
+          "url": "https://flick.art/docs/assets/e1cc20e816034616.jpg",
+          "alt": "The Gamepad tab: the stick, the Drag to look pad, Speed and Up / down buttons, and the record button.",
+          "bytes": 168378,
+          "width": 2622,
+          "height": 1206,
+          "sha256": "e58edf443e712edbd711c29ce0f2c02b327717b56fe2bdcf3576201cb1ec6df5",
+          "content_type": "image/jpeg",
+          "captions": [
+            "The Gamepad tab: the stick, the Drag to look pad, Speed and Up / down buttons, and the record button."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Phone Safari Gamepad tab active cream pill; 'Drone' text beside Gamepad is the active rig badge (verified span.rigName in Cameraman code; tablist has only 2 buttons). Dark 'Drag to look' square pad with concentric rings center, left stick, + / \u2212 buttons left of chevron-up / chevron-down Up/Down buttons right, SPEED 50 m/s label and coral record circle."
+        },
+        {
+          "occurrence_index": 5,
+          "local_file": "3d-phone-05.jpg",
+          "url": "https://flick.art/docs/assets/94286a0d4aad4eaf.jpg",
+          "alt": "The monitor: State, TC, Rig, Speed, Weight, Height, Lens and Link across the top, the framed shot with Grid and Level showing, and Back to scene, Record, Aspect, Grid and Level along the bottom.",
+          "bytes": 102406,
+          "width": 1506,
+          "height": 812,
+          "sha256": "03f9663b26da141df559134128d3d765590d8177da0e99e487dd20f90d5f2cd9",
+          "content_type": "image/jpeg",
+          "captions": [
+            "The monitor: State, TC, Rig, Speed, Weight, Height, Lens and Link across the top, the framed shot with Grid and Level showing, and Back to scene, Record, Aspect, Grid and Level along the bottom."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Computer monitor in keyboard mode: HUD STATE STBY, TC, RIG Gimbal, SPEED 1.8 m/s, WEIGHT Preset, HEIGHT 48.00 m, LENS 60 mm, LINK Keyboard + Connect phone button. Castle view framed with grey side bars, rule-of-thirds grid and green Level bar with white end ticks, 'Click the frame to look around' dark pill. Bottom bar Back to scene, RECORD R REC, ASPECT 1.85:1, GRID On, LEVEL On."
+        },
+        {
+          "occurrence_index": 6,
+          "local_file": "3d-phone-06.png",
+          "url": "https://flick.art/docs/assets/442f458484bc813c.png",
+          "alt": "A scene card's plan: a selected camera with its Draw direction and Film with phone pills, and Record Camera in the footer.",
+          "bytes": 89913,
+          "width": 1672,
+          "height": 874,
+          "sha256": "e9fb6c83867e4c6576900a9b559323f00ce64294555cd8a76a0f36e3ae21073b",
+          "content_type": "image/png",
+          "captions": [
+            "A scene card's plan: a selected camera with its Draw direction and Film with phone pills, and Record Camera in the footer."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Open scene card plan & footer (top live view cropped): plan with 'Camera' and 'Camera 2' pills (Camera blue active), selected Camera icon with blue rotation ring & view cone, white 'Draw direction' and 'Film with phone' pills beside it, 'Camera \u00b7 1.6 m' label. Footer Height 1.7 m, Lens 28 mm sliders, outline Rehearse button and black 'Record Camera' button with red dot."
+        }
+      ],
+      "body_links": [
+        "#film-from-a-scene-card",
+        "https://flick.art/docs/3D-stage-animation",
+        "https://flick.art/docs/3D-stage-basic",
+        "https://flick.art/docs/3D-stage-camera",
+        "https://flick.art/docs/3D-stage-export"
+      ],
+      "mp4_urls_in_page": [],
+      "iframes": []
+    },
+    {
+      "slug": "3D-stage-animation",
+      "title": "3D Stage animation",
+      "url": "https://flick.art/docs/3D-stage-animation",
+      "content_img_occurrences": 4,
+      "unique_images": 4,
+      "images": [
+        {
+          "occurrence_index": 1,
+          "local_file": "3d-animation-01.jpg",
+          "url": "https://flick.art/docs/assets/3bb9a6f3305b4ee1.jpg",
+          "alt": "The Actions panel on its Animate tab: Play and Rig Transform under Perform, then preset Clips, beside a Human in the scene.",
+          "bytes": 130134,
+          "width": 1506,
+          "height": 812,
+          "sha256": "7fb485771ebe4a02fb1ec2b07fd47301be7437cd6a1ed5599c7c73891530550c",
+          "content_type": "image/jpeg",
+          "captions": [
+            "The Actions panel on its Animate tab: Play and Rig Transform under Perform, then preset Clips, beside a Human in the scene."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Actions panel Animate tab: Move/Animate/Camera (Animate active), 'Humans only', PERFORM cards Play (gamepad icon) and Rig Transform (posed figure icon), CLIPS 3-column mannequin thumbnail grid \u2014 visible first 9: Crouch Fwd, Crouch Idle, Dance, Death01, Driving, Fixing Knee\u2026, Hit Chest, Hit Head, Idle. Properties - Human: Name Human 1, Person type Figure|Human (Human active), Position X -0.42 Y 0 Z -1.105, Rotation X 180 Y -29.489 Z 180, Scale 1/1/1, Color orange swatch. 3D orange mannequin with purple joint bands and blue XYZ gizmo, dark 'Human 1' tag above head, camera frustum wire lines across floor. Timeline tracks Camera 1 Orbit, Camera 2 Phone, Human 1."
+        },
+        {
+          "occurrence_index": 2,
+          "local_file": "3d-animation-02.jpg",
+          "url": "https://flick.art/docs/assets/b30a39eac737424b.jpg",
+          "alt": "The 3D Stage with Human 1 and a curved path of numbered waypoints; Properties show Animation Walk and Speed 1.4, with camera and human tracks below.",
+          "bytes": 110753,
+          "width": 1506,
+          "height": 812,
+          "sha256": "f4127cacd72d6eb012c643d1aa11fab610b4c118e976938a1fbf5ffce4143a8d",
+          "content_type": "image/jpeg",
+          "caption_matches_pixels": true,
+          "visual_notes": "Character Path painting: top banner 'Tap the floor to add points, drag a point to move it, tap a point to shape its curve.   Done'. Properties SEGMENT Path (Human 1): Animation 'Walk', Faces 'Direction of travel', Speed '1.4', Remove. Mannequin at waypoint 1 with purple curve through numbered waypoints 1\u20134 (purple/white/cyan dots) and black camera model left. Timeline Human 1 purple 'Painting\u2026' segment."
+        },
+        {
+          "occurrence_index": 3,
+          "local_file": "3d-animation-03.jpg",
+          "url": "https://flick.art/docs/assets/00837fc1ed184ec8.jpg",
+          "alt": "The 3D Stage Properties panel for a Play segment, with a Play button and Drop an action slots, beside Human 1 and a Play the scene tip with a Got it button.",
+          "bytes": 115080,
+          "width": 1506,
+          "height": 812,
+          "sha256": "8eda030c1585d619b60ca08de93b7f45daee69bb679e34ef0afeb6c8fcd49bf1",
+          "content_type": "image/jpeg",
+          "caption_matches_pixels": false,
+          "visual_notes": "Prose names 6 slots (Q, E, R, F + two mouse buttons) while native-res crop of Properties panel shows 5 visible 'Drop an action' rows: row 1 mouse-button icon + Q, E, R, F rows, then Remove button directly below (5 visible slots in this build). Header 'Play' segment with gamepad icon and 'Tap the play button to create animation'. Mannequin Human 1 center with dark name tag. Bottom-left coach-mark card 'Play the scene' with 'Got it' and 'Drag Play onto a human, then control it like a game (WASD to move) and record its moves live.'"
+        },
+        {
+          "occurrence_index": 4,
+          "local_file": "3d-animation-04.jpg",
+          "url": "https://flick.art/docs/assets/f55980569de048f0.jpg",
+          "alt": "The 3D Stage with a Rig Transform segment selected for Human 1, Duration 4 in Properties, a posed figure at right and the Rig Transform clip on the timeline.",
+          "bytes": 102837,
+          "width": 1506,
+          "height": 812,
+          "sha256": "ba3c38f0bc9265ba33ad70ab4382e793e68303f2a805eee1724360b8c9efb47f",
+          "content_type": "image/jpeg",
+          "caption_matches_pixels": true,
+          "visual_notes": "Rig Transform segment: Properties SEGMENT 'Rig Transform' (right label 'Human 1'), Duration (s) '4', '<' [diamond] '>' keyframe row and Remove. Mannequin on right posed with blue joint spheres at major joints, camera model left with frustum wire lines, playhead red badge 12.63. Timeline Camera 1 Orbit & Phone segments, Human 1 purple Path segment, small purple block near 10s and tan 'Rig Transform' segment near 13s."
+        }
+      ],
+      "body_links": [
+        "https://flick.art/docs/3D-stage-basic",
+        "https://flick.art/docs/3D-stage-camera",
+        "https://flick.art/docs/3D-stage-export"
+      ],
+      "mp4_urls_in_page": [],
+      "iframes": []
+    },
+    {
+      "slug": "3D-stage-export",
+      "title": "3D Stage export",
+      "url": "https://flick.art/docs/3D-stage-export",
+      "content_img_occurrences": 5,
+      "unique_images": 5,
+      "images": [
+        {
+          "occurrence_index": 1,
+          "local_file": "3d-export-01.png",
+          "url": "https://flick.art/docs/assets/41df458484bc81d7.png",
+          "alt": "A take range drawn on the timeline: its label reads 1.55 to 5.00 s and 3.45 s, with grips at both ends and an x to remove it.",
+          "bytes": 18225,
+          "width": 1560,
+          "height": 240,
+          "sha256": "ad1487aa0ab95b805723d0dacb50270d3b9e3cf2466088b543034b5be58294ce",
+          "content_type": "image/png",
+          "captions": [
+            "A take range drawn on the timeline: its label reads 1.55 to 5.00 s and 3.45 s, with grips at both ends and an x to remove it."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Timeline crop: top-left magnet icon and range icon; Ruler with red 0.00 playhead pill and 4s/6s/8s/10s ticks. Coral take-range bar with white-bar grips over light-blue Orbit segment and coral label '1.55 to 5.00 s \u00b7 3.45 s \u00d7' (middle dot \u00b7 and \u00d7 glyph, vs caption 'and 3.45 s'). Coral here for >3s range (amber documented for <3s)."
+        },
+        {
+          "occurrence_index": 2,
+          "local_file": "3d-export-02.png",
+          "url": "https://flick.art/docs/assets/442f458484bc8116.png",
+          "alt": "The camera preview window in the lower-right corner of the stage. Along its bottom: Screenshot to canvas, Record this camera (its name showing on hover), and Film with phone. The Lock camera view pin is at the upper right.",
+          "bytes": 199392,
+          "width": 1020,
+          "height": 500,
+          "sha256": "03f422ef6a858652a718f0c3cb89e3e8030462342130e338710e90efb4666ee0",
+          "content_type": "image/png",
+          "captions": [
+            "The camera preview window in the lower-right corner of the stage. Along its bottom: Screenshot to canvas, Record this camera (its name showing on hover), and Film with phone. The Lock camera view pin is at the upper right."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Bottom-right camera preview window with pin top-right on dark square: three ICON-ONLY dark square buttons at bottom-left (photo camera icon, video camera icon highlighted with black tooltip 'Record this camera' above it, phone icon) rather than text labels as caption paraphrases. Framed sunlit map room visible inside."
+        },
+        {
+          "occurrence_index": 3,
+          "local_file": "3d-export-03.png",
+          "url": "https://flick.art/docs/assets/442f458484bc81d8.png",
+          "alt": "The Your camera move dialog after a take: the recording plays in the window, and Save sends it to the canvas.",
+          "bytes": 551529,
+          "width": 1072,
+          "height": 766,
+          "sha256": "847e0777b5fa47428b46020cefeb2b5ea110193c1b56001f5863d772a4474415",
+          "content_type": "image/png",
+          "captions": [
+            "The Your camera move dialog after a take: the recording plays in the window, and Save sends it to the canvas."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "'Your camera move' modal on dark scrim: title top-left, X close top-right, large video frame of map-room render, single black 'Save' button bottom-right (Go to canvas appears after Save per doc, absent before Save)."
+        },
+        {
+          "occurrence_index": 4,
+          "local_file": "3d-export-04.png",
+          "url": "https://flick.art/docs/assets/41df458484bc8131.png",
+          "alt": "Recording all cameras: the stage in Cameras view with a monitor for Camera and Camera 2, the REC counter at the upper left, and Finish at the top.",
+          "bytes": 896917,
+          "width": 2160,
+          "height": 1684,
+          "sha256": "8909d9c3cbbb8d50e84ae67b4757e86ff020644d8054b88ff5e4531463095846",
+          "content_type": "image/png",
+          "captions": [
+            "Recording all cameras: the stage in Cameras view with a monitor for Camera and Camera 2, the REC counter at the upper left, and Finish at the top."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Cameras view recording all: Scene tabs, red 'Finish' stop button top-right, Scene|Cameras toggle (Cameras active), top-left red pill 'REC 00:01', centered grey banner 'Recording all cameras...' (3-dot ellipsis). Two large monitors stacked vertically in middle (wide grey side margins), labeled Camera and Camera 2 bottom-left with red recording border glow, warm sunset map room with orange figures."
+        },
+        {
+          "occurrence_index": 5,
+          "local_file": "3d-export-05.png",
+          "url": "https://flick.art/docs/assets/441f458484bc8109.png",
+          "alt": "Two takes on the canvas, named Camera and Camera 2. The selected take shows its menu: Image, Audio, Video, Add to folder, Add to storyboard, and Add to Timeline.",
+          "bytes": 396211,
+          "width": 900,
+          "height": 810,
+          "sha256": "19d51d2ca50c939c966a115b756e6784c2f887a6c29111d665923758aa797603",
+          "content_type": "image/png",
+          "captions": [
+            "Two takes on the canvas, named Camera and Camera 2. The selected take shows its menu: Image, Audio, Video, Add to folder, Add to storyboard, and Add to Timeline."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Two canvas takes: top partial card 'Camera 2', bottom selected video node with toolbar (heart, box/folder icon, title 'Camera', download, fullscreen, duplicate, X) and footer '1920 \u00d7 1080px | 14.0s' (16:9 recorded at 1920\u00d71080, 14.0s duration). Curved wires into left of nodes. Root menu right: Image \u203a, Audio \u203a, Video \u203a, divider, Add to folder \u203a, Add to storyboard, Add to Timeline \u2014 matches caption."
+        }
+      ],
+      "body_links": [
+        "https://flick.art/docs/3D-stage-phone"
+      ],
+      "mp4_urls_in_page": [],
+      "iframes": []
+    },
+    {
+      "slug": "3D-stage-canvas",
+      "title": "3D scenes on the canvas",
+      "url": "https://flick.art/docs/3D-stage-canvas",
+      "content_img_occurrences": 9,
+      "unique_images": 9,
+      "images": [
+        {
+          "occurrence_index": 1,
+          "local_file": "3d-canvas-01.png",
+          "url": "https://flick.art/docs/assets/41df458484bc81a6.png",
+          "alt": "An image's menu on the canvas, with Convert to 3D scene at the bottom.",
+          "bytes": 261242,
+          "width": 796,
+          "height": 650,
+          "sha256": "88f4147281e893d2f65abac2ed3239732db442f1be53a9f4ff2cd78390537609",
+          "content_type": "image/png",
+          "captions": [
+            "An image's menu on the canvas, with Convert to 3D scene at the bottom."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Image node (footer 1536 \u00d7 864px) root menu: Image \u203a, Video \u203a, Audio \u203a, Save as Style, divider, Add to folder \u203a, 'Add to shot' (not 'Add to storyboard' \u2014 label difference from other menus), Add to Timeline, 'Convert to 3D scene' last with cube-in-corners icon. No Regenerate row on this variant."
+        },
+        {
+          "occurrence_index": 2,
+          "local_file": "3d-canvas-02.png",
+          "url": "https://flick.art/docs/assets/41df458484bc81f1.png",
+          "alt": "A new scene card while the set is made: Processing\u2026 and Building scene\u2026 above a progress bar.",
+          "bytes": 24237,
+          "width": 740,
+          "height": 540,
+          "sha256": "ea8bdeff64b5653e73e54789e18cd7c18457bdd9f87dd69b1fdb98c7e36b8168",
+          "content_type": "image/png",
+          "captions": [
+            "A new scene card while the set is made: Processing\u2026 and Building scene\u2026 above a progress bar."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Building card titled Scene 2 above: small black line-art bowl/pestle icon above 'Processing...' and grey 'Building scene...' subtitle, thin black progress bar ~1/3 filled. Footer '0 cameras \u00b7 0s show \u00b7 0 takes' and 'Open in 3D Stage' clickable black text right during processing."
+        },
+        {
+          "occurrence_index": 3,
+          "local_file": "3d-canvas-03.png",
+          "url": "https://flick.art/docs/assets/41df458484bc8141.png",
+          "alt": "A closed scene card: a still of the scene with Direct Scene on top, and 1 camera \u00b7 5s show \u00b7 0 takes beside Open in 3D Stage in the footer.",
+          "bytes": 273732,
+          "width": 763,
+          "height": 545,
+          "sha256": "6d7382372441c25e5d018edb13b3367c0e87de793c1cad2166b2f4d71659a37d",
+          "content_type": "image/png",
+          "captions": [
+            "A closed scene card: a still of the scene with Direct Scene on top, and 1 camera \u00b7 5s show \u00b7 0 takes beside Open in 3D Stage in the footer."
+          ],
+          "caption_matches_pixels": false,
+          "visual_notes": "Caption omits visible overlay content: still has white cube-in-corners icon above 'Direct Scene' AND a white subtitle 'Click to block and film' below it (caption mentioned only Direct Scene). Footer '1 camera \u00b7 5s show \u00b7 0 takes' and 'Open in 3D Stage'. Left card edge partially cropped."
+        },
+        {
+          "occurrence_index": 4,
+          "local_file": "3d-canvas-04.png",
+          "url": "https://flick.art/docs/assets/41df458484bc813c.png",
+          "alt": "An open scene card: the live view through Camera shows a map room, with the plan, the camera's Height and Lens, Rehearse and Record Camera below.",
+          "bytes": 350460,
+          "width": 1678,
+          "height": 1588,
+          "sha256": "bb05f12e55cb68b65e277f6173081552bcaaa3888af18eb4fb7006b2351586f8",
+          "content_type": "image/png",
+          "captions": [
+            "An open scene card: the live view through Camera shows a map room, with the plan, the camera's Height and Lens, Rehearse and Record Camera below."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Full open scene card + docked panel: Map Room card with cube icon and \u00d7, live sunlit map room view with plants/tables/orange figure, 4 dark aim arrows, 'Camera' tag and 'Drag to tune camera' label, footer '1 camera \u00b7 5s show \u00b7 0 takes' and Open in 3D Stage. Docked panel below: Add camera button, 225% zoom controls, ? icon, Open in 3D Stage \u2197 link; Camera blue pill and view cone on gridded plan; Height 1.7 m, Lens 28 mm sliders, Rehearse outline button, black 'Record Camera' pill button."
+        },
+        {
+          "occurrence_index": 5,
+          "local_file": "3d-canvas-05.png",
+          "url": "https://flick.art/docs/assets/41df458484bc81ca.png",
+          "alt": "The live view through Camera: a map room with potted plants and a long table, the Camera tag at the lower left, the four aim arrows, and Drag to tune camera.",
+          "bytes": 254906,
+          "width": 821,
+          "height": 648,
+          "sha256": "0916d4a7826d09efb602bdf1cc884fb04fb55b7006372fb19f889c91f0b04d74",
+          "content_type": "image/png",
+          "captions": [
+            "The live view through Camera: a map room with potted plants and a long table, the Camera tag at the lower left, the four aim arrows, and Drag to tune camera."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Close-up of open card live view (Map Room): card header Map Room + cube icon + \u00d7, 4 dark circular aim arrows around image, blue-square Camera tag and 'Drag to tune camera' pill bottom, footer 1 camera \u00b7 5s show \u00b7 0 takes and Open in 3D Stage."
+        },
+        {
+          "occurrence_index": 6,
+          "local_file": "3d-canvas-06.png",
+          "url": "https://flick.art/docs/assets/41df458484bc81ae.png",
+          "alt": "A Figure selected on the plan: its walk drawn as a dotted line, with Update direction, Delete path, and the Figure and Human switch beside it.",
+          "bytes": 96138,
+          "width": 1664,
+          "height": 695,
+          "sha256": "2316b969fae36e05c6b725cb33604cff82d807951b0c2141e0f9401be5839922",
+          "content_type": "image/png",
+          "captions": [
+            "A Figure selected on the plan: its walk drawn as a dotted line, with Update direction, Delete path, and the Figure and Human switch beside it."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Plan view: Add camera, zoom 111% controls, Open in 3D Stage link; Camera and Camera 2 blue/white pills (Camera 2 active). Beige room footprint with plant ellipses and prop rectangles, overlapping blue camera cones, selected person 'man_at_table' purple square marker with ring and rotation arrows, dotted purple walk path down-left to blue diamond waypoint, yellow/amber dots along vertical line. Pills above-right: 'Update direction', 'Delete path', Figure (black active) | Human segmented switch."
+        },
+        {
+          "occurrence_index": 7,
+          "local_file": "3d-canvas-07.png",
+          "url": "https://flick.art/docs/assets/41df458484bc818c.png",
+          "alt": "After Add camera: Camera 2 appears on the plan beside the first camera, with a pill for each camera in the upper left.",
+          "bytes": 99246,
+          "width": 1667,
+          "height": 873,
+          "sha256": "9efc232bdeb26fc4f10233803fc01de0b2314ae9dcad0c9161538803cd102751",
+          "content_type": "image/png",
+          "captions": [
+            "After Add camera: Camera 2 appears on the plan beside the first camera, with a pill for each camera in the upper left."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "After Add camera on plan: Camera (white) and Camera 2 (blue active) pills, Camera 2 selected blue cone with rotation ring and aim arrows and 'Camera 2 \u00b7 1.6 m' label, white pills 'Draw direction' and 'Film with phone' beside it. Footer Height 1.6 m, Lens 50 mm sliders, Rehearse button and black 'Record Camera 2' button."
+        },
+        {
+          "occurrence_index": 8,
+          "local_file": "3d-canvas-08.png",
+          "url": "https://flick.art/docs/assets/41df458484bc8131.png",
+          "alt": "Drawing a camera move: the pill reads Drawing\u2026 beside Match draw speed, and hovering a prop shows Tap to focus \u00b7 Drag to draw.",
+          "bytes": 896917,
+          "width": 2160,
+          "height": 1684,
+          "sha256": "8909d9c3cbbb8d50e84ae67b4757e86ff020644d8054b88ff5e4531463095846",
+          "content_type": "image/png",
+          "captions": [
+            "Drawing a camera move: the pill reads Drawing\u2026 beside Match draw speed, and hovering a prop shows Tap to focus \u00b7 Drag to draw."
+          ],
+          "caption_matches_pixels": false,
+          "visual_notes": "MAJOR caption/image mismatch: caption claims plan drawing with 'Drawing\u2026', 'Match draw speed' and 'Tap to focus \u00b7 Drag to draw' tooltip. Pixels are BYTE-IDENTICAL (SHA-256 8909d9c3\u2026) to 3d-export-04.png \u2014 the Cameras multi-monitor recording view ('Recording all cameras\u2026', REC 00:01, stacked Camera and Camera 2 monitors with red borders, Finish button). No plan view or Draw pills in pixels."
+        },
+        {
+          "occurrence_index": 9,
+          "local_file": "3d-canvas-09.png",
+          "url": "https://flick.art/docs/assets/41df458484bc8113.png",
+          "alt": "Height across the move with one point raised to 4.0 m, above the Height and Lens sliders, Rehearse, and Record Camera 2.",
+          "bytes": 26837,
+          "width": 1665,
+          "height": 318,
+          "sha256": "091e068ca83b3fc0a06ef1fd0055c78ff97b3175cd9755f5ba965a633a140c57",
+          "content_type": "image/png",
+          "captions": [
+            "Height across the move with one point raised to 4.0 m, above the Height and Lens sliders, Rehearse, and Record Camera 2."
+          ],
+          "caption_matches_pixels": true,
+          "visual_notes": "Height-across-move strip above camera settings: 'Height across the move' grey label left and '4 m' max label right; horizontal blue curve line with white hollow control/handle circles and one filled blue selected point labeled '4.0 m' with Bezier handle points either side; red coral playhead flag marker at left start and grey track background. Below: Height 1.6 m and Lens 50 mm sliders, Rehearse outline button and black 'Record Camera 2' button."
+        }
+      ],
+      "body_links": [
+        "https://flick.art/docs/3D-stage-animation",
+        "https://flick.art/docs/3D-stage-basic",
+        "https://flick.art/docs/3D-stage-export",
+        "https://flick.art/docs/3D-stage-phone"
+      ],
+      "mp4_urls_in_page": [],
+      "iframes": []
+    }
+  ],
+  "total_file_copies": 38,
+  "unique_urls_count": 37,
+  "distinct_sha256_count": 37,
+  "duplicate_sha256_groups": {
+    "8909d9c3cbbb8d50e84ae67b4757e86ff020644d8054b88ff5e4531463095846": [
+      "3d-export-04.png",
+      "3d-canvas-08.png"
+    ]
+  },
+  "visual_audit": {
+    "all_38_files_visually_inspected": true,
+    "caption_or_prose_mismatches": 3,
+    "mismatched_files": [
+      "3d-animation-03.jpg",
+      "3d-canvas-03.png",
+      "3d-canvas-08.png"
+    ],
+    "notes": [
+      "3d-canvas-08.png is byte-identical (SHA-256 8909d9c3\u2026) and pixel-identical to 3d-export-04.png (Cameras recording view), despite its plan-drawing caption; consequently the real Draw direction / Match draw speed card state is not pictured anywhere on these 6 pages.",
+      "3d-canvas-03.png caption omits the visible cube icon and white 'Click to block and film' subtitle under 'Direct Scene' (marked mismatch for caption completeness).",
+      "3d-animation-03.jpg prose names 6 slots (Q, E, R, F + two mouse buttons) while screenshot shows 5 Drop an action rows (one mouse-icon row + Q/E/R/F).",
+      "Verified non-anomaly: 'Drone' text next to Gamepad in 3d-phone-04.jpg is the active rigName span (verified in Cameraman code), not a third tab \u2014 current bundle tablist has exactly camera and gamepad buttons."
+    ]
+  }
+}

@@ -27,8 +27,12 @@ pub struct H3TakeMeta {
     pub cost_basis: str = "gpu_seconds_estimate",
 }
 
-fn h3_default_terms_version() -> str {
+pub fn h3_image_terms_current_version() -> str {
     "2026-12-30"
+}
+
+fn h3_default_terms_version() -> str {
+    h3_image_terms_current_version()
 }
 
 pub fn h3_image_endpoint(k: GenKeys) -> str {
@@ -38,13 +42,13 @@ pub fn h3_image_endpoint(k: GenKeys) -> str {
 
 pub fn h3_image_terms_accepted() -> bool needs { sql.Db } fails { ApiError } {
     let v = get_kv("h3_image_terms_version")?
-    !v.is_empty()
+    v == h3_default_terms_version()
 }
 
 pub fn h3_image_status_view() -> H3ImageStatus needs { sql.Db } fails { ApiError } {
     let k = load_gen_keys()?
     let stored_ver = get_kv("h3_image_terms_version")?
-    let accepted = !stored_ver.is_empty()
+    let accepted = stored_ver == h3_default_terms_version()
     let ep = h3_image_endpoint(k)
     let src = if !k.runpod_h3_ep.is_empty() { "runpod_h3_ep" } else if !k.runpod_img_ep.is_empty() { "runpod_img_ep" } else { "" }
     let has_key = !k.runpod_key.is_empty()
@@ -107,7 +111,11 @@ fn h3_role_phrase(role: str, idx: i64) -> str {
     "the reference image ${idx}"
 }
 
-pub fn h3_prompt_with_legend(base_prompt: str, roles: [str], edit_mode: str) -> str {
+priv fn h3_prompt_with_legend(base_prompt: str, roles: [str], edit_mode: str) -> str {
+    h3_prompt_with_legend_labels(base_prompt, roles, [], edit_mode)
+}
+
+priv fn h3_prompt_with_legend_labels(base_prompt: str, roles: [str], labels: [str], edit_mode: str) -> str {
     let body = base_prompt.trim()
     let clean_body = if !body.is_empty() { body } else {
         if edit_mode.is_empty() || edit_mode == "generate" { "A detailed cinematic still with one clear focal point and natural light." } else { "Refine the base image naturally while keeping its composition and subject details." }
@@ -119,11 +127,23 @@ pub fn h3_prompt_with_legend(base_prompt: str, roles: [str], edit_mode: str) -> 
     let segs: Vec<str> = Vec.new()
     let has_char = false
     let has_base = false
+    let has_outfit = false
+    let face_count: i64 = 0
+    let any_lbl = labels_any_nonempty(labels)
     for i in 0..roles.len() {
         let idx = i.to_i64() + 1
         let r = roles[i]
-        segs.push("<Picture ${idx}> is ${h3_role_phrase(r, idx)}")
-        if r == "character" || r == "identity" || r == "face" { has_char = true }
+        let lbl = if i < labels.len() { labels[i].trim() } else { "" }
+        if lbl.is_empty() {
+            segs.push("<Picture ${idx}> is ${h3_role_phrase(r, idx)}")
+        } else {
+            segs.push("<Picture ${idx}> = ${legend_label_phrase(lbl)}")
+        }
+        if r == "character" || r == "identity" || r == "face" {
+            has_char = true
+            face_count += 1
+        }
+        if r == "outfit" || r == "costume" { has_outfit = true }
         if r == "base" || r == "edit_target" || r == "start_frame" { has_base = true }
     }
     let legend = "Reference guide: ${std.text.join(segs, ", ")}."
@@ -133,6 +153,12 @@ pub fn h3_prompt_with_legend(base_prompt: str, roles: [str], edit_mode: str) -> 
     }
     if has_char {
         rules.push("Keep the facial identity, features and hairstyle of the character reference faithful.")
+    }
+    if any_lbl && has_outfit {
+        rules.push("Keep the outfit design, clothing colors and fabric details from the named outfit reference.")
+    }
+    if any_lbl && face_count >= 2 {
+        rules.push("Put each named character's exact face and hair on that character only — never swap faces between characters.")
     }
     let rules_txt = if rules.len() > 0 { " ${std.text.join(rules, " ")}" } else { " Use each reference image only for its stated role." }
     "${legend}${rules_txt}\n\n${clean_body}"
@@ -175,16 +201,16 @@ priv fn h3_resolve_refs_ordered(g: GenRow, p: StageItemIn) -> Vec<RefInputItem> 
     for sr in p.refs {
         let d = resolve_still_image_disk(sr.node_id.clone(), sr.path.clone(), "")?
         let rl = if sr.role.is_empty() { "reference" } else { sr.role.clone() }
-        if !d.is_empty() { cand.push(RefInputItem { path: d, role: rl }) }
+        if !d.is_empty() { cand.push(RefInputItem { path: d, role: rl, label: sr.label.clone() }) }
     }
     let fallback_refs: Vec<RefInputItem> = try { resolve_refs_for_gen(g)? } catch { _ => Vec.new() }
     for fr in fallback_refs {
-        cand.push(RefInputItem { path: fr.path.clone(), role: fr.role.clone() })
+        cand.push(RefInputItem { path: fr.path.clone(), role: fr.role.clone(), label: fr.label.clone() })
     }
     let saved = jdec<Vec<str>>(g.ref_paths_json) catch { _ => Vec.new() }
     for rp in saved {
         let pd = local_path_from_url(rp)
-        cand.push(RefInputItem { path: pd, role: "reference" })
+        cand.push(RefInputItem { path: pd, role: "reference", label: "" })
     }
 
     let out: Vec<RefInputItem> = Vec.new()
@@ -195,21 +221,26 @@ priv fn h3_resolve_refs_ordered(g: GenRow, p: StageItemIn) -> Vec<RefInputItem> 
             if out.len().to_i64() >= 16 { break }
             if c.path.is_empty() || seen.contains(c.path.clone()) { continue }
             seen.push(c.path.clone())
-            out.push(RefInputItem { path: c.path.clone(), role: c.role.clone() })
+            out.push(RefInputItem { path: c.path.clone(), role: c.role.clone(), label: c.label.clone() })
         }
     }
     out
 }
 
-priv fn h3_poll_job_raw(endpoint_id: str, job_id: str, api_key: str) -> (RunPodJobReply, str) needs { http.Client } fails { ApiError } {
+priv fn h3_poll_job_raw(endpoint_id: str, job_id: str, api_key: str) -> (RunPodJobReply, str) needs { http.Client, sql.Db, std.sys.Clock } fails { ApiError } {
     let url = "https://api.runpod.ai/v2/${endpoint_id}/status/${job_id}"
     let base = http.ClientRequest.get(url)
     let auth = try { base.with_bearer(api_key)? } catch { _ => fail api_err(400, "header", "Invalid RunPod API key header value") }
     let req = auth.with_timeout(http.ClientTimeout { connect_ms: 8_000, headers_ms: 15_000, total_ms: 25_000, idle_ms: 15_000 }).with_max_response_bytes(256 * 1024 * 1024)
-    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_poll", "RunPod H3 Image status poll failed") }
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "runpod_poll", "RunPod H3 Image status poll failed (network/timeout)") }
     let txt = try { resp.text()? } catch { _ => "" }
     if resp.status < 200 || resp.status >= 300 {
-        fail api_err(502, "runpod_poll_status", "RunPod H3 Image status returned HTTP ${resp.status}")
+        let snip = runpod_redact_secret(txt, api_key)
+        if resp.status == 429u16 {
+            let wait_s = runpod_note_429(resp)?
+            fail api_err(429, "runpod_rate_limited", "runpod_rate_limited: RunPod H3 Image status rate limited (HTTP 429, retry after ${wait_s}s): ${snip}")
+        }
+        fail api_err(runpod_upstream_http_status(resp.status), "runpod_poll_status", "RunPod H3 Image status returned HTTP ${resp.status}: ${snip}")
     }
     let parsed = try { jdec<RunPodJobReply>(txt)? } catch { _ => fail api_err(502, "runpod_json", "RunPod H3 Image status JSON invalid") }
     (parsed, txt)
@@ -252,6 +283,7 @@ pub fn step_h3_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys
         let imgs: Vec<RunPodInputImage> = Vec.new()
         let ref_names: Vec<str> = Vec.new()
         let roles: Vec<str> = Vec.new()
+        let labels: Vec<str> = Vec.new()
         let paths: Vec<str> = Vec.new()
         for i in 0..refs.len() {
             let r = refs[i]
@@ -260,11 +292,12 @@ pub fn step_h3_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys
             imgs.push(RunPodInputImage { name: fname.clone(), image: b64_encode(bytes.view_of()) })
             ref_names.push(fname)
             roles.push(r.role.clone())
+            labels.push(r.label.clone())
             paths.push(r.path.clone())
         }
         let (w, h) = h3_dims_for(p.aspect_ratio, g.width, g.height)
         let raw_prompt = if !g.prompt.trim().is_empty() { g.prompt.clone() } else { p.prompt.clone() }
-        let full_prompt = h3_prompt_with_legend(raw_prompt, roles.view_of(), p.edit_mode)
+        let full_prompt = if is_three_panel_sheet(p) { three_panel_h3_prompt(raw_prompt, roles.view_of(), p) } else { h3_prompt_with_legend_labels(raw_prompt, roles.view_of(), labels.view_of(), p.edit_mode) }
         let wf = build_h3_image_workflow(full_prompt, g.seed, w, h, ref_names.view_of(), g.id)
         let reply = runpod_submit_with_images(ep, wf, imgs, keys.runpod_key)?
         if reply.id.is_empty() { fail api_err(502, "runpod_no_id", "RunPod H3 Image submit did not return a job ID") }
@@ -278,13 +311,36 @@ pub fn step_h3_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys
         let tid = g.take_id.clone()
         let gid = g.id.clone()
         let now = now_ns()
+        put_kv("gen_submit_wall_${gid}", "${rp_wall_now_ns()}")?
+        runpod_kv_del("gen_next_attempt_${gid}")?
         let _ = q_exec(sql"UPDATE takes SET meta_json = ${meta0} WHERE id = ${tid}")?
         let _ = q_exec(sql"UPDATE generations SET status = 'running', provider_job_id = ${reply.id}, progress = 12, width = ${w}, height = ${h}, negative_prompt = '', params_json = ${params_j2}, ref_paths_json = ${ref_paths_j}, updated_ns = ${now} WHERE id = ${gid}")?
         return
     }
 
     if g.status == "running" {
-        let (reply, raw_txt) = h3_poll_job_raw(ep, g.provider_job_id.clone(), keys.runpod_key)?
+        if g.provider_job_id.is_empty() { return }
+        if runpod_poll_next_wait(g.id)? { return }
+        runpod_serverless_timeout_check(g, ep, keys.runpod_key)?
+        let poll_ok = true
+        let poll_reply = RunPodJobReply {}
+        let poll_raw = ""
+        try {
+            let (r_p, r_t) = h3_poll_job_raw(ep, g.provider_job_id.clone(), keys.runpod_key)?
+            poll_reply = r_p
+            poll_raw = r_t
+        } catch {
+            e => {
+                if !is_transient_gen_err(e) { fail e }
+                poll_ok = false
+                let _ = runpod_record_poll_backoff(g.id, e)?
+                let _ = q_exec(sql"UPDATE generations SET error = ${e.detail}, updated_ns = ${now_ns()} WHERE id = ${g.id} AND status = 'running'")?
+            }
+        }
+        if !poll_ok { return }
+        runpod_clear_poll_kv(g.id)?
+        let reply = poll_reply
+        let raw_txt = poll_raw
         let st = reply.status.clone()
         if st == "COMPLETED" {
             let out_o = reply.output ?? RunPodOutput {}
@@ -335,11 +391,11 @@ pub fn step_h3_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys
             finalize_gen_success(g.id, out_url, thumb_url, g.duration_ms, cost_c)?
             let _ = q_exec(sql"UPDATE take_extras SET cost_micros = ${cost_mic} WHERE take_id = ${tid_u}")?
         } else if st == "FAILED" || st == "CANCELLED" || st == "TIMED_OUT" {
-            fail api_err(502, "runpod_failed", h3_fail_snippet(raw_txt, st))
+            fail api_err(502, "runpod_failed", h3_fail_snippet(runpod_redact_secret(raw_txt, keys.runpod_key), st))
         } else if st == "IN_PROGRESS" || st == "RUNNING" || st == "RUNNING_SYNC" {
-            let _ = q_exec(sql"UPDATE generations SET progress = 60, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+            let _ = q_exec(sql"UPDATE generations SET progress = 60, error = '', updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         } else {
-            let _ = q_exec(sql"UPDATE generations SET progress = 15, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+            let _ = q_exec(sql"UPDATE generations SET progress = 15, error = '', updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         }
     }
 }
@@ -349,8 +405,7 @@ pub fn dispatch_h3_ext(rid: i64, mut req: http.Request) -> http.Response needs {
     if rid == 457 {
         let b = req_json<H3TermsBody>(req)?
         if b.accept {
-            let ver = if b.version.trim().is_empty() { h3_default_terms_version() } else { b.version.trim().clone() }
-            put_kv("h3_image_terms_version", ver)?
+            put_kv("h3_image_terms_version", h3_default_terms_version())?
         } else {
             let tk = "h3_image_terms_version"
             let _ = q_exec(sql"DELETE FROM settings_kv WHERE k = ${tk}")?

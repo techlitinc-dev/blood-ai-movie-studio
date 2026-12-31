@@ -51,18 +51,26 @@ pub struct FilesListView {
     pub free_bytes: i64 = 0,
     pub total_bytes: i64 = 0,
     pub volume_size_gb: i64 = 0,
+    pub next_token: str = "",
+    pub is_truncated: bool = false,
 }
 
 @derive(std.Json)
 pub struct FilesMkdirBody {
     pub path: str = "",
     pub transport: str = "auto",
+    pub action: str = "mkdir",
+    pub new_path: str = "",
+    pub new_name: str = "",
+    pub overwrite: bool = false,
+    pub allow_core_model: bool = false,
 }
 
 @derive(std.Json)
 pub struct FilesMkdirOut {
     pub ok: bool = true,
     pub path: str = "",
+    pub new_path: str = "",
 }
 
 @derive(std.Json)
@@ -122,8 +130,15 @@ pub struct FileDeleteBody {
     pub path: str = "",
     pub confirm_name: str = "",
     pub allow_core_model: bool = false,
-    pub remove_lora_row: bool = true,
+    pub remove_lora_row: bool = false,
     pub transport: str = "auto",
+    pub is_dir: bool = false,
+}
+
+@derive(std.Json)
+pub struct FileUploadAbortBody {
+    pub upload_id: str = "",
+    pub action: str = "abort",
 }
 
 @derive(std.Json)
@@ -174,6 +189,14 @@ priv struct PfGateMkdirReq {
 priv struct PfGateDeleteReq {
     pub path: str = "",
     pub is_dir: bool = false,
+    pub allow_core: bool = false,
+}
+
+@derive(std.Json)
+priv struct PfGateRenameReq {
+    pub src: str = "",
+    pub dst: str = "",
+    pub overwrite: bool = false,
 }
 
 @derive(std.Json)
@@ -198,7 +221,7 @@ priv struct PfGateUploadBeginResp {
 
 @derive(std.Json)
 priv struct PfGatePutResp {
-    pub received_offset: i64 = 0,
+    pub received_offset: i64 = -1,
     pub error: str = "",
 }
 
@@ -222,6 +245,14 @@ priv struct PfGateUploadStatus {
     pub sha256: str = "",
     pub size_bytes: i64 = 0,
     pub error: str = "",
+    pub received_offset: i64 = -1,
+}
+
+priv struct PfDlFileInfo {
+    pub name: str = "",
+    pub path: str = "",
+    pub size: i64 = 0,
+    pub mtime: i64 = 0,
 }
 
 @derive(std.Json)
@@ -336,8 +367,9 @@ pub fn validate_upload_filename(name: str) -> () fails { ApiError } {
         }
         i += 1
     }
-    if name.len() <= 12 || !std.text.ascii_lower_str(name).ends_with(".safetensors") {
-        fail api_err(400, "unsupported_model_format", "Only .safetensors weights are accepted for manual upload (pickle .ckpt/.pt files can execute arbitrary code on the pod)")
+    let low_name = std.text.ascii_lower_str(name)
+    if !low_name.ends_with(".safetensors") && !low_name.ends_with(".gguf") {
+        fail api_err(400, "unsupported_model_format", "Only .safetensors or .gguf weights are accepted for manual upload (pickle .ckpt/.pt/.pth files can execute arbitrary code on the pod)")
     }
 }
 
@@ -400,11 +432,31 @@ fn pf_ext_of(name: str) -> str {
 }
 
 fn pf_filename_stem(name: str) -> str {
-    if name.len() > 12 && std.text.ascii_lower_str(name).ends_with(".safetensors") {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".safetensors") {
         name[0..(name.len() - 12)].clone()
+    } else if low.ends_with(".gguf") {
+        name[0..(name.len() - 5)].clone()
     } else {
         name.clone()
     }
+}
+
+fn pf_model_ext(name: str) -> str {
+    if std.text.ascii_lower_str(name).ends_with(".gguf") { ".gguf" } else { ".safetensors" }
+}
+
+fn pf_validate_sandbox_path(path: str, is_dir: bool) -> str fails { ApiError } {
+    let trimmed = pf_strip_trailing_slash(path)
+    if trimmed.is_empty() || pf_has_hidden_seg(trimmed) {
+        fail api_err(400, "invalid_volume_path", "Hidden, system, or empty paths are not accessible")
+    }
+    validate_volume_rel_path(trimmed, is_dir)?
+}
+
+fn pf_is_category_root(clean: str) -> bool {
+    let segs = clean.split("/")
+    segs.len() == 2 && segs[0] == "models"
 }
 
 fn pf_stage_dir(upload_id: str) -> str {
@@ -422,14 +474,182 @@ fn pf_num_chunks(size_bytes: i64) -> i64 {
 
 fn pf_clean_stage_files(upload_id: str, size_bytes: i64, bytes_staged: i64) needs { std.sys.Fs } {
     if !is_valid_upload_id(upload_id) { return }
-    let max_n = pf_num_chunks(size_bytes)
-    let staged_n = if bytes_staged <= 0 { 0 } else { pf_num_chunks(bytes_staged) }
-    let lim = if staged_n < max_n { staged_n } else { max_n }
-    let lim_u: u64 = if lim > 0 { lim.to_u64() } else { 0u64 }
-    for i in 0..lim_u {
-        let _ = remove_quiet(pf_part_path_u(upload_id, i))
+    let _ = size_bytes
+    let _ = bytes_staged
+    let dir = pf_stage_dir(upload_id)
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { _ => Vec.new() }
+    for e in entries {
+        let _ = remove_quiet("${dir}/${e.name}")
     }
-    let _ = remove_quiet(pf_stage_dir(upload_id))
+    let _ = remove_quiet(dir)
+}
+
+fn pf_remove_stage_tree(upload_id: str) needs { std.sys.Fs } {
+    if !is_valid_upload_id(upload_id) { return }
+    let dir = pf_stage_dir(upload_id)
+    if !dir.starts_with("data/tmp/pod_uploads/") { return }
+    try { std.sys.Fs.remove_tree(dir)? } catch { _ => {} }
+}
+
+fn pf_compute_staged_sha256(upload_id: str, size_bytes: i64) -> str needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if !is_valid_upload_id(upload_id) || size_bytes <= 0 { return "" }
+    let n = pf_num_chunks(size_bytes)
+    if n <= 0 || n > 10000 { return "" }
+    let h = std.crypto.Sha256.new()
+    for i in 0..n.to_u64() {
+        let p = pf_part_path_u(upload_id, i)
+        let part_b: Vec<u8> = try { std.sys.Fs.read(p)? } catch { _ => return "" }
+        h.update(part_b.view_of())
+    }
+    let dig = h.finish()
+    let low = s3_hex_lower(dig)
+    if low.len() != 64 || !pf_is_hex_key(low) { return "" }
+    low
+}
+
+fn pf_kv_try_put(key: str, val: str) needs { sql.Db } {
+    try {
+        put_kv(key, val)?
+    } catch {
+        _ => {}
+    }
+}
+
+fn pf_ensure_upload_sha256(row: PodUploadRow) -> str needs { sql.Db, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let key = "upl_sha256_${row.upload_id}"
+    let cached = get_kv(key) catch { _ => "" }
+    if cached.len() == 64 && pf_is_hex_key(cached) { return cached }
+    let hex = pf_compute_staged_sha256(row.upload_id, row.size_bytes)?
+    if !hex.is_empty() {
+        pf_kv_try_put(key, hex.clone())
+    }
+    hex
+}
+
+fn pf_dl_cache_key(clean: str, size: i64, mtime: str) -> str {
+    let h = s3_hex_lower(std.crypto.sha256(std.bytes.of_str("${clean}|${size}|${mtime}")))
+    h[0..32].clone()
+}
+
+fn pf_dl_cache_file_matches(name: str, key: str) -> bool {
+    name.starts_with("${key}_") || name.starts_with("${key}.")
+}
+
+fn pf_invalidate_download_cache(clean_rel: str) -> () needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    if clean_rel.trim().is_empty() { return }
+    let root = pf_dl_root()
+    let legacy_hash = s3_hex_lower(std.crypto.sha256(std.bytes.of_str(clean_rel)))
+    let bad_keys: Vec<str> = Vec.new()
+    bad_keys.push(legacy_hash[0..32].clone())
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root)? } catch { _ => Vec.new() }
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let ekey = pf_dl_file_key_prefix(e.name)
+        if ekey.is_empty() { continue }
+        let st_path = "${root}/${e.name}"
+        let bytes: Vec<u8> = try { std.sys.Fs.read(st_path)? } catch { _ => Vec.new() }
+        if bytes.len() == 0 { continue }
+        let txt = std.text.from_utf8(bytes) catch { _ => "" }
+        let st = jdec<PfDownloadState>(txt) catch { _ => PfDownloadState {} }
+        if st.path == clean_rel {
+            let k = e.name[0..(e.name.len() - 5)].clone()
+            if !bad_keys.contains(k.clone()) { bad_keys.push(k) }
+        }
+    }
+    let to_remove: Vec<str> = Vec.new()
+    for e in entries {
+        for k in bad_keys {
+            if pf_dl_cache_file_matches(e.name, k) {
+                to_remove.push("${root}/${e.name}")
+                break
+            }
+        }
+    }
+    for k in bad_keys {
+        to_remove.push("${root}/${k}.part")
+    }
+    for p in to_remove { let _ = remove_quiet(p) }
+    let active = pf_dl_keys_read()
+    let keep: Vec<str> = Vec.new()
+    for ak in active {
+        if !bad_keys.contains(ak.clone()) { keep.push(ak.clone()) }
+    }
+    pf_kv_try_put("upl_dl_active_keys", jenc(keep))
+    let ptr_key = "dl_cache_ptr_${legacy_hash[0..32].clone()}"
+    pf_kv_try_put(ptr_key, "")
+}
+
+fn pf_dl_file_key_prefix(name: str) -> str {
+    if name.len() < 32 { return "" }
+    let k = name[0..32].clone()
+    if !pf_is_hex_key(k) { return "" }
+    k
+}
+
+fn pf_gc_download_cache(now_wall: i64) -> () needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let last = pf_kv_int_key("pod_dl_gc_last_ns")
+    if last > 0 && now_wall - last < 300_000_000_000 { return }
+    put_kv("pod_dl_gc_last_ns", "${now_wall}")?
+    let root = pf_dl_root()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root)? } catch { _ => return }
+    let age_cutoff = now_wall - 86_400_000_000_000
+    let bins: Vec<PfDlFileInfo> = Vec.new()
+    for e in entries {
+        let key = pf_dl_file_key_prefix(e.name)
+        if key.is_empty() { continue }
+        if !(e.name.ends_with(".bin") || e.name.ends_with(".part") || e.name.ends_with(".json")) { continue }
+        if e.name.contains("/") || e.name.contains("\\") { continue }
+        let full = "${root}/${e.name}"
+        let st = try { std.sys.Fs.stat(full)? } catch { _ => continue }
+        let mt = st.modified.ns
+        if e.name.ends_with(".bin") {
+            bins.push(PfDlFileInfo { name: e.name.clone(), path: full.clone(), size: st.len.to_i64(), mtime: mt })
+        }
+        if mt < age_cutoff {
+            let _ = remove_quiet(full)
+            let _ = remove_quiet("${root}/${key}.part")
+            let _ = remove_quiet("${root}/${key}.json")
+        }
+    }
+    let mut_total: i64 = 0
+    for b in bins { mut_total += b.size }
+    let cap: i64 = 2_147_483_648
+    if mut_total <= cap { return }
+    bins.sort_by { a, b => a.mtime.cmp(b.mtime) }
+    for b in bins {
+        if mut_total <= cap { break }
+        if !(std.sys.Fs.exists(b.path) ?? false) { continue }
+        let _ = remove_quiet(b.path)
+        let key = pf_dl_file_key_prefix(b.name)
+        if !key.is_empty() {
+            let _ = remove_quiet("${root}/${key}.part")
+            let _ = remove_quiet("${root}/${key}.json")
+        }
+        mut_total -= b.size
+    }
+}
+
+fn pf_gc_orphan_stage_dirs(now_wall: i64) -> () needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let last = pf_kv_int_key("pod_stage_gc_last_ns")
+    if last > 0 && now_wall - last < 300_000_000_000 { return }
+    put_kv("pod_stage_gc_last_ns", "${now_wall}")?
+    let root = pf_stage_root()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root)? } catch { _ => return }
+    for e in entries {
+        if e.kind != .Dir || !is_valid_upload_id(e.name) { continue }
+        let full = "${root}/${e.name}"
+        if !full.starts_with("data/tmp/pod_uploads/") { continue }
+        let st = try { std.sys.Fs.stat(full)? } catch { _ => continue }
+        if now_wall - st.modified.ns < 3_600_000_000_000 { continue }
+        let row_opt: Option<PodUploadRow> = pf_get_upload_opt(e.name) catch { _ => continue }
+        let should_del = match row_opt {
+            .None => true,
+            .Some(r) => (r.status == "aborted" || r.status == "done" || r.status == "error") && (now_wall - r.updated_ns > 3_600_000_000_000),
+        }
+        if should_del {
+            try { std.sys.Fs.remove_tree(full)? } catch { _ => {} }
+        }
+    }
 }
 
 fn pf_get_upload_opt(upload_id: str) -> Option<PodUploadRow> needs { sql.Db } fails { ApiError } {
@@ -509,7 +729,7 @@ fn pf_gate_get_bin(pc: PodCloudRow, path_and_q: str, range_hdr: str, timeout_ms:
 
 fn pf_gate_put_chunk(pc: PodCloudRow, upload_id: str, offset: i64, move chunk: Vec<u8>) -> PfHttpResp needs { http.Client } {
     let url = "${pf_gate_root(pc)}/flk/upload?upload_id=${upload_id}&offset=${offset}"
-    let base = http.ClientRequest.put(url).with_bytes_body(move chunk).with_timeout(pf_timeout(120_000)).with_max_response_bytes(4 * 1024 * 1024)
+    let base = http.ClientRequest.put(url).with_bytes_body(move chunk).with_timeout(pf_timeout(45_000)).with_max_response_bytes(4 * 1024 * 1024)
     let r1 = pf_gate_auth(base, pc, false)
     let req = try { r1.clone().with_header("Content-Type", "application/octet-stream")? } catch { _ => r1.clone() }
     let out: PfHttpResp = try {
@@ -637,21 +857,35 @@ fn pf_s3_completed_parts(parts_json: str) -> Vec<S3CompletedPart> {
     out
 }
 
-fn pf_delete_covered_parts(upload_id: str, old_bu: i64, new_bu: i64, size_bytes: i64) needs { std.sys.Fs } {
-    if !is_valid_upload_id(upload_id) || new_bu <= 0 { return }
-    let cb = pf_chunk_bytes()
-    let total_chunks = pf_num_chunks(size_bytes)
-    let first_idx = if old_bu <= 0 { 0 } else { old_bu / cb }
-    let last_limit = (new_bu + cb - 1) / cb
-    let end_idx = if last_limit < total_chunks { last_limit } else { total_chunks }
-    for i in first_idx..end_idx {
-        let start_byte = i * cb
-        let end_byte = (i + 1) * cb
-        let fully_covered = end_byte <= new_bu || (end_byte > size_bytes && new_bu >= size_bytes)
-        if start_byte < new_bu && fully_covered {
-            let _ = remove_quiet(pf_part_path_u(upload_id, i.to_u64()))
-        }
+fn pf_gate_offline_since(row: PodUploadRow, now_wall: i64) -> i64 needs { sql.Db } {
+    let k = "upl_gate_offline_since_${row.upload_id}"
+    let cur = pf_kv_int_key(k)
+    if cur <= 0 {
+        pf_kv_try_put(k, "${now_wall}")
+        return now_wall
     }
+    cur
+}
+
+fn pf_try_gate_to_s3_fallback(row: PodUploadRow, tr: PfTransports, now_wall: i64) -> bool needs { sql.Db } fails { ApiError } {
+    if row.transport != "gate" || !tr.s3_ok { return false }
+    if row.status != "uploading" && row.status != "completing" { return false }
+    let pref_raw = get_kv("upl_transport_pref_${row.upload_id}") catch { _ => "" }
+    let pref = if pref_raw.is_empty() { "auto" } else { pref_raw }
+    if pref != "auto" { return false }
+    let since = pf_gate_offline_since(row, now_wall)
+    if now_wall - since < 60_000_000_000 { return false }
+    let note = "Pod gate offline >60s — switched to S3 transport"
+    let n = q_exec(sql"UPDATE pod_uploads SET transport = 's3', s3_upload_id = '', parts_json = '[]', bytes_uploaded = 0, status = 'uploading', error = ${note}, updated_ns = ${now_wall} WHERE upload_id = ${row.upload_id} AND transport = 'gate' AND status IN ('uploading', 'completing')")?
+    if n > 0 {
+        pf_clear_backoff(row.upload_id)?
+        put_kv("upl_gate_begun_${row.upload_id}", "0")?
+        put_kv("upl_gate_commit_started_${row.upload_id}", "0")?
+        put_kv("upl_gate_409_cnt_${row.upload_id}", "0")?
+        put_kv("upl_gate_offline_since_${row.upload_id}", "0")?
+        return true
+    }
+    false
 }
 
 fn pf_handle_row_error(row: PodUploadRow, e: ApiError, now_wall: i64) needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -679,9 +913,14 @@ fn pf_handle_status_failure(row: PodUploadRow, code: u16, body: str, pc: PodClou
 }
 
 fn pf_finish_done(row: PodUploadRow, pc: PodCloudRow, sha_hint: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let pre_sha = pf_ensure_upload_sha256(row) catch { _ => "" }
+    let full_sha = if !pre_sha.is_empty() { pre_sha } else { sha_hint }
     let now_wall = std.time.wall_ns()
     let _ = q_exec(sql"UPDATE pod_uploads SET status = 'done', s3_upload_id = '', error = '', updated_ns = ${now_wall} WHERE upload_id = ${row.upload_id}")?
     pf_clean_stage_files(row.upload_id, row.size_bytes, row.bytes_staged)
+    try { std.sys.Fs.remove_tree(pf_stage_dir(row.upload_id))? } catch { _ => {} }
+    try { pf_invalidate_download_cache(row.target_relpath)? } catch { _ => {} }
+    pf_kv_try_put("upl_prev_status_${row.upload_id}", "")
 
     let guard_key = "upl_done_post_${row.upload_id}"
     let already = get_kv(guard_key) catch { _ => "" }
@@ -693,7 +932,7 @@ fn pf_finish_done(row: PodUploadRow, pc: PodCloudRow, sha_hint: str) -> () needs
         let fam = if is_supported_lora_family(row.lora_family) { row.lora_family.clone() } else { "" }
         let body = LoraImportBody {
             path: row.target_relpath.clone(), family: fam.clone(), name: "",
-            trigger_words: Vec.new(), auto_civitai: true,
+            trigger_words: Vec.new(), auto_civitai: fam.is_empty(), sha256: full_sha.clone(), size_bytes: row.size_bytes,
         }
         let res = try { import_volume_lora(body)? } catch { e => LoraImportResult { ok: false, id: "", status: "error", message: e.detail } }
         let mut_ok = res.ok
@@ -703,7 +942,7 @@ fn pf_finish_done(row: PodUploadRow, pc: PodCloudRow, sha_hint: str) -> () needs
             if is_supported_lora_family(guess) {
                 let body2 = LoraImportBody {
                     path: row.target_relpath.clone(), family: guess.clone(), name: "",
-                    trigger_words: Vec.new(), auto_civitai: false,
+                    trigger_words: Vec.new(), auto_civitai: false, sha256: full_sha.clone(), size_bytes: row.size_bytes,
                 }
                 let res2 = try { import_volume_lora(body2)? } catch { e => LoraImportResult { ok: false, id: "", status: "error", message: e.detail } }
                 mut_ok = res2.ok
@@ -719,7 +958,6 @@ fn pf_finish_done(row: PodUploadRow, pc: PodCloudRow, sha_hint: str) -> () needs
         let vb = PfGateVerifyReq { path: row.target_relpath.clone() }
         let _ = pf_gate_post(pc, "/flk/verify", jenc(vb), true, 15_000)
     }
-    let _ = sha_hint
 }
 
 fn pf_s3_upload_next_chunk(row: PodUploadRow, tr: PfTransports, now_wall: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
@@ -751,8 +989,7 @@ fn pf_s3_upload_next_chunk(row: PodUploadRow, tr: PfTransports, now_wall: i64) -
         let next_bu = if (part_idx + 1) * cb > row.size_bytes { row.size_bytes } else { (part_idx + 1) * cb }
         let info = UploadPartInfo { part_number: part_idx + 1, etag: etag.clone(), offset: part_idx * cb, size: clen }
         let new_parts = pf_upsert_part_json(row.parts_json, info)
-        let _ = q_exec(sql"UPDATE pod_uploads SET parts_json = ${new_parts}, bytes_uploaded = ${next_bu}, error = '' WHERE upload_id = ${row.upload_id}")?
-        let _ = remove_quiet(chunk_path)
+        let _ = q_exec(sql"UPDATE pod_uploads SET parts_json = ${new_parts}, bytes_uploaded = ${next_bu}, error = '' WHERE upload_id = ${row.upload_id} AND status IN ('uploading', 'completing')")?
         pf_clear_backoff(row.upload_id)?
         if next_bu >= row.size_bytes && row.bytes_staged >= row.size_bytes {
             let _ = q_exec(sql"UPDATE pod_uploads SET status = 'completing' WHERE upload_id = ${row.upload_id}")?
@@ -765,7 +1002,9 @@ fn pf_s3_upload_next_chunk(row: PodUploadRow, tr: PfTransports, now_wall: i64) -
 
 fn pf_gate_upload_next_chunk(row: PodUploadRow, pc: PodCloudRow, tr: PfTransports, now_wall: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     if !tr.gate_ok {
-        let _ = q_exec(sql"UPDATE pod_uploads SET error = 'Waiting for pod gate to resume upload' WHERE upload_id = ${row.upload_id} AND error != 'Waiting for pod gate to resume upload'")?
+        let _ = pf_gate_offline_since(row, now_wall)
+        let _ = q_exec(sql"UPDATE pod_uploads SET error = 'Waiting for pod gate to resume upload' WHERE upload_id = ${row.upload_id} AND status IN ('uploading', 'completing') AND error != 'Waiting for pod gate to resume upload'")?
+        if pf_try_gate_to_s3_fallback(row, tr, now_wall)? { return true }
         return false
     }
     if pf_is_backing_off(row.upload_id, now_wall) { return false }
@@ -775,7 +1014,8 @@ fn pf_gate_upload_next_chunk(row: PodUploadRow, pc: PodCloudRow, tr: PfTransport
 
     if pf_kv_int_key("upl_gate_begun_${row.upload_id}") != 1 {
         let gb = PfGateUploadBeginReq { upload_id: row.upload_id.clone(), expected_size: row.size_bytes }
-        let bresp = pf_gate_post(pc, "/flk/upload/begin", jenc(gb), false, 30_000)
+        let bresp = pf_gate_post(pc, "/flk/upload/begin", jenc(gb), false, 20_000)
+        if bresp.status == 0u16 { let _ = pf_gate_offline_since(row, now_wall) }
         if bresp.status != 200u16 {
             pf_handle_status_failure(row, bresp.status, bresp.body, pc, now_wall)?
             return true
@@ -787,11 +1027,11 @@ fn pf_gate_upload_next_chunk(row: PodUploadRow, pc: PodCloudRow, tr: PfTransport
             let _ = q_exec(sql"UPDATE pod_uploads SET error = 'Network volume is full — free space on the volume to continue upload' WHERE upload_id = ${row.upload_id}")?
             return true
         }
-        if parsed.received_offset > row.bytes_uploaded && parsed.received_offset <= row.size_bytes {
-            pf_delete_covered_parts(row.upload_id, row.bytes_uploaded, parsed.received_offset, row.size_bytes)
-            let _ = q_exec(sql"UPDATE pod_uploads SET bytes_uploaded = ${parsed.received_offset}, error = '' WHERE upload_id = ${row.upload_id}")?
+        if parsed.received_offset >= 0 && parsed.received_offset != row.bytes_uploaded && parsed.received_offset <= row.size_bytes {
+            let _ = q_exec(sql"UPDATE pod_uploads SET bytes_uploaded = ${parsed.received_offset}, error = '' WHERE upload_id = ${row.upload_id} AND status = 'uploading'")?
         }
         put_kv("upl_gate_begun_${row.upload_id}", "1")?
+        put_kv("upl_gate_offline_since_${row.upload_id}", "0")?
         return true
     }
 
@@ -810,33 +1050,53 @@ fn pf_gate_upload_next_chunk(row: PodUploadRow, pc: PodCloudRow, tr: PfTransport
         let from_gate = pr.received_offset > old_bu && pr.received_offset <= row.size_bytes
         let fallback_next = if old_bu + clen_i64 > row.size_bytes { row.size_bytes } else { old_bu + clen_i64 }
         let new_bu = if from_gate { pr.received_offset } else { fallback_next }
-        let _ = q_exec(sql"UPDATE pod_uploads SET bytes_uploaded = ${new_bu}, error = '' WHERE upload_id = ${row.upload_id}")?
-        pf_delete_covered_parts(row.upload_id, old_bu, new_bu, row.size_bytes)
+        let _ = q_exec(sql"UPDATE pod_uploads SET bytes_uploaded = ${new_bu}, error = '' WHERE upload_id = ${row.upload_id} AND status IN ('uploading', 'completing')")?
         pf_clear_backoff(row.upload_id)?
         put_kv("upl_gate_409_cnt_${row.upload_id}", "0")?
+        put_kv("upl_gate_offline_since_${row.upload_id}", "0")?
         if new_bu >= row.size_bytes && row.bytes_staged >= row.size_bytes {
-            let _ = q_exec(sql"UPDATE pod_uploads SET status = 'completing' WHERE upload_id = ${row.upload_id}")?
+            let _ = q_exec(sql"UPDATE pod_uploads SET status = 'completing' WHERE upload_id = ${row.upload_id} AND status = 'uploading'")?
         }
         return true
     }
     if resp.status == 409u16 {
         let pr: PfGatePutResp = jdec<PfGatePutResp>(resp.body) catch { _ => PfGatePutResp {} }
-        if pr.received_offset > row.bytes_uploaded {
-            let capped = if pr.received_offset > row.size_bytes { row.size_bytes } else { pr.received_offset }
-            let old_bu = row.bytes_uploaded
-            let _ = q_exec(sql"UPDATE pod_uploads SET bytes_uploaded = ${capped}, error = '' WHERE upload_id = ${row.upload_id}")?
-            pf_delete_covered_parts(row.upload_id, old_bu, capped, row.size_bytes)
+        if pr.received_offset >= 0 && pr.received_offset != row.bytes_uploaded && pr.received_offset <= row.size_bytes {
+            let capped = pr.received_offset
+            let _ = q_exec(sql"UPDATE pod_uploads SET bytes_uploaded = ${capped}, error = '' WHERE upload_id = ${row.upload_id} AND status = 'uploading'")?
             pf_clear_backoff(row.upload_id)?
             put_kv("upl_gate_409_cnt_${row.upload_id}", "0")?
-        } else {
-            let cnt = pf_kv_int_key("upl_gate_409_cnt_${row.upload_id}") + 1
-            put_kv("upl_gate_409_cnt_${row.upload_id}", "${cnt}")?
-            pf_set_backoff(row.upload_id, now_wall)?
-            let note = "Upload offset conflict with pod gate staging — retrying"
-            let _ = q_exec(sql"UPDATE pod_uploads SET error = ${note} WHERE upload_id = ${row.upload_id}")?
+            return true
         }
+        let cnt = pf_kv_int_key("upl_gate_409_cnt_${row.upload_id}") + 1
+        put_kv("upl_gate_409_cnt_${row.upload_id}", "${cnt}")?
+        if cnt >= 12 {
+            let gb = PfGateUploadBeginReq { upload_id: row.upload_id.clone(), expected_size: row.size_bytes }
+            let bresp = pf_gate_post(pc, "/flk/upload/begin", jenc(gb), false, 15_000)
+            let sresp = pf_gate_get(pc, "/flk/upload/status?upload_id=${row.upload_id}", true, 15_000)
+            let st_off = if sresp.status == 200u16 { jdec<PfGateUploadStatus>(sresp.body) catch { _ => PfGateUploadStatus {} } } else { PfGateUploadStatus {} }
+            let b_off = if bresp.status == 200u16 { (jdec<PfGateUploadBeginResp>(bresp.body) catch { _ => PfGateUploadBeginResp {} }).received_offset } else { -1 }
+            let auth_off = if st_off.received_offset >= 0 { st_off.received_offset } else { b_off }
+            if auth_off >= 0 && auth_off <= row.size_bytes && auth_off != row.bytes_uploaded {
+                let _ = q_exec(sql"UPDATE pod_uploads SET bytes_uploaded = ${auth_off}, error = '' WHERE upload_id = ${row.upload_id} AND status = 'uploading'")?
+                put_kv("upl_gate_409_cnt_${row.upload_id}", "0")?
+                pf_clear_backoff(row.upload_id)?
+                return true
+            }
+            if bresp.status == 200u16 {
+                let conflict_msg = "gate_offset_conflict: offset stuck at ${row.bytes_uploaded} after 12 consecutive 409 resyncs with pod gate"
+                let _ = q_exec(sql"UPDATE pod_uploads SET status = 'error', error = ${conflict_msg} WHERE upload_id = ${row.upload_id} AND status = 'uploading'")?
+                put_kv("upl_gate_409_cnt_${row.upload_id}", "0")?
+                pf_clear_backoff(row.upload_id)?
+                return true
+            }
+        }
+        pf_set_backoff(row.upload_id, now_wall)?
+        let note = "Upload offset conflict with pod gate staging — retrying"
+        let _ = q_exec(sql"UPDATE pod_uploads SET error = ${note} WHERE upload_id = ${row.upload_id} AND status = 'uploading'")?
         return true
     }
+    if resp.status == 0u16 { let _ = pf_gate_offline_since(row, now_wall) }
     pf_handle_status_failure(row, resp.status, resp.body, pc, now_wall)?
     true
 }
@@ -872,7 +1132,14 @@ fn pf_step_s3_completing(row: PodUploadRow, pc: PodCloudRow, tr: PfTransports, n
     }
     try {
         s3_complete_multipart(tr.vol_id, tr.dc, row.target_relpath, row.s3_upload_id, parts)?
-        pf_finish_done(row, pc, "")?
+        let sha = pf_ensure_upload_sha256(row) catch { _ => "" }
+        if sha.len() == 64 {
+            let side_key = "${row.target_relpath}.sha256"
+            let side_txt = "${sha}\n"
+            let side_body = std.bytes.of_str(side_txt)
+            try { s3_put_bytes(tr.vol_id, tr.dc, side_key, move side_body, "text/plain; charset=utf-8")? } catch { _ => {} }
+        }
+        pf_finish_done(row, pc, sha)?
         pf_clear_backoff(row.upload_id)?
         put_kv("upl_complete_tries_${row.upload_id}", "0")?
     } catch {
@@ -904,16 +1171,19 @@ fn pf_step_gate_completing(row: PodUploadRow, pc: PodCloudRow, tr: PfTransports,
     }
     if pf_is_backing_off(row.upload_id, now_wall) { return false }
     if !tr.gate_ok {
-        let _ = q_exec(sql"UPDATE pod_uploads SET error = 'Waiting for pod gate to finish verifying and moving upload' WHERE upload_id = ${row.upload_id} AND error != 'Waiting for pod gate to finish verifying and moving upload'")?
+        let _ = pf_gate_offline_since(row, now_wall)
+        let _ = q_exec(sql"UPDATE pod_uploads SET error = 'Waiting for pod gate to finish verifying and moving upload' WHERE upload_id = ${row.upload_id} AND status = 'completing' AND error != 'Waiting for pod gate to finish verifying and moving upload'")?
+        if pf_try_gate_to_s3_fallback(row, tr, now_wall)? { return true }
         return false
     }
     if pf_kv_int_key("upl_gate_commit_started_${row.upload_id}") != 1 {
+        let sha = pf_ensure_upload_sha256(row) catch { _ => "" }
         put_kv("upl_gate_commit_started_${row.upload_id}", "1")?
         let cr = PfGateCommitReq {
             upload_id: row.upload_id.clone(), target_relpath: row.target_relpath.clone(),
-            overwrite: row.overwrite == 1, sha256: "",
+            overwrite: row.overwrite == 1, sha256: sha,
         }
-        let resp = pf_gate_post(pc, "/flk/upload/commit", jenc(cr), false, 60_000)
+        let resp = pf_gate_post(pc, "/flk/upload/commit", jenc(cr), false, 45_000)
         if resp.status == 202u16 || resp.status == 200u16 {
             put_kv("upl_last_poll_${row.upload_id}", "0")?
             return true
@@ -1050,13 +1320,14 @@ fn pf_step_download_cache(pc: PodCloudRow, tr: PfTransports, now_wall: i64) -> b
     let root = pf_dl_root()
     let keep: Vec<str> = Vec.new()
     let mut_did_work = false
+    let steps_done: i64 = 0
     for key in keys {
         if !pf_is_hex_key(key) { continue }
         let state_path = "${root}/${key}.json"
         let st = pf_dl_state_read(state_path)
         let pending = !st.done && st.size > 0 && st.received < st.size
         if pending { keep.push(key.clone()) }
-        if !pending || mut_did_work { continue }
+        if !pending || steps_done >= 2 { continue }
         if pf_is_backing_off("dl_${key}", now_wall) { continue }
         if !tr.s3_ok && !tr.gate_ok { continue }
         let start = st.received
@@ -1067,7 +1338,7 @@ fn pf_step_download_cache(pc: PodCloudRow, tr: PfTransports, now_wall: i64) -> b
         let chunk: Vec<u8> = if tr.s3_ok {
             try { s3_get_range(tr.vol_id, tr.dc, st.path, start, end_byte)? } catch { _ => Vec.new() }
         } else {
-            let gres = pf_gate_get_bin(pc, "/flk/fs/download?path=${s3_percent_encode(st.path)}", "bytes=${start}-${end_byte}", 120_000, 64 * 1024 * 1024)
+            let gres = pf_gate_get_bin(pc, "/flk/fs/download?path=${s3_percent_encode(st.path)}", "bytes=${start}-${end_byte}", 45_000, 32 * 1024 * 1024)
             if gres.status == 206u16 || (gres.status == 200u16 && start == 0) { gres.body } else { Vec.new() }
         }
         if chunk.len() != expected_len {
@@ -1104,6 +1375,7 @@ fn pf_step_download_cache(pc: PodCloudRow, tr: PfTransports, now_wall: i64) -> b
             pf_clear_backoff("dl_${key}")?
         }
         mut_did_work = true
+        steps_done += 1
     }
     put_kv("upl_dl_active_keys", jenc(keep))?
     mut_did_work
@@ -1161,45 +1433,68 @@ pub fn advance_pod_uploads() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, st
     let cutoff = now_wall - pf_stale_ns()
     let _ = q_exec(sql"UPDATE pod_uploads SET status = 'aborted' WHERE status = 'uploading' AND updated_ns < ${cutoff}")?
 
+    try { pf_gc_download_cache(now_wall)? } catch { _ => {} }
+    try { pf_gc_orphan_stage_dirs(now_wall)? } catch { _ => {} }
+
     let aborted = q_all<PodUploadRow>(sql"SELECT upload_id, file_name, target_relpath, category, size_bytes, chunk_sha256_json, transport, s3_upload_id, parts_json, bytes_staged, bytes_uploaded, status, lora_family, overwrite, error, created_ns, updated_ns FROM pod_uploads WHERE status = 'aborted' ORDER BY updated_ns ASC LIMIT 8")?
+    let abort_budget: i64 = 2
+    let mut_aborts: i64 = 0
     for row in aborted {
         if row.status != "aborted" || !is_valid_upload_id(row.upload_id) { continue }
         let need_local = std.sys.Fs.exists(pf_stage_dir(row.upload_id)) ?? false
         let need_s3 = row.transport == "s3" && !row.s3_upload_id.is_empty() && tr.s3_ok
         let need_gate_remote = row.transport == "gate" && pf_kv_int_key("upl_gate_abort_sent_${row.upload_id}") != 1 && !pc.gate_url.is_empty() && !pc.pod_token.is_empty()
         if !need_local && !need_s3 && !need_gate_remote { continue }
+        if (need_s3 || need_gate_remote) && mut_aborts >= abort_budget { continue }
         let used = try {
             pf_clean_aborted_row(row, pc, tr, need_s3 || need_gate_remote)?
         } catch {
             _ => false
         }
-        if used { return }
+        if need_local {
+            pf_remove_stage_tree(row.upload_id)
+        }
+        if (need_s3 || need_gate_remote) && used { mut_aborts += 1 }
     }
 
-    let active = q_all<PodUploadRow>(sql"SELECT upload_id, file_name, target_relpath, category, size_bytes, chunk_sha256_json, transport, s3_upload_id, parts_json, bytes_staged, bytes_uploaded, status, lora_family, overwrite, error, created_ns, updated_ns FROM pod_uploads WHERE status IN ('uploading', 'completing') ORDER BY updated_ns ASC LIMIT 16")?
-    for row in active {
-        if row.status != "uploading" && row.status != "completing" { continue }
-        if !is_valid_upload_id(row.upload_id) { continue }
-        let used = if row.status == "uploading" {
-            try {
-                pf_step_uploading_row(row, pc, tr, now_wall)?
-            } catch {
-                e => {
-                    pf_handle_row_error(row, e, now_wall)?
-                    true
+    let active = q_all<PodUploadRow>(sql"SELECT upload_id, file_name, target_relpath, category, size_bytes, chunk_sha256_json, transport, s3_upload_id, parts_json, bytes_staged, bytes_uploaded, status, lora_family, overwrite, error, created_ns, updated_ns FROM pod_uploads WHERE status IN ('uploading', 'completing') ORDER BY updated_ns ASC LIMIT 32")?
+    let n_active: i64 = active.len().to_i64()
+    let upload_budget: i64 = 2
+    let mut_steps: i64 = 0
+    if n_active > 0 {
+        let rr = pf_kv_int_key("upl_rr_idx")
+        let start_idx: u64 = if rr > 0 { (rr % n_active).to_u64() } else { 0 }
+        for off in 0..active.len() {
+            if mut_steps >= upload_budget { break }
+            let idx = (start_idx + off) % active.len()
+            let row = active[idx]
+            if row.status != "uploading" && row.status != "completing" { continue }
+            if !is_valid_upload_id(row.upload_id) { continue }
+            let used = if row.status == "uploading" {
+                try {
+                    pf_step_uploading_row(row, pc, tr, now_wall)?
+                } catch {
+                    e => {
+                        pf_handle_row_error(row, e, now_wall)?
+                        true
+                    }
+                }
+            } else {
+                try {
+                    pf_step_completing_row(row, pc, tr, now_wall)?
+                } catch {
+                    e => {
+                        pf_handle_row_error(row, e, now_wall)?
+                        true
+                    }
                 }
             }
-        } else {
-            try {
-                pf_step_completing_row(row, pc, tr, now_wall)?
-            } catch {
-                e => {
-                    pf_handle_row_error(row, e, now_wall)?
-                    true
-                }
+            if used {
+                mut_steps += 1
+                let next_rr = (idx.to_i64() + 1) % n_active
+                put_kv("upl_rr_idx", "${next_rr}")?
             }
         }
-        if used { return }
     }
     try {
         let _ = pf_step_download_cache(pc, tr, now_wall)?
@@ -1218,6 +1513,12 @@ fn pf_gate_api_error(code: u16, body: str, pc: PodCloudRow, fallback: str) -> Ap
     if detail.contains("file_exists") {
         return api_err(409u16, "file_exists", "A file or folder with that name already exists on the volume")
     }
+    if detail.contains("is_a_directory") {
+        return api_err(400u16, "is_a_directory", "Path is a folder — pass is_dir: true to delete an empty folder")
+    }
+    if detail.contains("core_model_protected") {
+        return api_err(409u16, "core_model_protected", "Core model files are protected from delete")
+    }
     if detail.contains("dir_not_empty") {
         return api_err(409u16, "dir_not_empty", "Directory is not empty — delete its contents first")
     }
@@ -1235,7 +1536,7 @@ fn pf_keep_listed_name(name: str, is_dir: bool, show_all: bool) -> bool {
     if name.is_empty() || name.starts_with(".") { return false }
     let low = std.text.ascii_lower_str(name)
     if low.ends_with(".sha256") || low.ends_with(".part") || low.ends_with(".part.json") || low.ends_with(".uploadpart") { return false }
-    if !is_dir && !show_all && !low.ends_with(".safetensors") { return false }
+    if !is_dir && !show_all && !low.ends_with(".safetensors") && !low.ends_with(".gguf") { return false }
     true
 }
 
@@ -1260,34 +1561,15 @@ fn pf_enrich_entry(e: FileEntryView, loras: [PodLoraRow]) -> FileEntryView {
     out
 }
 
-fn pf_s3_list_models_root(vol_id: str, dc: str) -> Vec<S3Entry> needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
-    let keys = load_gen_keys()?
-    let params: Vec<S3Param> = [
-        S3Param { k: "delimiter", v: "/" },
-        S3Param { k: "list-type", v: "2" },
-        S3Param { k: "max-keys", v: "1000" },
-        S3Param { k: "prefix", v: "models/" },
-    ]
-    let host = "s3api-${std.text.ascii_lower_str(dc)}.runpod.io"
-    let can_uri = s3_canonical_uri(vol_id, "")
-    let can_q = s3_canonical_query(params)
-    let url = "${s3_endpoint_for_dc(dc)}${can_uri}?${can_q}"
-    let amz_date = s3_amz_date_from_epoch_secs(std.time.wall_ns() / 1_000_000_000)
-    let empty_body: Vec<u8> = Vec.new()
-    let auth = s3_sign_request("GET", host, can_uri, params, empty_body.view_of(), dc, keys.runpod_s3_access_key, keys.runpod_s3_secret_key, amz_date)
-    let base_req = http.ClientRequest.get(url).with_timeout(pf_timeout(30_000)).with_max_response_bytes(8 * 1024 * 1024)
-    let req = try {
-        base_req.clone().with_header("x-amz-date", auth.amz_date)?.with_header("x-amz-content-sha256", auth.payload_hash)?.with_header("Authorization", auth.authorization)?
-    } catch {
-        _ => fail api_err(400, "s3_header", "Could not set S3 request headers"),
+fn pf_s3_list_models_root(vol_id: str, dc: str, start_token: str) -> S3ListResult needs { sql.Db, http.Client } fails { ApiError } {
+    let res = s3_list_prefix_page(vol_id, dc, "models/", true, start_token, 100)?
+    let filtered: Vec<S3Entry> = Vec.new()
+    for e in res.entries {
+        if !e.rel_path.starts_with("models/") { continue }
+        if e.rel_path == "models/" { continue }
+        filtered.push(e.clone())
     }
-    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "s3_http", "Could not reach RunPod S3 endpoint ${host}") }
-    let txt = resp.text() ?? ""
-    if resp.status < 200 || resp.status >= 300 {
-        fail api_err(resp.status, "runpod_s3_error", "RunPod S3 list failed (HTTP ${resp.status})")
-    }
-    let parsed = s3_parse_list(txt)
-    parsed.entries
+    S3ListResult { entries: filtered, next_token: res.next_token.clone(), is_truncated: res.is_truncated }
 }
 
 fn pf_handle_files_list(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
@@ -1299,6 +1581,7 @@ fn pf_handle_files_list(req: http.Request) -> http.Response needs { sql.Db, std.
     let pref = query_param(req, "transport")
     let show_all_s = query_param(req, "show_all")
     let show_all = show_all_s == "true" || show_all_s == "1"
+    let cursor = query_param(req, "cursor")
     let pc = get_pod_cloud_row()?
     let tr = pf_load_transports(pc)?
     let chosen = pf_choose_browse_transport(pref, tr)?
@@ -1307,8 +1590,10 @@ fn pf_handle_files_list(req: http.Request) -> http.Response needs { sql.Db, std.
     let entries: Vec<FileEntryView> = Vec.new()
     let mut_free: i64 = 0
     let mut_total: i64 = 0
+    let mut_next: str = ""
+    let mut_trunc: bool = false
     if chosen == "gate" {
-        let gb = PfGateFsListReq { path: clean.clone(), show_all }
+        let gb = PfGateFsListReq { path: clean.clone(), show_all: true }
         let resp = pf_gate_post(pc, "/flk/fs/list", jenc(gb), true, 30_000)
         if resp.status < 200u16 || resp.status >= 300u16 {
             fail pf_gate_api_error(resp.status, resp.body, pc, "Pod gate failed to list volume folder")
@@ -1333,11 +1618,14 @@ fn pf_handle_files_list(req: http.Request) -> http.Response needs { sql.Db, std.
             }
         }
     } else {
-        let s3_entries: Vec<S3Entry> = if clean == "models" {
-            pf_s3_list_models_root(tr.vol_id, tr.dc)?
+        let s3_res: S3ListResult = if clean == "models" {
+            pf_s3_list_models_root(tr.vol_id, tr.dc, cursor)?
         } else {
-            s3_list_dir(tr.vol_id, tr.dc, clean)?.entries
+            s3_list_dir_from(tr.vol_id, tr.dc, clean, cursor, 1)?
         }
+        let s3_entries = s3_res.entries.clone()
+        mut_next = s3_res.next_token.clone()
+        mut_trunc = s3_res.is_truncated
         let seen: Vec<str> = Vec.new()
         for se in s3_entries {
             let s_rel = se.rel_path.clone()
@@ -1361,14 +1649,135 @@ fn pf_handle_files_list(req: http.Request) -> http.Response needs { sql.Db, std.
     http.Response.json(200u16, FilesListView {
         path: clean, transport: chosen, entries, free_bytes: mut_free,
         total_bytes: mut_total, volume_size_gb: tr.volume_gb,
+        next_token: mut_next, is_truncated: mut_trunc,
     })
+}
+
+fn pf_s3_dir_has_any(volume_id: str, dc: str, clean: str) -> bool needs { sql.Db, http.Client } fails { ApiError } {
+    if s3_head_size(volume_id, dc, clean)? >= 0 { return true }
+    s3_dir_has_contents(volume_id, dc, clean)?
+}
+
+fn pf_s3_rename_path(tr: PfTransports, src_clean: str, dst_clean: str, overwrite: bool, allow_core: bool) -> () needs { sql.Db, http.Client } fails { ApiError } {
+    if !tr.s3_ok { fail api_err(400, "s3_unavailable", tr.s3_reason) }
+    let src_sz = s3_head_size(tr.vol_id, tr.dc, src_clean)?
+    if src_sz >= 0 {
+        if !overwrite {
+            if pf_s3_dir_has_any(tr.vol_id, tr.dc, dst_clean)? {
+                fail api_err(409, "file_exists", "Target path already exists on the volume")
+            }
+        }
+        s3_copy_object(tr.vol_id, tr.dc, src_clean, dst_clean)?
+        return
+    }
+    let objs = s3_list_all_under_prefix(tr.vol_id, tr.dc, src_clean, 50)?
+    if !overwrite {
+        if pf_s3_dir_has_any(tr.vol_id, tr.dc, dst_clean)? {
+            fail api_err(409, "file_exists", "Target folder already exists and is not empty")
+        }
+    }
+    let src_keys: Vec<str> = Vec.new()
+    let dst_keys: Vec<str> = Vec.new()
+    for o in objs {
+        let k = o.rel_path.clone()
+        if k.ends_with("/") || !k.starts_with("${src_clean}/") { continue }
+        if is_core_model_relpath(k) && !allow_core {
+            fail api_err(409, "core_model_protected", "Folder contains a protected core model file — move not allowed")
+        }
+        let suffix = k[(src_clean.len() + 1)..].clone()
+        let new_k = "${dst_clean}/${suffix}"
+        let _ = validate_volume_rel_path(new_k, false)?
+        if !overwrite && s3_head_size(tr.vol_id, tr.dc, new_k)? >= 0 {
+            fail api_err(409, "file_exists", "Target already contains ${new_k}")
+        }
+        src_keys.push(k)
+        dst_keys.push(new_k)
+    }
+    for i in 0..src_keys.len() {
+        s3_copy_raw_key(tr.vol_id, tr.dc, src_keys[i].clone(), dst_keys[i].clone())?
+    }
+    for k in src_keys {
+        s3_delete_file(tr.vol_id, tr.dc, k.clone())?
+    }
+    try {
+        s3_mkdir_marker(tr.vol_id, tr.dc, dst_clean)?
+    } catch {
+        _ => {}
+    }
+    try {
+        s3_delete_file(tr.vol_id, tr.dc, "${src_clean}/")?
+    } catch {
+        _ => {}
+    }
 }
 
 fn pf_handle_mkdir(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let body = pf_body<FilesMkdirBody>(req)?
-    let clean = pf_validate_dir(body.path)?
     let pc = get_pod_cloud_row()?
     let tr = pf_load_transports(pc)?
+    if body.action == "rename" {
+        let src_clean = pf_validate_sandbox_path(body.path, true)?
+        if pf_is_category_root(src_clean) {
+            fail api_err(400, "category_root_protected", "Top-level model category folders cannot be renamed or moved")
+        }
+        let raw_target = if !body.new_path.trim().is_empty() {
+            let np = body.new_path.trim()
+            if np.starts_with("models/") { np.clone() } else { "${pf_parent_dir(src_clean)}/${np}" }
+        } else if !body.new_name.trim().is_empty() {
+            let nn = body.new_name.trim()
+            if nn.contains("/") || nn.contains("\\") {
+                fail api_err(400, "invalid_rename_target", "new_name must be a single name without slashes — use new_path for moves")
+            }
+            "${pf_parent_dir(src_clean)}/${nn}"
+        } else {
+            fail api_err(400, "invalid_rename_target", "Rename requires new_path or new_name")
+        }
+        let dst_clean = pf_validate_sandbox_path(raw_target, true)?
+        if pf_is_category_root(dst_clean) {
+            fail api_err(400, "category_root_protected", "Target cannot be a top-level model category folder")
+        }
+        if src_clean == dst_clean {
+            return http.Response.json(200u16, FilesMkdirOut { ok: true, path: src_clean.clone(), new_path: dst_clean })
+        }
+        if dst_clean.starts_with("${src_clean}/") {
+            fail api_err(400, "invalid_rename_target", "Cannot move a folder into itself")
+        }
+        if (is_core_model_relpath(src_clean) || is_core_model_relpath(dst_clean)) && !body.allow_core_model {
+            fail api_err(409, "core_model_protected", "Protected core model paths cannot be renamed or moved")
+        }
+        let chosen = pf_choose_browse_transport(body.transport, tr)?
+        if chosen == "gate" {
+            let rr = PfGateRenameReq { src: src_clean.clone(), dst: dst_clean.clone(), overwrite: body.overwrite }
+            let resp = pf_gate_post(pc, "/flk/fs/rename", jenc(rr), false, 30_000)
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail pf_gate_api_error(resp.status, resp.body, pc, "Pod gate failed to rename or move path")
+            }
+        } else {
+            pf_s3_rename_path(tr, src_clean.clone(), dst_clean.clone(), body.overwrite, body.allow_core_model)?
+        }
+        if src_clean.starts_with("models/loras/") && dst_clean.starts_with("models/loras/") {
+            let old_lrel = src_clean[13..].clone()
+            let new_lrel = dst_clean[13..].clone()
+            let new_base = pf_basename(dst_clean)
+            let now_w = std.time.wall_ns()
+            let _ = try { q_exec(sql"UPDATE pod_lora_library SET rel_path = ${new_lrel}, file_name = ${new_base}, updated_ns = ${now_w} WHERE rel_path = ${old_lrel}")? } catch { _ => 0 }
+        }
+        try {
+            pf_invalidate_download_cache(src_clean.clone())?
+        } catch {
+            _ => {}
+        }
+        try {
+            pf_invalidate_download_cache(dst_clean.clone())?
+        } catch {
+            _ => {}
+        }
+        return http.Response.json(200u16, FilesMkdirOut { ok: true, path: dst_clean.clone(), new_path: dst_clean })
+    }
+    if body.action != "mkdir" && !body.action.is_empty() {
+        fail api_err(400, "bad_action", "action must be 'mkdir' or 'rename'")
+    }
+    let clean = pf_validate_dir(body.path)?
     let chosen = pf_choose_browse_transport(body.transport, tr)?
     if chosen == "gate" {
         let gb = PfGateMkdirReq { path: clean.clone() }
@@ -1379,7 +1788,7 @@ fn pf_handle_mkdir(req: http.Request) -> http.Response needs { sql.Db, std.sys.C
     } else {
         s3_mkdir_marker(tr.vol_id, tr.dc, clean)?
     }
-    http.Response.json(200u16, FilesMkdirOut { ok: true, path: clean })
+    http.Response.json(200u16, FilesMkdirOut { ok: true, path: clean.clone(), new_path: clean })
 }
 
 fn pf_parent_dir(path: str) -> str {
@@ -1432,8 +1841,11 @@ fn pf_handle_upload_begin(req: http.Request) -> http.Response needs { sql.Db, st
     let body = pf_body<FileUploadBeginBody>(req)?
     validate_upload_filename(body.file_name)?
     let clean_dir = pf_validate_dir(body.target_dir)?
-    if body.size_bytes <= 0 || body.size_bytes > 4_000_000_000_000 {
-        fail api_err(400, "invalid_file_size", "size_bytes must be greater than 0 and at most 4,000,000,000,000 (4 TB)")
+    if body.size_bytes <= 0 {
+        fail api_err(400, "invalid_file_size", "size_bytes must be greater than 0")
+    }
+    if body.size_bytes > 167_772_160_000 {
+        fail api_err(400, "upload_too_large", "File exceeds maximum S3 multipart size of 167.77 GB (10,000 parts × 16 MiB = 167772160000 bytes)")
     }
     let fam_trim = body.lora_family.trim()
     let lora_family = if fam_trim == "auto" { "" } else { fam_trim.clone() }
@@ -1450,12 +1862,22 @@ fn pf_handle_upload_begin(req: http.Request) -> http.Response needs { sql.Db, st
     let mut_rel = validate_volume_rel_path(initial_rel, false)?
 
     if body.resume_existing {
-        let ex_opt = q_opt<PodUploadRow>(sql"SELECT upload_id, file_name, target_relpath, category, size_bytes, chunk_sha256_json, transport, s3_upload_id, parts_json, bytes_staged, bytes_uploaded, status, lora_family, overwrite, error, created_ns, updated_ns FROM pod_uploads WHERE target_relpath = ${mut_rel} AND size_bytes = ${body.size_bytes} AND status = 'uploading' ORDER BY updated_ns DESC LIMIT 1")?
+        let ex_opt = q_opt<PodUploadRow>(sql"SELECT upload_id, file_name, target_relpath, category, size_bytes, chunk_sha256_json, transport, s3_upload_id, parts_json, bytes_staged, bytes_uploaded, status, lora_family, overwrite, error, created_ns, updated_ns FROM pod_uploads WHERE target_relpath = ${mut_rel} AND size_bytes = ${body.size_bytes} AND status IN ('uploading', 'completing', 'error', 'paused') ORDER BY updated_ns DESC LIMIT 1")?
         if ex_opt is .Some(ex) {
-            return http.Response.json(200u16, FileUploadBeginOut {
-                upload_id: ex.upload_id, transport: ex.transport, chunk_size: pf_chunk_bytes(),
-                next_offset: ex.bytes_staged, target_relpath: ex.target_relpath, file_name: ex.file_name,
-            })
+            let transport_viable = if ex.transport == "s3" { tr.s3_ok } else { tr.gate_ok || tr.s3_ok }
+            if transport_viable {
+                let eff_fam = if !lora_family.is_empty() { lora_family.clone() } else { ex.lora_family.clone() }
+                let now_r = std.time.wall_ns()
+                let next_st = if ex.status == "completing" && ex.bytes_uploaded >= ex.size_bytes { "completing" } else { "uploading" }
+                let _ = q_exec(sql"UPDATE pod_uploads SET status = ${next_st}, lora_family = ${eff_fam}, error = '', updated_ns = ${now_r} WHERE upload_id = ${ex.upload_id} AND status IN ('uploading', 'completing', 'error', 'paused')")?
+                pf_clear_backoff(ex.upload_id)?
+                put_kv("upl_transport_pref_${ex.upload_id}", pref)?
+                if ex.status == "error" { put_kv("upl_gate_commit_started_${ex.upload_id}", "0")? }
+                return http.Response.json(200u16, FileUploadBeginOut {
+                    upload_id: ex.upload_id, transport: ex.transport, chunk_size: pf_chunk_bytes(),
+                    next_offset: ex.bytes_staged, target_relpath: ex.target_relpath, file_name: ex.file_name,
+                })
+            }
         }
     }
 
@@ -1467,9 +1889,11 @@ fn pf_handle_upload_begin(req: http.Request) -> http.Response needs { sql.Db, st
     let chosen_name = body.file_name.clone()
     if !body.overwrite && exists {
         let stem = pf_filename_stem(body.file_name)
+        let ext_part = pf_model_ext(body.file_name)
         let mut_k: i64 = 2
+        let mut_found_free = false
         while mut_k < 52 {
-            let cand_name = "${stem}_${mut_k}.safetensors"
+            let cand_name = "${stem}_${mut_k}${ext_part}"
             let cand_rel = "${clean_dir}/${cand_name}"
             if pf_remote_file_exists(cand_rel, chosen_transport, tr, pc) {
                 mut_k += 1
@@ -1477,7 +1901,11 @@ fn pf_handle_upload_begin(req: http.Request) -> http.Response needs { sql.Db, st
             }
             chosen_name = cand_name
             mut_rel = cand_rel
+            mut_found_free = true
             break
+        }
+        if !mut_found_free {
+            fail api_err(409, "name_exhausted", "All 50 automatic rename suffixes (_2.._51) already exist for '${body.file_name}' — choose Replace or rename existing files first")
         }
         let _ = validate_volume_rel_path(mut_rel, false)?
     }
@@ -1500,10 +1928,12 @@ fn pf_handle_upload_begin(req: http.Request) -> http.Response needs { sql.Db, st
     }
     let now_wall = std.time.wall_ns()
     let ow_i: i64 = if body.overwrite { 1 } else { 0 }
+    let _ = q_exec(sql"UPDATE pod_uploads SET status = 'aborted', updated_ns = ${now_wall} WHERE target_relpath = ${mut_rel} AND status = 'error'")?
     let empty_arr = "[]"
     let empty_s = ""
     let _ = q_exec(sql"INSERT INTO pod_uploads(upload_id, file_name, target_relpath, category, size_bytes, chunk_sha256_json, transport, s3_upload_id, parts_json, bytes_staged, bytes_uploaded, status, lora_family, overwrite, error, created_ns, updated_ns) VALUES(${upload_id}, ${chosen_name}, ${mut_rel}, ${category}, ${body.size_bytes}, ${empty_arr}, ${chosen_transport}, ${empty_s}, ${empty_arr}, 0, 0, 'uploading', ${lora_family}, ${ow_i}, '', ${now_wall}, ${now_wall})")?
     ensure_dir(pf_stage_dir(upload_id))?
+    put_kv("upl_transport_pref_${upload_id}", pref)?
 
     http.Response.json(200u16, FileUploadBeginOut {
         upload_id: upload_id.clone(), transport: chosen_transport.clone(), chunk_size: pf_chunk_bytes(),
@@ -1597,8 +2027,38 @@ fn pf_handle_upload_chunk(req: http.Request) -> http.Response needs { sql.Db, st
         })
     }
 
+    let pre_opt = pf_get_upload_opt(upload_id)?
+    let .Some(pre_row) = pre_opt else {
+        fail api_err(404, "upload_not_found", "Upload session was removed")
+    }
+    if pre_row.status != "uploading" || pre_row.bytes_staged != row.bytes_staged {
+        fail api_err(409, "upload_not_active", "Upload session is no longer accepting chunks in current state")
+    }
+
     ensure_dir(pf_stage_dir(upload_id))?
-    write_file_bytes(pf_part_path_u(upload_id, ci.to_u64()), chunk_vec)?
+    let incoming_path = "${pf_stage_dir(upload_id)}/.incoming_${ci}"
+    write_file_bytes(incoming_path, chunk_vec)?
+
+    let post_opt = pf_get_upload_opt(upload_id)?
+    let still_ok = match post_opt {
+        .Some(pr) => pr.status == "uploading" && pr.bytes_staged == row.bytes_staged,
+        .None => false,
+    }
+    if !still_ok {
+        let _ = remove_quiet(incoming_path)
+        fail api_err(409, "upload_not_active", "Upload session changed or aborted during chunk write — chunk discarded")
+    }
+    let part_final = pf_part_path_u(upload_id, ci.to_u64())
+    let renamed = try {
+        std.sys.Fs.rename(incoming_path, part_final)?
+        true
+    } catch {
+        _ => false
+    }
+    if !renamed {
+        let _ = remove_quiet(incoming_path)
+        fail api_err(409, "upload_not_active", "Upload staging directory was removed during write")
+    }
 
     let next_shas: Vec<str> = Vec.new()
     for j in 0..shas.len() {
@@ -1608,10 +2068,33 @@ fn pf_handle_upload_chunk(req: http.Request) -> http.Response needs { sql.Db, st
     let shas_json = jenc(next_shas)
     let new_staged = if offset + exp_len > row.size_bytes { row.size_bytes } else { offset + exp_len }
     let now_wall = std.time.wall_ns()
-    let _ = q_exec(sql"UPDATE pod_uploads SET bytes_staged = ${new_staged}, chunk_sha256_json = ${shas_json}, updated_ns = ${now_wall} WHERE upload_id = ${upload_id}")?
+    let applied = q_exec(sql"UPDATE pod_uploads SET bytes_staged = ${new_staged}, chunk_sha256_json = ${shas_json}, updated_ns = ${now_wall} WHERE upload_id = ${upload_id} AND status = 'uploading' AND bytes_staged = ${row.bytes_staged}")?
+    if applied == 0 {
+        let cur_opt = pf_get_upload_opt(upload_id)?
+        let info_pair = match cur_opt {
+            .Some(cr) => (cr.status == "uploading", cr.status.clone()),
+            .None => (false, "aborted"),
+        }
+        if info_pair.0 {
+            let _ = remove_quiet(part_final)
+            return http.Response.json(409u16, ChunkStatusOut {
+                code: "chunk_out_of_order", upload_id: upload_id.clone(), bytes_staged: row.bytes_staged,
+                bytes_uploaded: row.bytes_uploaded, next_chunk_index: expected_next, next_offset: row.bytes_staged,
+                status: "uploading", retry_after_ms: 200,
+                message: "Concurrent chunk update — re-check status", already_staged: false,
+            })
+        }
+        let _ = remove_quiet(part_final)
+        fail api_err(409, "upload_not_active", "Upload session is in status '${info_pair.1}' — chunk discarded")
+    }
 
+    let after_opt = pf_get_upload_opt(upload_id)?
+    let fresh_bu = match after_opt {
+        .Some(ar) => ar.bytes_uploaded,
+        .None => row.bytes_uploaded,
+    }
     http.Response.json(200u16, ChunkStatusOut {
-        code: "ok", upload_id: upload_id.clone(), bytes_staged: new_staged, bytes_uploaded: row.bytes_uploaded,
+        code: "ok", upload_id: upload_id.clone(), bytes_staged: new_staged, bytes_uploaded: fresh_bu,
         next_chunk_index: expected_next + 1, next_offset: new_staged, status: row.status,
         retry_after_ms: 0, message: "", already_staged: false,
     })
@@ -1652,7 +2135,8 @@ fn pf_handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db,
         fail api_err(409, "upload_incomplete", "Upload has ${row.bytes_staged} of ${row.size_bytes} bytes staged — send remaining chunks from next_offset first")
     }
     let now_wall = std.time.wall_ns()
-    let _ = q_exec(sql"UPDATE pod_uploads SET status = 'completing', updated_ns = ${now_wall} WHERE upload_id = ${body.upload_id}")?
+    let _sha = pf_ensure_upload_sha256(row) catch { _ => "" }
+    let _ = q_exec(sql"UPDATE pod_uploads SET status = 'completing', updated_ns = ${now_wall} WHERE upload_id = ${body.upload_id} AND status = 'uploading'")?
     let updated = pf_get_upload_opt(body.upload_id)?
     if updated is .Some(u) {
         return http.Response.json(200u16, u)
@@ -1661,49 +2145,109 @@ fn pf_handle_upload_complete(req: http.Request) -> http.Response needs { sql.Db,
 }
 
 fn pf_handle_upload_abort(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
-    let body = pf_body<PodUploadIdBody>(req)?
+    let body = pf_body<FileUploadAbortBody>(req)?
     if !is_valid_upload_id(body.upload_id) {
         fail api_err(400, "bad_upload_id", "Valid upload_id is required")
     }
+    let action = if body.action.trim().is_empty() { "abort" } else { body.action.trim() }
+    if action != "abort" && action != "pause" && action != "resume" {
+        fail api_err(400, "bad_action", "action must be 'abort', 'pause' or 'resume'")
+    }
     let row_opt = pf_get_upload_opt(body.upload_id)?
     if row_opt.is_none() {
+        if action == "resume" || action == "pause" {
+            return http.Response.json(404u16, api_err(404, "upload_not_found", "Upload session not found"))
+        }
         return http.Response.json(200u16, FilesOkView { ok: true, message: "Upload session not found (already cleaned)" })
     }
     let .Some(row) = row_opt else {
         return http.Response.json(200u16, FilesOkView { ok: true, message: "" })
     }
+    let now_wall = std.time.wall_ns()
+    if action == "pause" {
+        if row.status != "uploading" && row.status != "completing" && row.status != "paused" {
+            fail api_err(409, "upload_not_active", "Cannot pause upload in status '${row.status}'")
+        }
+        if row.status != "paused" {
+            put_kv("upl_prev_status_${body.upload_id}", row.status)?
+            let _ = q_exec(sql"UPDATE pod_uploads SET status = 'paused', updated_ns = ${now_wall} WHERE upload_id = ${body.upload_id} AND status IN ('uploading', 'completing')")?
+        }
+        pf_clear_backoff(body.upload_id)?
+        let fresh_opt = pf_get_upload_opt(body.upload_id)?
+        if fresh_opt is .Some(fr) {
+            return http.Response.json(200u16, fr)
+        }
+        return http.Response.json(200u16, row)
+    }
+    if action == "resume" {
+        if row.status != "paused" {
+            fail api_err(409, "upload_not_paused", "Upload is not paused (status '${row.status}')")
+        }
+        let prev_raw = get_kv("upl_prev_status_${body.upload_id}")?
+        let fallback_st = if row.bytes_staged >= row.size_bytes { "completing" } else { "uploading" }
+        let prev = if prev_raw == "uploading" || prev_raw == "completing" { prev_raw } else { fallback_st }
+        let _ = q_exec(sql"UPDATE pod_uploads SET status = ${prev}, error = '', updated_ns = ${now_wall} WHERE upload_id = ${body.upload_id} AND status = 'paused'")?
+        pf_clear_backoff(body.upload_id)?
+        put_kv("upl_last_poll_${body.upload_id}", "0")?
+        let fresh_opt = pf_get_upload_opt(body.upload_id)?
+        if fresh_opt is .Some(fr) {
+            return http.Response.json(200u16, fr)
+        }
+        return http.Response.json(200u16, row)
+    }
+
     if row.status == "done" {
         fail api_err(409, "upload_already_done", "Upload already completed — delete the file via the file browser to remove it")
     }
-    let now_wall = std.time.wall_ns()
-    let _ = q_exec(sql"UPDATE pod_uploads SET status = 'aborted', updated_ns = ${now_wall} WHERE upload_id = ${body.upload_id}")?
+    let _ = q_exec(sql"UPDATE pod_uploads SET status = 'aborted', updated_ns = ${now_wall} WHERE upload_id = ${body.upload_id} AND status != 'done'")?
     let pc = get_pod_cloud_row()?
     let tr = pf_load_transports(pc)?
     let _ = try { pf_clean_aborted_row(row, pc, tr, true)? } catch { _ => false }
+    pf_remove_stage_tree(row.upload_id)
+    pf_kv_try_put("upl_prev_status_${row.upload_id}", "")
+    pf_kv_try_put("upl_sha256_${row.upload_id}", "")
     http.Response.json(200u16, FilesOkView { ok: true, message: "Upload aborted and partial upload cleaned" })
+}
+
+priv fn pf_find_lora_for_deleted_file(clean: str, loras: [PodLoraRow]) -> Option<PodLoraRow> {
+    if !clean.starts_with("models/loras/") { return .None }
+    let lrel = clean[13..].clone()
+    let base = pf_basename(clean)
+    for l in loras {
+        if l.rel_path == lrel {
+            return .Some(l.clone())
+        }
+    }
+    let target_folder = pf_parent_dir(lrel)
+    for l in loras {
+        let l_base = if l.file_name.is_empty() { pf_basename(l.rel_path) } else { l.file_name }
+        let l_folder = pf_parent_dir(l.rel_path)
+        if l_folder == target_folder && (l_base == base || pf_basename(l.rel_path) == base) {
+            return .Some(l.clone())
+        }
+    }
+    .None
 }
 
 fn pf_handle_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let body = pf_body<FileDeleteBody>(req)?
-    let clean = pf_validate_file_path(body.path)?
+    let clean = if body.is_dir { pf_validate_sandbox_path(body.path, true)? } else { pf_validate_file_path(body.path)? }
+    if pf_is_category_root(clean) {
+        fail api_err(400, "category_root_protected", "Top-level model category folders (models/loras, models/vae, etc.) cannot be deleted — delete items inside them")
+    }
     let base = pf_basename(clean)
     if body.confirm_name != base || body.confirm_name.is_empty() {
         fail api_err(400, "confirm_mismatch", "confirm_name must exactly match the file name '${base}'")
     }
     if is_core_model_relpath(clean) && !body.allow_core_model {
-        fail api_err(409, "core_model_protected", "This file is a core model required by the studio. Pass allow_core_model: true only if you really want to delete it.")
+        fail api_err(409, "core_model_protected", "This path is a core model required by the studio. Pass allow_core_model: true only if you really want to delete it.")
     }
 
-    let mut_lora: Option<PodLoraRow> = .None
-    if clean.starts_with("models/loras/") {
-        let lrel = clean[13..].clone()
-        let loras = list_pod_lora_rows()?
-        for l in loras {
-            if l.rel_path == lrel || (l.file_name == base && lrel.ends_with(l.file_name)) {
-                mut_lora = .Some(l.clone())
-                break
-            }
-        }
+    let mut_lora: Option<PodLoraRow> = if !body.is_dir && clean.starts_with("models/loras/") {
+        let all_loras = list_pod_lora_rows()?
+        pf_find_lora_for_deleted_file(clean, all_loras)
+    } else {
+        .None
     }
     if mut_lora is .Some(lr) {
         let active_gens = q_all<PfGenParamRow>(sql"SELECT id, params_json FROM generations WHERE status IN ('queued', 'running')")?
@@ -1729,23 +2273,35 @@ fn pf_handle_delete(req: http.Request) -> http.Response needs { sql.Db, std.sys.
     }
 
     if chosen == "gate" {
-        let db = PfGateDeleteReq { path: clean.clone(), is_dir: false }
+        let db = PfGateDeleteReq { path: clean.clone(), is_dir: body.is_dir, allow_core: body.allow_core_model }
         let resp = pf_gate_post(pc, "/flk/fs/delete", jenc(db), false, 30_000)
         if resp.status < 200u16 || resp.status >= 300u16 {
-            fail pf_gate_api_error(resp.status, resp.body, pc, "Pod gate failed to delete file")
+            fail pf_gate_api_error(resp.status, resp.body, pc, "Pod gate failed to delete path")
         }
+    } else if body.is_dir {
+        if s3_dir_has_contents(tr.vol_id, tr.dc, clean)? {
+            fail api_err(409, "dir_not_empty", "Directory is not empty — delete its contents first (empty-directory only delete)")
+        }
+        s3_delete_file(tr.vol_id, tr.dc, "${clean}/")?
     } else {
         s3_delete_file(tr.vol_id, tr.dc, clean)?
     }
 
     if mut_lora is .Some(lr2) {
         let now_wall = std.time.wall_ns()
-        if lr2.version_id > 0 {
-            let _ = q_exec(sql"UPDATE pod_lora_library SET on_volume = 0, status = 'waiting_pod', error = '', updated_ns = ${now_wall} WHERE id = ${lr2.id}")?
+        if body.remove_lora_row {
+            if lr2.status == "downloading" && !pc.gate_url.is_empty() {
+                let _ = pf_gate_post(pc, "/flk/lora/cancel", "{}", true, 10_000)
+            }
+            let _ = q_exec(sql"DELETE FROM pod_lora_library WHERE id = ${lr2.id}")?
         } else {
-            let msg = "File deleted from volume via file browser — re-upload via Files to restore"
-            let _ = q_exec(sql"UPDATE pod_lora_library SET on_volume = 0, status = 'error', error = ${msg}, updated_ns = ${now_wall} WHERE id = ${lr2.id}")?
+            let _ = q_exec(sql"UPDATE pod_lora_library SET on_volume = 0, status = 'missing', progress = 0, error = '', updated_ns = ${now_wall} WHERE id = ${lr2.id}")?
         }
+    }
+    try {
+        pf_invalidate_download_cache(clean.clone())?
+    } catch {
+        _ => {}
     }
     http.Response.json(200u16, FilesOkView { ok: true, message: "Deleted ${clean}" })
 }
@@ -1772,6 +2328,28 @@ fn pf_download_size_from_gate(resp: PfBinResp) -> i64 {
     -1
 }
 
+fn pf_find_local_cached_file(root: str, clean: str, size_hint: i64, mtime_hint: str) -> str needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let legacy_hash = s3_hex_lower(std.crypto.sha256(std.bytes.of_str(clean)))
+    let legacy32 = legacy_hash[0..32].clone()
+    let candidates: Vec<str> = Vec.new()
+    if size_hint >= 0 || !mtime_hint.is_empty() {
+        candidates.push(pf_dl_cache_key(clean, if size_hint >= 0 { size_hint } else { 0 }, mtime_hint))
+    }
+    let ptr = get_kv("dl_cache_ptr_${legacy32}") catch { _ => "" }
+    if pf_is_hex_key(ptr) && !candidates.contains(ptr.clone()) { candidates.push(ptr) }
+    candidates.push(legacy32)
+    for k in candidates {
+        if !pf_is_hex_key(k) { continue }
+        let st = pf_dl_state_read("${root}/${k}.json")
+        if !st.done || st.size <= 0 || st.path != clean { continue }
+        if size_hint >= 0 && st.size != size_hint { continue }
+        if !mtime_hint.is_empty() && pf_dl_cache_key(clean, st.size, mtime_hint) != k { continue }
+        let cp = "${root}/${k}_${st.size}.bin"
+        if std.sys.Fs.exists(cp) ?? false { return cp }
+    }
+    ""
+}
+
 fn pf_handle_download(req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let clean = pf_validate_file_path(query_param(req, "path"))?
     let base_name = pf_basename(clean)
@@ -1779,18 +2357,19 @@ fn pf_handle_download(req: http.Request) -> http.Response needs { sql.Db, std.sy
     let range_hdr = range_raw.clone()
     let root = pf_dl_root()
     ensure_dir(root)?
-    let full_hash = s3_hex_lower(std.crypto.sha256(std.bytes.of_str(clean)))
-    let key = full_hash[0..32].clone()
-    let state_path = "${root}/${key}.json"
-    let final_known = "${root}/${key}_"
-    let _ = final_known
+    let probe_only = query_param(req, "probe") == "1"
+    let size_hint = std.num.parse_i64(query_param(req, "size").trim()) ?? -1
+    let mtime_hint = query_param(req, "mtime")
+    let legacy_hash = s3_hex_lower(std.crypto.sha256(std.bytes.of_str(clean)))
+    let legacy32 = legacy_hash[0..32].clone()
 
-    let st0 = pf_dl_state_read(state_path)
-    if st0.done && st0.size > 0 && st0.path == clean {
-        let cache_path = "${root}/${key}_${st0.size}.bin"
-        if std.sys.Fs.exists(cache_path) ?? false {
-            return pf_serve_cached_download(cache_path, base_name, range_hdr)
+    let local_hit = pf_find_local_cached_file(root, clean, size_hint, mtime_hint)?
+    if !local_hit.is_empty() {
+        if probe_only {
+            let sz_l = (try { std.sys.Fs.stat(local_hit)? } catch { _ => fail api_err(404, "file_not_found", "Cached file missing") }).len.to_i64()
+            return http.Response.json(200u16, DownloadStateView { status: "done", percent: 100, received: sz_l, size: sz_l, path: clean })
         }
+        return pf_serve_cached_download(local_hit, base_name, range_hdr)
     }
 
     let pc = get_pod_cloud_row()?
@@ -1820,6 +2399,21 @@ fn pf_handle_download(req: http.Request) -> http.Response needs { sql.Db, std.sy
         sz
     }
 
+    let key = pf_dl_cache_key(clean, size, mtime_hint)
+    let state_path = "${root}/${key}.json"
+    put_kv("dl_cache_ptr_${legacy32}", key)?
+
+    let st_key = pf_dl_state_read(state_path)
+    if st_key.done && st_key.path == clean {
+        let known_path = "${root}/${key}_${st_key.size}.bin"
+        if (std.sys.Fs.exists(known_path) ?? false) {
+            if probe_only {
+                return http.Response.json(200u16, DownloadStateView { status: "done", percent: 100, received: st_key.size, size: st_key.size, path: clean })
+            }
+            return pf_serve_cached_download(known_path, base_name, range_hdr)
+        }
+    }
+
     if size <= 67_108_864 {
         let mut_bytes: Vec<u8> = Vec.new()
         if chosen == "s3" {
@@ -1827,7 +2421,7 @@ fn pf_handle_download(req: http.Request) -> http.Response needs { sql.Db, std.sy
                 mut_bytes = try { s3_get_range(tr.vol_id, tr.dc, clean, 0, size - 1)? } catch { e => fail api_err(e.status, "s3_download_failed", e.detail) }
             }
         } else {
-            let full = pf_gate_get_bin(pc, "/flk/fs/download?path=${s3_percent_encode(clean)}", "", 120_000, 128 * 1024 * 1024)
+            let full = pf_gate_get_bin(pc, "/flk/fs/download?path=${s3_percent_encode(clean)}", "", 60_000, 128 * 1024 * 1024)
             if full.status < 200u16 || full.status >= 300u16 {
                 fail pf_gate_api_error(full.status, std.text.from_utf8(full.body) catch { _ => "" }, pc, "Pod gate file download failed")
             }
@@ -1841,10 +2435,14 @@ fn pf_handle_download(req: http.Request) -> http.Response needs { sql.Db, std.sy
         write_file_bytes(cache_path, mut_bytes)?
         pf_dl_state_write(state_path, PfDownloadState { path: clean.clone(), size: b_len, received: b_len, done: true })
         let _ = remove_quiet("${root}/${key}.part")
+        if probe_only {
+            return http.Response.json(200u16, DownloadStateView { status: "done", percent: 100, received: b_len, size: b_len, path: clean })
+        }
         return pf_serve_cached_download(cache_path, base_name, range_hdr)
     }
 
     let part_path = "${root}/${key}.part"
+    let st0 = pf_dl_state_read(state_path)
     let st_use = if st0.size != size || st0.path != clean || st0.received > size || st0.done {
         let fresh = PfDownloadState { path: clean.clone(), size, received: 0, done: false }
         pf_dl_state_write(state_path, fresh.clone())

@@ -1,0 +1,177 @@
+namespace server
+
+@derive(std.Json)
+priv struct ClkOkOut {
+    pub ok: bool = false,
+}
+
+@derive(std.Json)
+priv struct ClkCastOut {
+    pub ok: bool = false,
+    pub count: i64 = 0,
+}
+
+priv fn clk_insert_cast(shot_id: str, char_id: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"INSERT OR IGNORE INTO shot_cast(shot_id, character_id) VALUES(${shot_id}, ${char_id})")?
+}
+
+priv fn clk_insert_frame_take(tid: str, pid: str, shot_id: str) -> () needs { sql.Db } fails { ApiError } {
+    let _ = q_exec(sql"INSERT INTO takes(id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns) VALUES(${tid}, ${pid}, ${shot_id}, 'frame', 'succeeded', 'f', '/media/f.jpg', '', '', '', 1, 'studio_concept', 'local', 0, 4000, 0, '', 1000)")?
+}
+
+test "new continuity checks report missing face lock, costume change, unselected media and identity cap risk" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Cont Lock Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc1 = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. ROOM - DAY", location_name: "Room" }, Vec.new())?
+        let sc2 = create_scene_full(p.id, CreateSceneBody { act_id: acts[1].id.clone(), heading: "INT. ROOM - NIGHT", location_name: "Room" }, Vec.new())?
+        let ch1 = create_character_full(p.id, CharacterBody { name: "Neha", appearance: "woman" })?
+        let ch2 = create_character_full(p.id, CharacterBody { name: "Arjun", appearance: "man" })?
+
+        let s1 = create_manual_shot_full(sc1.id, ShotInput { description: "Neha and Arjun talk" }, "")?.row
+        let s1b = create_manual_shot_full(sc1.id, ShotInput { description: "Neha looks away" }, "")?.row
+        let s2 = create_manual_shot_full(sc2.id, ShotInput { description: "Neha and Arjun outside" }, "")?.row
+        for sh in [s1.id.clone(), s1b.id.clone(), s2.id.clone()] {
+            clk_insert_cast(sh, ch1.id)?
+            clk_insert_cast(sh, ch2.id)?
+        }
+
+        let mfl1 = run_continuity_filtered_full(p.id, "", "", "", "missing_face_lock")?
+        assert mfl1.findings.len() == 4
+        for f in mfl1.findings {
+            assert f.rule_kind == "missing_face_lock" && f.severity == "warn"
+            if f.scene_id == sc1.id { assert f.message.contains("2 shot(s)") }
+        }
+        let mfl_sc1 = run_continuity_filtered_full(p.id, sc1.id, "", "", "missing_face_lock")?
+        assert mfl_sc1.findings.len() == 2 && mfl_sc1.findings[0].scene_id == sc1.id
+
+        let _ = update_character_paths(ch1.id, "", "/media/neha_face.png")?
+        let _ = update_character_paths(ch2.id, "", "/media/arjun_face.png")?
+        let mfl_after = run_continuity_filtered_full(p.id, sc1.id, "", "", "missing_face_lock")?
+        assert mfl_after.findings.len() == 0
+
+        clk_insert_frame_take(new_id("tk"), p.id, s1.id)?
+        let um1 = run_continuity_filtered_full(p.id, "", "", "", "unselected_media")?
+        assert um1.findings.len() == 1 && um1.findings[0].shot_id == s1.id && um1.findings[0].rule_kind == "unselected_media"
+        match q_opt<TakeIdOnly>(sql"SELECT id FROM takes WHERE shot_id = ${s1.id} LIMIT 1")? {
+            .Some(tr) => {
+                let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${tr.id} WHERE id = ${s1.id}")?
+            },
+            .None => assert false,
+        }
+        let um2 = run_continuity_filtered_full(p.id, sc1.id, "", "", "unselected_media")?
+        assert um2.findings.len() == 0
+
+        let _ = q_exec(sql"UPDATE projects SET image_model = 'qwen-image-edit' WHERE id = ${p.id}")?
+        let icr = run_continuity_filtered_full(p.id, "", "", "", "identity_cap_risk")?
+        assert icr.findings.len() >= 3
+        for f in icr.findings { assert f.rule_kind == "identity_cap_risk" && f.severity == "info" }
+        let non_rule = run_continuity_filtered_full(p.id, "", "", "", "canon_speaker")?
+        for f in non_rule.findings { assert f.rule_kind == "canon_speaker" }
+
+        let cos1 = create_costume_full(ch1.id, "Blue Kurta", "blue kurta")?
+        let cos2 = create_costume_full(ch1.id, "Red Jacket", "red jacket")?
+        let _ = q_exec(sql"INSERT INTO wardrobe(act_id, character_id, costume_id) VALUES(${acts[0].id}, ${ch1.id}, ${cos1.id}) ON CONFLICT(act_id, character_id) DO UPDATE SET costume_id = ${cos1.id}")?
+        let _ = q_exec(sql"INSERT INTO wardrobe(act_id, character_id, costume_id) VALUES(${acts[1].id}, ${ch1.id}, ${cos2.id}) ON CONFLICT(act_id, character_id) DO UPDATE SET costume_id = ${cos2.id}")?
+        let _ = q_exec(sql"UPDATE scenes SET ord = 1 WHERE id = ${sc1.id}")?
+        let _ = q_exec(sql"UPDATE scenes SET ord = 2 WHERE id = ${sc2.id}")?
+        let cc = run_continuity_filtered_full(p.id, "", "", "", "costume_change")?
+        assert cc.findings.len() == 1
+        assert cc.findings[0].rule_kind == "costume_change" && cc.findings[0].scene_id == sc2.id
+        set_scene_wardrobe_full(sc2.id, ch1.id, cos1.id)?
+        let cc_override = run_continuity_filtered_full(p.id, "", "", "", "costume_change")?
+        assert cc_override.findings.len() == 0
+    }
+}
+
+@derive(sql.Row)
+priv struct TakeIdOnly {
+    pub id: str,
+}
+
+test "director ext routes 570-580 wire prefs, canon, costume, preflight, locate and cast" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Director Routes Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. LAB - DAY" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+        let ch = create_character_full(p.id, CharacterBody { name: "Rhea", appearance: "woman" })?
+        let ch2 = create_character_full(p.id, CharacterBody { name: "Vik", appearance: "man" })?
+        let sh = create_manual_shot_full(sc.id, ShotInput { description: "Rhea at bench" }, "")?.row
+
+        let r_boot = http.call(.Post, "/api/v1/projects/${p.id}/bootstrap-from-script", "Content-Type: application/json", "{\"create_props\":false}")
+        assert r_boot.status == 200u16
+        let r_sync = http.call(.Post, "/api/v1/scenes/${sc.id}/sync-reference-cards", "Content-Type: application/json", "{}")
+        assert r_sync.status == 200u16
+
+        let r_p0 = http.call(.Get, "/api/v1/projects/${p.id}/director-prefs", "", "")
+        assert r_p0.status == 200u16
+        assert jdec<DirectorPrefs>(t_body_str(r_p0))?.view_mode == "full"
+
+        let r_ps = http.call(.Post, "/api/v1/projects/${p.id}/director-prefs", "Content-Type: application/json", "{\"view_mode\":\"odd\",\"character_lock\":false}")
+        assert r_ps.status == 200u16
+        let p_saved = jdec<DirectorPrefs>(t_body_str(r_ps))?
+        assert p_saved.view_mode == "full" && !p_saved.character_lock
+
+        let r_ps2 = http.call(.Post, "/api/v1/projects/${p.id}/director-prefs", "Content-Type: application/json", "{\"view_mode\":\"simple\"}")
+        assert r_ps2.status == 200u16
+        assert jdec<DirectorPrefs>(t_body_str(r_ps2))?.view_mode == "simple"
+
+        let r_can = http.call(.Post, "/api/v1/characters/${ch.id}/canon", "Content-Type: application/json", "{\"body_ref_path\":\"/media/rhea_body.png\",\"locked\":true,\"face_path\":\"/media/rhea_face.png\",\"set_face\":true}")
+        assert r_can.status == 200u16
+        assert jdec<CharacterRow>(t_body_str(r_can))?.face_path == "/media/rhea_face.png"
+        assert canonical_body_for_character(get_character(ch.id)?)? == "/media/rhea_body.png"
+
+        let r_can_clr = http.call(.Post, "/api/v1/characters/${ch.id}/canon", "Content-Type: application/json", "{\"clear_body\":true,\"locked\":true}")
+        assert r_can_clr.status == 200u16
+        assert canonical_body_for_character(get_character(ch.id)?)? != "/media/rhea_body.png"
+        assert character_canon_locked(ch.id)?
+
+        let cos = create_costume_full(ch.id, "Lab Coat", "white lab coat")?
+        let r_cos = http.call(.Post, "/api/v1/costumes/${cos.id}/image", "Content-Type: application/json", "{\"sheet_path\":\"/media/coat_sheet.png\"}")
+        assert r_cos.status == 200u16 && jdec<CostumeRow>(t_body_str(r_cos))?.sheet_path == "/media/coat_sheet.png"
+
+        let r_sw = http.call(.Post, "/api/v1/projects/${p.id}/scene-wardrobe", "Content-Type: application/json", "{\"scene_id\":\"${sc.id}\",\"character_id\":\"${ch.id}\",\"costume_id\":\"${cos.id}\"}")
+        assert r_sw.status == 200u16 && jdec<ClkOkOut>(t_body_str(r_sw))?.ok
+        match effective_costume_for_scene(sc.id, ch.id, acts[0].id)? {
+            .Some(ec) => assert ec.id == cos.id,
+            .None => assert false,
+        }
+
+        let r_tl = http.call(.Post, "/api/v1/projects/${p.id}/timeline/sync", "Content-Type: application/json", "{\"scope\":\"scene\",\"scope_id\":\"${sc.id}\"}")
+        assert r_tl.status == 200u16
+
+        let r_pf = http.call(.Post, "/api/v1/generations/preflight-refs", "Content-Type: application/json", "{\"shot_id\":\"${sh.id}\",\"model\":\"google-nano-banana-2-edit\"}")
+        assert r_pf.status == 200u16
+        let pf = jdec<PreflightRefsOut>(t_body_str(r_pf))?
+        assert pf.model == "google-nano-banana-2-edit" && pf.max_refs == 14 && pf.fits
+        assert pf.cast_faces.len() == 1 && pf.cast_faces[0].character_id == ch.id
+
+        let r_pf_bad = http.call(.Post, "/api/v1/generations/preflight-refs", "Content-Type: application/json", "{\"shot_id\":\"${sh.id}\",\"model\":\"google-nano-banana-2-edit\",\"refs_count\":99}")
+        assert r_pf_bad.status == 200u16 && !jdec<PreflightRefsOut>(t_body_str(r_pf_bad))?.fits
+
+        let cast_ok = jdec<ClkCastOut>(t_body_str(http.call(.Post, "/api/v1/shots/${sh.id}/cast", "Content-Type: application/json", "{\"character_ids\":[\"${ch.id}\",\"${ch2.id}\"]}")))?
+        assert cast_ok.ok && cast_ok.count == 2
+        assert get_kv("shot_cast_manual_${sh.id}")? == "1"
+        let cast_auto = jdec<ClkCastOut>(t_body_str(http.call(.Post, "/api/v1/shots/${sh.id}/cast", "Content-Type: application/json", "{\"auto\":true}")))?
+        assert cast_auto.ok && get_kv("shot_cast_manual_${sh.id}")? == "0"
+
+        let tk_id = new_id("tk")
+        clk_insert_frame_take(tk_id, p.id, sh.id)?
+        let nd_gen = "nd_clk_gen_${new_id("x")}"
+        let _ = q_exec(sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES(${nd_gen}, ${cv.id}, ${sc.id}, 'gen_frame', ${tk_id}, '', 0.0, 0.0, 320.0, 240.0, 0, 'Gen', '', 1)")?
+        let tk_only = new_id("tk")
+        clk_insert_frame_take(tk_only, p.id, sh.id)?
+
+        let loc1 = jdec<NodeLocateOut>(t_body_str(http.call(.Post, "/api/v1/nodes/locate", "Content-Type: application/json", "{\"node_id\":\"${nd_gen}\"}")))?
+        assert loc1.node_id == nd_gen && loc1.canvas_id == cv.id && loc1.scene_id == sc.id
+        let loc2 = jdec<NodeLocateOut>(t_body_str(http.call(.Post, "/api/v1/nodes/locate", "Content-Type: application/json", "{\"take_id\":\"${tk_id}\"}")))?
+        assert loc2.node_id == nd_gen
+        let loc3 = jdec<NodeLocateOut>(t_body_str(http.call(.Post, "/api/v1/nodes/locate", "Content-Type: application/json", "{\"take_id\":\"${tk_only}\"}")))?
+        assert loc3.node_id != "" && loc3.canvas_id == cv.id && loc3.scene_id == sc.id
+        let loc4 = jdec<NodeLocateOut>(t_body_str(http.call(.Post, "/api/v1/nodes/locate", "Content-Type: application/json", "{\"take_id\":\"missing_take\"}")))?
+        assert loc4.node_id == ""
+    }
+}

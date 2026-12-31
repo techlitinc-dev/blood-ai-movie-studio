@@ -108,12 +108,17 @@ pub fn list_character_refs_full(character_id: str) -> Vec<CharacterRefRow> needs
 pub fn add_character_ref_full(character_id: str, body: CharRefCreateBody) -> CharacterRefRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
     if body.asset_path.trim().is_empty() { fail api_err(400, "no_asset_path", "Reference image path is required") }
     let lbl = if body.label.is_empty() { "Reference image" } else { body.label.clone() }
+    let body_before = canonical_body_for_character(get_character(character_id)?)?
     let row = add_character_ref_row(character_id, body.kind, body.asset_path, "", lbl)?
     let c = get_character(character_id)?
     if body.kind == "character_sheet" && c.sheet_path.is_empty() {
         let _ = q_exec(sql"UPDATE characters SET sheet_path = ${body.asset_path}, rev = rev + 1 WHERE id = ${character_id}")?
     } else if body.kind == "face_closeup" && c.face_path.is_empty() {
         let _ = q_exec(sql"UPDATE characters SET face_path = ${body.asset_path}, rev = rev + 1 WHERE id = ${character_id}")?
+    } else if body.kind == "body" {
+        if body_before.is_empty() {
+            set_character_body_ref_full(character_id, body.asset_path.clone())?
+        }
     }
     row
 }
@@ -160,7 +165,7 @@ pub fn patch_prop_full(id: str, body: PatchPropBody) -> PropRow needs { sql.Db }
 
 pub fn disk_path_to_media_url(disk: str) -> str {
     if disk.starts_with("/media/") { return disk.clone() }
-    if disk.starts_with("data/media/") { return "/media/${disk[10..].clone()}" }
+    if disk.starts_with("data/media/") { return "/media/${disk[11..].clone()}" }
     ""
 }
 
@@ -354,7 +359,7 @@ pub fn add_image_to_shot_full(b: AddToShotBody) -> TakeRow needs { sql.Db, std.s
     if b.select_it {
         let _ = q_exec(sql"UPDATE takes SET in_use = 0 WHERE shot_id = ${s.id} AND kind = 'frame'")?
         let _ = q_exec(sql"UPDATE takes SET in_use = 1 WHERE id = ${t.id}")?
-        let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${t.id}, rev = rev + 1 WHERE id = ${s.id}")?
+        let _ = q_exec(sql"UPDATE shots SET frame_take_id = ${t.id}, lock_frame = 1, rev = rev + 1 WHERE id = ${s.id}")?
     }
     get_take_by_id(t.id)?
 }
@@ -409,27 +414,34 @@ pub fn step_runpod_public_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clo
 
     if g.status == "queued" {
         let refs = resolve_refs_for_gen(g)?
+        if is_three_panel_sheet(p) && refs.len() < 2 {
+            fail api_err(400, "three_panel_refs_unresolved", "3-panel sheet needs both reference images to resolve on disk — re-attach Reference 1 (full-body) and Reference 2 (headshot)")
+        }
         if !public_model_supports_t2i(g.model) && refs.len() == 0 {
             fail api_err(400, "no_ref_image", "Model ${g.model} requires at least one reference image — attach a reference image or pick a text-to-image model")
         }
         let uris: Vec<str> = Vec.new()
         let roles: Vec<str> = Vec.new()
+        let labels: Vec<str> = Vec.new()
         let paths: Vec<str> = Vec.new()
         for i in 0..refs.len() {
             let r = refs[i]
             let bytes = prepare_ref_jpeg_bytes(r.path.clone(), "rpub_${g.id}_${i}")?
             uris.push("data:image/jpeg;base64,${b64_encode(bytes.view_of())}")
             roles.push(r.role.clone())
+            labels.push(r.label.clone())
             paths.push(r.path.clone())
         }
         let proj_style_p = get_project(g.project_id)?.style_prompt
-        let full_prompt = compose_public_send_prompt(g.prompt, p, proj_style_p, roles.view_of())
+        let full_prompt = compose_public_send_prompt_with_labels(g.prompt, p, proj_style_p, roles.view_of(), labels.view_of())
         let neg = if !p.negative_prompt.is_empty() { p.negative_prompt.clone() } else { g.negative_prompt.clone() }
         let body_json = build_public_image_input(g.model, full_prompt, neg, g.seed, g.width, g.height, p.aspect_ratio, p.resolution, p.format, p.strength, uris.view_of())
         let job_id = runpod_pub_submit(g.model, body_json, keys.runpod_key)?
         let prov_json = "{\"endpoint\":${std.json.encode(g.model)},\"mode\":${std.json.encode(if p.edit_mode.is_empty() { "public_t2i" } else { p.edit_mode })},\"ref_count\":${refs.len()}}"
         let ref_paths_j = jenc(paths)
         let tid = g.take_id.clone()
+        put_kv("gen_submit_wall_${g.id}", "${rp_wall_now_ns()}")?
+        runpod_kv_del("gen_next_attempt_${g.id}")?
         let _ = q_exec(sql"UPDATE takes SET meta_json = ${prov_json} WHERE id = ${tid}")?
         let now = now_ns()
         let _ = q_exec(sql"UPDATE generations SET status = 'running', provider_job_id = ${job_id}, progress = 12, ref_paths_json = ${ref_paths_j}, updated_ns = ${now} WHERE id = ${g.id}")?
@@ -437,7 +449,28 @@ pub fn step_runpod_public_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clo
     }
 
     if g.status == "running" {
-        let (reply, raw_txt) = runpod_pub_poll(g.model, g.provider_job_id.clone(), keys.runpod_key)?
+        if g.provider_job_id.is_empty() { return }
+        if runpod_poll_next_wait(g.id)? { return }
+        runpod_serverless_timeout_check(g, g.model, keys.runpod_key)?
+        let poll_ok = true
+        let poll_reply = PubJobReply {}
+        let poll_raw = ""
+        try {
+            let (r_p, r_t) = runpod_pub_poll(g.model, g.provider_job_id.clone(), keys.runpod_key)?
+            poll_reply = r_p
+            poll_raw = r_t
+        } catch {
+            e => {
+                if !is_transient_gen_err(e) { fail e }
+                poll_ok = false
+                let _ = runpod_record_poll_backoff(g.id, e)?
+                let _ = q_exec(sql"UPDATE generations SET error = ${e.detail}, updated_ns = ${now_ns()} WHERE id = ${g.id} AND status = 'running'")?
+            }
+        }
+        if !poll_ok { return }
+        runpod_clear_poll_kv(g.id)?
+        let reply = poll_reply
+        let raw_txt = poll_raw
         let st = reply.status.clone()
         if st == "COMPLETED" {
             let out_o = reply.output ?? PubOutputPayload {}
@@ -505,11 +538,11 @@ pub fn step_runpod_public_image_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clo
             let tid_u = g.take_id.clone()
             let _ = q_exec(sql"UPDATE take_extras SET cost_micros = ${actual_micros} WHERE take_id = ${tid_u}")?
         } else if st == "FAILED" || st == "CANCELLED" || st == "TIMED_OUT" {
-            fail api_err(502, "runpod_failed", extract_error_hint(raw_txt, st))
+            fail api_err(502, "runpod_failed", extract_error_hint(runpod_redact_secret(raw_txt, keys.runpod_key), st))
         } else if st == "IN_PROGRESS" || st == "RUNNING" || st == "RUNNING_SYNC" {
-            let _ = q_exec(sql"UPDATE generations SET progress = 60, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+            let _ = q_exec(sql"UPDATE generations SET progress = 60, error = '', updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         } else {
-            let _ = q_exec(sql"UPDATE generations SET progress = 15, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+            let _ = q_exec(sql"UPDATE generations SET progress = 15, error = '', updated_ns = ${now_ns()} WHERE id = ${g.id}")?
         }
     }
 }

@@ -72,7 +72,18 @@ test "RunPod public input JSON matches documented per-model fields and role prom
 
     let q2511 = build_public_image_input("qwen-image-edit-2511", "edit", "neg", 7, 1300, 1000, "16:9", "1k", "png", 0.8, ["u0", "u1", "u2", "u3"])
     assert q2511.contains("u0") && q2511.contains("u2") && !q2511.contains("u3")
-    assert q2511.contains("\"size\":\"1280*1024\"") && !q2511.contains("negative_prompt")
+    assert q2511.contains("\"size\":\"1536*1080\"") && !q2511.contains("negative_prompt")
+    assert public_image_cost_micros("p-image-edit", 1024, 1024, "1k") == 10000
+
+    let q169_9_16 = build_public_image_input("qwen-image-edit-2511", "edit", "", 1, 0, 0, "9:16", "1k", "png", 0.8, ["u0"])
+    assert q169_9_16.contains("\"size\":\"1024*1280\"")
+    for ar_q in ["16:9", "21:9", "1:1", "4:3", "3:4", "3:2", "9:16"] {
+        let jq = build_public_image_input("qwen-image-edit-2511", "edit", "", 1, 0, 0, ar_q, "1k", "png", 0.8, ["u0"])
+        let ok_sz = jq.contains("\"size\":\"1024*1024\"") || jq.contains("\"size\":\"1280*1024\"") || jq.contains("\"size\":\"1024*1280\"") || jq.contains("\"size\":\"1536*1080\"") || jq.contains("\"size\":\"1280*1280\"")
+        assert ok_sz
+    }
+    let flux_wide = build_public_image_input("black-forest-labs-flux-1-schnell", "wide", "", 7, 3136, 1344, "21:9", "1k", "png", 0.8, [])
+    assert flux_wide.contains("\"width\":1536") && !flux_wide.contains("\"height\":1536")
 
     let sedit = build_public_image_input("seedream-v4-edit", "combine", "", 99, 2048, 1152, "16:9", "2k", "png", 0.8, ["a", "b"])
     assert !sedit.contains("seed") && !sedit.contains("negative_prompt") && sedit.contains("\"images\"")
@@ -202,7 +213,7 @@ test "RunPod public Flux placeholder panel run executes async submit/poll/ingest
             let gg = get_gen(gid)?
             assert gg.status == "succeeded" && gg.provider_job_id == "pub-flux-job-1"
             let t = get_take_by_id(gg.take_id)?
-            assert t.asset_path.starts_with("/media/rpub_") && t.asset_path.ends_with(".png")
+            assert (t.asset_path.starts_with("/media/rpub_") || t.asset_path.starts_with("/media/projects/")) && t.asset_path.ends_with(".png")
             assert std.sys.Fs.exists(local_path_from_url(t.asset_path))?
             let te = q_one<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id, cost_micros FROM take_extras WHERE take_id = ${gg.take_id}")?
             assert te.cost_micros == 2510

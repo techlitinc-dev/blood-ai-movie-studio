@@ -32,7 +32,7 @@ _CIVITAI_HOSTS = {
 }
 
 TORCH_FAMILY_RE = re.compile(
-    r"^\s*(torch|torchvision|torchaudio|xformers|triton|triton-windows)(\s*$|[^A-Za-z0-9_.-])",
+    r"^\s*(torch|torchvision|torchaudio)(\s*$|[^A-Za-z0-9_.-])",
     re.IGNORECASE,
 )
 
@@ -48,6 +48,14 @@ class VolumeFullError(RuntimeError):
 
 class DownloadAuthError(PermissionError):
     pass
+
+
+class DownloadCancelled(RuntimeError):
+    """Raised when an explicit user cancel_event / should_cancel stops a download."""
+
+    def __init__(self, message="download cancelled"):
+        super().__init__(message)
+        self.cancelled = True
 
 
 class HfAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -82,6 +90,32 @@ def _hf_headers(url, token):
     return {}
 
 
+_SENSITIVE_QS_KEYS = {
+    "token", "access_token", "api_key", "apikey", "signature", "sig",
+    "se", "sp", "spr", "sv", "key", "auth", "credential",
+}
+
+
+def redact_url(url):
+    """Return a URL safe for on-disk metadata: sensitive query params and userinfo stripped."""
+    try:
+        u = urllib.parse.urlsplit(str(url or ""))
+    except ValueError:
+        return "<redacted-url>"
+    netloc = u.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[-1]
+    q_pairs = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+    kept = []
+    for k, v in q_pairs:
+        kl = k.lower()
+        if kl in _SENSITIVE_QS_KEYS or kl.startswith("x-amz-") or "token" in kl or "signature" in kl:
+            continue
+        kept.append((k, v))
+    query = urllib.parse.urlencode(kept)
+    return urllib.parse.urlunsplit((u.scheme, netloc, u.path, query, ""))
+
+
 def redact_token(text, token=None):
     s = str(text if text is not None else "")
     if token:
@@ -91,8 +125,53 @@ def redact_token(text, token=None):
             quoted = urllib.parse.quote(tok, safe="")
             if quoted != tok:
                 s = s.replace(quoted, "REDACTED")
-    s = re.sub(r"token=[^&\s]+", "token=REDACTED", s, flags=re.IGNORECASE)
+    s = re.sub(
+        r"(?:token|signature|x-amz-signature|api_key|access_token)\s*[=:]\s*[^&\s\"']+",
+        lambda m: m.group(0).split("=")[0].split(":")[0] + "=REDACTED",
+        s,
+        flags=re.IGNORECASE,
+    )
     return s
+
+
+def _cancel_requested(cancel_event=None, should_cancel=None):
+    if callable(should_cancel):
+        try:
+            if should_cancel():
+                return True
+        except Exception:
+            pass
+    ev = cancel_event
+    if ev is None:
+        return False
+    if callable(ev) and not hasattr(ev, "is_set"):
+        try:
+            return bool(ev())
+        except Exception:
+            return False
+    is_set = getattr(ev, "is_set", None)
+    if callable(is_set):
+        try:
+            return bool(is_set())
+        except Exception:
+            return False
+    return bool(ev)
+
+
+def _cancellable_sleep(seconds, cancel_event=None):
+    end = time.time() + max(0.0, seconds)
+    while True:
+        rem = end - time.time()
+        if rem <= 0:
+            return
+        if cancel_event is not None and hasattr(cancel_event, "wait"):
+            try:
+                if cancel_event.wait(min(0.5, rem)):
+                    return
+                continue
+            except Exception:
+                pass
+        time.sleep(min(0.5, rem))
 
 
 def is_volume_full_error(exc):
@@ -340,7 +419,7 @@ def _refusal_message(entry, code, token, hf_url):
             f"{label}: Hugging Face refused download (HTTP {code}) — check your HF token and "
             f"accept the license at {urllib.parse.urlsplit(hf_url).scheme}://{urllib.parse.urlsplit(hf_url).netloc}/{urllib.parse.urlsplit(hf_url).path.split('/')[1]}/{urllib.parse.urlsplit(hf_url).path.split('/')[2]} before downloading"
         )
-    return redact_token(f"{label}: host answered HTTP {code} for {hf_url}", token)
+    return redact_token(f"{label}: host answered HTTP {code} for {redact_url(hf_url)}", token)
 
 
 def _probe(url, token, timeout=60):
@@ -384,10 +463,12 @@ def _probe(url, token, timeout=60):
     raise last_err
 
 
-def _single_stream(entry, url, token, size, part, on_chunk):
+def _single_stream(entry, url, token, size, part, on_chunk, cancel_event=None):
     label = entry.get("label") or entry.get("id") or "model"
     last_err = ""
     for attempt in range(TRIES):
+        if _cancel_requested(cancel_event):
+            raise DownloadCancelled("download cancelled")
         got = 0
         try:
             headers = {**_hf_headers(url, token), "User-Agent": "FlickStudio-Pod/1.0"}
@@ -397,6 +478,8 @@ def _single_stream(entry, url, token, size, part, on_chunk):
                 cl = r.headers.get("Content-Length")
                 expect = int(cl) if cl and cl.isdigit() else size
                 while True:
+                    if _cancel_requested(cancel_event):
+                        raise DownloadCancelled("download cancelled")
                     b = r.read(1 << 20)
                     if not b:
                         break
@@ -407,6 +490,8 @@ def _single_stream(entry, url, token, size, part, on_chunk):
             if (size and got != size) or (expect and got != expect):
                 raise OSError(f"incomplete stream: got {got} of {size or expect} bytes")
             return got
+        except DownloadCancelled:
+            raise
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 raise DownloadAuthError(_refusal_message(entry, e.code, token, url)) from None
@@ -427,11 +512,11 @@ def _single_stream(entry, url, token, size, part, on_chunk):
             wait_s = min(60.0, float(2 ** attempt))
         if attempt < TRIES - 1:
             time.sleep(wait_s)
-    raise RuntimeError(f"{label}: download failed after {TRIES} attempts ({redact_token(last_err)})")
+    raise RuntimeError(f"{label}: download failed after {TRIES} attempts ({redact_token(last_err, token)})")
 
 
 class _PiecesDownloader:
-    def __init__(self, entry, hf_url, cdn_url, size, token, part, chunk_size, connections, on_progress):
+    def __init__(self, entry, hf_url, cdn_url, size, token, part, chunk_size, connections, on_progress, cancel_event=None):
         self.entry = entry
         self.hf_url = hf_url
         self.cdn = cdn_url
@@ -442,6 +527,8 @@ class _PiecesDownloader:
         self.chunk = chunk_size
         self.connections = max(1, connections)
         self.on_progress = on_progress
+        self.cancel_event = cancel_event
+        self.cancelled_by_user = False
         self.pieces = [(s, min(s + chunk_size, size) - 1) for s in range(0, size, chunk_size)]
         self.lock = threading.Lock()
         self.refresh_lock = threading.Lock()
@@ -466,10 +553,14 @@ class _PiecesDownloader:
         done = set()
         try:
             old = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            url_match = (
+                old.get("url") in (self.hf_url, redact_url(self.hf_url))
+                or (self.entry.get("id") and old.get("id") == self.entry.get("id"))
+            )
             if (
                 old.get("size") == self.size
                 and old.get("chunk") == self.chunk
-                and (old.get("url") == self.hf_url or old.get("id") == self.entry.get("id"))
+                and url_match
                 and self.part.is_file()
                 and self.part.stat().st_size == self.size
             ):
@@ -485,7 +576,7 @@ class _PiecesDownloader:
 
     def _save_meta_locked(self):
         atomic_write_json(self.meta_path, {
-            "url": self.hf_url,
+            "url": redact_url(self.hf_url),
             "id": self.entry.get("id"),
             "size": self.size,
             "chunk": self.chunk,
@@ -519,6 +610,13 @@ class _PiecesDownloader:
             self.cdn = cdn
             self.last_refresh = time.time()
 
+    def _check_user_cancel(self):
+        if _cancel_requested(self.cancel_event):
+            self.cancelled_by_user = True
+            self.stop.set()
+            return True
+        return False
+
     def piece(self, i):
         if i in self.done:
             return True
@@ -527,6 +625,8 @@ class _PiecesDownloader:
         label = self.entry.get("label") or self.entry.get("id") or "model"
         last_err = ""
         for attempt in range(TRIES):
+            if self._check_user_cancel():
+                return False
             if self.stop.is_set():
                 if self.first_error is not None:
                     raise self.first_error
@@ -543,7 +643,7 @@ class _PiecesDownloader:
                     with open(self.part, "r+b") as f:
                         f.seek(start)
                         while attempt_got < want:
-                            if self.stop.is_set():
+                            if self._check_user_cancel() or self.stop.is_set():
                                 break
                             b = r.read(min(1 << 20, want - attempt_got))
                             if not b:
@@ -588,6 +688,10 @@ class _PiecesDownloader:
                 else:
                     wait_s = min(60.0, float(2 ** attempt))
                 last_err = f"HTTP {e.code}"
+                try:
+                    e.close()
+                except Exception:
+                    pass
             except OSError as e:
                 if is_volume_full_error(e):
                     free = shutil.disk_usage(str(self.part.parent)).free
@@ -602,9 +706,11 @@ class _PiecesDownloader:
             except Exception as e:
                 last_err = str(e) or type(e).__name__
                 wait_s = min(60.0, float(2 ** attempt))
-            if self.stop.is_set():
+            if self._check_user_cancel() or self.stop.is_set():
                 with self.lock:
                     self.got -= attempt_got
+                if self.cancelled_by_user:
+                    return False
                 if self.first_error is not None:
                     raise self.first_error
                 return False
@@ -612,7 +718,7 @@ class _PiecesDownloader:
                 self.got -= attempt_got
             self._report()
             if attempt == TRIES - 1:
-                err = RuntimeError(f"{label}: piece {i} failed after {TRIES} tries ({redact_token(last_err)})")
+                err = RuntimeError(f"{label}: piece {i} failed after {TRIES} tries ({redact_token(last_err, self.token)})")
                 with self.lock:
                     self.first_error = err
                 self.stop.set()
@@ -624,6 +730,7 @@ class _PiecesDownloader:
         return False
 
     def run(self):
+        self._check_user_cancel()
         todo = [i for i in range(len(self.pieces)) if i not in self.done]
         self._report(force=True)
         if not todo:
@@ -633,6 +740,8 @@ class _PiecesDownloader:
         try:
             for fut in concurrent.futures.as_completed(futures):
                 fut.result()
+                if self._check_user_cancel():
+                    break
         except Exception as e:
             self.stop.set()
             with self.lock:
@@ -642,6 +751,9 @@ class _PiecesDownloader:
             pool.shutdown(wait=True, cancel_futures=True)
             raise first
         pool.shutdown(wait=True, cancel_futures=True)
+        if self.cancelled_by_user or _cancel_requested(self.cancel_event):
+            self.cancelled_by_user = True
+            raise DownloadCancelled("download cancelled")
 
 
 def _check_existing_complete(dest, size, sha256):
@@ -670,7 +782,7 @@ def _check_existing_complete(dest, size, sha256):
     return None
 
 
-def download_file(entry, models_root, token=None, progress=None, volume_mount=None, chunk=None, connections=None, on_wait=None):
+def download_file(entry, models_root, token=None, progress=None, volume_mount=None, chunk=None, connections=None, on_wait=None, cancel_event=None):
     """Download one manifest entry atomically into <models_root>/<folder>/<match>.
 
     progress(info) receives dict events with file_got, file_size, speed, state ('downloading',
@@ -745,12 +857,16 @@ def download_file(entry, models_root, token=None, progress=None, volume_mount=No
                     el = max(1e-6, time.time() - single_start)
                     report_file(single_got[0], single_got[0] / el)
 
-                _single_stream(entry, hf_url, token, size, part, on_single_chunk)
+                _single_stream(entry, hf_url, token, size, part, on_single_chunk, cancel_event=cancel_event)
+                if _cancel_requested(cancel_event):
+                    raise DownloadCancelled("download cancelled")
                 if size and part.stat().st_size != size:
                     raise RuntimeError(f"{label}: downloaded size {part.stat().st_size} != expected {size}")
             else:
-                pd = _PiecesDownloader(entry, hf_url, cdn_url, size, token, part, chunk_size, workers, report_file)
+                pd = _PiecesDownloader(entry, hf_url, cdn_url, size, token, part, chunk_size, workers, report_file, cancel_event=cancel_event)
                 pd.run()
+            if _cancel_requested(cancel_event):
+                raise DownloadCancelled("download cancelled")
 
             if progress:
                 progress({"state": "checking", "file_got": size, "file_size": size, "speed": 0.0})
@@ -774,6 +890,13 @@ def download_file(entry, models_root, token=None, progress=None, volume_mount=No
             os.replace(part, dest)
             write_sha_sidecar(dest, digest)
             meta.unlink(missing_ok=True)
+        except DownloadCancelled:
+            try:
+                part.unlink(missing_ok=True)
+                meta.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         except OSError as e:
             if is_volume_full_error(e):
                 free = shutil.disk_usage(str(dest.parent)).free
@@ -871,11 +994,12 @@ def civitai_download_url(site, version_id, token):
     )
 
 
-def download_civitai(dest, version_id, site, token, expected_size=0, sha256="", rel_folder="", file_name="", progress=None, lock_root=None, volume_mount=None, url_builder=None):
+def download_civitai(dest, version_id, site, token, expected_size=0, sha256="", rel_folder="", file_name="", progress=None, lock_root=None, volume_mount=None, url_builder=None, cancel_event=None, should_cancel=None):
     """Stream a Civitai model version to <dest> with Range resume, sha256 verify, token redaction.
 
     Token lives only in memory (and in the URL query sent to the Civitai origin). It is never
     written to .part.json and is redacted from every raised error message.
+    Explicit user cancellation removes .part/.part.json and raises DownloadCancelled.
     """
     if site not in ("safe", "mature"):
         raise ValueError("site must be 'safe' or 'mature'")
@@ -892,18 +1016,43 @@ def download_civitai(dest, version_id, site, token, expected_size=0, sha256="", 
     lroot = Path(lock_root) if lock_root else (Path(volume_mount) / ".locks" / "models" if volume_mount else None)
     lock = _FileLock(lroot, f"lora/{rel_folder}/{file_name or dest.name}") if lroot else None
 
+    def cancelled():
+        return _cancel_requested(cancel_event, should_cancel)
+
+    def clean_cancel():
+        try:
+            part.unlink(missing_ok=True)
+            meta.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise DownloadCancelled("Civitai download cancelled by user")
+
     def _run_locked():
+        if cancelled():
+            clean_cancel()
         cached = _check_existing_complete(dest, expected_size, want_sha)
         if cached is not None:
             if progress:
                 progress({"bytesDone": expected_size or dest.stat().st_size, "bytesTotal": expected_size or dest.stat().st_size, "percent": 100, "speed": 0.0})
             return {"sha256": cached, "size_bytes": dest.stat().st_size, "skipped": True}
 
+        reserve = RESERVE_BYTES
+        need_free = max(expected_size, reserve) if expected_size > 0 else reserve
+        free_now = int(shutil.disk_usage(str(part.parent)).free)
+        if free_now < need_free:
+            raise VolumeFullError(
+                volume_full_message(max(0, need_free - reserve), free_now, reserve),
+                needed_bytes=need_free,
+                free_bytes=free_now,
+            )
+
         builder = url_builder or civitai_download_url
         url = builder(site, vid, token)
         opener = make_opener()
         last_err = ""
         for attempt in range(TRIES):
+            if cancelled():
+                clean_cancel()
             existing = part.stat().st_size if part.exists() else 0
             if expected_size and existing > expected_size:
                 part.unlink(missing_ok=True)
@@ -943,6 +1092,9 @@ def download_civitai(dest, version_id, site, token, expected_size=0, sha256="", 
                         if mode == "r+b":
                             f.seek(existing)
                         while True:
+                            if cancelled():
+                                f.close()
+                                clean_cancel()
                             b = r.read(1 << 20)
                             if not b:
                                 break
@@ -976,6 +1128,8 @@ def download_civitai(dest, version_id, site, token, expected_size=0, sha256="", 
                 if total and received != total:
                     raise OSError(f"incomplete download: {received} of {total} bytes")
                 break
+            except DownloadCancelled:
+                clean_cancel()
             except VolumeFullError as e:
                 raise VolumeFullError(redact_token(str(e), token), e.needed_bytes, e.free_bytes) from None
             except urllib.error.HTTPError as e:
@@ -991,6 +1145,10 @@ def download_civitai(dest, version_id, site, token, expected_size=0, sha256="", 
                 else:
                     wait_s = min(60.0, float(2 ** attempt))
                 last_err = f"HTTP {e.code} {reason_s}"
+                try:
+                    e.close()
+                except Exception:
+                    pass
             except Exception as e:
                 if is_volume_full_error(e):
                     free = shutil.disk_usage(str(part.parent)).free
@@ -1001,9 +1159,11 @@ def download_civitai(dest, version_id, site, token, expected_size=0, sha256="", 
                 atomic_write_json(meta, {"site": site, "version_id": vid, "expected_size": expected_size, "received": part.stat().st_size if part.exists() else 0})
             except OSError:
                 pass
+            if cancelled():
+                clean_cancel()
             if attempt == TRIES - 1:
                 raise RuntimeError(redact_token(f"Civitai download failed after {TRIES} attempts: {last_err}", token))
-            time.sleep(min(wait_s, 2.0) if not last_err.startswith("HTTP 429") else wait_s)
+            _cancellable_sleep(min(wait_s, 2.0) if not last_err.startswith("HTTP 429") else min(wait_s, 30.0), cancel_event=cancel_event)
 
         digest = sha256_file(part)
         actual_size = part.stat().st_size
@@ -1025,7 +1185,7 @@ def download_civitai(dest, version_id, site, token, expected_size=0, sha256="", 
             with lock:
                 return _run_locked()
         return _run_locked()
-    except (DownloadAuthError, PermissionError, VolumeFullError):
+    except (DownloadAuthError, PermissionError, VolumeFullError, DownloadCancelled):
         raise
     except Exception as e:
         raise RuntimeError(redact_token(str(e) or type(e).__name__, token)) from None

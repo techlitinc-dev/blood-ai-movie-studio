@@ -126,6 +126,18 @@ test "H3 Image catalog entry, terms routes and settings patch roundtrip" {
         let t_ok_now = h3_image_terms_accepted()?
         assert acc_st.terms_accepted && acc_st.terms_version == "2026-12-30" && t_ok_now
 
+        put_kv("h3_image_terms_version", "2026-01-01-stale")?
+        assert !h3_image_terms_accepted()?
+        let stale_st = h3_image_status_view()?
+        assert !stale_st.terms_accepted && stale_st.terms_version == "2026-12-30"
+
+        let acc_custom = http.call(.Post, "/api/v1/h3-image/terms", "Content-Type: application/json", "{\"accept\":true,\"version\":\"client-supplied-old-version\"}")
+        assert acc_custom.status == 200u16
+        assert h3_image_terms_accepted()?
+        assert get_kv("h3_image_terms_version")? == "2026-12-30"
+        let acc_custom_st = jdec<H3ImageStatus>(h3t_body_str(acc_custom))?
+        assert acc_custom_st.terms_accepted && acc_custom_st.terms_version == "2026-12-30"
+
         let patched = update_settings_patch(SettingsPatchBody { runpod_key: "rp_h3_key_x", runpod_h3_ep: "h3_ep_abc", runpod_img_ep: "img_ep_fallback" })?
         let pv = jdec<PublicSettings>(patched)?
         assert pv.runpod_h3_ep == "h3_ep_abc" && pv.has_runpod
@@ -239,7 +251,7 @@ test "H3 Image stubbed submit/poll/ingest with two refs, snapped dims and GPU co
         assert g1.status == "succeeded" && g1.provider_job_id == "h3job1" && g1.error.is_empty()
         assert g1.width == 2720 && g1.height == 1536
         let t1 = get_take_by_id(g1.take_id)?
-        assert t1.status == "succeeded" && t1.asset_path.starts_with("/media/h3img_") && t1.asset_path.ends_with(".png")
+        assert t1.status == "succeeded" && (t1.asset_path.starts_with("/media/h3img_") || t1.asset_path.starts_with("/media/projects/")) && t1.asset_path.ends_with(".png")
         assert t1.thumb_path.ends_with("_thumb.jpg")
         assert t1.cost_cents == 3
         let d1 = local_path_from_url(t1.asset_path)

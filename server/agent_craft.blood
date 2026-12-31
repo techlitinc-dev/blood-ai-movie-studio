@@ -152,15 +152,21 @@ pub fn lens_turn(project_id: str, scene_id: str, t: str, meta: AgentMeta) -> Tur
 
 pub fn creative_answer_turn(project_id: str, persona: str, text: str, scene_id: str, meta: AgentMeta, ctx_node_ids: [str]) -> TurnOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let keys = load_gen_keys()?
+    if keys.llm_mode == "ai_only" && keys.llm_key.trim().is_empty() {
+        fail api_err(400, "llm_key_required", "LLM mode is AI only — add an LLM API key in Settings or change LLM mode to Auto / Local only")
+    }
+    if !keys.llm_key.is_empty() && keys.llm_mode != "local_only" {
+        return run_llm_agent_loop(project_id, persona, text, scene_id, meta, keys, ctx_node_ids)?
+    }
+    creative_answer_local_turn(project_id, text, scene_id, meta)?
+}
+
+priv fn creative_answer_local_turn(project_id: str, text: str, scene_id: str, meta: AgentMeta) -> TurnOut needs { sql.Db } fails { ApiError } {
     let sc = get_scene(scene_id)?
     let chars = list_characters(project_id)?
     let char_names: Vec<str> = Vec.new()
     for c in chars { char_names.push(c.name.clone()) }
     let names_join = if char_names.len() > 0 { std.text.join(char_names, ", ") } else { "unassigned cast" }
-
-    if !keys.llm_key.is_empty() && keys.llm_mode != "local_only" {
-        return run_llm_agent_loop(project_id, persona, text, scene_id, meta, keys, ctx_node_ids)?
-    }
 
     let mut_m = meta.clone()
     mut_m.links = craft_link("canvas", scene_id.clone(), "Open Scene Canvas")

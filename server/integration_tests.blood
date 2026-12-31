@@ -122,6 +122,7 @@ test "manual approval stages frames and partial approve renders only checked loc
     provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
         run_migrations()?
         let p = setup_test_film("Partial Approve Film", "manual")?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "test_partial_approve_rk" })?
         let acts = list_acts(p.id)?
         let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. QUAY - NIGHT" }, Vec.new())?
         let shots = plan_shots_for_scene_full(sc.id, "lean")?
@@ -138,7 +139,7 @@ test "manual approval stages frames and partial approve renders only checked loc
         }
         assert shot_card_count == shots.len()
 
-        let items = [StageItemIn { kind: "frame", shot_id: shots[0].id.clone(), scene_id: sc.id.clone(), place_node: true }, StageItemIn { kind: "frame", shot_id: shots[1].id.clone(), scene_id: sc.id.clone(), place_node: true }]
+        let items = [StageItemIn { kind: "frame", shot_id: shots[0].id.clone(), scene_id: sc.id.clone(), model: "black-forest-labs-flux-1-schnell", provider: "runpod", place_node: true }, StageItemIn { kind: "frame", shot_id: shots[1].id.clone(), scene_id: sc.id.clone(), model: "black-forest-labs-flux-1-schnell", provider: "runpod", place_node: true }]
         let st = stage_items_full(p.id, items, "")?
         assert st.approval_id != ""
         let av0 = get_approval_view(st.approval_id)?

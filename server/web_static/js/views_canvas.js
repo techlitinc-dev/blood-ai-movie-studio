@@ -13,14 +13,14 @@ import {
   runBatchesByCanvas, undoCanvasLocal, toastWithUndo, openColorRowAt, copyText, copyImageToClipboard,
   downloadNodeAsset, handleStageResult, stageItems, runGenById, retryNodeGen, extractFrameFromNode,
   openCharacterModalSafe, openShotTakesSafe, openShotDetailsSafe, openPlanModalSafe, svgIconRaw,
-  SVG_CURSOR, SVG_SECTION, SVG_LABEL, SVG_BUBBLE, resolveImageSrc, resolveVideoSrc, imageUrlForNode, isCanvasSurfaceTab,
+  SVG_CURSOR, SVG_SECTION, SVG_LABEL, SVG_BUBBLE, resolveImageSrc, resolveVideoSrc, imageUrlForNode, isCanvasSurfaceTab, toLocalNodeXY,
 } from './cv_util.js';
 import {
   initImageStudioPanel, openImagePanel, closeImagePanel, isImagePanelOpen, imagePanelAnchorId, positionImagePanel,
   addRefsToImagePanel, syncImagePanelWiredRefs,
 } from './cv_imgpanel.js';
 import { openVideoGuide } from './video_guide.js';
-import { openStageSceneEditor, createStageSceneOnCanvas } from './stage3d_overlay.js';
+import { openStageSceneEditor, createStageSceneOnCanvas as createStageSceneOnCanvasRaw } from './stage3d_overlay.js';
 import { openSendToSceneModal, buildReusePayloadsFromNodes, saveTakeIdToProjectAssets } from './scene_reuse.js';
 import { openVideoPanelForNode, openVideoGenSettings, openVideoPromptModal, isVideoPanelOpen, closeVideoPanel, retryVideoGenNoAudio, openCompareForVariants, findAbcVariantGroup, estimateVideoUnitMicros } from './cv_video_panel.js';
 import { formatMoneyMicros } from './cv_image_studio.js';
@@ -31,7 +31,7 @@ import {
   createImagePlaceholderAndOpenPanel, openSmartSettingsForNode, actionEditMerge, actionAdjustColor,
   actionInpaint, actionRemoveBg, actionChangeStyle, actionChangeAngle, actionCharacterRef, actionUpscale,
   actionSaveAsStyle, folderMenuItemsForNode, showFolderMenuForNode, openAddToStoryboardModal, addImageToTimeline, isCanvasImageRefNode,
-  openCompareForNodes, openCompareRelatedForNode,
+  openCompareForNodes, openCompareRelatedForNode, attachCanvasItemToShot, pickShotForProject,
 } from './cv_imgactions.js';
 import {
   syncNodesDom, syncHandles, syncMediaPositions, cleanupMediaPools, flushAllNoteSaves,
@@ -70,13 +70,31 @@ function defaultCanvasId() {
   return b && b.canvas ? b.canvas.id : '';
 }
 
+async function createStageSceneOnCanvas(opts = {}) {
+  const b = opts.sceneId ? CV.bundles.find(x => x.scene && x.scene.id === opts.sceneId) : null;
+  const cid = opts.canvasId || (b && b.canvas && b.canvas.id) || defaultCanvasId() || '';
+  const rawX = opts.x !== undefined ? opts.x : 120;
+  const rawY = opts.y !== undefined ? opts.y : 120;
+  const loc = toLocalNodeXY(cid, rawX, rawY);
+  return createStageSceneOnCanvasRaw(Object.assign({}, opts, { canvasId: cid, x: loc.x, y: loc.y }));
+}
+
 // ---------------- Index & data loading ----------------
 
 function rebuildIndex() {
   const nodes = new Map(), edges = new Map(), shots = new Map(), takes = new Map(), extras = new Map(), takeExtras = new Map(), stageScenes = new Map();
+  if (!CV._nodeRawXY) CV._nodeRawXY = new Map();
+  if (!(CV._sceneMergeOffsets instanceof Map) || CV.bundles.length <= 1) CV._sceneMergeOffsets = new Map();
+  const nodeCanvasIds = new Map();
   for (const b of CV.bundles) {
     const d = b.data || {};
-    for (const n of (d.nodes || [])) if (n && n.id && !nodes.has(n.id)) nodes.set(n.id, n);
+    for (const n of (d.nodes || [])) {
+      if (n && n.id) {
+        nodeCanvasIds.set(n.id, n.canvas_id || (b.canvas && b.canvas.id) || '');
+        if (!CV._nodeRawXY.has(n.id)) CV._nodeRawXY.set(n.id, { x: n.x, y: n.y });
+      }
+      if (n && n.id && !nodes.has(n.id)) nodes.set(n.id, n);
+    }
     for (const e of (d.edges || [])) if (e && e.id && !edges.has(e.id)) edges.set(e.id, e);
     for (const sv of (d.shots || [])) if (sv && sv.row && sv.row.id && !shots.has(sv.row.id)) shots.set(sv.row.id, sv);
     for (const t of (d.takes || [])) if (t && t.id && !takes.has(t.id)) takes.set(t.id, t);
@@ -91,6 +109,15 @@ function rebuildIndex() {
       const cur = takes.get(t.id);
       if (!cur.asset_path && t.asset_path) takes.set(t.id, t);
     } else takes.set(t.id, t);
+  }
+  if (CV._sceneMergeOffsets.size) {
+    for (const [id, n] of Array.from(nodes.entries())) {
+      const cid = n.canvas_id || nodeCanvasIds.get(id) || '';
+      const off = CV._sceneMergeOffsets.get(cid);
+      if (!off || (!off.dx && !off.dy)) continue;
+      const raw = CV._nodeRawXY.get(id) || { x: n.x, y: n.y };
+      nodes.set(id, Object.assign({}, n, { x: raw.x + Number(off.dx || 0), y: raw.y + Number(off.dy || 0) }));
+    }
   }
   CV.nodes = nodes;
   CV.allNodes = Array.from(nodes.values());
@@ -162,8 +189,97 @@ function mergeGensList(a, b) {
 
 let loadSeq = 0;
 let lastScopeCapKey = '';
+let pendingShotLinkInflight = false;
+
+function computeSceneMergeOffsets(bundles, multiScope) {
+  const offsets = new Map();
+  if (!multiScope || !bundles || bundles.length <= 1) return offsets;
+  const primary = bundles.find(b => b.scene && b.scene.id === S.activeSceneId) || bundles[0];
+  const ordered = [primary, ...bundles.filter(b => b !== primary)];
+  const boxes = ordered.map(b => {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const n of ((b.data && b.data.nodes) || [])) {
+      if (!n) continue;
+      const w = Number(n.w) || 300, h = Number(n.h) || 210;
+      if (n.x < minX) minX = n.x;
+      if (n.y < minY) minY = n.y;
+      if (n.x + w > maxX) maxX = n.x + w;
+      if (n.y + h > maxY) maxY = n.y + h;
+    }
+    if (!Number.isFinite(minX)) { minX = 0; minY = 0; maxX = 900; maxY = 600; }
+    return { minX, minY, maxX, maxY, w: Math.max(800, maxX - minX), h: Math.max(480, maxY - minY) };
+  });
+  let colW = 0, rowH = 0;
+  for (const bx of boxes) { colW = Math.max(colW, bx.w); rowH = Math.max(rowH, bx.h); }
+  const anchorX = boxes[0].minX, anchorY = boxes[0].minY;
+  const pcid = primary.canvas && primary.canvas.id;
+  if (pcid) offsets.set(pcid, { dx: 0, dy: 0 });
+  for (let j = 1; j < ordered.length; j++) {
+    const slot = j;
+    const slotLeft = anchorX + (slot % 2) * (colW + 240);
+    const slotTop = anchorY + Math.floor(slot / 2) * (rowH + 240);
+    const bx = boxes[j];
+    const cid = ordered[j].canvas && ordered[j].canvas.id;
+    if (cid) offsets.set(cid, { dx: slotLeft - bx.minX, dy: slotTop - bx.minY });
+  }
+  return offsets;
+}
+
+async function consumePendingCanvasShotLink() {
+  if (pendingShotLinkInflight || !isCanvasSurfaceTab() || !document.getElementById('cv-world')) return false;
+  let raw = '';
+  try { raw = sessionStorage.getItem('flick:canvas-shot-pending') || ''; } catch {}
+  if (!raw) return false;
+  let d = null;
+  try { d = JSON.parse(raw); } catch {}
+  try { sessionStorage.removeItem('flick:canvas-shot-pending'); } catch {}
+  if (!d || (!d.nodeId && !d.shotId)) return false;
+  pendingShotLinkInflight = true;
+  try {
+    if (d.sceneId && !CV.bundles.some(b => b.scene && b.scene.id === d.sceneId) && cvFilters().sceneMode === 'active') {
+      S.activeSceneId = d.sceneId;
+      await loadCanvasData({ quiet: true });
+    }
+    let targetId = '';
+    if (d.nodeId && CV.nodes.has(d.nodeId)) targetId = d.nodeId;
+    if (!targetId && d.shotId) {
+      const found = Array.from(CV.nodes.values()).find(n => n.kind === 'shot_card' && n.ref_id === d.shotId);
+      if (found) targetId = found.id;
+    }
+    if (!targetId && d.shotId) {
+      const bundle = CV.bundles.find(b => b.scene && b.scene.id === (d.sceneId || S.activeSceneId)) || CV.bundles[0];
+      const targetCid = (bundle && bundle.canvas && bundle.canvas.id) || defaultCanvasId();
+      const sv = CV.shots.get(d.shotId);
+      const sr = sv ? (sv.row || sv) : null;
+      const vc = viewportCenterWorld();
+      targetId = await createNodeOfKind('shot_card', vc, {
+        refId: d.shotId, canvasId: targetCid, w: 320, h: 290, center: true, edit: false, parentId: '',
+        title: sr && sr.shot_number !== undefined ? `Shot ${sr.shot_number}` : 'Shot',
+      });
+      if (targetId) await loadCanvasData({ quiet: true });
+    }
+    if (!targetId && d.shotId) {
+      const late = Array.from(CV.nodes.values()).find(n => n.kind === 'shot_card' && n.ref_id === d.shotId);
+      if (late) targetId = late.id;
+    }
+    if (targetId) {
+      const tf = cvFilters(); tf.query = ''; tf.shotStatus = ''; tf.sizeFilter = '';
+      focusNodeById(targetId, true); syncAll();
+      return true;
+    }
+    if (d.shotId) toast('Could not place shot card on this canvas', true);
+    return false;
+  } catch (err) {
+    toast((err && err.message) || 'Could not focus linked shot', true, 4600);
+    return false;
+  } finally {
+    pendingShotLinkInflight = false;
+  }
+}
 
 async function loadDesignBoardCanvasData(opts, seq) {
+  CV._sceneMergeOffsets = new Map();
+  CV._nodeRawXY = new Map();
   const ctx = S.designBoardCtx;
   const f = cvFilters();
   f.shotStatus = ''; f.sizeFilter = ''; f.actId = '';
@@ -231,7 +347,9 @@ export async function loadCanvasData(sceneIdOrOpts) {
     .then(r => Array.isArray(r) ? r : ((r && r.items) || []))
     .catch(() => null);
 
-  const wantAssets = !CV.assetsLoaded || !opts.quiet || (Date.now() - CV.lastAssetsFetch > 3500);
+  const hasActiveGens = (CV.gensList || []).some(g => g && ['queued', 'submitted', 'running'].includes(g.status));
+  const fullPayloadFresh = Date.now() - (CV._lastFullFetchAt || 0) < 3000;
+  const wantAssets = !CV.assetsLoaded || !opts.quiet || (Date.now() - CV.lastAssetsFetch > 3500 && !(fullPayloadFresh && !hasActiveGens));
   const assetsP = wantAssets
     ? api(`/api/v1/assets?project_id=${encodeURIComponent(S.projectId)}`).then(r => {
       reindexAssets((r && r.items) || [], (r && r.folders) || []);
@@ -267,7 +385,15 @@ export async function loadCanvasData(sceneIdOrOpts) {
   else reindexGens(mergeGensList(S.gens || [], CV.gensList));
 
   // Ensure scene_id present on nodes (backend sets it on NodeRow)
+  CV._sceneMergeOffsets = computeSceneMergeOffsets(CV.bundles, multiScope);
+  CV._nodeRawXY = new Map();
+  for (const b of CV.bundles) {
+    for (const n of ((b.data && b.data.nodes) || [])) {
+      if (n && n.id && !CV._nodeRawXY.has(n.id)) CV._nodeRawXY.set(n.id, { x: n.x, y: n.y });
+    }
+  }
   rebuildIndex();
+  CV._lastFullFetchAt = Date.now();
 
   // Initial camera from primary canvas DB cam_* once per scene context
   const primary = CV.bundles.find(b => b.scene && b.scene.id === S.activeSceneId) || CV.bundles[0];
@@ -281,6 +407,7 @@ export async function loadCanvasData(sceneIdOrOpts) {
 
   // Lazily fetch location plates for visible location cards
   ensureLocationPlatesLoaded();
+  if (!opts.quiet) requestAnimationFrame(() => { consumePendingCanvasShotLink().catch(() => {}); });
   return S.canvasData;
 }
 
@@ -859,6 +986,7 @@ function designBoardFilterBarHtml(ctx) {
     <select class="cv-filter-sel" id="cv-design-board-sel" title="Switch board" data-stop-drag="1">${designBoardOptionsHtml(ctx.boardId)}</select>
     <button type="button" class="cv-top-btn" id="cv-design-add-entity" title="Add a Character, Prop or Location bible card node">${icon('users', 13)} Entity card</button>
     <button type="button" class="cv-top-btn" id="cv-design-sketch-btn" title="Draw a sketch and place it on this board">${icon('pen', 13)} Sketch</button>
+    ${ctx.kind === 'character' ? `<button type="button" class="cv-top-btn" id="cv-design-3panel-btn" title="Generate a 3-panel character sheet for any character from body and face references, with optional costume and prop images">${icon('users', 13)} 3-Panel Sheet</button>` : ''}
     ${ctx.kind === 'character' ? `<button type="button" class="cv-top-btn" id="cv-design-gnm-btn" title="Open GNM 3D Expression Studio for character expression references">${icon('spark', 13)} GNM Expressions</button>` : ''}
     <button type="button" class="cv-top-btn" id="cv-design-sb-import-btn" title="Import a .storyboarder project folder onto this board">${icon('upload', 13)} Import SB</button>
     <input class="cv-filter-input" id="cv-f-query" placeholder="Search cards" title="Search cards by text or prompt" value="${esc(cvFilters().query || '')}" />
@@ -1166,6 +1294,7 @@ export async function renderSceneCanvasView(targetHost = null) {
     CV._loading = false;
     applyCamera({ noSave: true });
     syncAll();
+    await consumePendingCanvasShotLink();
     return;
   }
 
@@ -1215,6 +1344,7 @@ export async function renderSceneCanvasView(targetHost = null) {
   }
   applyCamera({ noSave: true });
   syncAll();
+  await consumePendingCanvasShotLink();
 }
 
 function optsFreshFilter() {
@@ -1223,10 +1353,11 @@ function optsFreshFilter() {
 
 // ---------------- Geometry helpers for moves, marquee, sections ----------------
 
-function findSectionAtPoint(wx, wy, excludeIds = null, mustUnlocked = true) {
+function findSectionAtPoint(wx, wy, excludeIds = null, mustUnlocked = true, canvasId = '') {
   let best = null, bestArea = Infinity;
   for (const n of CV.nodes.values()) {
     if (n.kind !== 'section') continue;
+    if (canvasId && n.canvas_id !== canvasId) continue;
     if (excludeIds && excludeIds.has(n.id)) continue;
     if (mustUnlocked && Number(n.locked) === 1) continue;
     if (isHiddenByCollapse(n)) continue;
@@ -1340,12 +1471,13 @@ async function createNodeOfKind(kind, worldPos, opts = {}) {
   let w = opts.w, h = opts.h;
   if (kind === 'section') { w = w || 640; h = h || 420; }
   else if (kind === 'text_label') { w = w || 280; h = h || 64; }
+  else if (kind === 'shot_card') { w = w || 320; h = h || 290; }
   else { w = w || 300; h = h || 210; }
   const x = worldPos ? worldPos.x - (opts.center === false ? 0 : w / 2) : viewportCenterWorld().x - w / 2;
   const y = worldPos ? worldPos.y - (opts.center === false ? 0 : h / 2) : viewportCenterWorld().y - h / 2;
   let parentId = opts.parentId !== undefined ? opts.parentId : '';
-  if (!parentId && kind !== 'section') {
-    const sec = findSectionAtPoint(x + w / 2, y + h / 2);
+  if (!parentId && kind !== 'section' && opts.parentId === undefined) {
+    const sec = findSectionAtPoint(x + w / 2, y + h / 2, null, true, canvasId);
     if (sec) parentId = sec.id;
   }
   const body = opts.body !== undefined ? opts.body : (kind === 'text_label' ? 'Text' : '');
@@ -1631,8 +1763,9 @@ async function handleFilesUpload(fileList, worldPoint, opts = {}) {
       const startX = (worldPoint ? worldPoint.x : viewportCenterWorld().x) - 170;
       const startY = (worldPoint ? worldPoint.y : viewportCenterWorld().y) - 110;
       const px = startX + col * 400, py = startY + row * 340;
+      const localPos = toLocalNodeXY(canvasId, px, py);
       const node = await api('/api/v1/assets/place-on-canvas', 'POST', {
-        canvas_id: canvasId, asset_id: asset.id, x: Math.round(px), y: Math.round(py), title: f.name,
+        canvas_id: canvasId, asset_id: asset.id, x: Math.round(localPos.x), y: Math.round(localPos.y), title: f.name,
       });
       placed.push({ node, asset });
     } catch (e) {
@@ -1647,12 +1780,13 @@ async function handleFilesUpload(fileList, worldPoint, opts = {}) {
 
   // Compute proper aspect-fit card heights and section wrap in ONE batch per canvas
   const nw = placed[0].node.canvas_id || canvasId;
+  const nwOff = (CV._sceneMergeOffsets && CV._sceneMergeOffsets.get(nw)) || { dx: 0, dy: 0 };
   const gnAttach = opts.attachToGenId ? CV.nodes.get(opts.attachToGenId) : null;
   const ops = [];
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   let attachImgCount = 0;
   placed.forEach(({ node, asset }) => {
-    const live = CV.nodes.get(node.id) || node;
+    const live = CV.nodes.get(node.id) || Object.assign({}, node, { x: Number(node.x || 0) + Number(nwOff.dx || 0), y: Number(node.y || 0) + Number(nwOff.dy || 0) });
     let w = live.w || 360, h = live.h || 260;
     if (asset.kind === 'audio') { w = 380; h = 150; }
     else {
@@ -2151,7 +2285,177 @@ async function addVideoToTimelineAction(n, t) {
   } catch (e) { toast(e.message || 'Could not add video to timeline', true, 5000); }
 }
 
+function updateShotViewLocalCache(updated, shotId) {
+  if (!updated || !shotId) return null;
+  const prev = CV.shots.get(shotId) || null;
+  const nextSv = updated.row ? updated : (prev ? Object.assign({}, prev, { row: Object.assign({}, prev.row || prev, updated) }) : null);
+  if (!nextSv) return null;
+  CV.shots.set(shotId, nextSv);
+  for (const b of CV.bundles || []) {
+    const list = (b.data && b.data.shots) || [];
+    const idx = list.findIndex(x => x && (x.row || x).id === shotId);
+    if (idx >= 0) list[idx] = nextSv;
+  }
+  if (Array.isArray(S.sbShots)) {
+    const s = S.sbShots.find(x => x && x.row && x.row.id === shotId);
+    if (s) { const oldRow = s.row; Object.assign(s, nextSv); s.row = Object.assign({}, oldRow, nextSv.row); }
+  }
+  return nextSv;
+}
+
+async function handleShotCardQuickAction(act, shotId, nodeId) {
+  if (!shotId) { toast('This shot card has no shot ID', true); return; }
+  const n = CV.nodes.get(nodeId || '') || Array.from(CV.nodes.values()).find(x => x.kind === 'shot_card' && x.ref_id === shotId) || null;
+  const sv = CV.shots.get(shotId) || null;
+  const r = sv ? (sv.row || sv) : null;
+  const sceneId = (r && r.scene_id) || (n && n.scene_id) || S.activeSceneId || '';
+  try {
+    if (act === 'frame' || act === 'video') {
+      const m = await import('./sb_stage.js');
+      const title = act === 'video' ? 'Generate video for shot' : 'Generate frame for shot';
+      await m.stageItemsModal([{ kind: act, shot_id: shotId, scene_id: sceneId }], title);
+    } else if (act === 'takes') {
+      const m = await import('./views_storyboard.js');
+      await m.openTakesModal(shotId);
+    } else if (act === 'details') {
+      const m = await import('./views_storyboard.js');
+      await m.openShotDetailsModal(shotId);
+    }
+  } catch (err) { toast((err && err.message) || 'Could not open shot action', true, 4800); }
+}
+
+async function useTakeInShotDirect(shotId, t, kind) {
+  if (!shotId || !t || !t.id) return;
+  try {
+    const updated = await api(`/api/v1/shots/${encodeURIComponent(shotId)}/select-take`, 'POST', { kind, take_id: t.id, lock: true, reassign: false });
+    updateShotViewLocalCache(updated, shotId);
+    for (const ct of CV.takes.values()) {
+      if (ct && ct.shot_id === shotId && (kind === 'video' ? ct.kind === 'video' : ct.kind !== 'video')) ct.in_use = ct.id === t.id ? 1 : 0;
+    }
+    t.in_use = 1;
+    S.sbLoadedOnce = false;
+    await loadCanvasData({ quiet: true });
+    syncAll();
+    toast(`Take selected in shot and locked`);
+  } catch (err) { toast((err && err.message) || 'Could not select take in shot', true, 5200); }
+}
+
+function takeShotContextMenuItems(n, t, isVid) {
+  if (!n || !t || t._synth || !t.id || (n.kind !== 'gen_frame' && n.kind !== 'gen_video')) return [];
+  const kind = isVid || t.kind === 'video' ? 'video' : 'frame';
+  const sid = t.shot_id || '';
+  const items = [];
+  if (sid) {
+    const sv = CV.shots.get(sid) || null;
+    const r = sv ? (sv.row || sv) : null;
+    const shotLabel = r && r.shot_number !== undefined && r.shot_number !== '' ? `Shot ${r.shot_number}` : 'shot';
+    const ptr = r ? (kind === 'video' ? (r.video_take_id || '') : (r.frame_take_id || '')) : '';
+    const alreadySel = ptr ? ptr === t.id : !!(t.in_use === 1 || t.in_use === true);
+    items.push({
+      label: `Use take in ${shotLabel}`, icon: 'check', active: alreadySel, disabled: alreadySel,
+      subtitle: alreadySel ? 'Already selected in this shot' : 'Select & lock on this shot (also syncs timeline)',
+      action: () => useTakeInShotDirect(sid, t, kind),
+    });
+  }
+  items.push({
+    label: sid ? 'Use in another shot…' : 'Attach to shot…', icon: 'link',
+    subtitle: 'Pick from every shot in the project — links this take in place',
+    action: () => attachCanvasItemToShot({ nodeId: n.id, takeId: t.id, isVideo: kind === 'video' }),
+  });
+  if (sid) {
+    const sv = CV.shots.get(sid) || null;
+    const r = sv ? (sv.row || sv) : null;
+    const shotSceneId = (r && r.scene_id) || n.scene_id || S.activeSceneId || '';
+    items.push({ label: 'Open in Shot (Takes)…', icon: 'film', action: () => openShotTakesSafe(sid) });
+    items.push({
+      label: 'Open Shot in Storyboard', icon: 'board',
+      action: () => { import('./scene_links.js').then(m => m.openSceneInStoryboard(shotSceneId, sid)).catch(e => toast(e.message || 'Could not open Storyboard', true)); },
+    });
+    items.push({
+      label: 'Show Shot Card', icon: 'compass',
+      action: () => {
+        const scn = Array.from(CV.nodes.values()).find(x => x.kind === 'shot_card' && x.ref_id === sid);
+        if (scn) { focusNodeById(scn.id, true); syncAll(); }
+        else toast('Shot card is not on the current canvas — add it with + → Shot card…', true, 4200);
+      },
+    });
+    items.push({
+      label: 'Detach from Shot', icon: 'x', subtitle: 'Keep the take card; unlink it from this shot',
+      action: async () => {
+        try {
+          await api(`/api/v1/takes/${encodeURIComponent(t.id)}/detach`, 'POST');
+          t.shot_id = ''; t.in_use = 0;
+          S.sbLoadedOnce = false;
+          await loadCanvasData({ quiet: true });
+          syncAll();
+          toast('Take detached from shot');
+        } catch (err) { toast((err && err.message) || 'Could not detach take', true, 4800); }
+      },
+    });
+  }
+  items.push({ divider: true });
+  return items;
+}
+
+function openShotCardPickerAt(wpt) {
+  const worldPt = wpt || viewportCenterWorld();
+  return pickShotForProject(async sv => {
+    const r = sv.row || sv;
+    if (!r || !r.id) return false;
+    const existing = Array.from(CV.nodes.values()).find(n => n.kind === 'shot_card' && n.ref_id === r.id);
+    if (existing) {
+      focusNodeById(existing.id, true); syncAll();
+      toast('Shot card is already on this canvas');
+      return true;
+    }
+    const canvasId = defaultCanvasId();
+    const id = await createNodeOfKind('shot_card', worldPt, {
+      refId: r.id, canvasId, w: 320, h: 290, edit: false, parentId: '',
+      title: `Shot ${r.shot_number ?? ''}`.trim(),
+    });
+    if (!id) return false;
+    await loadCanvasData({ quiet: true });
+    const fresh = CV.nodes.get(id) || Array.from(CV.nodes.values()).find(n => n.kind === 'shot_card' && n.ref_id === r.id);
+    if (fresh) focusNodeById(fresh.id, true);
+    syncAll();
+    toast('Shot card added');
+    return true;
+  }, { title: 'Add shot card', subtitle: 'Place a linked shot card on this canvas', currentShotId: '' });
+}
+
+async function restoreMissingShotCards() {
+  if (!S.activeSceneId || S.designBoardCtx) { toast('Open a scene canvas to restore its shot cards', true); return; }
+  let list = [];
+  try {
+    const r = await api(`/api/v1/scenes/${encodeURIComponent(S.activeSceneId)}/shots`);
+    list = Array.isArray(r) ? r : ((r && r.items) || []);
+  } catch (err) { toast(err.message || 'Could not load scene shots', true); return; }
+  const have = new Set();
+  for (const n of CV.nodes.values()) if (n.kind === 'shot_card') have.add(n.ref_id);
+  const missing = list.map(sv => sv.row || sv).filter(r => r && r.id && !have.has(r.id));
+  if (!missing.length) { toast('All shot cards for this scene are already on the canvas'); return; }
+  const canvasId = defaultCanvasId();
+  const vc = viewportCenterWorld();
+  const addedIds = [];
+  const ops = missing.map((r, i) => {
+    const id = nodeUid('sc');
+    addedIds.push(id);
+    const col = i % 4, row = Math.floor(i / 4);
+    return { op: 'add', id, kind: 'shot_card', ref_id: r.id, title: `Shot ${r.shot_number ?? ''}`.trim(), body: '', x: Math.round(vc.x - 680 + col * 340), y: Math.round(vc.y - 80 + row * 305), w: 320, h: 290, parent_id: '' };
+  });
+  const res = await runBatch(canvasId, ops).catch(e => { toast(e.message || 'Could not restore shot cards', true); return null; });
+  if (!res) return;
+  await loadCanvasData({ quiet: true });
+  S.canvasSel = new Set(addedIds.filter(id => CV.nodes.has(id)));
+  syncAll();
+  toast(`Restored ${Number(res.applied || 0) || missing.length} missing shot card(s)`);
+}
+
 async function openVideoShotPickerModal(n, t) {
+  const directTake = t || (n ? takeForNode(n) : null);
+  if (n && directTake && !directTake._synth && directTake.id && (n.kind === 'gen_video' || directTake.kind === 'video')) {
+    return attachCanvasItemToShot({ nodeId: n.id, takeId: directTake.id, isVideo: true });
+  }
   let shots = [];
   try {
     const r = await api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/shots?limit=500`);
@@ -2222,16 +2526,16 @@ function videoNodeMenuChildren(n, t) {
       sceneId: n.scene_id || S.activeSceneId || '', nearNodeId: n.id, durationMs: (t && t.duration_ms) || 0,
       onDone: () => refreshCanvasViewNow(),
     }) },
-    { label: 'Edit Video', icon: TAG_IC, subtitle: 'Describe one change via Omni Reference', action: openV({ mode: 'omni', videoAction: 'edit', modelId: 'h3-pod-ref-video', provider: 'runpod_pod' }) },
+    { label: 'Edit Video', icon: TAG_IC, subtitle: 'Describe one change via Omni Reference', action: openV({ mode: 'omni', videoAction: 'edit', modelId: preferredPodWfModel(['edit_video'], 'h3-pod-ref-video'), provider: 'runpod_pod' }) },
     { label: 'Extend Video', icon: EXT_ARROWS_IC, subtitle: 'Continue with frame-chain bridge', action: openDyn('./video_actions.js', 'openExtendVideoModal', fe2VideoOpts(n, t)) },
     { label: 'Generate Sound Effects', icon: NOTE_SFX_IC, subtitle: 'Local sound mix / TTS / custom SFX', action: openDyn('./video_actions.js', 'openSfxVideoModal', fe2VideoOpts(n, t)) },
     { label: 'Upscale Video', icon: HD_IC, subtitle: 'Local ffmpeg Lanczos · Free · $0', action: openDyn('./video_actions.js', 'openUpscaleVideoModal', fe2VideoOpts(n, t)) },
-    { label: 'Motion Reference', icon: MOVE_IC, subtitle: 'Use motion in Omni Reference', action: openV({ mode: 'omni', videoAction: 'motion_ref', modelId: 'h3-pod-ref-video', provider: 'runpod_pod' }) },
+    { label: 'Motion Reference', icon: MOVE_IC, subtitle: 'Use motion in Omni Reference', action: openV({ mode: 'omni', videoAction: 'motion_ref', modelId: preferredPodWfModel(['motion_ref'], 'h3-pod-ref-video'), provider: 'runpod_pod' }) },
     { divider: true },
     { label: 'Strip sound (local ffmpeg · Free)', icon: 'audio', action: () => stripSoundOnNode(n, t) },
     { label: 'Convert to GIF (local ffmpeg)', icon: 'film', subtitle: '12 fps · 640px wide', action: () => toGifOnNode(n, t) },
     { label: 'Add to Timeline', icon: 'film', subtitle: 'Add real video clip to Main track', action: () => addVideoToTimelineAction(n, t) },
-    { label: 'Add to Storyboard', icon: 'board', subtitle: 'Create video take on a shot & select in use', action: () => openVideoShotPickerModal(n, t) },
+    { label: 'Add to Storyboard', icon: 'board', subtitle: 'Assign to an existing shot or create a new one — no file copy', action: () => openVideoShotPickerModal(n, t) },
     { label: 'Compare A/B/C takes', icon: 'grid', subtitle: '3-up comparison of variant takes', action: () => openCompareForVariants(n) },
     { divider: true },
     { label: 'Extract first frame', icon: 'film', action: () => extractFrameFromNode(n, 'first') },
@@ -2241,12 +2545,22 @@ function videoNodeMenuChildren(n, t) {
   ];
 }
 
+export function preferredPodWfModel(capNames, fallbackId, modelsList = S.models || []) {
+  const caps = Array.isArray(capNames) ? capNames : [capNames];
+  for (const m of (Array.isArray(modelsList) ? modelsList : [])) {
+    if (!m || typeof m.id !== 'string' || !m.id.startsWith('podwf_') || m.kind !== 'video') continue;
+    if (m.available === false || m.enabled === false || Number(m.enabled) === 0) continue;
+    if (caps.includes(m.wf_capability)) return m.id;
+  }
+  return fallbackId;
+}
+
 function imageNodeVideoMenuItems(n) {
   const openV = opts => () => { openVideoPanelForNode(n.id, opts).catch(err => toast(err.message || 'Could not open video panel', true)); };
   return [
     { label: 'Generate Video', icon: PLAY_TRI_IC, subtitle: 'Frame to Video settings panel', action: openV({ mode: 'frame' }) },
-    { label: 'Character Dialogue', icon: 'mic', subtitle: 'Character image + dialogue audio (≤15s)', action: openV({ mode: 'omni', videoAction: 'dialogue', modelId: 'h3-pod-ref-video', provider: 'runpod_pod' }) },
-    { label: 'Motion Reference', icon: MOVE_IC, subtitle: 'Follow action & camera from a reference video', action: openV({ mode: 'omni', videoAction: 'motion_ref', modelId: 'h3-pod-ref-video', provider: 'runpod_pod' }) },
+    { label: 'Character Dialogue', icon: 'mic', subtitle: 'Character image + dialogue audio (≤15s)', action: openV({ mode: 'omni', videoAction: 'dialogue', modelId: preferredPodWfModel(['dialogue'], 'h3-pod-ref-video'), provider: 'runpod_pod' }) },
+    { label: 'Motion Reference', icon: MOVE_IC, subtitle: 'Follow action & camera from a reference video', action: openV({ mode: 'omni', videoAction: 'motion_ref', modelId: preferredPodWfModel(['motion_ref'], 'h3-pod-ref-video'), provider: 'runpod_pod' }) },
     { divider: true },
     { label: 'Studio Motion Clip (Local MP4)', icon: 'video', subtitle: 'Free · offline silent motion preview', action: () => stageAnimateVariant(n, 'studio_animatic', 'local') },
     { label: 'Wire as start_frame reference', icon: 'link', action: () => armWireWithRole(n.id, 'start_frame') },
@@ -2291,6 +2605,21 @@ function openNodeContextMenu(x, y, n) {
   }
   if (['image_ref', 'gen_frame', 'gen_image', 'video_ref', 'gen_video', 'audio_ref', 'gen_audio'].includes(n.kind)) {
     const mediaTargets = (targets || [n]).filter(x => x && ['image_ref', 'gen_frame', 'gen_image', 'video_ref', 'gen_video', 'audio_ref', 'gen_audio'].includes(x.kind));
+    const sheetImageTargets = mediaTargets.filter(x => ['image_ref', 'gen_frame', 'gen_image'].includes(x.kind)).slice().sort((a, b) => (a.x - b.x) || (a.y - b.y));
+    if (sheetImageTargets.length) {
+      items.push({
+        label: sheetImageTargets.length > 1 ? '3-Panel character sheet from first 2 cards…' : '3-Panel character sheet…',
+        icon: 'users',
+        subtitle: sheetImageTargets.length > 1 ? 'Leftmost = Image 1 body, 2nd = Image 2 face · costume/props optional' : 'Body & face refs for any character · optional costume & props',
+        action: () => {
+          import('./character_sheet_workflow.js').then(m => m.openThreePanelSheetModal({
+            selectedNodeIds: sheetImageTargets.slice(0, 2).map(x => x.id),
+            sceneId: S.designBoardCtx && S.designBoardCtx.boardId ? `board:${S.designBoardCtx.boardId}` : (n.scene_id || S.activeSceneId || ''),
+            placeAnchorId: sheetImageTargets[0].id,
+          })).catch(e => toast(e.message || 'Could not open 3-panel sheet workflow', true));
+        },
+      });
+    }
     items.push({ label: mediaTargets.length > 1 ? `Send ${mediaTargets.length} items to board…` : 'Send to board (Character / Props / Mood)…', icon: 'layers',
       action: () => { const list = mediaTargets.length ? mediaTargets : [n]; import('./views_boards.js').then(m => m.openSendToBoardModalFromSceneNodes(list)).catch(e => toast(e.message || 'Could not open board picker', true)); } });
     items.push({
@@ -2345,6 +2674,9 @@ function openNodeContextMenu(x, y, n) {
     items.push({ label: `Compare selected (${selImgTargets.length})`, icon: 'grid', action: () => openCompareForNodes(selImgTargets) });
   }
   items.push({ divider: true });
+
+  const takeShotItems = takeShotContextMenuItems(n, t, isVid);
+  if (takeShotItems.length) items.push(...takeShotItems);
 
   if (n.kind === 'shot_card') {
     items.push({ label: 'Open Takes', icon: 'film', action: () => openTakesModal(n.ref_id) });
@@ -2609,9 +2941,15 @@ function openCanvasContextMenu(x, y, wpt) {
     { label: 'Text Note', icon: 'type', hint: 'T', action: () => createNodeOfKind('text_note', { x: wpt.x + 150, y: wpt.y + 105 }, { center: true }) },
     { label: 'Text Label', icon: 'type', hint: 'Plain T', action: () => createNodeOfKind('text_label', wpt, { center: true }) },
     { label: 'Section', icon: 'layers', hint: 'S', action: () => createNodeOfKind('section', wpt) },
+    { label: 'Shot card…', icon: 'film', subtitle: 'Place a shot from any scene as a card', action: () => openShotCardPickerAt(wpt) },
+    ...(!S.designBoardCtx ? [{ label: 'Restore missing shot cards', icon: 'layers', subtitle: 'Add shot cards for scene shots missing from this canvas', action: () => restoreMissingShotCards() }] : []),
     { divider: true },
     { label: 'Upload files…', icon: 'image', subtitle: 'Image, video or audio', action: () => triggerUploadPicker() },
     { label: 'Generate Image', icon: 'spark', action: () => createImagePlaceholderAndOpenPanel(S.designBoardCtx ? { world: { x: wpt.x, y: wpt.y - 120 }, canvasId: defaultCanvasId() } : { world: { x: wpt.x, y: wpt.y - 120 } }) },
+    { label: '3-Panel Character Sheet…', icon: 'users', subtitle: 'Body & face refs · optional costume & props', action: () => {
+      const sceneId = S.designBoardCtx && S.designBoardCtx.boardId ? `board:${S.designBoardCtx.boardId}` : (S.activeSceneId || '');
+      import('./character_sheet_workflow.js').then(m => m.openThreePanelSheetModal({ sceneId, canvasId: defaultCanvasId() })).catch(e => toast(e.message || 'Could not open 3-panel sheet workflow', true));
+    } },
     { label: 'Generate Video', icon: 'video', action: () => openVideoPromptModal(S.designBoardCtx ? { canvasId: defaultCanvasId(), sceneId: S.designBoardCtx.sceneKey || '', world: { x: wpt.x, y: wpt.y } } : { world: { x: wpt.x, y: wpt.y } }) },
     { label: 'New 3D Stage scene', icon: 'grid', subtitle: '3D blocking, cameras & motion takes', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: S.activeSceneId, canvasId: defaultCanvasId(), name: '3D Scene', x: wpt.x, y: wpt.y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) },
   ];
@@ -3100,6 +3438,7 @@ function openPlusMenu(btn) {
     { label: 'Import ComfyUI workflow…', icon: 'layers', subtitle: 'Custom Pod video workflow from ComfyUI JSON', action: () => openImportWorkflowFromCanvas() },
     { label: 'Generate Emotion', icon: 'spark', subtitle: 'Performance / emotion reference video', action: () => openEmotionFromCanvas(viewportCenterWorld()) },
     { label: 'Section', icon: SVG_SECTION, hint: 'S', action: () => createNodeOfKind('section', viewportCenterWorld()) },
+    { label: 'Shot card…', icon: 'film', subtitle: 'Pick a shot from any scene', action: () => openShotCardPickerAt(viewportCenterWorld()) },
     { divider: true },
     { label: 'Assets', icon: 'folder', action: () => { const b = document.getElementById('cv-assets-btn'); if (b) b.click(); } },
     { label: 'Tidy layout', icon: 'grid', action: () => runTidy(getPrefs().tidyMode, [], { fit: true }) },
@@ -3192,7 +3531,10 @@ function bindFilterBarEvents(shell) {
   shell.addEventListener('click', async e => {
     const t = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!t) return;
-    if (t.id === 'cv-design-gnm-btn') {
+    if (t.id === 'cv-design-3panel-btn') {
+      const sceneId = S.designBoardCtx && S.designBoardCtx.boardId ? `board:${S.designBoardCtx.boardId}` : '';
+      import('./character_sheet_workflow.js').then(m => m.openThreePanelSheetModal({ sceneId, canvasId: (S.designBoardCtx && S.designBoardCtx.canvasId) || '' })).catch(e => toast(e.message || 'Could not open 3-panel sheet workflow', true));
+    } else if (t.id === 'cv-design-gnm-btn') {
       const cc = Array.from(CV.nodes.values()).find(n => n.kind === 'character_card');
       const bid = S.designBoardCtx && S.designBoardCtx.canvasId;
       import('./gnm_studio.js').then(m => m.openGnmStudio({ characterId: cc ? cc.ref_id : '', boardCanvasId: bid || defaultCanvasId() })).catch(e => toast(e.message || 'Could not open GNM Studio', true));
@@ -3282,6 +3624,8 @@ function bindShellEvents(shell) {
 
   // Rail mousedown should not bubble to ui_ext document mousedown that closes menus
   shell.addEventListener('mousedown', e => {
+    if (!(e.target instanceof Element)) return;
+    if (e.target.closest('[data-cv-shot-act]')) { e.preventDefault(); e.stopPropagation(); return; }
     if (e.target.closest('.cv-flick-rail')) e.stopPropagation();
   });
 
@@ -3290,6 +3634,12 @@ function bindShellEvents(shell) {
   shell.addEventListener('click', async e => {
     const target = e.target;
     if (!(target instanceof Element)) return;
+    const shotActBtn = target.closest('[data-cv-shot-act]');
+    if (shotActBtn) {
+      e.preventDefault(); e.stopPropagation();
+      await handleShotCardQuickAction(shotActBtn.dataset.cvShotAct || '', shotActBtn.dataset.cvShotId || '', shotActBtn.dataset.nodeId || '');
+      return;
+    }
     if (target.closest('#cv-assets-btn')) return; // assets_drawer.js owns this button via delegated listener
 
     const presetDot = target.closest('[data-note-color]');
@@ -3563,6 +3913,7 @@ function bindShellEvents(shell) {
 
 function onShellPointerDown(e) {
   if (!(e.target instanceof Element)) return;
+  if (e.target.closest('[data-cv-shot-act]')) { e.preventDefault(); e.stopPropagation(); return; }
   if (e.target.closest('.cv-assets-btn') || e.target.closest('#cv-assets-btn')) return;
 
   // Minimap click/drag to pan camera
@@ -3745,7 +4096,7 @@ function onGlobalPointerMove(e) {
     const p = CV.nodes.get(d.primaryId);
     if (p) {
       const exclude = new Set([p.id, ...descendantIds(p.id)]);
-      const sec = findSectionAtPoint(p.x + p.w / 2, p.y + p.h / 2, exclude, true);
+      const sec = findSectionAtPoint(p.x + p.w / 2, p.y + p.h / 2, exclude, true, p.canvas_id);
       d.hoverSecId = sec && sec.id !== p.parent_id ? sec.id : '';
     }
     syncMediaPositions();
@@ -3920,7 +4271,7 @@ function onGlobalPointerUp(e) {
       if (n.parent_id && movedSectionIds.has(n.parent_id) && d.ids.includes(n.parent_id)) continue;
       const excl = new Set([n.id, ...descendantIds(n.id)]);
       for (const msid of movedSectionIds) excl.add(msid);
-      const sec = findSectionAtPoint(n.x + n.w / 2, n.y + n.h / 2, excl, true);
+      const sec = findSectionAtPoint(n.x + n.w / 2, n.y + n.h / 2, excl, true, n.canvas_id);
       const targetPid = sec ? sec.id : '';
       if (targetPid !== (o.parent_id || '')) {
         n.parent_id = targetPid;
@@ -4252,6 +4603,18 @@ async function handleLocateNodeEvent(e) {
 }
 
 async function findSceneForNode(nodeId, hintSceneId, hintCanvasId) {
+  try {
+    const loc = await api('/api/v1/nodes/locate', 'POST', { node_id: nodeId || '', take_id: '' });
+    if (loc && loc.node_id) {
+      const cid = loc.canvas_id || '';
+      const p = cid ? await api(`/api/v1/canvases/${encodeURIComponent(cid)}`).catch(() => null) : null;
+      if (p) {
+        const realId = loc.node_id || nodeId;
+        const hit = (p.nodes || []).find(n => n.id === realId);
+        if (hit || !nodeId) return { sceneId: loc.scene_id || (p.canvas && p.canvas.scene_id) || hintSceneId || '', payload: p, realNodeId: realId !== nodeId ? realId : undefined };
+      }
+    }
+  } catch {}
   // Try hinted scene/canvas first
   if (hintSceneId) {
     const p = await api(`/api/v1/canvases/by-scene/${encodeURIComponent(hintSceneId)}`).catch(() => null);
@@ -4305,6 +4668,7 @@ function bindGlobalListenersOnce() {
   // Also install CV hooks & actions on every render so they always point at live functions
   CV.hooks.loadCanvasData = loadCanvasData;
   CV.hooks.syncAll = syncAll;
+  CV.hooks.syncCardDom = () => { syncNodesDom(); requestCanvasDraw(); };
   CV.hooks.rebuildIndex = rebuildIndex;
   CV.hooks.draw = requestCanvasDraw;
   CV.hooks.applyCamera = applyCamera;

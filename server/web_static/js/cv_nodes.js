@@ -23,6 +23,43 @@ const STEP_PREV_IC = svgIconRaw('<path d="M6 5v14M19 6l-9 6 9 6z"/>', 12);
 const STEP_NEXT_IC = svgIconRaw('<path d="M18 5v14M5 6l9 6-9 6z"/>', 12);
 const FULLSCREEN_IC = svgIconRaw('<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>', 11);
 
+if (typeof document !== 'undefined' && !document.getElementById('cv-shot-unified-style')) {
+  const st = document.createElement('style');
+  st.id = 'cv-shot-unified-style';
+  st.textContent = `
+    .cv-shot-acts { display:flex; gap:4px; margin-top:6px; padding:0; cursor:default; }
+    .cv-shot-acts button { flex:1; min-width:0; font-size:10.5px; font-weight:600; line-height:1.2; padding:4px 3px; border:1px solid #e5e7eb; border-radius:5px; background:#f8fafc; color:#1f2937; cursor:pointer; }
+    .cv-shot-acts button:hover { background:#eff6ff; border-color:#bfdbfe; color:#1e40af; }
+    .cv-shot-st-pill { padding:2px 7px !important; font-size:10px; font-weight:600; color:#1f2937; gap:4px; }
+    .cv-shot-meta-sub { display:flex; align-items:center; gap:5px; flex-wrap:wrap; font-size:10px; color:#4b5563; margin-top:3px; }
+    .cv-shot-lock-pill { background:#fef3c7; color:#92400e; border:1px solid #fde68a; border-radius:4px; padding:1px 5px; font-weight:600; }
+    .cv-take-shot-line { display:flex; align-items:center; gap:5px; margin-bottom:3px; }
+    .cv-take-shot-badge { display:inline-flex; align-items:center; gap:4px; font-size:10px; font-weight:600; line-height:1.2; padding:2px 6px; border-radius:4px; background:#eff6ff; color:#1e40af; border:1px solid #bfdbfe; max-width:100%; }
+    .cv-take-sel-star { color:#b45309; font-size:12px; line-height:1; }
+  `;
+  document.head.appendChild(st);
+}
+
+let takeCountCacheSource = null;
+let takeCountByShot = new Map();
+function succeededTakeCountForShot(shotId) {
+  if (takeCountCacheSource !== CV.takes) {
+    takeCountCacheSource = CV.takes;
+    takeCountByShot = new Map();
+    for (const t of CV.takes.values()) {
+      if (t && t.shot_id && t.status === 'succeeded') takeCountByShot.set(t.shot_id, (takeCountByShot.get(t.shot_id) || 0) + 1);
+    }
+  }
+  return takeCountByShot.get(shotId) || 0;
+}
+
+function selectedTakeIdForShotRow(r, kind) {
+  if (!r) return '';
+  if (kind === 'video') return r.video_take_id || '';
+  if (kind === 'sketch') return r.sketch_take_id || '';
+  return r.frame_take_id || '';
+}
+
 function isVideoUrlStr(s) {
   return /\.(mp4|webm|mov|mkv)(\?|$)/i.test(String(s || ''));
 }
@@ -152,6 +189,16 @@ function mediaCardHtml(n) {
 
   if (draft) boxInner += `<span class="cv-draft-badge">Draft</span>`;
   if (t && t.in_use) boxInner += `<span class="cv-inuse-badge">In cut</span>`;
+  let shotBadgeHtml = '';
+  if ((n.kind === 'gen_frame' || n.kind === 'gen_video') && t && t.shot_id) {
+    const tShot = CV.shots.get(t.shot_id) || null;
+    const tRow = tShot ? (tShot.row || tShot) : null;
+    const shotNumLabel = tRow && tRow.shot_number !== undefined && tRow.shot_number !== '' ? `Shot ${tRow.shot_number}` : 'Shot';
+    const ptr = selectedTakeIdForShotRow(tRow, t.kind || (isVid ? 'video' : 'frame'));
+    const isSelInShot = tRow ? (!!ptr && ptr === t.id) : !!(t.in_use === 1 || t.in_use === true);
+    const tip = isSelInShot ? 'Selected take in shot' : 'Candidate take — right-click to Use in shot';
+    shotBadgeHtml = `<div class="cv-take-shot-line"><span class="cv-take-shot-badge" title="${escAttr(tip)}">${esc(shotNumLabel)}${isSelInShot ? '<span class="cv-take-sel-star" title="Selected take in shot">★</span>' : ''}</span></div>`;
+  }
 
   if (busy) {
     boxInner += `<div class="cv-state-overlay cv-busy-ov"><div class="cv-spinner"></div><b>${esc(busy)}</b></div>`;
@@ -234,7 +281,7 @@ function mediaCardHtml(n) {
   const footMeta = isImageNodeKind(n) && !promptText
     ? `<div class="cv-img-foot-title" title="${escAttr(titleText)}">${esc(titleText)}</div><div class="cv-meta-line">${metaLine(n)}</div>`
     : `<div class="cv-meta-line">${metaLine(n)}</div>`;
-  const foot = isVid && st.staged ? '' : `<div class="cv-media-footer">${footMeta}${promptBlockHtml(n, promptText)}</div>`;
+  const foot = isVid && st.staged ? '' : `<div class="cv-media-footer">${shotBadgeHtml}${footMeta}${promptBlockHtml(n, promptText)}</div>`;
   const linkedBadge = n.kind === 'gen_frame' || n.kind === 'gen_video'
     ? (CV.edges.some(e => e.dst_id === n.id && e.role === 'prompt') ? `<div class="cv-linked-pill" title="Prompt linked from text note">${icon('link', 11)} Linked</div>` : '') : '';
 
@@ -294,7 +341,7 @@ function labelHtml(n) {
 
 function shotCardHtml(n) {
   const sv = shotForNode(n);
-  const r = sv && sv.row;
+  const r = sv && (sv.row || sv);
   let src = '';
   if (sv) src = sv.frame_asset || sv.sketch_asset || '';
   if (!src) {
@@ -309,6 +356,9 @@ function shotCardHtml(n) {
   const shotNum = r ? r.shot_number : '?';
   const titleText = n.title || (scNum ? `Sc ${scNum} · Shot ${shotNum}` : `Shot ${shotNum}`);
   const sz = r ? sizeLabel(r.size) : '';
+  const takeCount = succeededTakeCountForShot(n.ref_id);
+  const locked = !!(r && (Number(r.lock_frame) || Number(r.lock_video)));
+  const shotAttrs = `data-cv-shot-id="${esc(n.ref_id)}" data-node-id="${esc(n.id)}" data-stop-drag="1"`;
   return `${nodeTopToolbarHtml(n, titleText)}
     <div class="cv-media-card cv-shot-card">
       <div class="cv-media-box">
@@ -319,9 +369,16 @@ function shotCardHtml(n) {
         </div>
       </div>
       <div class="cv-media-footer">
-        <div class="cv-shot-title-line"><b>Sc ${esc(scNum || '')} · Shot ${esc(shotNum)}</b>${sz ? `<span class="cv-muted-sep">·</span><span>${esc(sz)}</span>` : ''}</div>
+        <div class="cv-shot-title-line"><b>Sc ${esc(scNum || '—')} · Shot ${esc(shotNum)}</b>${sz ? `<span class="cv-muted-sep">·</span><span>${esc(sz)}</span>` : ''}</div>
+        <div class="cv-shot-meta-sub"><span>${esc(stMeta.label)}</span><span>·</span><span>${takeCount} take${takeCount === 1 ? '' : 's'}</span>${locked ? '<span class="cv-shot-lock-pill">Locked</span>' : ''}</div>
         ${r && r.description ? `<div class="cv-shot-desc">${esc(r.description)}</div>` : ''}
         <div class="cv-shot-dbl-hint">Double-click for Takes</div>
+        <div class="cv-shot-acts" data-stop-drag="1">
+          <button type="button" data-cv-shot-act="frame" ${shotAttrs} title="Generate frame candidates for this shot">Frame</button>
+          <button type="button" data-cv-shot-act="video" ${shotAttrs} title="Generate video candidates for this shot">Video</button>
+          <button type="button" data-cv-shot-act="takes" ${shotAttrs} title="Open takes for this shot">Takes</button>
+          <button type="button" data-cv-shot-act="details" ${shotAttrs} title="Open shot details">Details</button>
+        </div>
       </div>
     </div>
     <div class="cv-port-in" data-port-in="${esc(n.id)}"></div>
@@ -443,14 +500,15 @@ function nodeSig(n) {
   return JSON.stringify([
     n.kind, n.ref_id, n.parent_id, n.locked, n.title || '',
     nodeColor(n.id), isSectionCollapsed(n.id), Number(extraFor(n.id).favorite || 0),
-    t ? [t.id, t.status, t.asset_path, t.thumb_path, t.prompt, t.model, t.error, t.duration_ms, t.label, t.in_use] : '',
+    t ? [t.id, t.status, t.asset_path, t.thumb_path, t.prompt, t.model, t.error, t.duration_ms, t.label, t.in_use, t.shot_id || '',
+      (t.shot_id && CV.shots.get(t.shot_id)) ? [((CV.shots.get(t.shot_id).row || {}).frame_take_id || ''), ((CV.shots.get(t.shot_id).row || {}).video_take_id || ''), ((CV.shots.get(t.shot_id).row || {}).sketch_take_id || ''), ((CV.shots.get(t.shot_id).row || {}).shot_number || '')] : ''] : '',
     te ? [te.width, te.height, te.is_draft] : '',
     g ? [g.id, g.status, g.progress, g.error, g.model, g.prompt, g.est_cost_cents, g.params_json || '', g.provider_job_id || '', podSigTag(g)] : '',
     n.body || '', isVideoNodeKind(n) ? findAbcVariantGroup(n).filter(x => x.url).length : 0,
     resolveImageSrc(n), isVideoNodeKind(n) ? resolveVideoSrc(n) : '',
     a ? [a.src, a.durationMs, a.asset ? a.asset.peaks_json : ''] : '',
     ent ? [ent.title, ent.img, ent.sub] : '',
-    sv ? [sv.row.status, sv.row.size, sv.row.description, sv.frame_asset, sv.sketch_asset] : '',
+    sv ? [sv.row.status, sv.row.size, sv.row.description, sv.frame_asset, sv.sketch_asset, sv.row.lock_frame, sv.row.lock_video, succeededTakeCountForShot(n.ref_id)] : '',
     CV.expandedPrompts.has(n.id), CV.busyNodes.get(n.id) || '', pe ? pe.id : '',
     stg ? [stg.rev, stg.thumb_path, stg.camera_count, stg.name] : '',
   ]);

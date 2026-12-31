@@ -145,7 +145,7 @@ pub fn create_project_with_structure(body: CreateProjectBody) -> ProjectRow need
     let provider = "local"
     let image_model = "studio_concept"
     let video_model = "studio_animatic"
-    let approval_mode = "manual"
+    let approval_mode = "auto"
     let cap_cents: i64 = 25000
     let style_p = if style_prompt.is_empty() { "35mm film grain, cinematic color grade, dramatic practical lighting, natural skin texture" } else { style_prompt }
     let style_n = if style_name.is_empty() { "Custom Noir" } else { style_name }

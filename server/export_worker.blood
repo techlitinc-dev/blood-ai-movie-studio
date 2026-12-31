@@ -284,12 +284,64 @@ priv fn render_one_segment(ex_id: str, clip: TimelineClipRow, seg_rel: str, inde
     run_cmd_args(args)?
 }
 
+@derive(sql.Row)
+priv struct ExportSlateShotRow {
+    pub shot_number: i64,
+}
+
+priv fn slate_safe_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 32u8 || b == 45u8 || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(32u8)
+        }
+    }
+    let txt = out.to_str() ?? "NO TAKE SELECTED"
+    if txt.trim().is_empty() { "NO TAKE SELECTED" } else { txt.trim().clone() }
+}
+
+priv fn export_slate_label(shot_id: str) -> str needs { sql.Db } fails { ApiError } {
+    if !shot_id.is_empty() {
+        let s_opt = q_opt<ExportSlateShotRow>(sql"SELECT shot_number FROM shots WHERE id = ${shot_id}")?
+        if s_opt is .Some(srow) {
+            return slate_safe_text("SHOT ${srow.shot_number} - NO TAKE SELECTED")
+        }
+    }
+    "NO TAKE SELECTED"
+}
+
+priv fn render_missing_take_slate(slate_path: str, label: str) -> () needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if (std.sys.Fs.exists(slate_path) ?? false) { return }
+    let txt_path = "${slate_path}.txt"
+    try { write_file_text(txt_path, label)? } catch { _ => {} }
+    let font_path = title_font_path()
+    let fp_opt = if font_path.is_empty() { "" } else { "fontfile=${font_path}:" }
+    let args: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x1f242b:s=1280x536:r=24"] { args.push(a.clone()) }
+    args.push("-vf")
+    args.push("drawtext=${fp_opt}textfile=${txt_path}:fontsize=40:fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2")
+    for a in ["-frames:v", "1", "-update", "1", "-q:v", "3", slate_path.clone()] { args.push(a.clone()) }
+    let ok_draw = try_run_cmd(args) && (std.sys.Fs.exists(slate_path) ?? false)
+    if !ok_draw {
+        let fargs: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=0x1f242b:s=1280x536:r=24", "-frames:v", "1", "-update", "1", "-q:v", "3", slate_path.clone()] { fargs.push(a.clone()) }
+        let _ = try_run_cmd(fargs)
+    }
+    let _ = remove_quiet(txt_path)
+}
+
 priv fn clip_image_local_path(ex_id: str, clip: TimelineClipRow, index: i64) -> str needs { std.sys.Fs, std.sys.Clock, sql.Db, std.sys.Process } fails { ApiError } {
     if !clip.asset_path.is_empty() {
         let p = local_path_from_url(clip.asset_path)
         if (std.sys.Fs.exists(p) ?? false) { return p }
     }
     let slate_path = "data/media/exports/work_${ex_id}/slate_${pad4(index)}.jpg"
+    let label = export_slate_label(clip.shot_id)?
+    render_missing_take_slate(slate_path, label)?
+    if (std.sys.Fs.exists(slate_path) ?? false) { return slate_path }
     let seed = hash_u64(index.to_u64() * 31 + ex_id.len())
     let c = render_location_plate_image(seed, "Platform 9 station night", "night", "rain", 0, "eye")
     c.save_jpg(slate_path, 85)?
@@ -478,7 +530,54 @@ priv fn mux_export_audio_and_sidecars(ex: ExportRow, base_disk: str, main_clips:
     let _ = remove_quiet(base_disk)
 }
 
-priv fn write_export_sidecars(ex_id: str, clips: [TimelineClipRow], placed_starts: [i64], fps: i64) -> () needs { std.sys.Fs } fails { ApiError } {
+@derive(sql.Row)
+priv struct ExportSrtShotRow {
+    pub line_ids_json: str,
+    pub dialogue: str,
+}
+
+@derive(sql.Row)
+priv struct ExportSrtLineRow {
+    pub text: str,
+}
+
+priv fn srt_ts_from_ms(ms: i64) -> str {
+    let t: i64 = if ms < 0 { 0 } else { ms }
+    let h = t / 3600000
+    let m = (t / 60000) % 60
+    let sec = (t / 1000) % 60
+    let rem = t % 1000
+    "${pad2(h)}:${pad2(m)}:${pad2(sec)},${pad3(rem)}"
+}
+
+priv fn write_export_srt_sidecar(ex_id: str, clips: [TimelineClipRow]) -> () needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let b = std.bytes.Bytes.new()
+    let seq: i64 = 1
+    for c in clips {
+        if c.track != "main" || c.shot_id.is_empty() { continue }
+        let s_opt = q_opt<ExportSrtShotRow>(sql"SELECT line_ids_json, dialogue FROM shots WHERE id = ${c.shot_id}")?
+        let .Some(srow) = s_opt else { continue }
+        let lids = std.json.decode<Vec<str>>(srow.line_ids_json) ?? Vec.new()
+        let texts: Vec<str> = Vec.new()
+        for lid in lids {
+            let l_opt = q_opt<ExportSrtLineRow>(sql"SELECT text FROM script_lines WHERE id = ${lid}")?
+            if l_opt is .Some(lr) {
+                let clean = lr.text.replace("\r", " ").trim().clone()
+                if !clean.is_empty() { texts.push(clean) }
+            }
+        }
+        let line_text = std.text.join(texts, "\n")
+        let body = if !line_text.trim().is_empty() { line_text } else { srow.dialogue.replace("\r", " ").trim().clone() }
+        if body.is_empty() { continue }
+        let s0: i64 = if c.start_ms < 0 { 0 } else { c.start_ms }
+        let s1 = s0 + c.duration_ms
+        b.push_str("${seq}\n${srt_ts_from_ms(s0)} --> ${srt_ts_from_ms(s1)}\n${body}\n\n")
+        seq += 1
+    }
+    write_file_text("data/media/exports/export_${ex_id}_subtitles.srt", b.to_str() ?? "")?
+}
+
+priv fn write_export_sidecars(ex_id: str, clips: [TimelineClipRow], placed_starts: [i64], fps: i64) -> () needs { std.sys.Fs, sql.Db } fails { ApiError } {
     let csv_b = std.bytes.Bytes.new()
     csv_b.push_str("shot_index,title,start_ms,duration_ms,start_tc,asset\n")
     let edl_b = std.bytes.Bytes.new()
@@ -499,6 +598,7 @@ priv fn write_export_sidecars(ex_id: str, clips: [TimelineClipRow], placed_start
     }
     write_file_text("data/media/exports/export_${ex_id}_shots.csv", csv_b.to_str() ?? "")?
     write_file_text("data/media/exports/export_${ex_id}.edl", edl_b.to_str() ?? "")?
+    try { write_export_srt_sidecar(ex_id, clips)? } catch { _ => {} }
 }
 
 pub fn remove_tree_quiet(path: str) -> i64 needs { std.sys.Fs } {

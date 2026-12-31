@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex" />
+  <meta name="description" content="FLICKLONG — a local-first AI director's studio. Script, character canon, 3D camera blocking, motion, voice and master cut in one workspace." />
+  <title>FLICKLONG — Direct Cinema That Feels Real</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f2a65a'/%3E%3Cpath d='M9 9h14v14H9z' fill='none' stroke='%230b0c10' stroke-width='2.4'/%3E%3Cpath d='M14 12.5v7l5.5-3.5z' fill='%230b0c10'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/landing.css" />
+</head>
+<body>
+  <div class="ambient" aria-hidden="true">
+    <div class="orb orb-a"></div>
+    <div class="orb orb-b"></div>
+    <div class="orb orb-c"></div>
+    <div class="beam"></div>
+    <div class="grid-fade"></div>
+    <div class="grain"></div>
+  </div>
+
+  <header class="site-nav" id="site-nav">
+    <a class="brand" href="/" aria-label="FLICKLONG home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" width="30" height="30"><rect width="32" height="32" rx="8" fill="currentColor" opacity=".14"/><rect x="6.5" y="6.5" width="19" height="19" rx="3.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6.5 11h19M6.5 21h19M11 6.5v19M21 6.5v19" stroke="currentColor" stroke-width="1.4" opacity=".65"/><path d="M13.5 13v6l4.8-3z" fill="#f2a65a"/></svg>
+      </span>
+      <span class="brand-word">FLICKLONG<span class="brand-sub">STUDIO</span></span>
+    </a>
+    <nav class="nav-links" aria-label="Page sections">
+      <a href="#craft">Craft</a>
+      <a href="#realism">Realism</a>
+      <a href="#models">Models</a>
+      <a href="#pipeline">Pipeline</a>
+    </nav>
+    <div class="nav-right">
+      <span class="local-pill"><span class="pulse-dot"></span> Local studio</span>
+      <button type="button" class="btn-nav-cta" data-enter-studio>Sign in</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="hero-copy reveal in-view">
+        <div class="eyebrow"><span class="eyebrow-dot"></span> AI FEATURE-FILM DIRECTOR'S STUDIO</div>
+        <h1>Direct worlds<br /><span class="serif-line">that feel <em>real.</em></span></h1>
+        <p class="hero-sub">No magic prompt writes a film. FLICKLONG gives you the crew's tools — character canon, reference boards, sketches, scale, blocking in 3D space, performance, voice and the final cut — on your own machine.</p>
+        <div class="hero-actions">
+          <button type="button" class="btn-gold btn-xl" data-enter-studio>
+            <span data-cta-label>Enter the Studio</span>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+          </button>
+          <a class="btn-glass btn-xl" href="#craft">See how it works</a>
+        </div>
+        <div class="hero-trust">
+          <div class="avatar-stack" aria-hidden="true">
+            <span>TL</span><span>DP</span><span>ED</span>
+          </div>
+          <p>Single-operator workspace · SQLite project store · Bring your own RunPod &amp; OpenAI keys</p>
+        </div>
+      </div>
+
+      <div class="hero-visual reveal in-view" id="hero-visual">
+        <div class="stage-wrap" id="stage-wrap">
+          <div class="monitor-card">
+            <div class="monitor-top">
+              <div class="monitor-lights"><i></i><i></i><i></i></div>
+              <span class="monitor-name">SCENE CANVAS · MONITOR A</span>
+              <span class="rec-badge"><b></b> REC</span>
+            </div>
+            <div class="screen-frame">
+              <svg class="scene-svg" viewBox="0 0 960 540" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Golden hour mountain valley film frame">
+                <defs>
+                  <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b2438"/><stop offset=".42" stop-color="#5c5163"/><stop offset=".72" stop-color="#d67f49"/><stop offset="1" stop-color="#f7c273"/></linearGradient>
+                  <radialGradient id="sunGlow" cx=".62" cy=".58" r=".45"><stop offset="0" stop-color="#ffe7b3" stop-opacity=".95"/><stop offset=".35" stop-color="#ffbe6b" stop-opacity=".45"/><stop offset="1" stop-color="#ff9c4a" stop-opacity="0"/></radialGradient>
+                  <linearGradient id="mFar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7d6066"/><stop offset="1" stop-color="#5a4756"/></linearGradient>
+                  <linearGradient id="mMid" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#463b49"/><stop offset="1" stop-color="#272330"/></linearGradient>
+                  <linearGradient id="mNear" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d1a24"/><stop offset="1" stop-color="#0d0d13"/></linearGradient>
+                  <linearGradient id="mist" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd69a" stop-opacity="0"/><stop offset=".5" stop-color="#ffd69a" stop-opacity=".24"/><stop offset="1" stop-color="#ffd69a" stop-opacity="0"/></linearGradient>
+                </defs>
+                <rect width="960" height="540" fill="url(#sky)"/>
+                <rect width="960" height="540" fill="url(#sunGlow)"/>
+                <circle cx="594" cy="302" r="44" fill="#ffe8b8" opacity=".92"/>
+                <path d="M0 330 L120 250 L210 282 L320 205 L430 270 L520 232 L650 285 L770 215 L870 270 L960 238 L960 540 L0 540Z" fill="url(#mFar)" opacity=".72"/>
+                <rect x="0" y="285" width="960" height="115" fill="url(#mist)"/>
+                <path d="M0 372 L140 312 L265 348 L390 292 L505 345 L630 318 L760 352 L880 298 L960 326 L960 540 L0 540Z" fill="url(#mMid)"/>
+                <path d="M330 330 L395 305 L470 340 L430 358 Z" fill="#ffd99a" opacity=".22"/>
+                <path d="M0 440 Q190 370 370 420 Q560 475 760 405 Q880 372 960 392 L960 540 L0 540Z" fill="url(#mNear)"/>
+                <g fill="#0b0b11">
+                  <path d="M405 425 l4 -28 l4 28 z"/><path d="M421 428 l3 -20 l3 20 z"/><path d="M389 428 l3 -18 l3 18 z"/>
+                  <ellipse cx="409" cy="393" rx="3.5" ry="3.5"/><path d="M405 397 h8 l2 20 h-12 z"/><path d="M404 416 l-2 13 M414 416 l2 13" stroke="#0b0b11" stroke-width="3"/>
+                </g>
+                <path d="M594 302 L960 110 L960 470 Z" fill="#ffdf9e" opacity=".07"/>
+                <path d="M594 302 L0 80 L0 180 Z" fill="#ffdf9e" opacity=".04"/>
+                <g stroke="#3b3140" stroke-width="2" fill="none" opacity=".6"><path d="M250 150 q8 -6 16 0 q8 -6 16 0"/><path d="M292 134 q6 -5 12 0 q6 -5 12 0"/></g>
+              </svg>
+              <div class="hud-tl"><span class="hud-chip">SC 04 · SHOT 04.2</span><span class="hud-chip dim">Wide establishing</span></div>
+              <div class="hud-tr"><span class="lock-chip"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg> CHARACTER LOCK</span></div>
+              <div class="hud-bl">24mm · T2.8 · 3200K · Side-back golden key</div>
+              <div class="hud-br">01:12:08 <span class="hud-tc">24 fps</span></div>
+              <div class="thirds-grid" aria-hidden="true"></div>
+            </div>
+            <div class="monitor-timeline">
+              <div class="tl-clips">
+                <span class="tl-c c1" style="flex:1.3"><i></i></span>
+                <span class="tl-c c2" style="flex:0.9"><i></i></span>
+                <span class="tl-c c3 active" style="flex:1.6"><i></i></span>
+                <span class="tl-c c4" style="flex:1.1"><i></i></span>
+              </div>
+              <div class="tl-audio" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+              <div class="tl-foot"><span>MAIN · Picture synced</span><span class="tl-status"><b></b> Master H.264 · 1080p · EDL · SRT</span></div>
+            </div>
+          </div>
+
+          <div class="float-card fc-sheet">
+            <div class="fc-title"><span class="fc-dot"></span> 3-Panel Canon Sheet</div>
+            <div class="mini-sheets">
+              <div class="ms-cell"><svg viewBox="0 0 40 52"><rect width="40" height="52" rx="4" fill="#20242d"/><path d="M14 18h12l5 24H9z" fill="#8c96a8"/><circle cx="20" cy="13" r="0" fill="none"/><path d="M14 18q6-4 12 0" stroke="#3c4452" stroke-width="2" fill="none"/></svg><small>Front</small></div>
+              <div class="ms-cell"><svg viewBox="0 0 40 52"><rect width="40" height="52" rx="4" fill="#20242d"/><circle cx="20" cy="11" r="5" fill="#8c96a8"/><path d="M12 18h16l5 24H7z" fill="#6f798c"/></svg><small>Back</small></div>
+              <div class="ms-cell"><svg viewBox="0 0 40 52"><rect width="40" height="52" rx="4" fill="#20242d"/><ellipse cx="20" cy="24" rx="11" ry="15" fill="#d6b59a"/><path d="M9 18q11-14 22 0v-8H9z" fill="#3a2c26"/></svg><small>Face</small></div>
+            </div>
+            <div class="fc-foot">Face locked · Costume per scene</div>
+          </div>
+
+          <div class="float-card fc-omni">
+            <div class="fc-row"><span class="omni-badge">OMNI</span><span class="fc-mono">@Picture 1 · @Video 1 · @Audio 1</span></div>
+            <div class="fc-sub">Camera motion matched · Dialogue locked</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="filmstrip-section" aria-label="Curated visual styles">
+      <div class="filmstrip-top"></div>
+      <div class="filmstrip-viewport">
+        <div class="filmstrip-track" id="filmstrip-track">
+          <figure><img src="/style_thumbs/bleach-bypass-thriller.svg" alt="Bleach bypass thriller style cover" /><figcaption>Bleach Bypass</figcaption></figure>
+          <figure><img src="/style_thumbs/golden-hour-35mm.svg" alt="Golden hour 35mm style cover" /><figcaption>Golden Hour 35mm</figcaption></figure>
+          <figure><img src="/style_thumbs/neo-noir-anamorphic.svg" alt="Neo-noir anamorphic style cover" /><figcaption>Neo-Noir Anamorphic</figcaption></figure>
+          <figure><img src="/style_thumbs/nordic-noir-fog.svg" alt="Nordic noir fog style cover" /><figcaption>Nordic Noir Fog</figcaption></figure>
+          <figure><img src="/style_thumbs/baroque-oil-chiaroscuro.svg" alt="Baroque chiaroscuro style cover" /><figcaption>Chiaroscuro</figcaption></figure>
+          <figure><img src="/style_thumbs/unreal-pathtraced.svg" alt="Path traced cinema style cover" /><figcaption>Path Traced</figcaption></figure>
+          <figure><img src="/style_thumbs/cyberpunk-anime-cel.svg" alt="Cyberpunk style cover" /><figcaption>Neon Cyber</figcaption></figure>
+          <figure><img src="/style_thumbs/surrealist-dreamscape.svg" alt="Surreal dreamscape style cover" /><figcaption>Dreamscape</figcaption></figure>
+          <figure><img src="/style_thumbs/technicolor-musical.svg" alt="Technicolor style cover" /><figcaption>Technicolor</figcaption></figure>
+          <figure><img src="/style_thumbs/neon-seoul-thriller.svg" alt="Seoul neon thriller style cover" /><figcaption>Neon Thriller</figcaption></figure>
+        </div>
+      </div>
+      <div class="filmstrip-bottom"></div>
+    </section>
+
+    <section class="metrics-band reveal" id="pipeline">
+      <div class="metric"><strong>26</strong><span>AI Director tools</span></div>
+      <div class="metric"><strong>6</strong><span>Built-in video lanes</span></div>
+      <div class="metric"><strong>42</strong><span>Curated visual styles</span></div>
+      <div class="metric"><strong class="metric-mono">MP4 + EDL</strong><span>With CSV &amp; SRT sidecars</span></div>
+    </section>
+
+    <section class="section" id="craft">
+      <div class="section-head reveal">
+        <div class="eyebrow">THE CRAFT PIPELINE</div>
+        <h2>A real film crew's toolkit,<br /><span class="serif-inline">in one window.</span></h2>
+        <p>Six stages that mirror how directors, DPs, designers and editors actually build a believable scene — every answer decided before you burn GPU credits.</p>
+      </div>
+      <div class="craft-grid">
+        <article class="craft-card reveal">
+          <div class="card-num">01</div>
+          <div class="craft-icon"><svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 12h7M9 16h7"/></svg></div>
+          <h3>Script to cast in one import</h3>
+          <p>Import Fountain, FDX, PDF, DOCX or paste your script. FLICKLONG builds Character and Location bibles from speaker cues and scene headings, then plans film-literate shot coverage.</p>
+          <div class="tags"><span>Fountain / FDX</span><span>PDF / DOCX</span><span>Lean · Standard · Rich</span></div>
+        </article>
+        <article class="craft-card reveal">
+          <div class="card-num">02</div>
+          <div class="craft-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 21c0-4 3.1-7 7-7s7 3 7 7M17 4l3 1v4"/></svg></div>
+          <h3>Character Lock &amp; canon</h3>
+          <p>Separate clean face refs from costumes, generate headless-front / back-with-head / close-up 3-panel sheets, and bind character and scene wardrobe into every shot prompt.</p>
+          <div class="tags"><span>Face canon</span><span>3-panel sheets</span><span>Wardrobe matrix</span></div>
+        </article>
+        <article class="craft-card reveal">
+          <div class="card-num">03</div>
+          <div class="craft-icon"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="8.5" y="14" width="7" height="7" rx="1.5"/><path d="M6.5 10v2.5h11V10M12 12.5V14"/></svg></div>
+          <h3>Canvas, sketches &amp; refs with intent</h3>
+          <p>Node canvas, Design &amp; Mood boards, Sketch Studio with onion skin and layers, inpaint masks, and 14 typed wire roles so layout, pose, lighting and identity never get mixed.</p>
+          <div class="tags"><span>14 wire roles</span><span>Sketch Studio</span><span>Inpaint</span></div>
+        </article>
+        <article class="craft-card reveal">
+          <div class="card-num">04</div>
+          <div class="craft-icon"><svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12L4 7.5M12 12v9"/></svg></div>
+          <h3>Block &amp; shoot in 3D Stage</h3>
+          <p>Place stand-in figures and props in a real 3D set, set lens and focal length, animate camera keyframes, then Capture Still or Record Camera Take straight back onto your canvas.</p>
+          <div class="tags"><span>3D Stage</span><span>Camera keyframes</span><span>H.264 takes</span></div>
+        </article>
+        <article class="craft-card reveal">
+          <div class="card-num">05</div>
+          <div class="craft-icon"><svg viewBox="0 0 24 24"><rect x="2.5" y="5" width="13" height="14" rx="2"/><path d="M15.5 10l6-3.5v11L15.5 14"/></svg></div>
+          <h3>Motion, performance &amp; voice</h3>
+          <p>Frame-to-Video or Omni Reference with image, video and audio slots and <code>@</code> mentions. Direct voice across 6 dimensions, synthesize ElevenLabs lines, and mix sound on new clips.</p>
+          <div class="tags"><span>H3 Omni ref2va</span><span>LTX 2.5 finish</span><span>ElevenLabs TTS</span></div>
+        </article>
+        <article class="craft-card reveal">
+          <div class="card-num">06</div>
+          <div class="craft-icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M9 10v10"/></svg></div>
+          <h3>Timeline &amp; master cut</h3>
+          <p>Non-destructive Sync cut, five tracks (Picture, Title, Dialogue, Music, SFX), Detach Audio, volume and Ken-Burns motion controls — exporting H.264 MP4, CMX3600 EDL, CSV and SRT.</p>
+          <div class="tags"><span>Sync cut</span><span>5 tracks</span><span>MP4 · EDL · SRT</span></div>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" id="realism">
+      <div class="section-head reveal">
+        <div class="eyebrow">ENGINEERED FOR REALISM</div>
+        <h2>Answer the questions<br /><span class="serif-inline">a prompt can't.</span></h2>
+        <p>Models guess when you leave gaps. FLICKLONG gives you dedicated surfaces to lock scale, blocking, identity, light and performance.</p>
+      </div>
+      <div class="bento">
+        <div class="bento-card b-span2 reveal">
+          <div class="bento-copy">
+            <span class="b-pill">Spatial continuity</span>
+            <h3>Who stands where — and why they stay there</h3>
+            <p>Sketch the room, draw the route, or turn a blocking frame into colored figures and let character sheets carry the looks. Aerial overhead first, then medium and close-ups in the same world.</p>
+            <div class="legend-row"><span class="lg"><i class="sw-g"></i>Green figure = hero</span><span class="lg"><i class="sw-y"></i>Yellow figure = guide</span><span class="lg"><i class="sw-b"></i>Blue figure = rescue</span></div>
+          </div>
+          <div class="bento-art floorplan-art">
+            <svg viewBox="0 0 360 230" role="img" aria-label="Colored blocking layout diagram">
+              <rect x="18" y="18" width="324" height="194" rx="10" fill="#141822" stroke="#303748"/>
+              <rect x="42" y="42" width="110" height="68" rx="4" fill="#1f2633" stroke="#39445a"/>
+              <rect x="204" y="120" width="116" height="68" rx="4" fill="#1f2633" stroke="#39445a"/>
+              <path d="M172 64 h24 M172 170 h32" stroke="#f2a65a" stroke-width="4" stroke-linecap="round"/>
+              <circle cx="112" cy="150" r="13" fill="#4ade80"/><text x="112" y="154" text-anchor="middle" font-size="11" font-weight="700" fill="#0b1a10">H</text>
+              <circle cx="178" cy="114" r="13" fill="#facc15"/><text x="178" y="118" text-anchor="middle" font-size="11" font-weight="700" fill="#241b02">G</text>
+              <circle cx="258" cy="86" r="13" fill="#60a5fa"/><text x="258" y="90" text-anchor="middle" font-size="11" font-weight="700" fill="#0c1a2b">R</text>
+              <path d="M65 192 L238 56 L288 66 L74 198 Z" fill="#f2a65a" opacity=".12"/>
+              <path d="M48 198 h30 M58 188 l-10 10 10 10" stroke="#f2a65a" stroke-width="2" fill="none"/>
+            </svg>
+          </div>
+        </div>
+
+        <div class="bento-card reveal">
+          <div class="bento-copy">
+            <span class="b-pill">Light logic</span>
+            <h3>Real light, not “cinematic lighting”</h3>
+            <p>Color temperature in Kelvin, key direction, contrast mood, focal length and camera movement on every shot row.</p>
+          </div>
+          <div class="kelvin-visual">
+            <div class="kelvin-bar"></div>
+            <div class="kelvin-labels"><span>2700K practical</span><span>4300K</span><span>6500K overcast</span></div>
+            <div class="tags"><span>Side-left key</span><span>Low-key</span><span>35mm</span></div>
+          </div>
+        </div>
+
+        <div class="bento-card reveal">
+          <div class="bento-copy">
+            <span class="b-pill">Identity &amp; expression</span>
+            <h3>3D labs &amp; 3-panel sheets</h3>
+            <p>Parametric GNM Head &amp; Body labs for identity, pose and expression rigs — exported to refs, canvas, Image Studio or 3D Stage.</p>
+          </div>
+          <div class="tags big-tags"><span>21 expression sliders</span><span>6-view turnaround</span><span>Head · Body · Pose</span></div>
+        </div>
+
+        <div class="bento-card b-span2 reveal">
+          <div class="bento-copy">
+            <span class="b-pill">Surgical fixes</span>
+            <h3>Fix the frame, not the whole film</h3>
+            <p>Scrub to the exact frame, Extract Frame, paint a mask in Inpaint so only that region changes and everything else stays pixel-identical, then feed the fixed frame straight back as Start Frame.</p>
+            <div class="flow-chips"><span>1 · Extract Frame</span><b>→</b><span>2 · Inpaint mask</span><b>→</b><span>3 · Re-wire Start Frame</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="models">
+      <div class="section-head reveal">
+        <div class="eyebrow">MODEL LANES &amp; DELIVERY</div>
+        <h2>Right model for each shot.<br /><span class="serif-inline">Honest cost on every button.</span></h2>
+        <p>RunPod Public Endpoints, serverless ComfyUI and your own GPU pod — all showing per-image estimates or hourly GPU rates in ₹ INR or $ USD before you run.</p>
+      </div>
+      <div class="model-grid">
+        <div class="model-col reveal">
+          <div class="mc-head"><span class="mc-ico i-amber"></span><h3>Still &amp; Edit</h3><span class="mc-tag">14 public + pod</span></div>
+          <ul class="model-list">
+            <li><span>Nano Banana 2 / Pro Edit</span><small>Up to 14 refs · 4K</small></li>
+            <li><span>Seedream 4.0 T2I / Edit</span><small>Up to 10 edit refs</small></li>
+            <li><span>Qwen Image Edit 2511</span><small>Identity &amp; camera angle</small></li>
+            <li><span>Flux Schnell / Dev / Kontext</span><small>Fast concepting &amp; edit</small></li>
+            <li><span>MiniMax H3 Image</span><small>Serverless or 4 MP pod · 16 refs</small></li>
+            <li><span>GPT Image 2.6 Flare / Sunburst</span><small>OpenAI Images · 16 refs</small></li>
+          </ul>
+        </div>
+        <div class="model-col reveal">
+          <div class="mc-head"><span class="mc-ico i-coral"></span><h3>Video &amp; Motion</h3><span class="mc-tag">Pod · Serverless · Local</span></div>
+          <ul class="model-list">
+            <li><span>MiniMax H3 Video 8-step</span><small>Start / End frame · sound</small></li>
+            <li><span>MiniMax H3 Fast 4-step</span><small>Draft mode on DMAD</small></li>
+            <li><span>H3 Omni Reference (ref2va)</span><small>9 image · 3 video · 3 audio refs</small></li>
+            <li><span>LTX 2.5 Video</span><small>2–20s · 2-pass x2 finish · silent toggle</small></li>
+            <li><span>Wan 2.2 I2V</span><small>Serverless I2V lane</small></li>
+            <li><span>Custom ComfyUI podwf_</span><small>Import API JSON workflows</small></li>
+          </ul>
+        </div>
+        <div class="model-col reveal">
+          <div class="mc-head"><span class="mc-ico i-green"></span><h3>Voice, Sound &amp; Polish</h3><span class="mc-tag">Offline + cloud</span></div>
+          <ul class="model-list">
+            <li><span>ElevenLabs TTS</span><small>Saved Voice IDs · Dialogue track</small></li>
+            <li><span>Audio Studio teleprompter</span><small>Live mic takes · EQ voicings</small></li>
+            <li><span>Video Extend / Trim / Mix</span><small>0.5s crossfade bridge · volume</small></li>
+            <li><span>Local color grade &amp; Lanczos</span><small>Free local post-ops</small></li>
+            <li><span>Continuity &amp; Canon report</span><small>Face lock · costume · runtime</span></li>
+            <li><span>Studio Local preview</span><small>$0 offline concept &amp; motion</small></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="closing-cta reveal">
+      <div class="closing-inner">
+        <div class="eyebrow">YOUR SET IS READY</div>
+        <h2>Get the film out of your head<br />and onto the <em class="serif-em">screen.</em></h2>
+        <p>Sign in with your local operator account to open the studio.</p>
+        <button type="button" class="btn-gold btn-xl" data-enter-studio>
+          <span data-cta-label>Enter the Studio</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="foot-brand">FLICKLONG <span>Studio</span></div>
+    <div class="foot-note" id="footer-status">Local-first workspace · Private media &amp; sessions on this machine</div>
+    <div class="foot-links"><a href="#craft">Craft</a><a href="#realism">Realism</a><a href="#models">Models</a><a href="/login">Sign in</a></div>
+  </footer>
+
+  <div class="login-backdrop is-hidden" id="login-backdrop" role="dialog" aria-modal="true" aria-labelledby="login-title">
+    <div class="login-card" id="login-card">
+      <button type="button" class="login-close" id="login-close" aria-label="Close sign in">×</button>
+      <div class="login-glow" aria-hidden="true"></div>
+      <div class="login-brand">
+        <span class="brand-mark amber-mark">
+          <svg viewBox="0 0 32 32" width="28" height="28"><rect x="5" y="5" width="22" height="22" rx="4" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5 10h22M5 22h22M10 5v22M22 5v22" stroke="currentColor" stroke-width="1.3" opacity=".55"/><path d="M13.5 12.5v7l5.5-3.5z" fill="currentColor"/></svg>
+        </span>
+        <span>FLICKLONG</span>
+      </div>
+      <h2 id="login-title">Welcome back to set.</h2>
+      <p class="login-sub">Sign in with your operator account to open the director's workspace.</p>
+
+      <form id="login-form" novalidate>
+        <label class="field-label" for="login-username">Username</label>
+        <div class="input-wrap">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7"/></svg>
+          <input id="login-username" name="username" type="text" value="TechLIT" autocomplete="username" spellcheck="false" autocapitalize="off" required />
+        </div>
+
+        <label class="field-label" for="login-password">Password</label>
+        <div class="input-wrap">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4.5" y="10.5" width="15" height="10.5" rx="2.5"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5"/></svg>
+          <input id="login-password" name="password" type="password" placeholder="Enter your password" autocomplete="current-password" required />
+          <button type="button" class="pass-toggle" id="toggle-pass" aria-label="Show password">Show</button>
+        </div>
+
+        <div class="login-error is-hidden" id="login-error" role="alert">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5h.01"/></svg>
+          <span id="login-error-text">Invalid username or password</span>
+        </div>
+
+        <button type="submit" class="btn-gold login-submit" id="login-submit">
+          <span id="login-submit-label">Sign in &amp; enter Studio</span>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </button>
+      </form>
+
+      <div class="login-foot">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        <span>HttpOnly session cookie · Sign out anytime from the top bar</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="/landing.js" defer></script>
+</body>
+</html>

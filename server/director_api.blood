@@ -1,0 +1,288 @@
+namespace server
+
+@derive(std.Json)
+priv struct BootstrapBody {
+    pub create_props: bool = false,
+}
+
+@derive(std.Json)
+priv struct OkSceneRow {
+    pub ok: bool,
+    pub scene_id: str,
+}
+
+@derive(std.Json)
+priv struct CanonUpdateBody {
+    pub body_ref_path: str = "",
+    pub clear_body: bool = false,
+    pub locked: bool = true,
+    pub face_path: str = "",
+    pub set_face: bool = false,
+}
+
+@derive(std.Json)
+priv struct CostumeImageBody {
+    pub sheet_path: str = "",
+}
+
+@derive(std.Json)
+priv struct TimelineSyncBody {
+    pub timeline_key: str = "",
+    pub scope: str = "scene",
+    pub scope_id: str = "",
+    pub use_sketches: bool = true,
+    pub include_manually_trimmed_media: bool = false,
+}
+
+@derive(std.Json)
+priv struct PreflightRefsBody {
+    pub shot_id: str = "",
+    pub model: str = "",
+    pub kind: str = "frame",
+    pub refs_count: i64 = 0,
+    pub scene_id: str = "",
+}
+
+@derive(std.Json)
+priv struct PreflightRefsOut {
+    pub model: str,
+    pub fits: bool,
+    pub required_faces: i64,
+    pub max_refs: i64,
+    pub cast_faces: Vec<CanonRefItem>,
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct SceneWardrobeBody {
+    pub scene_id: str = "",
+    pub character_id: str = "",
+    pub costume_id: str = "",
+}
+
+@derive(std.Json)
+priv struct OkSimple {
+    pub ok: bool = true,
+}
+
+@derive(std.Json)
+priv struct NodeLocateBody {
+    pub node_id: str = "",
+    pub take_id: str = "",
+}
+
+@derive(sql.Row)
+priv struct NodeLocRow {
+    pub id: str,
+    pub canvas_id: str,
+    pub scene_id: str,
+}
+
+@derive(std.Json)
+priv struct NodeLocateOut {
+    pub node_id: str = "",
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+}
+
+@derive(sql.Row)
+priv struct TakeShotLocRow {
+    pub shot_id: str,
+}
+
+@derive(std.Json)
+priv struct ShotCastBody {
+    pub character_ids: Vec<str> = [],
+    pub auto: bool = false,
+}
+
+@derive(sql.Row)
+priv struct ShotCastShotRow {
+    pub id: str,
+    pub scene_id: str,
+    pub project_id: str,
+}
+
+@derive(sql.Row)
+priv struct PreflightShotRow {
+    pub id: str,
+    pub project_id: str,
+    pub scene_id: str,
+    pub act_id: str,
+}
+
+@derive(sql.Row)
+priv struct CharIdOnlyRow {
+    pub id: str,
+}
+
+@derive(sql.Row)
+priv struct SceneProjOnlyRow {
+    pub project_id: str,
+}
+
+@derive(std.Json)
+priv struct CastOut {
+    pub ok: bool = true,
+    pub count: i64 = 0,
+}
+
+priv fn director_canon_update(cid: str, b: CanonUpdateBody) -> CharacterRow needs { sql.Db } fails { ApiError } {
+    let _ = get_character(cid)?
+    set_character_canon_lock_full(cid, b.locked)?
+    if b.clear_body {
+        let _ = q_exec(sql"UPDATE character_canon SET body_ref_path = '', body_ref_kind = '' WHERE character_id = ${cid}")?
+    } else if !b.body_ref_path.is_empty() {
+        set_character_body_ref_full(cid, b.body_ref_path)?
+    }
+    if b.set_face && !b.face_path.is_empty() {
+        let _ = q_exec(sql"UPDATE characters SET face_path = ${b.face_path}, rev = rev + 1 WHERE id = ${cid}")?
+    }
+    get_character(cid)?
+}
+
+priv fn director_preflight_refs(b: PreflightRefsBody) -> PreflightRefsOut needs { sql.Db } fails { ApiError } {
+    let model_id = if !b.model.is_empty() { b.model.clone() } else { "google-nano-banana-2-edit" }
+    let shot_row: Option<PreflightShotRow> = if !b.shot_id.is_empty() { q_opt<PreflightShotRow>(sql"SELECT id, project_id, scene_id, act_id FROM shots WHERE id = ${b.shot_id}")? } else { .None }
+    let proj_id = ""
+    let scene_id_eff = b.scene_id.clone()
+    let act_id_eff = ""
+    match shot_row {
+        .Some(sr) => {
+            proj_id = sr.project_id.clone()
+            scene_id_eff = sr.scene_id.clone()
+            act_id_eff = sr.act_id.clone()
+        },
+        .None => {
+            if b.shot_id.is_empty() && !b.scene_id.is_empty() {
+                match q_opt<SceneProjOnlyRow>(sql"SELECT project_id FROM scenes WHERE id = ${b.scene_id}")? {
+                    .Some(spr) => proj_id = spr.project_id.clone(),
+                    .None => (),
+                }
+            }
+        },
+    }
+    let max_refs: i64 = 0
+    for m in models_catalog()? {
+        if m.id == model_id {
+            max_refs = m.max_identity_refs
+            break
+        }
+    }
+    let face_refs: Vec<CanonRefItem> = if !b.shot_id.is_empty() {
+        build_cast_face_refs_for_shot(b.shot_id.clone(), proj_id.clone(), scene_id_eff, act_id_eff)?
+    } else {
+        Vec.new()
+    }
+    let face_n = face_refs.len().to_i64()
+    let explicit_n = if b.refs_count > 0 { b.refs_count } else { 0 }
+    let prefs = if !proj_id.is_empty() { load_director_prefs(proj_id)? } else { DirectorPrefs {} }
+    let required = if prefs.character_lock {
+        if face_n > explicit_n { face_n } else { explicit_n }
+    } else {
+        explicit_n
+    }
+    let fits = if required == 0 { true } else { max_refs > 0 && max_refs >= required }
+    let message = if fits {
+        "Model can carry all locked character references"
+    } else if max_refs <= 0 {
+        "Model ${model_id} cannot carry reference images (${required} required) — choose a multi-reference edit model such as Google Nano Banana 2 Edit".clone()
+    } else {
+        "Model ${model_id} supports up to ${max_refs} reference image(s) but ${required} are needed — choose a model with a higher reference cap".clone()
+    }
+    PreflightRefsOut { model: model_id, fits, required_faces: required, max_refs, cast_faces: face_refs, message: message }
+}
+
+priv fn director_locate_node(b: NodeLocateBody) -> NodeLocateOut needs { sql.Db } fails { ApiError } {
+    if !b.node_id.is_empty() {
+        match q_opt<NodeLocRow>(sql"SELECT id, canvas_id, scene_id FROM canvas_nodes WHERE id = ${b.node_id} LIMIT 1")? {
+            .Some(n) => return NodeLocateOut { node_id: n.id.clone(), canvas_id: n.canvas_id.clone(), scene_id: n.scene_id.clone() },
+            .None => return NodeLocateOut {},
+        }
+    }
+    if b.take_id.is_empty() { return NodeLocateOut {} }
+    match q_opt<NodeLocRow>(sql"SELECT id, canvas_id, scene_id FROM canvas_nodes WHERE ref_id = ${b.take_id} AND kind IN ('gen_frame', 'gen_video', 'gen_image') ORDER BY rev DESC LIMIT 1")? {
+        .Some(n) => return NodeLocateOut { node_id: n.id.clone(), canvas_id: n.canvas_id.clone(), scene_id: n.scene_id.clone() },
+        .None => (),
+    }
+    match q_opt<TakeShotLocRow>(sql"SELECT shot_id FROM takes WHERE id = ${b.take_id} LIMIT 1")? {
+        .Some(t) => {
+            if t.shot_id.is_empty() { return NodeLocateOut {} }
+            match q_opt<NodeLocRow>(sql"SELECT id, canvas_id, scene_id FROM canvas_nodes WHERE kind = 'shot_card' AND ref_id = ${t.shot_id} LIMIT 1")? {
+                .Some(sn) => return NodeLocateOut { node_id: sn.id.clone(), canvas_id: sn.canvas_id.clone(), scene_id: sn.scene_id.clone() },
+                .None => return NodeLocateOut {},
+            }
+        },
+        .None => return NodeLocateOut {},
+    }
+}
+
+priv fn director_save_shot_cast(sid: str, b: ShotCastBody) -> CastOut needs { sql.Db } fails { ApiError } {
+    let shot_opt = q_opt<ShotCastShotRow>(sql"SELECT id, scene_id, project_id FROM shots WHERE id = ${sid}")?
+    let shot = match shot_opt {
+        .Some(s) => s,
+        .None => fail api_err(404, "shot_not_found", "Shot ${sid} was not found"),
+    }
+    let _ = q_exec(sql"DELETE FROM shot_cast WHERE shot_id = ${sid}")?
+    if b.auto {
+        put_kv("shot_cast_manual_${sid}", "0")?
+        populate_shot_cast_for_scene(shot.scene_id.clone(), shot.project_id.clone())?
+        let cnt = q_all<CharIdOnlyRow>(sql"SELECT character_id AS id FROM shot_cast WHERE shot_id = ${sid}")?
+        return CastOut { ok: true, count: cnt.len().to_i64() }
+    }
+    put_kv("shot_cast_manual_${sid}", "1")?
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let added: i64 = 0
+    for cid in b.character_ids {
+        if cid.is_empty() || seen.contains(cid.clone()) { continue }
+        match q_opt<CharIdOnlyRow>(sql"SELECT id FROM characters WHERE id = ${cid} AND project_id = ${shot.project_id}")? {
+            .Some(_) => {
+                let _ = q_exec(sql"INSERT OR IGNORE INTO shot_cast(shot_id, character_id) VALUES(${sid}, ${cid})")?
+                seen.insert(cid.clone(), true)
+                added += 1
+            },
+            .None => (),
+        }
+    }
+    CastOut { ok: true, count: added }
+}
+
+pub fn dispatch_director_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if rid == 570 {
+        let b = req_json<BootstrapBody>(req)?
+        return ok_json(bootstrap_project_from_script_full(param_or(req, 0), b.create_props)?)
+    }
+    if rid == 571 {
+        let sid = param_or(req, 0)
+        sync_scene_reference_cards_for_scene(sid.clone())?
+        return ok_json(OkSceneRow { ok: true, scene_id: sid })
+    }
+    if rid == 572 { return ok_json(load_director_prefs(param_or(req, 0))?) }
+    if rid == 573 {
+        let pid = param_or(req, 0)
+        let p = req_json<DirectorPrefs>(req)?
+        if p.view_mode != "simple" && p.view_mode != "full" { p.view_mode = "full" }
+        save_director_prefs(pid, p)?
+        return ok_json(load_director_prefs(pid)?)
+    }
+    if rid == 574 { return ok_json(director_canon_update(param_or(req, 0), req_json<CanonUpdateBody>(req)?)?) }
+    if rid == 575 {
+        let b = req_json<CostumeImageBody>(req)?
+        return ok_json(update_costume_sheet_path_full(param_or(req, 0), b.sheet_path)?)
+    }
+    if rid == 576 {
+        let pid = param_or(req, 0)
+        let b = req_json<TimelineSyncBody>(req)?
+        let key = if !b.timeline_key.is_empty() { b.timeline_key.clone() } else { timeline_key_str(b.scope, b.scope_id) }
+        return ok_json(run_timeline_sync_full(key, b.scope, b.scope_id, b.use_sketches, pid, b.include_manually_trimmed_media)?)
+    }
+    if rid == 577 { return ok_json(director_preflight_refs(req_json<PreflightRefsBody>(req)?)?) }
+    if rid == 578 {
+        let b = req_json<SceneWardrobeBody>(req)?
+        set_scene_wardrobe_full(b.scene_id, b.character_id, b.costume_id)?
+        return ok_json(OkSimple { ok: true })
+    }
+    if rid == 579 { return ok_json(director_locate_node(req_json<NodeLocateBody>(req)?)?) }
+    if rid == 580 { return ok_json(director_save_shot_cast(param_or(req, 0), req_json<ShotCastBody>(req)?)?) }
+    fail api_err(404, "not_found", "Unknown director route")
+}

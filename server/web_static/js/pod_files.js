@@ -6,14 +6,20 @@ import { formatMoneyMicros } from './cv_image_studio.js';
 
 export const FILE_CATEGORIES = [
   { label: 'LoRAs', path: 'models/loras', hint: 'Uploads appear in the LoRA library and generation LoRA stack picker after tagging.' },
-  { label: 'Diffusion / UNET', path: 'models/diffusion_models', hint: 'UNET / diffusion weights for custom workflows on the pod.' },
+  { label: 'Diffusion models', path: 'models/diffusion_models', hint: 'UNET / diffusion weights for custom workflows on the pod.' },
+  { label: 'UNet', path: 'models/unet', hint: 'models/unet alias category (ComfyUI maps it alongside diffusion_models).' },
   { label: 'Checkpoints', path: 'models/checkpoints', hint: 'Standard CheckpointLoaderSimple models (used by custom workflows), not loaded by H3 UNETLoader graphs.' },
   { label: 'Text encoders', path: 'models/text_encoders', hint: 'Mapped to text_encoders and clip in ComfyUI extra_model_paths.yaml.' },
+  { label: 'CLIP', path: 'models/clip', hint: 'models/clip category (ComfyUI CLIPLoader mapped paths).' },
   { label: 'VAE', path: 'models/vae', hint: 'VAE weights for custom workflows.' },
   { label: 'Latent upscalers', path: 'models/latent_upscale_models', hint: 'Latent-space upscaler models (e.g. LTX latent upsampler).' },
   { label: 'Image upscalers', path: 'models/upscale_models', hint: 'Pixel-space image upscaler models.' },
   { label: 'ControlNet', path: 'models/controlnet', hint: 'ControlNet weights for custom workflows.' },
   { label: 'CLIP Vision', path: 'models/clip_vision', hint: 'CLIP Vision encoders for custom workflows.' },
+  { label: 'Embeddings', path: 'models/embeddings', hint: 'Textual inversion / embeddings files (embeddings in extra_model_paths.yaml).' },
+  { label: 'VAE approx', path: 'models/vae_approx', hint: 'Approximate VAE / TAESD preview decoders (vae_approx).' },
+  { label: 'Audio encoders', path: 'models/audio_encoders', hint: 'Audio encoder weights (audio_encoders category).' },
+  { label: 'Model patches', path: 'models/model_patches', hint: 'Model patches such as attention / control patches (model_patches).' },
 ];
 
 const uploadTasks = new Map();
@@ -133,10 +139,20 @@ export function mountS3Card(container, opts = {}) {
       }
     };
     container.querySelector('[data-s3-test]').onclick = async () => {
+      if (testing) return;
+      const accEl = container.querySelector('[data-s3-acc]');
+      const secEl = container.querySelector('[data-s3-sec]');
+      const acc = accEl ? accEl.value.trim() : '';
+      const sec = secEl ? secEl.value.trim() : '';
       testing = true;
-      statusMsg = '';
+      statusErr = false;
+      statusMsg = (acc || sec) ? 'Saving typed S3 keys and testing connection…' : 'Testing saved S3 connection…';
       await render();
       try {
+        const body = {};
+        if (acc) body.runpod_s3_access_key = acc;
+        if (sec) body.runpod_s3_secret_key = sec;
+        if (acc || sec) await patchSettings(body);
         const r = await jfetch('/api/v1/runpod-pod/volume', { action: 's3_test' });
         testing = false;
         statusErr = !r.s3_ok && !r.ok;
@@ -148,6 +164,7 @@ export function mountS3Card(container, opts = {}) {
         statusMsg = e.message || 'S3 connection failed';
       }
       await render();
+      if (opts.onChange) opts.onChange();
     };
     const clearBtn = container.querySelector('[data-s3-clear]');
     if (clearBtn) clearBtn.onclick = async () => {
@@ -198,17 +215,51 @@ export function mountFileBrowser(container, opts = {}) {
     data: null,
     error: null,
     loading: false,
-    showS3: false,
+    loadingMore: false,
     showQueue: true,
     dead: false,
     zIndex: opts.zIndex || 1000,
     listSeq: 0,
   };
-  let s3Mounted = null;
+  container.innerHTML = '<div data-pf-s3-top></div><div data-pf-browser-main></div>';
+  const s3TopHost = container.querySelector('[data-pf-s3-top]');
+  const mainHost = container.querySelector('[data-pf-browser-main]');
+  const s3Mounted = mountS3Card(s3TopHost, {
+    compact: false,
+    onChange: () => { restoreServerUploads(); if (!B.dead) loadList(true); },
+  });
 
-  const loadS3Inline = async () => {
-    if (s3Mounted) { s3Mounted.destroy(); s3Mounted = null; }
-  };
+  function upsertServerUploadRow(row) {
+    if (!row || !row.upload_id) return;
+    const idx = serverUploadRows.findIndex(r => r.upload_id === row.upload_id);
+    if (idx >= 0) serverUploadRows[idx] = row;
+    else serverUploadRows.push(row);
+  }
+
+  async function loadMore() {
+    if (B.dead || B.loadingMore || !B.data || !B.data.is_truncated || !B.data.next_token) return;
+    B.loadingMore = true;
+    render();
+    try {
+      const q = `?path=${encodeURIComponent(B.path)}&transport=${encodeURIComponent(B.transport)}&show_all=${B.showAll ? 'true' : 'false'}&cursor=${encodeURIComponent(B.data.next_token)}`;
+      const data = await jfetch('/api/v1/runpod-pod/files' + q, null, 'GET');
+      if (B.dead) return;
+      const merged = Array.isArray(B.data.entries) ? B.data.entries.slice() : [];
+      const seen = new Set(merged.map(e => String(e.rel_path || e.name)));
+      for (const e of (data && Array.isArray(data.entries) ? data.entries : [])) {
+        const k = String(e.rel_path || e.name);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        merged.push(e);
+      }
+      B.data = { ...B.data, entries: merged, next_token: data.next_token || '', is_truncated: !!data.is_truncated };
+    } catch (e) {
+      if (!B.dead) toast(e.message || 'Could not load more files', true, 5200);
+    } finally {
+      B.loadingMore = false;
+      render();
+    }
+  }
 
   async function loadList(keepScroll = false) {
     if (B.dead || !container.isConnected) return;
@@ -271,15 +322,18 @@ export function mountFileBrowser(container, opts = {}) {
     const localIds = new Set(local.map(t => t.uploadId).filter(Boolean));
     const remoteOnly = serverUploadRows.filter(r => r.upload_id && !localIds.has(r.upload_id));
     if (!local.length && !remoteOnly.length) {
-      return '<div class="pc-muted" style="padding:10px 2px">No uploads in queue. Choose <code>.safetensors</code> files or drop them onto the file list.</div>';
+      return '<div class="pc-muted" style="padding:10px 2px">No uploads in queue. Choose <code>.safetensors</code> or <code>.gguf</code> files or drop them onto the file list.</div>';
     }
     const rows = local.map(t => {
       const stgPct = t.sizeBytes > 0 ? Math.min(100, (t.bytesStaged || 0) / t.sizeBytes * 100) : 0;
       const uplPct = t.sizeBytes > 0 ? Math.min(100, (t.bytesUploaded || 0) / t.sizeBytes * 100) : 0;
       const speed = t.speedBps > 0 ? (t.speedBps / 1048576).toFixed(1) + ' MB/s' : '';
       const remBytes = Math.max(0, (t.sizeBytes || 0) - (t.bytesStaged || 0));
-      const eta = t.speedBps > 0 && t.status === 'uploading' ? Math.round(remBytes / t.speedBps) + 's left' : '';
+      const eta = t.speedBps > 0 && t.status === 'uploading' && !t.paused ? Math.round(remBytes / t.speedBps) + 's left' : '';
       const famChip = t.isLora ? `<span class="pc-pill info">${esc(familyLabel(t.family === 'auto' ? '' : t.family, true) || 'Auto LoRA')}</span>` : '';
+      const backoffNote = (t.status === 'completing' || t.status === 'paused') && t.error
+        ? `<div style="color:#b54708;font-size:11.5px;margin-top:3px">${/full|507/i.test(t.error) ? '' : 'Upload paused/backoff: '}${esc(t.error)}</div>`
+        : '';
       const statusLine = t.status === 'done'
         ? `<span class="pc-pill ok">Uploaded to network volume</span>`
         : t.status === 'error'
@@ -287,12 +341,12 @@ export function mountFileBrowser(container, opts = {}) {
           : t.status === 'aborted'
             ? `<span class="pc-pill">Cancelled</span>`
             : t.status === 'completing'
-              ? `<span class="pc-pill info">Finalizing on volume…</span>`
+              ? `<span class="pc-pill info">Finalizing on volume…</span>${backoffNote}`
               : t.status === 'paused'
-                ? `<span class="pc-pill warn">Paused</span>`
+                ? `<span class="pc-pill warn">Paused</span>${backoffNote}`
                 : `<span class="pc-pill info">${esc(t.transportUsed === 's3' ? 'S3 multipart' : (t.transportUsed === 'gate' ? 'Pod gate' : 'Uploading'))}</span>`;
       const controls = [];
-      if (t.status === 'uploading') controls.push(`<button type="button" class="pc-btn sm" data-pf-pause="${esc(t.id)}">Pause</button>`);
+      if (t.status === 'uploading' || t.status === 'completing') controls.push(`<button type="button" class="pc-btn sm" data-pf-pause="${esc(t.id)}">Pause</button>`);
       if (t.status === 'paused') controls.push(`<button type="button" class="pc-btn sm primary" data-pf-resume="${esc(t.id)}">Resume</button>`);
       if (t.status === 'error') controls.push(`<button type="button" class="pc-btn sm primary" data-pf-retry="${esc(t.id)}">Retry / resume</button>`);
       if (['queued', 'uploading', 'paused', 'completing'].includes(t.status)) controls.push(`<button type="button" class="pc-btn sm danger" data-pf-cancel="${esc(t.id)}">Cancel</button>`);
@@ -317,26 +371,39 @@ export function mountFileBrowser(container, opts = {}) {
     for (const r of remoteOnly) {
       if (['done', 'aborted'].includes(r.status)) continue;
       const pct = r.size_bytes > 0 ? Math.min(100, (Number(r.bytes_uploaded || 0) || Number(r.bytes_staged || 0)) / r.size_bytes * 100) : 0;
+      const rPill = r.status === 'error' ? 'err' : (r.status === 'paused' ? 'warn' : 'info');
+      const rControls = [];
+      if (r.status === 'uploading' || r.status === 'completing') rControls.push(`<button type="button" class="pc-btn sm" data-pf-rpause="${esc(r.upload_id)}">Pause</button>`);
+      if (r.status === 'paused') rControls.push(`<button type="button" class="pc-btn sm primary" data-pf-rresume="${esc(r.upload_id)}">Resume</button>`);
+      rControls.push(`<button type="button" class="pc-btn sm danger" data-pf-abort-remote="${esc(r.upload_id)}">Abort session</button>`);
       rows.push(`<div class="pf-upload-row">
-        <div class="pc-between"><b>${esc(r.file_name)}</b><span class="pc-pill ${r.status === 'error' ? 'err' : 'info'}">${esc(r.status)}</span></div>
+        <div class="pc-between"><b>${esc(r.file_name)}</b><span class="pc-pill ${rPill}">${esc(r.status)}</span></div>
         <div class="pc-hint">${esc(r.target_relpath)} · ${pct.toFixed(1)}% (server session — keep original browser open to send remaining chunks)</div>
         <div class="pc-prog"><i style="width:${pct}%"></i></div>
-        ${r.status === 'error' && r.error ? `<div class="pc-hint" style="color:#b42318">${esc(r.error)}</div>` : ''}
-        <div class="pc-row" style="justify-content:flex-end;margin-top:4px"><button type="button" class="pc-btn sm danger" data-pf-abort-remote="${esc(r.upload_id)}">Abort session</button></div>
+        ${r.error ? `<div class="pc-hint" style="color:#b42318">${esc(r.error)}</div>` : ''}
+        <div class="pc-row" style="justify-content:flex-end;margin-top:4px">${rControls.join('')}</div>
       </div>`);
     }
     return rows.join('');
   }
 
+  function isCategoryRootRel(rel) {
+    const segs = String(rel || '').split('/').filter(Boolean);
+    return segs.length === 2 && segs[0] === 'models';
+  }
+
   function rowsHtml() {
     const entries = (B.data && Array.isArray(B.data.entries)) ? B.data.entries : [];
     const q = B.q.trim().toLowerCase();
-    const filtered = entries.filter(e => !q || String(e.name || '').toLowerCase().includes(q));
+    const filtered = entries.filter(e => {
+      if (!B.showAll && !e.is_dir && !/\.(safetensors|gguf)$/i.test(String(e.name || ''))) return false;
+      return !q || String(e.name || '').toLowerCase().includes(q);
+    });
     if (!filtered.length) {
       return `<tr><td colspan="5" style="text-align:center;padding:26px;color:#667085">${B.loading ? 'Loading folder…' : (q ? 'No files match this search in the current folder.' : 'This folder is empty or does not exist yet.')}</td></tr>`;
     }
     return filtered.map(e => {
-      const isLoraFile = !e.is_dir && String(e.rel_path || '').startsWith('models/loras/') && String(e.name || '').endsWith('.safetensors');
+      const isLoraFile = !e.is_dir && String(e.rel_path || '').startsWith('models/loras/') && /\.safetensors$/i.test(String(e.name || ''));
       const loaderRel = String(e.rel_path || '').replace(/^models\//, '');
       const famChip = e.is_dir ? '' : (e.lora_family
         ? `<span class="pc-pill info">${esc(familyLabel(e.lora_family, true))}</span>`
@@ -349,13 +416,17 @@ export function mountFileBrowser(container, opts = {}) {
       if (isLoraFile) {
         actions.push(`<button type="button" class="pc-btn sm teal" data-pf-tag="${esc(e.rel_path)}">${e.lora_id ? 'Tag / retag' : 'Import / Tag'}</button>`);
       }
+      const catRoot = e.is_dir && isCategoryRootRel(e.rel_path);
       if (!e.is_dir) {
-        actions.push(`<button type="button" class="pc-btn sm" data-pf-dl="${esc(e.rel_path)}" data-name="${esc(e.name)}">Download</button>`);
+        actions.push(`<button type="button" class="pc-btn sm" data-pf-dl="${esc(e.rel_path)}" data-name="${esc(e.name)}" data-size="${e.size_bytes || 0}" data-mtime="${esc(e.modified_iso || '')}">Download</button>`);
         if (!e.is_core_model) {
           actions.push(`<button type="button" class="pc-btn sm" data-pf-copy="${esc(loaderRel)}" title="Copy ComfyUI loader-relative name">Copy name</button>`);
         }
       }
-      if (e.is_dir || !e.is_core_model) {
+      if (!e.is_core_model && !catRoot) {
+        actions.push(`<button type="button" class="pc-btn sm" data-pf-ren="${esc(e.rel_path)}" data-name="${esc(e.name)}" data-dir="${e.is_dir ? '1' : '0'}">Rename / Move</button>`);
+      }
+      if ((e.is_dir && !catRoot) || (!e.is_dir && !e.is_core_model)) {
         actions.push(`<button type="button" class="pc-btn sm danger" data-pf-del="${esc(e.rel_path)}" data-name="${esc(e.name)}" data-dir="${e.is_dir ? '1' : '0'}">Delete</button>`);
       }
       return `<tr>
@@ -369,10 +440,10 @@ export function mountFileBrowser(container, opts = {}) {
   }
 
   function render() {
-    if (B.dead || !container.isConnected) return;
-    if (s3Mounted) { s3Mounted.destroy(); s3Mounted = null; }
+    if (B.dead || !mainHost || !mainHost.isConnected) return;
 
     const vol = B.data || {};
+    const isS3Mode = vol.transport === 's3' || B.resolvedTransport === 's3';
     const freeBytes = Number(vol.free_bytes) || 0;
     const totalBytes = Number(vol.total_bytes) || (Number(vol.volume_size_gb) ? Number(vol.volume_size_gb) * 1073741824 : 0);
     const usedBytes = Math.max(0, totalBytes - freeBytes);
@@ -381,7 +452,7 @@ export function mountFileBrowser(container, opts = {}) {
     const gpuRateTxt = formatMoneyMicros(Number(S.podHourlyRateMicros) || 1090000);
     const st = S.settings || {};
 
-    container.innerHTML = `
+    mainHost.innerHTML = `
       <div style="padding:${opts.inTab ? '0' : '2px'}">
         <div class="pc-card">
           <div class="pc-between" style="margin-bottom:8px">
@@ -389,8 +460,10 @@ export function mountFileBrowser(container, opts = {}) {
             <div class="pc-row">${transportBadgeHtml()}</div>
           </div>
           ${vol.volume_name ? `<div class="pc-hint" style="margin-bottom:6px">Volume: <b>${esc(vol.volume_name)}</b>${vol.data_center ? ' · ' + esc(vol.data_center) : ''}</div>` : ''}
-          ${totalBytes > 0 ? `<div class="pc-hint" style="margin-bottom:4px">Used ${(usedBytes / 1073741824).toFixed(1)} GB of ${(totalBytes / 1073741824).toFixed(1)} GB · ~${(freeBytes / 1073741824).toFixed(1)} GB free</div>
-          <div class="pc-prog"><i style="width:${usedPct}%"></i></div>` : '<div class="pc-hint">Free space will be confirmed on completion (S3 mode).</div>'}
+          ${isS3Mode
+            ? `<div class="pc-hint" style="margin-bottom:2px">S3 volume mode — free space checked on upload${vol.volume_size_gb ? ` · Volume size ${esc(vol.volume_size_gb)} GB` : ''}</div>`
+            : (totalBytes > 0 ? `<div class="pc-hint" style="margin-bottom:4px">Used ${(usedBytes / 1073741824).toFixed(1)} GB of ${(totalBytes / 1073741824).toFixed(1)} GB · ~${(freeBytes / 1073741824).toFixed(1)} GB free</div>
+              <div class="pc-prog"><i style="width:${usedPct}%"></i></div>` : '<div class="pc-hint">Free space will be confirmed on completion.</div>')}
         </div>
 
         ${B.error ? `
@@ -399,25 +472,25 @@ export function mountFileBrowser(container, opts = {}) {
             <div>${esc(B.error.message || 'Volume file transport unavailable.')}</div>
             <div style="margin-top:8px" class="pc-row">
               <button type="button" class="pc-btn sm primary" data-pf-wake-pod>Start pod to browse via gate</button>
-              <button type="button" class="pc-btn sm" data-pf-config-s3>Configure S3 key below</button>
+              <button type="button" class="pc-btn sm" data-pf-config-s3>Configure S3 key above</button>
               <button type="button" class="pc-btn sm" data-pf-force-trans="s3">Try S3</button>
               <button type="button" class="pc-btn sm" data-pf-force-trans="gate">Try pod gate</button>
             </div>
             <div class="pc-hint" style="margin-top:6px">Starting the pod bills GPU time (${esc(gpuRateTxt)}/hr while running). S3 browsing/uploading works with the pod OFF ($0 GPU).</div>
           </div>` : ''}
 
-        <div class="pc-grid2" style="grid-template-columns:190px 1fr;align-items:start">
-          <div class="pc-card" style="padding:8px">
-            <div class="pc-hint" style="padding:2px 6px 8px;font-weight:600">Categories</div>
-            ${FILE_CATEGORIES.map(c => `<button type="button" class="pc-tab ${B.path === c.path ? 'active' : ''}" data-pf-cat="${esc(c.path)}" style="width:100%;margin-bottom:2px;font-size:12px;padding:7px 8px">${esc(c.label)}</button>`).join('')}
+        <div class="pc-grid2" style="grid-template-columns:205px 1fr;align-items:start">
+          <div class="pc-card" style="padding:8px;max-height:520px;overflow-y:auto">
+            <div class="pc-hint" style="padding:2px 6px 8px;font-weight:600">Categories (15)</div>
+            ${FILE_CATEGORIES.map(c => `<button type="button" class="pc-tab ${(B.path === c.path || B.path.startsWith(c.path + '/')) ? 'active' : ''}" data-pf-cat="${esc(c.path)}" style="width:100%;margin-bottom:2px;font-size:12px;padding:6px 8px;text-align:left">${esc(c.label)}</button>`).join('')}
           </div>
           <div class="pc-card pf-drop" data-pf-drop="1" style="padding:10px">
             <div class="pc-row" style="margin-bottom:8px">
-              <input type="file" multiple accept=".safetensors" data-pf-file-input style="display:none" />
+              <input type="file" multiple accept=".safetensors,.gguf" data-pf-file-input style="display:none" />
               <button type="button" class="pc-btn primary sm" data-pf-upload-btn>Upload files</button>
               <button type="button" class="pc-btn sm" data-pf-mkdir>New folder</button>
               <button type="button" class="pc-btn sm" data-pf-refresh>${B.loading ? 'Loading…' : 'Refresh'}</button>
-              <label class="pc-muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px"><input type="checkbox" data-pf-show-all ${B.showAll ? 'checked' : ''} /> Show non-safetensors</label>
+              <label class="pc-muted" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px" title="By default shows .safetensors and .gguf files"><input type="checkbox" data-pf-show-all ${B.showAll ? 'checked' : ''} /> Include other files</label>
               <input type="text" class="pc-inp" data-pf-q placeholder="Filter name…" value="${esc(B.q)}" style="margin-left:auto;padding:4px 8px;font-size:11.5px;width:140px" />
             </div>
             <div class="pc-row" style="margin-bottom:8px;gap:10px;font-size:11.5px;color:#475467">
@@ -444,7 +517,8 @@ export function mountFileBrowser(container, opts = {}) {
                 <tbody data-pf-rows>${rowsHtml()}</tbody>
               </table>
             </div>
-            <div class="pc-hint" style="margin-top:6px">Drop <code>.safetensors</code> files anywhere in this panel to upload. Pickle formats (.ckpt/.pt) are rejected for pod safety.</div>
+            ${B.data && B.data.is_truncated ? `<div class="pc-row" style="margin-top:8px;justify-content:center"><button type="button" class="pc-btn sm" data-pf-load-more ${B.loadingMore ? 'disabled' : ''}>${B.loadingMore ? 'Loading…' : 'Load more'}</button></div>` : ''}
+            <div class="pc-hint" style="margin-top:6px">Drop <code>.safetensors</code> or <code>.gguf</code> files anywhere in this panel to upload. Pickle formats (.ckpt/.pt/.pth) are rejected for pod safety.</div>
           </div>
         </div>
 
@@ -455,17 +529,8 @@ export function mountFileBrowser(container, opts = {}) {
           </div>
           ${B.showQueue ? `<div data-pf-queue-list>${queueHtml()}</div>` : ''}
         </div>
-
-        <div class="pc-row" style="margin:10px 0">
-          <button type="button" class="pc-btn sm" data-pf-s3-toggle>${B.showS3 ? 'Hide S3 API key settings' : 'S3 API keys (browse/upload with pod off)'}</button>
-        </div>
-        <div data-pf-s3-slot style="display:${B.showS3 ? 'block' : 'none'}"></div>
       </div>`;
 
-    if (B.showS3) {
-      const slot = container.querySelector('[data-pf-s3-slot]');
-      s3Mounted = mountS3Card(slot, { compact: true, onChange: () => { restoreServerUploads(); } });
-    }
     bindEvents();
   }
 
@@ -481,15 +546,12 @@ export function mountFileBrowser(container, opts = {}) {
     });
     const refreshBtn = container.querySelector('[data-pf-refresh]');
     if (refreshBtn) refreshBtn.onclick = () => { loadList(true); restoreServerUploads(); };
-    const s3Toggle = container.querySelector('[data-pf-s3-toggle]');
-    if (s3Toggle) s3Toggle.onclick = () => { B.showS3 = !B.showS3; render(); };
     const cfgS3 = container.querySelector('[data-pf-config-s3]');
     if (cfgS3) cfgS3.onclick = () => {
-      B.showS3 = true;
-      render();
-      const slot = container.querySelector('[data-pf-s3-slot]');
-      if (slot) slot.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      if (s3TopHost) s3TopHost.scrollIntoView({ behavior: 'smooth', block: 'start' });
     };
+    const moreBtn = container.querySelector('[data-pf-load-more]');
+    if (moreBtn) moreBtn.onclick = () => loadMore();
     container.querySelectorAll('[data-pf-force-trans]').forEach(b => {
       b.onclick = () => { B.transport = b.dataset.pfForceTrans; loadList(); };
     });
@@ -575,42 +637,25 @@ export function mountFileBrowser(container, opts = {}) {
       b.onclick = async () => {
         const rel = b.dataset.pfDl;
         const nm = b.dataset.name || baseName(rel);
+        const sz = Number(b.dataset.size || 0);
+        const mt = b.dataset.mtime || '';
         b.disabled = true;
         try {
-          await downloadFile(rel, nm, pct => { if (!B.dead && b.isConnected) b.textContent = pct !== null ? `Preparing ${pct}%` : 'Preparing…'; });
+          await downloadFile(rel, nm, pct => { if (!B.dead && b.isConnected) b.textContent = pct !== null ? `Preparing ${pct}%` : 'Preparing…'; }, sz, mt);
+          if (B.dead || !b.isConnected) return;
           b.textContent = 'Downloaded';
           setTimeout(() => { if (b.isConnected) { b.textContent = 'Download'; b.disabled = false; } }, 2500);
         } catch (e) {
-          b.textContent = 'Download';
-          b.disabled = false;
-          toast(e.message || 'Download failed', true, 5600);
+          if (b.isConnected) { b.textContent = 'Download'; b.disabled = false; }
+          if (!B.dead) toast(e.message || 'Download failed', true, 5600);
         }
       };
     });
     container.querySelectorAll('[data-pf-del]').forEach(b => {
-      b.onclick = async () => {
-        const rel = b.dataset.pfDel;
-        const nm = b.dataset.name || baseName(rel);
-        const isDir = b.dataset.dir === '1';
-        const typed = await typedConfirmOverlay({
-          title: isDir ? 'Delete folder?' : 'Delete file from volume?',
-          danger: true,
-          expectedName: nm,
-          okText: 'Delete permanently',
-          inputLabel: `Type "${nm}" to confirm`,
-          html: isDir
-            ? `Deletes the folder <code>${esc(rel)}</code> only if it is empty (never recursive). Files inside are never removed by this action.`
-            : `<div class="pc-note warn">This permanently deletes <b>${esc(rel)}</b> from the shared network volume on RunPod. This cannot be undone.</div>`,
-        });
-        if (!typed) return;
-        try {
-          const r = await jfetch('/api/v1/runpod-pod/files/delete', { path: rel, confirm_name: typed, allow_core_model: false, transport: 'auto' });
-          toast(r.message || 'Deleted from volume');
-          loadList(true);
-        } catch (e) {
-          toast(e.message || 'Delete failed (folder may not be empty or file protected)', true, 6000);
-        }
-      };
+      b.onclick = () => openDeleteOverlay(b.dataset.pfDel, b.dataset.name || baseName(b.dataset.pfDel), b.dataset.dir === '1');
+    });
+    container.querySelectorAll('[data-pf-ren]').forEach(b => {
+      b.onclick = () => openRenameOverlay(b.dataset.pfRen, b.dataset.name || baseName(b.dataset.pfRen), b.dataset.dir === '1');
     });
     container.querySelectorAll('[data-pf-tag]').forEach(b => {
       b.onclick = () => openTagLoraOverlay(b.dataset.pfTag, () => loadList(true));
@@ -619,27 +664,75 @@ export function mountFileBrowser(container, opts = {}) {
 
   function bindQueueButtons() {
     container.querySelectorAll('[data-pf-pause]').forEach(b => {
-      b.onclick = () => {
+      b.onclick = async () => {
         const t = uploadTasks.get(b.dataset.pfPause);
-        if (t) { t.paused = true; t.status = 'paused'; notifyQueue(); }
+        if (!t || t.cancelled) return;
+        b.disabled = true;
+        t.paused = true;
+        if (t.status !== 'completing') t.status = 'paused';
+        notifyQueue();
+        try {
+          const row = await jfetch('/api/v1/runpod-pod/files/upload-abort', { upload_id: t.uploadId, action: 'pause' });
+          if (row && row.upload_id) {
+            upsertServerUploadRow(row);
+            if (row.status === 'paused') { t.paused = true; t.status = 'paused'; }
+            else if (row.status === 'done' || row.status === 'aborted') { t.status = row.status; t.paused = false; }
+          }
+        } catch (e) {
+          toast(e.message || 'Could not pause server transfer (local staging still paused)', true, 4600);
+        }
+        notifyQueue();
       };
     });
     container.querySelectorAll('[data-pf-resume]').forEach(b => {
-      b.onclick = () => {
+      b.onclick = async () => {
         const t = uploadTasks.get(b.dataset.pfResume);
-        if (t && t.status === 'paused') { t.paused = false; t.status = 'uploading'; notifyQueue(); }
+        if (!t || t.status !== 'paused') return;
+        b.disabled = true;
+        try {
+          const row = await jfetch('/api/v1/runpod-pod/files/upload-abort', { upload_id: t.uploadId, action: 'resume' });
+          if (row && row.upload_id) upsertServerUploadRow(row);
+        } catch (e) {
+          if (!/not paused/i.test(e.message || '')) toast(e.message || 'Could not resume server transfer — resuming local staging anyway', false, 4600);
+        }
+        t.paused = false;
+        if (t.status !== 'completing') t.status = 'uploading';
+        notifyQueue();
+      };
+    });
+    container.querySelectorAll('[data-pf-rpause]').forEach(b => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          const row = await jfetch('/api/v1/runpod-pod/files/upload-abort', { upload_id: b.dataset.pfRpause, action: 'pause' });
+          upsertServerUploadRow(row);
+          notifyQueue();
+        } catch (e) { toast(e.message || 'Could not pause session', true); b.disabled = false; }
+      };
+    });
+    container.querySelectorAll('[data-pf-rresume]').forEach(b => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          const row = await jfetch('/api/v1/runpod-pod/files/upload-abort', { upload_id: b.dataset.pfRresume, action: 'resume' });
+          upsertServerUploadRow(row);
+          notifyQueue();
+        } catch (e) { toast(e.message || 'Could not resume session', true); b.disabled = false; }
       };
     });
     container.querySelectorAll('[data-pf-cancel]').forEach(b => {
       b.onclick = async () => {
         const t = uploadTasks.get(b.dataset.pfCancel);
         if (!t) return;
+        b.disabled = true;
         t.cancelled = true;
         t.paused = false;
         t.status = 'aborted';
         notifyQueue();
+        if (t.abortController) { try { t.abortController.abort(); } catch {} }
         try {
-          await jfetch('/api/v1/runpod-pod/files/upload-abort', { upload_id: t.uploadId });
+          if (t.loopDone) await Promise.race([t.loopDone, sleep(3500)]);
+          await jfetch('/api/v1/runpod-pod/files/upload-abort', { upload_id: t.uploadId, action: 'abort' });
           toast('Upload cancelled and server staging cleaned up');
         } catch (e) { toast(e.message || 'Could not abort server upload cleanly', true); }
       };
@@ -680,11 +773,135 @@ export function mountFileBrowser(container, opts = {}) {
     container.querySelectorAll('[data-pf-abort-remote]').forEach(b => {
       b.onclick = async () => {
         try {
-          await jfetch('/api/v1/runpod-pod/files/upload-abort', { upload_id: b.dataset.pfAbortRemote });
+          await jfetch('/api/v1/runpod-pod/files/upload-abort', { upload_id: b.dataset.pfAbortRemote, action: 'abort' });
           toast('Server upload session aborted');
           await restoreServerUploads();
         } catch (e) { toast(e.message || 'Could not abort session', true); }
       };
+    });
+  }
+
+  async function openDeleteOverlay(rel, nm, isDir) {
+    const isLoraPath = !isDir && String(rel).startsWith('models/loras/');
+    return new Promise(resolve => {
+      let settled = false;
+      const done = v => { if (settled) return; settled = true; resolve(v); };
+      const ov = openOverlay({
+        title: isDir ? 'Delete folder?' : 'Delete file from volume?',
+        subtitle: rel,
+        zIndex: B.zIndex + 20,
+        width: 'min(520px, 94vw)',
+        maxWidth: '520px',
+        onClose: () => done(false),
+      });
+      ov.body.innerHTML = `
+        ${isDir
+          ? `<div class="pc-note warn">Deletes the empty folder <code>${esc(rel)}</code> only (non-recursive <code>rmdir</code> / folder marker). Non-empty folders are rejected with <code>dir_not_empty</code> — files inside are never removed.</div>`
+          : `<div class="pc-note warn">This permanently deletes <b>${esc(rel)}</b> from the shared network volume on RunPod. This cannot be undone.</div>`}
+        ${isLoraPath ? `<label style="display:flex;gap:8px;margin:10px 0;font-size:12px;align-items:flex-start"><input type="checkbox" data-del-lora-row style="margin-top:2px" /><span>Also remove matching LoRA library row (otherwise library row stays with status <code>missing</code>, never auto re-queued)</span></label>` : ''}
+        <label class="pc-lbl">Type "${esc(nm)}" to confirm</label>
+        <input type="text" class="pc-inp" style="width:100%" data-del-inp placeholder="${esc(nm)}" autocomplete="off" />
+        <div class="pc-hint" data-del-err style="color:#b42318;margin-top:6px"></div>
+        <div class="pc-row" style="justify-content:flex-end;margin-top:14px">
+          <button type="button" class="pc-btn" data-del-cancel>Cancel</button>
+          <button type="button" class="pc-btn danger" data-del-ok disabled>Delete permanently</button>
+        </div>`;
+      const inp = ov.root.querySelector('[data-del-inp]');
+      const ok = ov.root.querySelector('[data-del-ok]');
+      const errEl = ov.root.querySelector('[data-del-err]');
+      const check = () => { ok.disabled = inp.value !== nm || !nm; };
+      inp.oninput = check;
+      inp.onkeydown = e => { if (e.key === 'Enter' && !ok.disabled) ok.click(); };
+      setTimeout(() => { try { inp.focus(); } catch {} }, 30);
+      ov.root.querySelector('[data-del-cancel]').onclick = () => { ov.close(); done(false); };
+      ok.onclick = async () => {
+        if (ok.disabled) return;
+        const removeRow = isLoraPath ? !!ov.root.querySelector('[data-del-lora-row]').checked : false;
+        ok.disabled = true;
+        errEl.textContent = '';
+        try {
+          const r = await jfetch('/api/v1/runpod-pod/files/delete', {
+            path: rel, confirm_name: nm, is_dir: !!isDir,
+            allow_core_model: false, remove_lora_row: removeRow,
+            transport: B.transport === 's3' || B.transport === 'gate' ? B.transport : 'auto',
+          });
+          toast(r.message || 'Deleted from volume');
+          ov.close();
+          done(true);
+          if (isLoraPath) window.dispatchEvent(new CustomEvent('flick:loras-changed'));
+          loadList(true);
+        } catch (e) {
+          errEl.textContent = e.message || 'Delete failed (folder may not be empty or file protected)';
+          ok.disabled = false;
+        }
+      };
+    });
+  }
+
+  async function openRenameOverlay(rel, nm, isDir) {
+    return new Promise(resolve => {
+      let settled = false;
+      const done = v => { if (settled) return; settled = true; resolve(v); };
+      const ov = openOverlay({
+        title: 'Rename / Move',
+        subtitle: rel,
+        zIndex: B.zIndex + 20,
+        width: 'min(560px, 94vw)',
+        maxWidth: '560px',
+        onClose: () => done(false),
+      });
+      ov.body.innerHTML = `
+        <div class="pc-muted" style="margin-bottom:10px">Move or rename within <code>models/&lt;category&gt;/…</code>. Provide the full target relative path (or just a new name to rename in place). Core models and category roots cannot be moved.</div>
+        <label class="pc-lbl">New full path (models/…)</label>
+        <input type="text" class="pc-inp" style="width:100%" data-rm-path value="${esc(rel)}" autocomplete="off" />
+        <div class="pc-hint" style="margin-top:6px">Or simple new name: <button type="button" class="pc-btn sm" data-rm-use-name>Use name only</button></div>
+        <label style="display:flex;gap:8px;margin:12px 0;font-size:12px;align-items:center"><input type="checkbox" data-rm-overwrite /> Overwrite target if it already exists</label>
+        <div class="pc-hint" data-rm-err style="color:#b42318;margin-top:6px"></div>
+        <div class="pc-row" style="justify-content:flex-end;margin-top:14px">
+          <button type="button" class="pc-btn" data-rm-cancel>Cancel</button>
+          <button type="button" class="pc-btn primary" data-rm-ok>Rename / Move</button>
+        </div>`;
+      const pathInp = ov.root.querySelector('[data-rm-path]');
+      const errEl = ov.root.querySelector('[data-rm-err]');
+      const okBtn = ov.root.querySelector('[data-rm-ok]');
+      ov.root.querySelector('[data-rm-use-name]').onclick = () => {
+        const parent = rel.split('/').slice(0, -1).join('/');
+        pathInp.value = parent + '/' + pathInp.value.trim().split('/').pop();
+        pathInp.focus();
+      };
+      ov.root.querySelector('[data-rm-cancel]').onclick = () => { ov.close(); done(false); };
+      okBtn.onclick = async () => {
+        const raw = pathInp.value.trim().replace(/\/+$/, '');
+        const segs = raw.split('/');
+        let err = '';
+        if (!raw.startsWith('models/') || segs.length < 3) err = 'Target must be under models/<category>/... (at least 3 path segments)';
+        else if (segs.some(s => !s || s === '.' || s === '..' || s.startsWith('.'))) err = 'Target cannot contain empty, ., .. or hidden dot segments';
+        else if (isDir && raw.startsWith(rel + '/')) err = 'Cannot move a folder inside itself';
+        else if (raw === rel) err = 'Target path is the same as current path';
+        if (err) { errEl.textContent = err; return; }
+        const overwrite = !!ov.root.querySelector('[data-rm-overwrite]').checked;
+        okBtn.disabled = true;
+        errEl.textContent = '';
+        try {
+          const r = await jfetch('/api/v1/runpod-pod/files/mkdir', {
+            path: rel, action: 'rename', new_path: raw, new_name: '',
+            transport: B.transport || 'auto', overwrite, allow_core_model: false,
+          });
+          const movedTo = r.new_path || raw;
+          toast(`Moved to ${movedTo}`);
+          ov.close();
+          done(true);
+          if (String(rel).startsWith('models/loras/') || String(movedTo).startsWith('models/loras/')) {
+            window.dispatchEvent(new CustomEvent('flick:loras-changed'));
+          }
+          loadList(true);
+        } catch (e) {
+          errEl.textContent = e.message || 'Rename / move failed';
+          okBtn.disabled = false;
+        }
+      };
+      setTimeout(() => { try { pathInp.focus(); pathInp.select(); } catch {} }, 30);
+      void nm;
     });
   }
 
@@ -722,8 +939,12 @@ export function mountFileBrowser(container, opts = {}) {
     const isLora = isLoraDir(targetDir);
     const loraFamily = isLora ? (B.loraFamily || 'auto') : '';
     for (const file of files) {
-      if (!/\.safetensors$/i.test(file.name)) {
-        toast(`Skipped ${file.name}: only .safetensors uploads are allowed (PyTorch pickle formats are unsafe on pod).`, true, 6000);
+      if (!/\.(safetensors|gguf)$/i.test(file.name)) {
+        toast(`Skipped ${file.name}: only .safetensors or .gguf uploads are allowed (PyTorch pickle .ckpt/.pt/.pth formats are unsafe on pod).`, true, 6000);
+        continue;
+      }
+      if (!file.size || file.size <= 0 || file.size > 167772160000) {
+        toast(`Skipped ${file.name}: size must be > 0 and at most 167.77 GB (10,000 × 16 MiB S3 parts).`, true, 6500);
         continue;
       }
       const choice = await chooseExistingAction(file.name);
@@ -813,6 +1034,8 @@ export function mountFileBrowser(container, opts = {}) {
       lastSampleBytes: nextOff,
       lastSampleTime: Date.now(),
       speedBps: 0,
+      abortController: null,
+      loopDone: null,
     };
     uploadTasks.set(task.id, task);
     notifyQueue();
@@ -821,7 +1044,20 @@ export function mountFileBrowser(container, opts = {}) {
     return task;
   }
 
-  async function runUploadLoop(task) {
+  function runUploadLoop(task) {
+    task.loopDone = runUploadLoopInner(task).catch(e => {
+      if (!task.cancelled && task.status !== 'done') {
+        task.status = 'error';
+        task.error = e && e.message ? e.message : String(e || 'Upload loop failed');
+        notifyQueue();
+      }
+    }).finally(() => {
+      task.abortController = null;
+    });
+    return task.loopDone;
+  }
+
+  async function runUploadLoopInner(task) {
     const tickSample = () => {
       const now = Date.now();
       const dt = (now - task.lastSampleTime) / 1000;
@@ -850,19 +1086,25 @@ export function mountFileBrowser(container, opts = {}) {
         return;
       }
       let r, j = {};
+      const ac = new AbortController();
+      task.abortController = ac;
       try {
         r = await fetch('/api/v1/runpod-pod/files/upload-chunk?upload_id=' + encodeURIComponent(task.uploadId), {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream', 'X-Chunk-Index': String(task.nextIdx), 'X-Chunk-SHA256': hex },
           body: slice,
+          signal: ac.signal,
         });
         try { j = await r.json(); } catch { j = {}; }
       } catch (e) {
+        if (task.cancelled) return;
         task.status = 'error';
         task.error = 'Network error while uploading chunk: ' + (e.message || 'offline');
         toast(task.error, true, 5600);
         notifyQueue();
         return;
+      } finally {
+        if (task.abortController === ac) task.abortController = null;
       }
       if (task.cancelled) return;
       if (r.status === 200) {
@@ -885,6 +1127,20 @@ export function mountFileBrowser(container, opts = {}) {
           notifyQueue();
           await sleep(Number(j.retry_after_ms) || 500);
           continue;
+        }
+        if (j.code === 'upload_not_active') {
+          let srv = null;
+          try { srv = await jfetch('/api/v1/runpod-pod/files/upload-status?upload_id=' + encodeURIComponent(task.uploadId), null, 'GET'); } catch {}
+          if (task.cancelled) return;
+          if (srv && srv.status === 'paused') {
+            task.paused = true;
+            task.status = 'paused';
+            task.error = '';
+            notifyQueue();
+            await sleep(800);
+            continue;
+          }
+          if (srv && srv.status === 'done') { task.status = 'done'; task.bytesUploaded = task.sizeBytes; task.bytesStaged = task.sizeBytes; notifyQueue(); return; }
         }
         if (j.code === 'chunk_offset_conflict') {
           task.paused = true;
@@ -925,11 +1181,26 @@ export function mountFileBrowser(container, opts = {}) {
     const deadline = Date.now() + 15 * 60 * 1000;
     while (!task.cancelled && Date.now() < deadline) {
       await sleep(1500);
+      if (task.cancelled) return;
       try {
         const row = await jfetch('/api/v1/runpod-pod/files/upload-status?upload_id=' + encodeURIComponent(task.uploadId), null, 'GET');
         if (!row) continue;
-        if (Number(row.bytes_uploaded)) task.bytesUploaded = Number(row.bytes_uploaded);
-        if (Number(row.bytes_staged)) task.bytesStaged = Math.max(task.bytesStaged, Number(row.bytes_staged));
+        if (Number.isFinite(Number(row.bytes_uploaded))) task.bytesUploaded = Number(row.bytes_uploaded);
+        if (Number(row.bytes_staged) > 0) task.bytesStaged = Math.max(task.bytesStaged, Number(row.bytes_staged));
+        upsertServerUploadRow(row);
+        if (row.status === 'paused') {
+          task.paused = true;
+          task.status = 'paused';
+          task.error = row.error || '';
+          notifyQueue();
+          continue;
+        }
+        if (row.status === 'uploading' || row.status === 'completing') {
+          task.paused = false;
+          task.status = row.status === 'uploading' && row.bytes_staged < task.sizeBytes ? 'completing' : row.status;
+          task.error = row.error || '';
+          notifyQueue();
+        }
         if (row.status === 'done') {
           task.status = 'done';
           task.bytesUploaded = task.sizeBytes;
@@ -959,11 +1230,14 @@ export function mountFileBrowser(container, opts = {}) {
           notifyQueue();
           return;
         }
-        task.status = 'completing';
-        notifyQueue();
+        if (row.status === 'completing' || row.status === 'uploading') {
+          task.status = row.status;
+          task.error = row.error || '';
+          notifyQueue();
+        }
       } catch {}
     }
-    if (!task.cancelled && task.status === 'completing') {
+    if (!task.cancelled && (task.status === 'completing' || task.status === 'paused')) {
       task.status = 'error';
       task.error = 'Still finalizing on server after 15 min — check Upload status before retrying to avoid duplicate work.';
       notifyQueue();
@@ -1032,13 +1306,24 @@ export function mountFileBrowser(container, opts = {}) {
     };
   }
 
-  async function downloadFile(relPath, fileName, onPct) {
-    const url = '/api/v1/runpod-pod/files/download?path=' + encodeURIComponent(relPath) + '&transport=auto';
+  async function downloadFile(relPath, fileName, onPct, sizeHint = 0, mtimeHint = '') {
+    let url = '/api/v1/runpod-pod/files/download?path=' + encodeURIComponent(relPath) + '&transport=auto';
+    if (Number(sizeHint) > 0) url += '&size=' + encodeURIComponent(String(Number(sizeHint)));
+    if (mtimeHint) url += '&mtime=' + encodeURIComponent(mtimeHint);
+    const pollUrl = url + '&probe=1';
+    const dlUrl = url + '&download=1';
     const deadline = Date.now() + 10 * 60 * 1000;
     onPct(null);
     while (Date.now() < deadline) {
-      if (B.dead) throw new Error('File browser closed — download cancelled');
-      const r = await fetch(url, { credentials: 'same-origin' });
+      if (B.dead) return;
+      let r;
+      try {
+        r = await fetch(pollUrl, { credentials: 'same-origin' });
+      } catch (e) {
+        if (B.dead) return;
+        throw e;
+      }
+      if (B.dead) return;
       if (r.status === 202) {
         const j = await r.json().catch(() => ({}));
         onPct(Math.round(Number(j.percent) || 0));
@@ -1046,14 +1331,19 @@ export function mountFileBrowser(container, opts = {}) {
         continue;
       }
       if (r.ok) {
-        const blob = await r.blob();
-        const objUrl = URL.createObjectURL(blob);
+        const ct = r.headers.get('Content-Type') || '';
+        if (ct.includes('application/json')) {
+          const j = await r.json().catch(() => ({}));
+          if (j.status && j.status !== 'done') { await sleep(1200); continue; }
+        }
+        if (B.dead) return;
         const a = document.createElement('a');
-        a.href = objUrl;
+        a.href = dlUrl;
         a.download = fileName || baseName(relPath);
+        a.rel = 'noopener';
         document.body.appendChild(a);
         a.click();
-        setTimeout(() => { try { a.remove(); URL.revokeObjectURL(objUrl); } catch {} }, 5000);
+        setTimeout(() => { try { a.remove(); } catch {} }, 5000);
         onPct(null);
         return;
       }
@@ -1085,7 +1375,7 @@ export function mountFileBrowser(container, opts = {}) {
       B.dead = true;
       queueListeners.delete(queueListener);
       mountedBrowsers.delete(mountedHandle);
-      if (s3Mounted) { s3Mounted.destroy(); s3Mounted = null; }
+      s3Mounted.destroy();
       syncUploadChip();
     },
     browse: (path, fam) => { B.path = path; if (fam) B.loraFamily = fam; loadList(); },
@@ -1097,7 +1387,7 @@ export function openPodFilesBrowser(opts = {}) {
   const z = opts.zIndex || 1000;
   const ov = openOverlay({
     title: opts.title || 'Network Volume Files',
-    subtitle: 'Browse and upload .safetensors to your shared RunPod network volume — uploads keep running if you close this window.',
+    subtitle: 'Browse and upload .safetensors or .gguf to your shared RunPod network volume — uploads keep running if you close this window.',
     zIndex: z,
     width: 'min(1180px, 96vw)',
     maxWidth: '1240px',

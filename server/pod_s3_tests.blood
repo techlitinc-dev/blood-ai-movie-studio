@@ -103,6 +103,20 @@ test "Path sandbox validator enforces models category and rejects traversal" {
     assert r_backslash.is_err()
     let r_abs = try validate_volume_rel_path("/models/loras/x", false)
     assert r_abs.is_err()
+
+    for cat in [
+        "loras", "diffusion_models", "unet", "checkpoints", "text_encoders", "clip", "vae",
+        "latent_upscale_models", "upscale_models", "controlnet", "clip_vision",
+        "embeddings", "vae_approx", "audio_encoders", "model_patches",
+    ] {
+        assert validate_volume_rel_path("models/${cat}", true)? == "models/${cat}"
+        assert validate_volume_rel_path("models/${cat}/sub/weights.safetensors", false)? == "models/${cat}/sub/weights.safetensors"
+    }
+    assert validate_volume_rel_path("models/embeddings", true)? == "models/embeddings"
+    assert validate_volume_rel_path("models/audio_encoders/enc/model.gguf", false)? == "models/audio_encoders/enc/model.gguf"
+    for bad_dot in ["models/loras/.hidden/x.safetensors", "models/embeddings/.DS_Store", "models/model_patches/.git/config"] {
+        assert (try validate_volume_rel_path(bad_dot, false)).is_err()
+    }
 }
 
 test "S3 XML list parser entity decoding folder normalization and Complete XML" {
@@ -281,5 +295,112 @@ test "S3 missing keys and invalid DC bucket or path fail with 400 before any HTT
         let e7 = try { let _ = s3_delete_file("volK", "US-NC-1", "models/evil/x")?; api_err(999, "no_throw", "") } catch { e => e }
         assert e7.status == 400 && e7.code == "invalid_volume_path"
         assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn s3t_find_method_req(method: http.Method, url: str) -> http.ClientRequest needs { http.ClientStubCtrl } fails { ApiError } {
+    for rq in http.ClientStubCtrl.requests() {
+        if rq.url == url && rq.method == method { return rq.clone() }
+    }
+    fail api_err(404, "test_missing_req", "Expected method+URL request not recorded: ${url}")
+}
+
+priv fn s3t_req_count_for(url: str) -> u64 needs { http.ClientStubCtrl } {
+    let c: u64 = 0
+    for rq in http.ClientStubCtrl.requests() {
+        if rq.url == url { c += 1 }
+    }
+    c
+}
+
+test "S3 copy object signs x-amz-copy-source verifies size deletes source and rejects embedded XML Error" {
+    assert s3_copy_source_value("volCopy", "models/loras/My Style/src.safetensors") == "/volCopy/models/loras/My%20Style/src.safetensors"
+    let no_params: Vec<S3Param> = Vec.new()
+    let copy_extra: Vec<S3Param> = [S3Param { k: "x-amz-copy-source", v: "/volCopy/models/loras/src.safetensors" }]
+    let eb: Vec<u8> = Vec.new()
+    let signed = s3_sign_request_with_headers("PUT", "s3api-us-nc-1.runpod.io", "/volCopy/models/loras/dst.safetensors", no_params, eb, "US-NC-1", "user_k", "rps_s", "20261231T000000Z", copy_extra)
+    assert signed.signed_headers == "host;x-amz-content-sha256;x-amz-copy-source;x-amz-date"
+    assert signed.canonical_request.contains("x-amz-copy-source:/volCopy/models/loras/src.safetensors\n")
+    assert signed.authorization.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-copy-source;x-amz-date")
+
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_s3_access_key: "user_s3test", runpod_s3_secret_key: "rps_s3secret" })?
+        let base = "https://s3api-us-nc-1.runpod.io/volCopy/models/loras"
+        let src_key = "models/loras/My Style/src.safetensors"
+        let dst_key = "models/loras/dst_copy.safetensors"
+        let src_url = "${base}/My%20Style/src.safetensors"
+        let dst_url = "${base}/dst_copy.safetensors"
+
+        let h_src = http.ClientHeaders.new()
+        h_src.set("Content-Length", "100")?
+        let h_dst = http.ClientHeaders.new()
+        h_dst.set("Content-Length", "100")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: src_url.clone() }, 200, h_src, Vec.new()))
+        http.ClientStubCtrl.on(.Put, .Url { url: dst_url.clone() }, 200, "<CopyObjectResult><ETag>\"cp1\"</ETag></CopyObjectResult>")
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: dst_url.clone() }, 200, h_dst, Vec.new()))
+        http.ClientStubCtrl.on(.Delete, .Url { url: src_url.clone() }, 204, "")
+
+        s3_copy_object("volCopy", "US-NC-1", src_key, dst_key)?
+        let put_req = s3t_find_method_req(.Put, dst_url)?
+        assert (put_req.headers.get("x-amz-copy-source") ?? "") == "/volCopy/models/loras/My%20Style/src.safetensors"
+        let auth_h = put_req.headers.get("Authorization") ?? ""
+        assert auth_h.contains("x-amz-copy-source")
+        assert auth_h.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-copy-source;x-amz-date")
+        assert s3t_req_count_for(src_url) >= 2
+
+        let err_src_url = "${base}/errsrc.safetensors"
+        let err_dst_url = "${base}/errdst.safetensors"
+        let h_err = http.ClientHeaders.new()
+        h_err.set("Content-Length", "100")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Url { url: err_src_url.clone() }, 200, h_err, Vec.new()))
+        http.ClientStubCtrl.on(.Put, .Url { url: err_dst_url.clone() }, 200, "<Error><Code>AccessDenied</Code><Message>copy denied</Message></Error>")
+        let cerr = try {
+            s3_copy_object("volCopy", "US-NC-1", "models/loras/errsrc.safetensors", "models/loras/errdst.safetensors")?
+            api_err(999, "no_throw", "expected copy error")
+        } catch { e => e }
+        assert cerr.code == "runpod_s3_error" && cerr.detail.contains("AccessDenied") && cerr.detail.contains("copy denied")
+        assert s3t_req_count_for(err_src_url) == 1
+
+        let del_marker_url = "${base}/emptydir/"
+        http.ClientStubCtrl.on(.Delete, .Url { url: del_marker_url.clone() }, 204, "")
+        s3_delete_file("volCopy", "US-NC-1", "models/loras/emptydir/")?
+        let _ = s3t_find_method_req(.Delete, del_marker_url)?
+
+        let side_url = "${base}/dst_copy.safetensors.sha256"
+        http.ClientStubCtrl.on(.Put, .Url { url: side_url.clone() }, 200, "")
+        let side_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        s3_put_bytes("volCopy", "US-NC-1", "models/loras/dst_copy.safetensors.sha256", std.bytes.of_str("${side_hex}\n"), "text/plain; charset=utf-8")?
+        let side_req = s3t_find_method_req(.Put, side_url)?
+        let side_txt = match side_req.body.clone() {
+            http.ClientBody.Bytes { data } => std.text.from_utf8(data) ?? "",
+            http.ClientBody.Text { data } => data,
+            _ => "",
+        }
+        assert side_txt == "${side_hex}\n"
+    }
+}
+
+test "S3 list from start token returns page truncation token and dir contents check" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_s3_access_key: "user_s3test", runpod_s3_secret_key: "rps_s3secret" })?
+        let p1_url = "https://s3api-us-nc-1.runpod.io/volPages?delimiter=%2F&list-type=2&max-keys=1000&prefix=models%2Floras%2F"
+        let p2_url = "https://s3api-us-nc-1.runpod.io/volPages?continuation-token=tokNext&delimiter=%2F&list-type=2&max-keys=1000&prefix=models%2Floras%2F"
+        http.ClientStubCtrl.on(.Get, .Url { url: p1_url }, 200, s3t_list_xml("models/loras/p1.safetensors", true, "tokNext"))
+        http.ClientStubCtrl.on(.Get, .Url { url: p2_url }, 200, "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>models/loras/p2.safetensors</Key><Size>5</Size></Contents></ListBucketResult>")
+        let r1 = s3_list_dir_from("volPages", "US-NC-1", "models/loras", "", 1)?
+        assert r1.is_truncated && r1.next_token == "tokNext" && r1.entries.len() == 1
+        let r2 = s3_list_dir_from("volPages", "US-NC-1", "models/loras", r1.next_token.clone(), 1)?
+        assert !r2.is_truncated && r2.next_token.is_empty() && r2.entries.len() == 1
+        assert r2.entries[0].rel_path == "models/loras/p2.safetensors"
+
+        let raw_p1_url = "https://s3api-us-nc-1.runpod.io/volPages?list-type=2&max-keys=2&prefix=models%2Floras%2Femptydir%2F"
+        http.ClientStubCtrl.on(.Get, .Url { url: raw_p1_url }, 200, "<ListBucketResult><Contents><Key>models/loras/emptydir/</Key><Size>0</Size></Contents></ListBucketResult>")
+        assert !s3_dir_has_contents("volPages", "US-NC-1", "models/loras/emptydir")?
+
+        let raw_p2_url = "https://s3api-us-nc-1.runpod.io/volPages?list-type=2&max-keys=2&prefix=models%2Floras%2Fbusydir%2F"
+        http.ClientStubCtrl.on(.Get, .Url { url: raw_p2_url }, 200, "<ListBucketResult><Contents><Key>models/loras/busydir/nested/x.safetensors</Key><Size>10</Size></Contents></ListBucketResult>")
+        assert s3_dir_has_contents("volPages", "US-NC-1", "models/loras/busydir")?
     }
 }

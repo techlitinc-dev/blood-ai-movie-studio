@@ -32,9 +32,22 @@ pub fn canvas_payload(canvas_id: str) -> CanvasPayload needs { sql.Db } fails { 
     let cv = get_canvas_by_id(canvas_id)?
     let nodes = list_canvas_nodes(canvas_id)?
     let edges = list_canvas_edges(canvas_id)?
-    let shots = if cv.scene_id.is_empty() { Vec.new() } else { list_scene_shot_views(cv.scene_id)? }
+    let shots: Vec<ShotView> = if cv.scene_id.is_empty() { Vec.new() } else { list_scene_shot_views(cv.scene_id)? }
+    let shot_ids_seen: Vec<str> = Vec.new()
+    for sv in shots { shot_ids_seen.push(sv.row.id.clone()) }
+    for n in nodes {
+        if n.kind != "shot_card" || n.ref_id.is_empty() || shot_ids_seen.contains(n.ref_id.clone()) { continue }
+        let s_extra = q_opt<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${n.ref_id} AND project_id = ${cv.project_id}")?
+        match s_extra {
+            .Some(sr) => {
+                shot_ids_seen.push(sr.id.clone())
+                shots.push(build_shot_view(sr)?)
+            },
+            .None => (),
+        }
+    }
     let sid = cv.scene_id.clone()
-    let takes = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ${sid}) OR id IN (SELECT ref_id FROM canvas_nodes WHERE canvas_id = ${canvas_id} AND ref_id != '') OR id IN (SELECT take_id FROM generations WHERE node_id IN (SELECT id FROM canvas_nodes WHERE canvas_id = ${canvas_id}))")?
+    let takes = q_all<TakeRow>(sql"SELECT id, project_id, shot_id, kind, status, label, asset_path, thumb_path, prompt, negative_prompt, seed, model, provider, cost_cents, duration_ms, in_use, error, created_ns FROM takes WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ${sid}) OR shot_id IN (SELECT ref_id FROM canvas_nodes WHERE canvas_id = ${canvas_id} AND kind = 'shot_card') OR id IN (SELECT ref_id FROM canvas_nodes WHERE canvas_id = ${canvas_id} AND ref_id != '') OR id IN (SELECT take_id FROM generations WHERE node_id IN (SELECT id FROM canvas_nodes WHERE canvas_id = ${canvas_id}))")?
     let extras = list_canvas_node_extras(canvas_id)?
     let pid = cv.project_id.clone()
     let take_extras = q_all<TakeExtraRow>(sql"SELECT take_id, width, height, references_json, is_draft, script_line_id, cost_micros FROM take_extras WHERE take_id IN (SELECT id FROM takes WHERE project_id = ${pid})")?
@@ -232,6 +245,10 @@ priv fn tidy_sorted_nodes(items: [NodeRow], mode: str) -> Vec<NodeRow> {
 }
 
 priv fn compute_tidy_map(base_nodes: [NodeRow], mode: str, filter_ids: [str]) -> Map<str, NodeRow> {
+    let sec_map: Map<str, NodeRow> = Map.new<str, NodeRow>()
+    for n in base_nodes {
+        if n.kind == "section" { sec_map.insert(n.id.clone(), n.clone()) }
+    }
     let movable: Vec<NodeRow> = Vec.new()
     for n in base_nodes {
         if n.kind == "section" { continue }
@@ -240,21 +257,71 @@ priv fn compute_tidy_map(base_nodes: [NodeRow], mode: str, filter_ids: [str]) ->
         movable.push(n.clone())
     }
     let sorted = tidy_sorted_nodes(movable.view_of(), mode)
-    let count = sorted.len()
-    let mut_cols: u64 = 2
-    while mut_cols * mut_cols < count {
-        mut_cols += 1
+    let groups: Map<str, Vec<NodeRow>> = Map.new<str, Vec<NodeRow>>()
+    for n in sorted {
+        let gkey: str = if !n.parent_id.is_empty() && sec_map.contains(n.parent_id.clone()) { n.parent_id.clone() } else { "" }
+        let g = groups.remove(gkey.clone()) ?? Vec.new()
+        g.push(n.clone())
+        groups.insert(gkey.clone(), g)
     }
-    let cols: u64 = if mut_cols < 2 { 2 } else if mut_cols > 6 { 6 } else { mut_cols }
     let out_map: Map<str, NodeRow> = Map.new<str, NodeRow>()
+    for s0 in base_nodes {
+        if s0.kind != "section" || s0.locked == 1 { continue }
+        let sec = s0.clone()
+        let g = groups.remove(sec.id.clone()) ?? Vec.new()
+        if g.is_empty() { continue }
+        let cnt = g.len()
+        let max_fit_i = ((sec.w - 60.0) / 420.0).to_i64()
+        let max_fit: u64 = if max_fit_i < 1 { 1 } else { max_fit_i.to_u64() }
+        let cols: u64 = if max_fit < cnt { max_fit } else if cnt < 1 { 1 } else { cnt }
+        let max_r: f64 = sec.x
+        let max_b: f64 = sec.y
+        for i in 0..cnt {
+            let col = (i % cols).to_f64()
+            let row = (i / cols).to_f64()
+            let n = g[i].clone()
+            let nx = sec.x + 40.0 + col * 420.0
+            let ny = sec.y + 80.0 + row * 340.0
+            if nx + n.w > max_r { max_r = nx + n.w }
+            if ny + n.h > max_b { max_b = ny + n.h }
+            let upd = NodeRow { id: n.id.clone(), canvas_id: n.canvas_id.clone(), scene_id: n.scene_id.clone(), kind: n.kind.clone(), ref_id: n.ref_id.clone(), parent_id: n.parent_id.clone(), x: nx, y: ny, w: n.w, h: n.h, locked: n.locked, title: n.title.clone(), body: n.body.clone(), rev: n.rev }
+            out_map.insert(n.id.clone(), upd)
+        }
+        let need_w = max_r - sec.x + 40.0
+        let need_h = max_b - sec.y + 40.0
+        let nw = if need_w > sec.w { need_w } else { sec.w }
+        let nh = if need_h > sec.h { need_h } else { sec.h }
+        let sec_upd = sec.clone()
+        sec_upd.w = nw
+        sec_upd.h = nh
+        out_map.insert(sec.id.clone(), sec_upd)
+    }
+
+    let root_group = groups.remove("") ?? Vec.new()
+    let max_sec_bottom: f64 = 0.0
+    for s1 in base_nodes {
+        if s1.kind != "section" { continue }
+        let h_eff = match out_map.lookup(s1.id.clone()) {
+            .Some(su) => su.h,
+            .None => s1.h,
+        }
+        if s1.y + h_eff > max_sec_bottom { max_sec_bottom = s1.y + h_eff }
+    }
+    let count = root_group.len()
+    let root_cols0: u64 = 2
+    while root_cols0 * root_cols0 < count {
+        root_cols0 += 1
+    }
+    let root_cols: u64 = if root_cols0 < 2 { 2 } else if root_cols0 > 6 { 6 } else { root_cols0 }
+    let root_y0 = if max_sec_bottom + 60.0 > 80.0 { max_sec_bottom + 60.0 } else { 80.0 }
     for i in 0..count {
-        let col = (i % cols).to_f64()
-        let row = (i / cols).to_f64()
-        let n = sorted[i].clone()
+        let col = (i % root_cols).to_f64()
+        let row = (i / root_cols).to_f64()
+        let n = root_group[i].clone()
         let nx = -120.0 + col * 420.0
-        let ny = 80.0 + row * 340.0
+        let ny = root_y0 + row * 340.0
         let upd = NodeRow { id: n.id.clone(), canvas_id: n.canvas_id.clone(), scene_id: n.scene_id.clone(), kind: n.kind.clone(), ref_id: n.ref_id.clone(), parent_id: n.parent_id.clone(), x: nx, y: ny, w: n.w, h: n.h, locked: n.locked, title: n.title.clone(), body: n.body.clone(), rev: n.rev }
-        out_map.insert(upd.id.clone(), upd)
+        out_map.insert(n.id.clone(), upd)
     }
     out_map
 }
@@ -313,6 +380,19 @@ pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchR
             extra_qs.push(sql"UPDATE canvases SET cam_x = ${cx}, cam_y = ${cy}, cam_zoom = ${cz} WHERE id = ${canvas_id}")
             applied += 1
         } else if op.op == "add" {
+            let ref_c = (op.ref_id ?? "").clone()
+            if op.kind == "shot_card" && !ref_c.is_empty() {
+                let dup_sc_id = ""
+                let cur_for_sc = current_nodes_vec(order_ids.view_of(), nmap)
+                for ex in cur_for_sc {
+                    if ex.kind == "shot_card" && ex.ref_id == ref_c { dup_sc_id = ex.id.clone() }
+                }
+                if !dup_sc_id.is_empty() {
+                    skipped += 1
+                    skipped_ids.push(dup_sc_id)
+                    continue
+                }
+            }
             let nid = if op.id.is_empty() { new_id("nd") } else { op.id.clone() }
             if map_has_node(nmap, nid) {
                 fail api_err(400, "dup_node", "Node ID already exists in batch")

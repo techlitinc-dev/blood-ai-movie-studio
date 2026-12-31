@@ -8,6 +8,109 @@ const LINE_SAMPLE_LABEL = {
 
 function escPreview(s) { return esc(s || ''); }
 
+export async function runScriptImportForProject(projectId, body, opts = {}) {
+  const o = opts || {};
+  const targetActId = o.targetActId || o.target_act_id || '';
+  let preview = null;
+  if (!o.skipPreview) {
+    preview = await api(`/api/v1/projects/${projectId}/import-script/preview`, 'POST', body);
+    const hasAny = preview && ((preview.scene_count || 0) > 0 || (preview.block_count || 0) > 0 || (preview.line_count || 0) > 0);
+    if (!hasAny) {
+      const err = new Error('No screenplay scenes or Markdown blocks were detected in this file/text');
+      err.preview = preview;
+      throw err;
+    }
+  }
+  const result = await api(`/api/v1/projects/${projectId}/import-script`, 'POST', Object.assign({}, body, { target_act_id: targetActId }));
+  let bootstrap = null;
+  let bootstrapError = '';
+  if (o.bootstrap !== false) {
+    try {
+      bootstrap = await api(`/api/v1/projects/${projectId}/bootstrap-from-script`, 'POST', { create_props: o.createProps !== undefined ? !!o.createProps : false });
+    } catch (e) {
+      bootstrapError = e.message || 'Bootstrap failed';
+      console.warn('bootstrap-from-script after import failed (import succeeded):', e);
+    }
+  }
+  return { result, preview, bootstrap, bootstrapError };
+}
+
+export function showImportNextBanner({ importRes = {}, bootRes = null, bootstrapError = '' } = {}) {
+  if (typeof document === 'undefined') return null;
+  const old = document.getElementById('story-import-next-banner');
+  if (old) old.remove();
+  const isBlocks = Number(importRes.blocks_created || 0) > 0;
+  const parts = [];
+  if (isBlocks) parts.push(`${importRes.blocks_created} story block${importRes.blocks_created === 1 ? '' : 's'}`);
+  else {
+    parts.push(`${importRes.scenes_created || 0} scene${(importRes.scenes_created || 0) === 1 ? '' : 's'}`);
+    parts.push(`${importRes.lines_created || 0} line${(importRes.lines_created || 0) === 1 ? '' : 's'}`);
+  }
+  const summaryMain = `Imported ${parts.join(' · ')}`;
+  const castPart = bootRes
+    ? ` · ${bootRes.characters_total ?? 0} characters & ${bootRes.locations_total ?? 0} locations in Bibles${(bootRes.characters_created || bootRes.locations_created) ? ` (${bootRes.characters_created || 0} new cast, ${bootRes.locations_created || 0} new locations auto-created)` : ''}`
+    : (bootstrapError ? ` · Auto-cast skipped (${bootstrapError})` : '');
+  const text = summaryMain + castPart;
+
+  const el = document.createElement('div');
+  el.id = 'story-import-next-banner';
+  el.className = 'flk-import-banner';
+  el.innerHTML = `
+    <div class="flk-import-banner-txt">${icon('check', 15)} <span>${esc(text)}</span></div>
+    <div class="flk-import-banner-actions">
+      <button type="button" class="btn sm primary" data-sib-act="refs">Make cast &amp; location references</button>
+      <button type="button" class="btn sm" data-sib-act="bibles">Review Cast &amp; World</button>
+      <button type="button" class="btn sm" data-sib-act="plan">Plan shots</button>
+      <button type="button" class="btn ghost sm" data-sib-act="close" title="Dismiss" style="padding:4px 8px">×</button>
+    </div>`;
+
+  const place = () => {
+    const view = document.getElementById('view');
+    if (S.tab === 'story' && view) {
+      el.classList.remove('flk-import-banner-fixed');
+      if (view.firstElementChild !== el) view.insertBefore(el, view.firstChild);
+    } else {
+      el.classList.add('flk-import-banner-fixed');
+      if (el.parentElement !== document.body) document.body.appendChild(el);
+    }
+  };
+  place();
+  setTimeout(() => {
+    if (!document.getElementById('story-import-next-banner') && !el.isConnected) place();
+  }, 450);
+
+  el.querySelectorAll('[data-sib-act]').forEach(btn => {
+    btn.onclick = async () => {
+      const act = btn.dataset.sibAct;
+      if (act === 'close') { el.remove(); return; }
+      if (act === 'bibles') {
+        el.remove();
+        if (window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('bibles');
+        return;
+      }
+      if (act === 'plan') {
+        el.remove();
+        if (window.__appActions && window.__appActions.switchTab) await window.__appActions.switchTab('storyboard');
+        try {
+          const m = await import('./views_storyboard.js');
+          if (typeof m.openPlanAllModal === 'function') m.openPlanAllModal();
+        } catch (e) { toast(e.message || 'Could not open plan-all modal', true); }
+        return;
+      }
+      if (act === 'refs') {
+        el.remove();
+        try {
+          const m = await import('./sb_entities.js');
+          m.openMakeReferencesModal(async () => {
+            try { if (window.__appActions && window.__appActions.refreshBundle) await window.__appActions.refreshBundle(); } catch {}
+          });
+        } catch (e) { toast(e.message || 'Could not open Make References modal', true, 5000); }
+      }
+    };
+  });
+  return el;
+}
+
 export function openImportModal(opts = {}) {
   const pid = S.projectId;
   if (!pid) { toast('Open a project first', true); return; }
@@ -247,7 +350,8 @@ export function openImportModal(opts = {}) {
     commitBtn.textContent = 'Importing…';
     try {
       const targetAct = document.getElementById('si-act').value || '';
-      const r = await api(`/api/v1/projects/${pid}/import-script`, 'POST', { ...lastPreviewBody, target_act_id: targetAct });
+      const out = await runScriptImportForProject(pid, lastPreviewBody, { targetActId: targetAct, skipPreview: true, bootstrap: true });
+      const r = out.result;
       closeModal();
       if (r.blocks_created) toast(`Imported ${r.blocks_created} story block${r.blocks_created === 1 ? '' : 's'}`);
       else toast(`Imported ${r.scenes_created} scene${r.scenes_created === 1 ? '' : 's'} and ${r.lines_created} line${r.lines_created === 1 ? '' : 's'}${r.acts_created ? ` (${r.acts_created} new act${r.acts_created === 1 ? '' : 's'})` : ''}`);
@@ -257,6 +361,10 @@ export function openImportModal(opts = {}) {
         window.dispatchEvent(new CustomEvent('flick:refresh-story'));
         window.dispatchEvent(new CustomEvent('flick:refresh-canvas'));
       }
+      if (out.bootstrap && window.__appActions && window.__appActions.refreshBundle && !opts.onImported) {
+        try { await window.__appActions.refreshBundle(); } catch {}
+      }
+      showImportNextBanner({ importRes: r, bootRes: out.bootstrap, bootstrapError: out.bootstrapError });
     } catch (e) {
       committing = false;
       updateCommitBtn();

@@ -5,7 +5,7 @@ import {
 } from './pod_common.js';
 import { formatMoneyMicros } from './cv_image_studio.js';
 import { showH3VideoTermsModal, showH3ImagePodTermsModal } from './prompt_refine_ui.js';
-import { mountFileBrowser, mountS3Card } from './pod_files.js';
+import { mountFileBrowser } from './pod_files.js';
 import { mountLoraStudio } from './lora_picker.js';
 
 const CURATED_GPUS = [
@@ -55,12 +55,14 @@ function statusMeta(pc) {
 export function openPodStudio(opts = {}) {
   ensurePodStyles();
   if (activeStudio && activeStudio.isOpen()) {
+    if (opts.zIndex && activeStudio.setZIndex) activeStudio.setZIndex(opts.zIndex);
+    else if (activeStudio.overlay && activeStudio.overlay.root) document.body.appendChild(activeStudio.overlay.root);
     if (opts.tab) activeStudio.switchTab(opts.tab);
     activeStudio.refreshOverview();
     return activeStudio;
   }
 
-  const studioZ = opts.zIndex || 1000;
+  let studioZ = opts.zIndex || 1000;
   const V = {
     tab: opts.tab || 'pod',
     overview: null,
@@ -155,18 +157,11 @@ export function openPodStudio(opts = {}) {
 
   function syncOverviewPolling() {
     if (closed) return;
-    const pc = (V.overview && V.overview.pod_cloud) || {};
-    const activeStatus = ['volume', 'creating', 'booting', 'deleting'].includes(pc.status);
-    const adoptRunning = !!(V.adoptActive && pc.status !== 'ready' && pc.status !== 'error');
-    if ((activeStatus || adoptRunning) && !pollTimer) {
+    if (!pollTimer) {
       pollTimer = setInterval(() => {
-        if (closed) { clearInterval(pollTimer); pollTimer = null; return; }
+        if (closed || !ov.root.isConnected) { clearInterval(pollTimer); pollTimer = null; return; }
         refreshOverview(true);
       }, 4000);
-    } else if (!activeStatus && !adoptRunning && pollTimer) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-      if (V.adoptActive) V.adoptActive = false;
     }
   }
 
@@ -193,9 +188,9 @@ export function openPodStudio(opts = {}) {
     const mm = String(Math.floor(remSec / 60)).padStart(2, '0');
     const ss = String(remSec % 60).padStart(2, '0');
     if (pc.mode !== 'auto' && !isTrue(pc.auto_terminate)) {
-      return `Idle ${mm}:${ss} · Auto-terminate is OFF on this manual pod`;
+      return `Idle ${mm}:${ss} · Auto-stop is OFF on this manual pod`;
     }
-    return `Auto-terminates in ${mm}:${ss} (if idle and under RunPod stopAt lease)`;
+    return `Auto-stops compute in ${mm}:${ss} (if idle; pod kept, volume kept)`;
   }
 
   function shellHtml() {
@@ -203,7 +198,7 @@ export function openPodStudio(opts = {}) {
       <div class="pc-nav">
         ${TABS.map(([k, label]) => `<button type="button" class="pc-tab ${V.tab === k ? 'active' : ''}" data-ps-tab="${k}"><span>${esc(label)}</span>${k === 'pod' && V.overview && V.overview.pod_cloud && V.overview.pod_cloud.status === 'ready' ? '<span class="pc-pill ok" style="padding:1px 6px;font-size:10px">●</span>' : ''}</button>`).join('')}
         <div style="margin-top:auto;padding:10px 6px 2px" class="pc-hint">
-          Currency: <b>${esc(S.currencyDisplay || 'INR')}</b><br/>FX: ₹${(S.usdInrMilli / 1000).toFixed(2)}/$
+          Currency: <b data-ps-nav-cur>${esc(S.currencyDisplay || 'INR')}</b><br/><span data-ps-nav-fx>USD → INR: ₹${(S.usdInrMilli / 1000).toFixed(2)}</span>
         </div>
       </div>
       <div class="pc-main" data-ps-main></div>
@@ -217,6 +212,10 @@ export function openPodStudio(opts = {}) {
       ov.body.dataset.shellReady = '1';
     }
     destroyChildren();
+    const navCur = ov.body.querySelector('[data-ps-nav-cur]');
+    if (navCur) navCur.textContent = S.currencyDisplay || 'INR';
+    const navFx = ov.body.querySelector('[data-ps-nav-fx]');
+    if (navFx) navFx.textContent = `USD → INR: ₹${(S.usdInrMilli / 1000).toFixed(2)}`;
     ov.body.querySelectorAll('[data-ps-tab]').forEach(b => {
       b.classList.toggle('active', b.dataset.psTab === V.tab);
       b.onclick = () => switchTab(b.dataset.psTab);
@@ -374,7 +373,7 @@ export function openPodStudio(opts = {}) {
 
       <div class="pc-grid3" style="margin-top:8px">
         <div><div class="pc-metric">${esc(gpuId.replace('NVIDIA ', ''))}</div><div class="pc-metric-sub">GPU model</div></div>
-        <div><div class="pc-metric">${esc(fmtRatePerHr(pc.gpu_per_hour_micros))}</div><div class="pc-metric-sub">GPU rate (USD billed, shown in ₹)</div></div>
+        <div><div class="pc-metric">${esc(fmtRatePerHr(pc.gpu_per_hour_micros))}</div><div class="pc-metric-sub">GPU rate (USD billed, shown in ${S.currencyDisplay === 'USD' ? '$' : '₹'})</div></div>
         <div><div class="pc-metric" style="font-size:14px">${esc(pc.volume_mount_path || '/workspace')}</div><div class="pc-metric-sub">Volume mount path</div></div>
       </div>
 
@@ -386,12 +385,14 @@ export function openPodStudio(opts = {}) {
         ${pc.pod_name ? `<span>Name: <code>${esc(pc.pod_name)}</code></span>` : ''}
       </div>
 
-      ${!isAuto && pc.pod_id ? `
+      ${pc.pod_id ? `
         <div class="pc-row" style="margin-bottom:10px;font-size:12px;background:#f6f7f9;border:1px solid #e6e9ee;border-radius:8px;padding:8px 10px">
           <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
-            <input type="checkbox" data-pod-autoterm ${autoTerm ? 'checked' : ''} /> Auto-terminate on idle
+            <input type="checkbox" data-pod-autoterm ${autoTerm ? 'checked' : ''} /> Auto-stop on idle
           </label>
-          <span class="pc-muted">${autoTerm ? 'Auto-terminate ON (20 min lease/idle policy)' : 'Auto-terminate OFF (manual pod — you manage shutdown unless enabled)'}</span>
+          <span class="pc-muted">${!isAuto
+            ? (autoTerm ? 'ON — manual pod stops compute on idle (keeps pod & volume)' : 'OFF — manual pod keeps billing compute until you Stop compute')
+            : (autoTerm ? 'ON — owned Flick pod stops when idle (PID 1 20-min controller lease also protects owned pods)' : 'OFF — controller lease still bounds owned pod lifetime')}</span>
         </div>` : ''}
 
       <div class="pc-row" style="margin-bottom:8px">
@@ -405,12 +406,71 @@ export function openPodStudio(opts = {}) {
       <div class="pc-row">
         <button type="button" class="pc-btn" data-pod-wake>Wake / Pre-warm</button>
         <button type="button" class="pc-btn ${pinned ? 'teal' : ''}" data-pod-pin>${pinned ? 'Unpin (release keep-awake)' : 'Keep awake 30 min'}</button>
-        <button type="button" class="pc-btn danger" data-pod-shutdown>Shut down pod now</button>
+        <input type="number" class="pc-inp" style="width:78px;padding:5px 8px" min="5" max="720" step="5" value="60" data-pod-pin-mins title="Custom keep-awake minutes (5–720)" />
+        <button type="button" class="pc-btn sm" data-pod-pin-custom>Pin custom</button>
+      </div>
+      ${pc.pod_id || pc.status !== 'idle' ? `<div class="pc-row" style="margin-top:10px;padding-top:10px;border-top:1px solid #eef0f3">
+        <button type="button" class="pc-btn ${!isAuto ? 'primary' : ''}" data-pod-stop title="Stop compute (pod exits, compute billing stops, pod & volume preserved)">Stop compute (keep pod)</button>
+        <button type="button" class="pc-btn" data-pod-restart title="Restart pod container — network volume data kept">Restart pod</button>
+        <button type="button" class="pc-btn danger" data-pod-shutdown title="RunPod DELETE — permanently removes pod object (volume data kept)">Terminate pod (delete)</button>
+        ${!isAuto && pc.pod_id ? '<button type="button" class="pc-btn sm" data-pod-unassign>Unassign from Flick</button>' : ''}
+        ${manualNeedsSetup ? '<button type="button" class="pc-btn primary" data-pod-adopt>Set up Flick helper on this pod</button>' : ''}
+      </div>` : `<div class="pc-row" style="margin-top:10px">
         ${!isAuto && pc.pod_id ? '<button type="button" class="pc-btn" data-pod-unassign>Unassign from Flick</button>' : ''}
         ${manualNeedsSetup ? '<button type="button" class="pc-btn primary" data-pod-adopt>Set up Flick helper on this pod</button>' : ''}
-      </div>
+      </div>`}
+      <div class="pc-hint" style="margin-top:6px"><b>Stop compute</b> stops GPU billing and keeps the pod object (EXITED). <b>Restart pod</b> restarts the container (volume kept). <b>Terminate pod</b> calls RunPod DELETE and permanently removes the pod object; network volume data is kept.</div>
       ${manualNeedsSetup ? '<div class="pc-hint" style="margin-top:6px">The Flick helper (ComfyUI gate on port 8189 + auth + downloader) is needed for LoRA downloads, pod generation jobs and idle management on a manually selected pod.</div>' : ''}
       <div class="pc-hint" style="margin-top:8px">First setup takes ~20–40 min on GPU (you are billed for GPU time while it installs). Later auto-starts on this volume take ~2–5 min. Models stay on your network volume after the pod is destroyed.</div>
+    </div>`;
+  }
+
+  function limitsCardHtml() {
+    const st = V.settings || {};
+    const idle = Number(st.runpod_pod_idle_seconds) || 1200;
+    const lease = Number(st.runpod_pod_lease_seconds) || 1200;
+    const maxRender = Number(st.pod_max_render_seconds) || 1800;
+    const srvTimeout = Number(st.runpod_serverless_timeout_seconds) || 1800;
+    const prof = st.runpod_pod_setup_profile === 'image_only' ? 'image_only' : 'video';
+    const enabled = st.runpod_pod_enabled !== false;
+    return `<div class="pc-card">
+      <div class="pc-card-title"><span>Pod &amp; generation limits</span><span class="pc-pill ${enabled ? 'ok' : 'warn'}">${enabled ? 'Pod models enabled' : 'Pod models disabled'}</span></div>
+      <label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;cursor:pointer;margin-bottom:6px">
+        <input type="checkbox" data-lim-enabled ${enabled ? 'checked' : ''} /> Enable RunPod GPU pod models
+      </label>
+      <div class="pc-grid3">
+        <div>
+          <label class="pc-lbl">Idle auto-shutdown seconds</label>
+          <input type="number" class="pc-inp" style="width:100%" min="60" max="7200" step="10" data-lim-idle value="${esc(idle)}" />
+          <div class="pc-hint">Default 1200 = 20 min (60–7200 s)</div>
+        </div>
+        <div>
+          <label class="pc-lbl">Controller lease seconds</label>
+          <input type="number" class="pc-inp" style="width:100%" min="120" max="7200" step="10" data-lim-lease value="${esc(lease)}" />
+          <div class="pc-hint">Default 1200 — Flick refreshes stopAt lease (≥ 120 s)</div>
+        </div>
+        <div>
+          <label class="pc-lbl">Boot model profile (next pod create)</label>
+          <select class="pc-sel" style="width:100%" data-lim-profile>
+            <option value="video" ${prof === 'video' ? 'selected' : ''}>video</option>
+            <option value="image_only" ${prof === 'image_only' ? 'selected' : ''}>image_only</option>
+          </select>
+          <div class="pc-hint">Applies to next created pod</div>
+        </div>
+        <div>
+          <label class="pc-lbl">Max pod render seconds</label>
+          <input type="number" class="pc-inp" style="width:100%" min="60" max="86400" step="60" data-lim-max-render value="${esc(maxRender)}" />
+          <div class="pc-hint">60–86400 s per pod render job</div>
+        </div>
+        <div>
+          <label class="pc-lbl">Max serverless job seconds</label>
+          <input type="number" class="pc-inp" style="width:100%" min="60" max="86400" step="60" data-lim-srv-timeout value="${esc(srvTimeout)}" />
+          <div class="pc-hint">60–86400 s per serverless job</div>
+        </div>
+      </div>
+      <div class="pc-row" style="margin-top:10px">
+        <button type="button" class="pc-btn primary sm" data-lim-save>Save pod &amp; generation limits</button>
+      </div>
     </div>`;
   }
 
@@ -442,6 +502,7 @@ export function openPodStudio(opts = {}) {
         <div class="pc-hint" style="margin-top:6px">Pod lane rate: ${esc(rateTxt)} · Active uploads: ${Number(ovData.active_uploads && ovData.active_uploads.length || 0)} · LoRA downloads: ${Number(ovData.lora_jobs_active || 0)} · Pod jobs: ${Number(ovData.running_pod_jobs || 0)}</div>
       </div>
       ${currencyCardHtml()}
+      ${limitsCardHtml()}
       ${volumeCardHtml()}
       ${podCardHtml()}
       ${termsHtml()}
@@ -460,6 +521,39 @@ export function openPodStudio(opts = {}) {
   function bindPodTabEvents(main) {
     const rtry = main.querySelector('[data-ov-retry]');
     if (rtry) rtry.onclick = () => refreshOverview();
+
+    const limSave = main.querySelector('[data-lim-save]');
+    if (limSave) limSave.onclick = async () => {
+      const enabled = !!main.querySelector('[data-lim-enabled]').checked;
+      const idle = Math.round(Number(main.querySelector('[data-lim-idle]').value));
+      const lease = Math.round(Number(main.querySelector('[data-lim-lease]').value));
+      const maxRender = Math.round(Number(main.querySelector('[data-lim-max-render]').value));
+      const srvTimeout = Math.round(Number(main.querySelector('[data-lim-srv-timeout]').value));
+      const profile = main.querySelector('[data-lim-profile]').value;
+      if (!(idle >= 60 && idle <= 7200)) { toast('Idle auto-shutdown seconds must be 60–7200', true); return; }
+      if (!(lease >= 120 && lease <= 7200)) { toast('Controller lease seconds must be at least 120 (max 7200)', true); return; }
+      if (!(maxRender >= 60 && maxRender <= 86400)) { toast('Max pod render seconds must be 60–86400', true); return; }
+      if (!(srvTimeout >= 60 && srvTimeout <= 86400)) { toast('Max serverless job seconds must be 60–86400', true); return; }
+      limSave.disabled = true;
+      try {
+        await patchSettings({
+          runpod_pod_enabled: enabled,
+          runpod_pod_idle_seconds: idle,
+          runpod_pod_lease_seconds: lease,
+          runpod_pod_setup_profile: profile === 'image_only' ? 'image_only' : 'video',
+          pod_max_render_seconds: maxRender,
+          runpod_serverless_timeout_seconds: srvTimeout,
+        });
+        V.settings = S.settings || V.settings;
+        try { S.models = await api('/api/v1/models'); } catch {}
+        toast('Pod & generation limits saved');
+        await refreshOverview(true);
+        if (!closed && V.tab === 'pod') renderMain();
+      } catch (e) {
+        toast(e.message || 'Could not save pod limits', true, 6000);
+        limSave.disabled = false;
+      }
+    };
 
     const curSel = main.querySelector('[data-ps-currency]');
     if (curSel) curSel.onchange = async () => {
@@ -539,13 +633,33 @@ export function openPodStudio(opts = {}) {
       const pv = (V.overview && V.overview.pod_volume) || {};
       const sizeGb = Number(pv.size_gb) || Number(V.settings.runpod_pod_volume_gb) || 150;
       const perGb = Number(pv.std_price_per_gb_month_micros) || 90000;
+      const dcIds = (V.gpuData && Array.isArray(V.gpuData.data_centers)) ? V.gpuData.data_centers.map(d => d && d.id).filter(Boolean) : [];
       const ok = await confirmOverlay({
         title: 'Create / Ensure shared network volume',
-        html: `<p>Find or create your shared network volume (~<b>${esc(formatMoneyMicros(sizeGb * perGb))}/month</b> at ${esc(String(sizeGb))} GB). This volume stores model weights and LoRAs so later pod starts take ~2–5 min instead of re-downloading.</p>
-          <div class="pc-note">First setup takes ~20–40 min on GPU (you are billed for GPU time while it installs). Later auto-starts on this volume take ~2–5 min. Models stay on your network volume after the pod is destroyed.</div>`,
+        width: 'min(560px, 95vw)',
+        maxWidth: '560px',
+        zIndex: studioZ + 20,
+        html: `<p>Find or create your shared network volume (~<b>${esc(formatMoneyMicros(sizeGb * perGb))}/month</b> at ${esc(String(sizeGb))} GB). Existing volumes are matched first.</p>
+          <label class="pc-lbl">Initial size (GB)</label>
+          <input type="number" class="pc-inp" style="width:140px" min="10" max="4096" step="1" data-vol-new-size value="${esc(sizeGb)}" />
+          <div class="pc-hint">Minimum 10 GB (150 GB recommended for full video profile); only used when creating a new volume.</div>
+          <label class="pc-lbl">Data center (optional)</label>
+          <input type="text" class="pc-inp" style="width:180px" data-vol-new-dc list="ps-vol-dc-list" placeholder="Leave blank for auto-pick" />
+          <datalist id="ps-vol-dc-list">${dcIds.map(id => `<option value="${esc(id)}"></option>`).join('')}</datalist>
+          <div class="pc-hint">Leave blank for auto-pick best DC — e.g. <code>US-TX-3</code>. Volume DC must match future pod DC.</div>
+          <label class="pc-lbl">Volume type</label>
+          <select class="pc-sel" style="width:100%" data-vol-new-type>
+            <option value="STANDARD" selected>STANDARD — standard network volume (lower cost)</option>
+            <option value="HIGH_PERFORMANCE">HIGH_PERFORMANCE — faster I/O (costs more per GB)</option>
+          </select>
+          <div class="pc-note">First setup takes ~20–40 min on GPU (you are billed for GPU time while it installs). Later auto-starts on this volume take ~2–5 min. Volume is never deleted automatically.</div>`,
         okText: 'Create / Ensure volume',
-        onOk: async () => {
-          const r = await jfetch('/api/v1/runpod-pod/volume', { action: 'ensure' });
+        onOk: async (bodyEl) => {
+          const sz = Math.round(Number(bodyEl.querySelector('[data-vol-new-size]').value));
+          const dc = bodyEl.querySelector('[data-vol-new-dc]').value.trim();
+          const vt = bodyEl.querySelector('[data-vol-new-type]').value === 'HIGH_PERFORMANCE' ? 'HIGH_PERFORMANCE' : 'STANDARD';
+          if (!(sz >= 10 && sz <= 4096)) { toast('Initial volume size must be 10–4096 GB', true); return false; }
+          const r = await jfetch('/api/v1/runpod-pod/volume', { action: 'ensure', size_gb: sz, data_center: dc, volume_type: vt });
           toast(r.message || 'Network volume ready', false, 4800);
           return true;
         },
@@ -614,7 +728,7 @@ export function openPodStudio(opts = {}) {
     if (cBtn) cBtn.onclick = async () => {
       cBtn.disabled = true;
       try {
-        await jfetch('/api/v1/runpod-pod/create', { gpu_id: cGpu ? cGpu.value : '' });
+        await jfetch('/api/v1/runpod-pod/create', { gpu_id: cGpu ? cGpu.value : '', size_gb: Number(V.settings.runpod_pod_volume_gb) || 150 });
         toast('Pod creation started — tracking progress below', false, 4500);
         await refreshOverview(true);
       } catch (e) {
@@ -682,33 +796,79 @@ export function openPodStudio(opts = {}) {
       } catch (e) { toast(e.message || 'Pin failed', true); pinBtn.disabled = false; }
     };
 
-    const sdBtn = main.querySelector('[data-pod-shutdown]');
-    if (sdBtn) sdBtn.onclick = async () => {
-      sdBtn.disabled = true;
+    const doShutdownAction = async (action, btn) => {
+      if (btn) btn.disabled = true;
+      const labelMap = {
+        stop: { busyTitle: 'A render is running — force stop compute anyway?', busyOk: 'Force stop compute', okToast: 'Stop compute requested — pod kept (EXITED), compute billing stops', errToast: 'Stop compute failed' },
+        restart: { busyTitle: 'A render is running — force restart pod anyway?', busyOk: 'Force restart pod', okToast: 'Restart pod requested — container restarting, volume data kept', errToast: 'Restart pod failed' },
+        terminate: { busyTitle: 'A render is running — force terminate pod anyway?', busyOk: 'Force terminate pod', okToast: 'Terminate pod requested — RunPod pod object deleted (volume data kept)', errToast: 'Terminate pod failed' },
+      };
+      const lm = labelMap[action] || labelMap.terminate;
+      const send = force => jfetch('/api/v1/runpod-pod/shutdown', { force, action });
       try {
-        await jfetch('/api/v1/runpod-pod/shutdown', { force: false });
-        toast('Pod shutdown requested — shared network volume and models are kept');
+        await send(false);
+        toast(lm.okToast, false, 5200);
         await refreshOverview(true);
+        if (!closed && V.tab === 'pod') renderMain();
       } catch (e) {
-        sdBtn.disabled = false;
+        if (btn) btn.disabled = false;
         if (e.status === 409 && (e.code === 'pod_busy' || /busy|running/i.test(e.message || ''))) {
           const ok = await confirmOverlay({
-            title: 'A render is running — terminate pod anyway?',
-            html: `${esc(e.message || 'Pod has running jobs.')}<br/><br/>Your network volume and all downloaded models are kept safely on RunPod storage. Only the running GPU pod is terminated.`,
-            okText: 'Terminate pod now',
-            danger: true,
+            title: lm.busyTitle,
+            zIndex: studioZ + 40,
+            html: `${esc(e.message || 'Pod has running jobs.')}<br/><br/>Your network volume and all downloaded models are kept safely on RunPod storage.`,
+            okText: lm.busyOk,
+            danger: action !== 'restart',
           });
           if (ok) {
             try {
-              await jfetch('/api/v1/runpod-pod/shutdown', { force: true });
-              toast('Force shutdown requested — volume and models kept');
+              await send(true);
+              toast('Force ' + action + ' requested', false, 5200);
               await refreshOverview(true);
-            } catch (e2) { toast(e2.message || 'Force shutdown failed', true, 6000); }
+              if (!closed && V.tab === 'pod') renderMain();
+            } catch (e2) { toast(e2.message || lm.errToast, true, 6000); }
           }
         } else {
-          toast(e.message || 'Shutdown failed', true, 6000);
+          toast(e.message || lm.errToast, true, 6000);
         }
       }
+    };
+
+    const stopBtn = main.querySelector('[data-pod-stop]');
+    if (stopBtn) stopBtn.onclick = () => doShutdownAction('stop', stopBtn);
+    const restartBtn = main.querySelector('[data-pod-restart]');
+    if (restartBtn) restartBtn.onclick = async () => {
+      const ok = await confirmOverlay({
+        title: 'Restart pod container?',
+        zIndex: studioZ + 40,
+        html: 'RunPod restarts the pod container. <b>Network volume data is kept</b>, but anything outside the volume in the container filesystem is lost and any active render is interrupted.',
+        okText: 'Restart pod',
+      });
+      if (ok) doShutdownAction('restart', restartBtn);
+    };
+    const sdBtn = main.querySelector('[data-pod-shutdown]');
+    if (sdBtn) sdBtn.onclick = async () => {
+      const ok = await confirmOverlay({
+        title: 'Terminate pod (delete pod object)?',
+        zIndex: studioZ + 40,
+        danger: true,
+        okText: 'Terminate pod (delete)',
+        html: 'This calls <b>RunPod DELETE</b> and permanently removes the pod object on RunPod. Compute billing for this pod stops. <b>Network volume data is kept</b>. Use <b>Stop compute</b> instead if you want to keep and resume this pod later.',
+      });
+      if (ok) doShutdownAction('terminate', sdBtn);
+    };
+
+    const pinCustomBtn = main.querySelector('[data-pod-pin-custom]');
+    if (pinCustomBtn) pinCustomBtn.onclick = async () => {
+      const inp = main.querySelector('[data-pod-pin-mins]');
+      const mins = Math.round(Number(inp && inp.value));
+      if (!(mins >= 5 && mins <= 720)) { toast('Pin minutes must be 5–720', true); return; }
+      pinCustomBtn.disabled = true;
+      try {
+        await jfetch('/api/v1/runpod-pod/pin', { minutes: mins });
+        toast(`Pod pinned awake for ${mins} minutes`);
+        await refreshOverview(true);
+      } catch (e) { toast(e.message || 'Pin failed', true); pinCustomBtn.disabled = false; }
     };
 
     const unBtn = main.querySelector('[data-pod-unassign]');
@@ -731,11 +891,13 @@ export function openPodStudio(opts = {}) {
       const pc = (V.overview && V.overview.pod_cloud) || {};
       atCb.disabled = true;
       try {
-        await selectWithResetConfirm(pc.pod_id, {
+        await jfetch('/api/v1/runpod-pod/select', {
+          pod_id: pc.pod_id,
           allow_auto_terminate_set: true,
           allow_auto_terminate: atCb.checked,
         });
         await refreshOverview(true);
+        toast(atCb.checked ? 'Auto-stop on idle enabled (stops compute, keeps pod)' : 'Auto-stop on idle disabled', false, 3600);
       } catch (e) { toast(e.message || 'Could not update auto-terminate', true); atCb.checked = autoTerm; atCb.disabled = false; }
     };
 
@@ -887,6 +1049,11 @@ export function openPodStudio(opts = {}) {
       const running = String(p.status || '').toUpperCase() === 'RUNNING';
       const rateMicros = Math.round(Number(p.cost_usd_per_hour || 0) * 1e6);
       const reason = p.reason || p.incompatible_reason || '';
+      const acts = Array.isArray(p.actions) ? p.actions.map(a => String(a || '').toLowerCase()) : [];
+      const rowActBtns = [];
+      if (acts.includes('stop')) rowActBtns.push(`<button type="button" class="pc-btn sm" data-ps-row-act="stop" data-pod-id="${esc(p.id)}" title="Stop compute — pod kept (EXITED)">Stop</button>`);
+      if (acts.includes('start')) rowActBtns.push(`<button type="button" class="pc-btn sm" data-ps-row-act="start" data-pod-id="${esc(p.id)}" title="Start this stopped pod">Start</button>`);
+      if (acts.includes('restart')) rowActBtns.push(`<button type="button" class="pc-btn sm" data-ps-row-act="restart" data-pod-id="${esc(p.id)}" title="Restart pod container (volume kept)">Restart</button>`);
       return `<tr>
         <td><b>${esc(p.name || p.id)}</b><div class="pc-hint" style="margin:1px 0 0;font-family:monospace;font-size:10px">${esc(p.id)}</div></td>
         <td style="font-size:11.5px">${esc(p.gpu_id || '—')}</td>
@@ -896,7 +1063,10 @@ export function openPodStudio(opts = {}) {
         <td><span class="pc-pill ${running ? 'ok' : ''}">${esc(p.status || '—')}</span><div class="pc-hint" style="margin:3px 0 0">${running ? 'GPU billing active' : (String(p.status).toUpperCase() === 'EXITED' ? 'Stopped — storage only' : '')}</div></td>
         <td style="font-size:11px">${p.volume_mounted ? '<span class="pc-pill info">Shared volume</span>' : '<span class="pc-pill">Other/no volume</span>'}</td>
         <td style="font-size:11px;max-width:210px">${p.compatible ? '<span class="pc-pill ok">Compatible</span>' : `<span class="pc-pill">Incompatible</span><div class="pc-hint" style="margin:3px 0 0">${esc(reason)}</div>`}</td>
-        <td><button type="button" class="pc-btn sm ${p.compatible ? 'primary' : ''}" data-ps-sel-pod="${esc(p.id)}" data-name="${esc(p.name || '')}" ${p.compatible ? '' : 'disabled'} title="${esc(reason || (p.compatible ? 'Select this pod for the Minimax lane' : 'Incompatible'))}">Select</button></td>
+        <td><div style="display:flex;flex-direction:column;gap:4px;align-items:flex-start">
+          <button type="button" class="pc-btn sm ${p.compatible ? 'primary' : ''}" data-ps-sel-pod="${esc(p.id)}" data-name="${esc(p.name || '')}" ${p.compatible ? '' : 'disabled'} title="${esc(reason || (p.compatible ? 'Select this pod for the Minimax lane' : 'Incompatible'))}">Select</button>
+          ${rowActBtns.length ? `<div style="display:flex;gap:4px;flex-wrap:wrap">${rowActBtns.join('')}</div>` : ''}
+        </div></td>
       </tr>`;
     }).join('');
   }
@@ -947,6 +1117,45 @@ export function openPodStudio(opts = {}) {
   }
 
   function bindPodSelectButtons(rootEl) {
+    rootEl.querySelectorAll('[data-ps-row-act]').forEach(b => {
+      b.onclick = async () => {
+        const act = b.dataset.psRowAct;
+        const pid = b.dataset.podId || '';
+        if (!pid) return;
+        if (act === 'restart') {
+          const ok = await confirmOverlay({
+            title: 'Restart this pod?',
+            zIndex: studioZ + 40,
+            html: 'RunPod restarts the container. Network volume data is kept.',
+            okText: 'Restart pod',
+          });
+          if (!ok) return;
+        }
+        b.disabled = true;
+        try {
+          if (act === 'start') {
+            await jfetch('/api/v1/runpod-pod/wake', { allow_manual_start: true, pod_id: pid });
+            toast('Start / wake requested for pod');
+          } else {
+            try {
+              await jfetch('/api/v1/runpod-pod/shutdown', { force: false, action: act, pod_id: pid });
+            } catch (e1) {
+              if (e1.status === 409) {
+                const okF = await confirmOverlay({ title: 'Pod is busy — force ' + act + '?', zIndex: studioZ + 40, okText: 'Force ' + act, danger: true, html: esc(e1.message || 'Pod has running jobs.') });
+                if (!okF) { b.disabled = false; return; }
+                await jfetch('/api/v1/runpod-pod/shutdown', { force: true, action: act, pod_id: pid });
+              } else throw e1;
+            }
+            toast(act === 'stop' ? 'Stop compute requested — pod kept (EXITED)' : 'Restart pod requested');
+          }
+          await refreshOverview(true);
+          await loadPods();
+        } catch (e) {
+          toast(e.message || `Could not ${act} pod`, true, 6000);
+          b.disabled = false;
+        }
+      };
+    });
     rootEl.querySelectorAll('[data-ps-sel-pod]').forEach(b => {
       b.onclick = async () => {
         const id = b.dataset.psSelPod;
@@ -1035,7 +1244,7 @@ export function openPodStudio(opts = {}) {
       <div class="pc-card" style="padding:0;overflow:hidden">
         <div style="overflow:auto;max-height:56vh">
           <table class="pc-table">
-            <thead><tr><th>GPU</th><th>VRAM</th><th>Secure ₹/hr</th><th>Availability</th><th>Data centers</th><th></th></tr></thead>
+            <thead><tr><th>GPU</th><th>VRAM</th><th>Secure ${S.currencyDisplay === 'USD' ? '$' : '₹'}/hr</th><th>Availability</th><th>Data centers</th><th></th></tr></thead>
             <tbody data-gpu-rows>${gpuRowsHtml()}</tbody>
           </table>
         </div>
@@ -1064,7 +1273,7 @@ export function openPodStudio(opts = {}) {
       b.onclick = async () => {
         b.disabled = true;
         try {
-          await jfetch('/api/v1/runpod-pod/create', { gpu_id: b.dataset.gpuCreate });
+          await jfetch('/api/v1/runpod-pod/create', { gpu_id: b.dataset.gpuCreate, size_gb: Number(V.settings.runpod_pod_volume_gb) || 150 });
           toast('Pod creation started with selected GPU — tracking progress', false, 4800);
           await refreshOverview(true);
           switchTab('pod');
@@ -1076,15 +1285,10 @@ export function openPodStudio(opts = {}) {
   // ── Files & LoRAs tabs ──────────────────────────────────────────────────
 
   function renderFilesTab(main) {
-    const s3Host = document.createElement('div');
     const fbHost = document.createElement('div');
-    main.appendChild(s3Host);
     main.appendChild(fbHost);
-    const s3 = mountS3Card(s3Host, {
-      onChange: () => { const s3R = fbHost.querySelector('[data-pf-refresh]'); if (s3R) s3R.click(); },
-    });
     const fb = mountFileBrowser(fbHost, { inTab: true, zIndex: studioZ, initialPath: 'models/loras', loraFamily: 'auto' });
-    childMounts.push(s3, fb);
+    childMounts.push(fb);
   }
 
   function renderLorasTab(main) {
@@ -1100,6 +1304,12 @@ export function openPodStudio(opts = {}) {
     isOpen: () => !closed && ov.root.isConnected,
     close: (r) => ov.close(r || 'programmatic'),
     switchTab: (t) => switchTab(t),
+    setZIndex: (z) => {
+      if (!(Number(z) > 0)) return;
+      studioZ = Number(z);
+      ov.root.style.zIndex = String(studioZ);
+      document.body.appendChild(ov.root);
+    },
     refreshOverview: () => refreshOverview(true),
   };
 

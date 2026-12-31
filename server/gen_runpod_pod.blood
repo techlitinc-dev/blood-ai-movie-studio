@@ -85,7 +85,6 @@ pub fn pod_est_cost_micros(model: str, width: i64, height: i64, duration_ms: i64
 
 priv const PC_RP_BASE: str = "https://api.runpod.io/v2"
 priv const PC_H3_VIDEO_TERMS: str = "2026-11-10"
-priv const PC_H3_IMAGE_TERMS: str = "2026-12-30"
 priv const PC_MIN: i64 = 60_000_000_000
 priv const PC_SEC_NS: i64 = 1_000_000_000
 
@@ -813,35 +812,60 @@ priv fn ensure_pod_volume() -> PodVolumeRow needs { sql.Db, std.sys.Clock, http.
     get_pod_volume_row()?
 }
 
-priv fn pc_check_model_terms(model: str) -> () needs { sql.Db } fails { ApiError } {
-    if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "h3-pod-still" || model == "h3-pod-ref-video" {
-        let v = get_kv("h3_video_terms_version")?
-        if v.is_empty() {
-            fail api_err(400, "h3_terms_required", "MiniMax H3 video/still terms are not accepted yet — accept them in the Pod Terms dialog (or use H3 Image with image_only setup)")
-        }
-    } else if model == "h3-pod-image" {
-        let v = get_kv("h3_image_terms_version")?
-        if v.is_empty() {
-            fail api_err(400, "h3_image_terms_required", "Accept MiniMax H3 Image terms before using h3-pod-image on a pod")
-        }
-    } else if model.starts_with("podwf_") {
-        let w_opt = get_pod_workflow_by_model_id(model)?
-        match w_opt {
-            .Some(w) => {
-                if w.models_json.contains("minimax_h3") || w.models_json.contains("MiniMax H3") {
-                    let v = get_kv("h3_video_terms_version")?
-                    if v.is_empty() {
-                        fail api_err(400, "h3_terms_required", "This custom pod workflow uses MiniMax H3 weights — accept MiniMax H3 video terms in Pod Terms before running it")
-                    }
-                }
-            },
-            .None => (),
-        }
+priv fn pc_lease_horizon_val(lease_s: i64) -> i64 {
+    if lease_s < 900 { 900 } else { lease_s }
+}
+
+priv fn pc_lease_refresh_ok_s(horizon_s: i64) -> i64 {
+    let h = pc_lease_horizon_val(horizon_s)
+    let r = h / 3
+    if r > 400 { 400 } else if r < 60 { 60 } else { r }
+}
+
+priv fn pc_lease_refresh_fail_s(horizon_s: i64) -> i64 {
+    let h = pc_lease_horizon_val(horizon_s)
+    let r = h / 6
+    if r < 30 { 30 } else { r }
+}
+
+priv fn pc_lease_horizon_s(keys: GenKeys) -> i64 {
+    pc_lease_horizon_val(keys.runpod_pod_lease_seconds)
+}
+
+priv fn pc_invalidate_pod_caches() -> () needs { sql.Db } fails { ApiError } {
+    put_kv("pod_list_cache_ns", "0")?
+    put_kv("pod_files_cache_ns", "0")?
+    put_kv("pod_gate_status_cache_ns", "0")?
+}
+
+priv fn pc_wf_uses_ltx(w: PodWorkflowRow) -> bool {
+    let lm = pc_low(w.models_json)
+    let lg = pc_low(w.graph_template)
+    let ltx_txt = lm.contains("ltx-2.5") || lm.contains("ltx_2.5") || lm.contains("ltx25") || lg.contains("ltx-2.5") || lg.contains("ltx_2.5") || lg.contains("ltx25")
+    let gated_ltx = (lm.contains("\"gated\":true") || lm.contains("\"gated\": true")) && (lm.contains("ltx") || lg.contains("ltx"))
+    ltx_txt || gated_ltx
+}
+
+priv fn pc_wf_uses_h3(w: PodWorkflowRow) -> bool {
+    let lm = pc_low(w.models_json)
+    let lg = pc_low(w.graph_template)
+    lm.contains("minimax_h3") || lm.contains("minimax h3") || lg.contains("minimax_h3") || lg.contains("minimax h3") || lg.contains("minimaxh3")
+}
+
+priv fn pc_check_h3_video_terms() -> () needs { sql.Db } fails { ApiError } {
+    let v = get_kv("h3_video_terms_version")?
+    if v != PC_H3_VIDEO_TERMS {
+        fail api_err(400, "h3_terms_required", "MiniMax H3 video terms for the current version are not accepted yet — accept them in Pod Terms before running H3 video weights")
     }
 }
 
-priv fn pc_check_ltx_gate(model: str) -> () needs { sql.Db } fails { ApiError } {
-    if model != "ltx-pod-video" { return }
+priv fn pc_check_h3_image_terms() -> () needs { sql.Db } fails { ApiError } {
+    if !h3_image_terms_accepted()? {
+        fail api_err(400, "h3_image_terms_required", "Accept the current MiniMax H3 Image terms in Pod Terms before using H3 image on a pod")
+    }
+}
+
+priv fn pc_check_ltx_license_gate() -> () needs { sql.Db } fails { ApiError } {
     let keys = load_gen_keys()?
     if keys.hf_token.is_empty() {
         fail api_err(400, "hf_token_missing", "LTX 2.5 weights are gated on Hugging Face — save your HF token in Settings first")
@@ -850,6 +874,42 @@ priv fn pc_check_ltx_gate(model: str) -> () needs { sql.Db } fails { ApiError } 
     if confirmed.is_empty() {
         fail api_err(400, "ltx_license_not_accepted", "Accept the Lightricks/LTX-2.5 Hugging Face license and confirm it in Pod Terms before running LTX 2.5")
     }
+}
+
+priv fn pc_check_model_terms(model: str) -> () needs { sql.Db } fails { ApiError } {
+    // h3-pod-still renders through the H3 fl2va video diffusion/VAE weights, so H3 video terms apply.
+    if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "h3-pod-still" || model == "h3-pod-ref-video" {
+        pc_check_h3_video_terms()?
+    } else if model == "h3-pod-image" {
+        pc_check_h3_image_terms()?
+    } else if model.starts_with("podwf_") {
+        let w_opt = get_pod_workflow_by_model_id(model)?
+        let .Some(w) = w_opt else {
+            fail api_err(400, "unknown_pod_model", "Custom pod workflow model '${model}' was not found")
+        }
+        if pc_wf_uses_h3(w) {
+            if w.kind == "frame" { pc_check_h3_image_terms()? } else { pc_check_h3_video_terms()? }
+        }
+    }
+}
+
+priv fn pc_check_ltx_gate(model: str) -> () needs { sql.Db } fails { ApiError } {
+    if model == "ltx-pod-video" {
+        pc_check_ltx_license_gate()?
+        return
+    }
+    if model.starts_with("podwf_") {
+        let w_opt = get_pod_workflow_by_model_id(model)?
+        match w_opt {
+            .Some(w) => { if pc_wf_uses_ltx(w) { pc_check_ltx_license_gate()? } },
+            .None => (),
+        }
+    }
+}
+
+priv fn pc_check_pod_model_gates(model: str) -> () needs { sql.Db } fails { ApiError } {
+    pc_check_model_terms(model)?
+    pc_check_ltx_gate(model)?
 }
 
 pub fn pod_model_required_files(model: str) -> Vec<str> {
@@ -994,19 +1054,64 @@ priv fn pc_gate_status_peek(gate_url: str, token: str, max_age_ns: i64) -> (PcGa
     (gs, true)
 }
 
-priv fn pc_node_classes() -> [str; 4] {
-    ["MiniMaxH3ImageConditioning", "MiniMaxH3ImageToVideo", "LTXVSeparateAVLatent", "VHS_VideoCombine"]
+priv fn pc_verify_nodes(gate_url: str, token: str) -> bool needs { http.Client } {
+    let r = try { pc_gate_json(.Get, gate_url, "/object_info", token, "", true, 20_000)? } catch {
+        _ => (0u16, "")
+    }
+    if r.0 < 200 || r.0 >= 300 { return false }
+    pc_json_has_key(r.1, "UNETLoader") || pc_json_has_key(r.1, "MiniMaxH3ImageConditioning")
 }
 
-priv fn pc_verify_nodes(gate_url: str, token: str) -> bool needs { http.Client } {
-    for cls in pc_node_classes() {
-        let r = try { pc_gate_json(.Get, gate_url, "/object_info/${cls}", token, "", true, 15_000)? } catch {
-            _ => (0u16, "")
-        }
-        if r.0 < 200 || r.0 >= 300 { return false }
-        if !pc_json_has_key(r.1, cls) { return false }
+priv fn pc_object_info_cached(gate_url: str, token: str, pod_id: str) -> str needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    let pid = if pod_id.is_empty() { "pod" } else { pod_id }
+    let ck = "pod_object_info_cache_${pid}"
+    let nk = "pod_object_info_cache_ns_${pid}"
+    let cached = get_kv(ck)?
+    let cns = std.num.parse_i64(get_kv(nk)?) ?? 0
+    let now = std.time.wall_ns()
+    if !cached.is_empty() && now - cns < 30 * PC_SEC_NS { return cached }
+    let (st, txt) = pc_gate_json(.Get, gate_url, "/object_info", token, "", true, 30_000) catch { _ => (0u16, "") }
+    if st >= 200u16 && st < 300u16 && txt.trim().starts_with("{") {
+        put_kv(ck, txt.clone())?
+        put_kv(nk, "${now}")?
+        return txt
     }
-    true
+    cached
+}
+
+priv fn pc_graph_class_types(graph_json: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let buf = std.bytes.of_str(graph_json)
+    let root = std.json.Cursor.new(buf.view_of())
+    while true {
+        let nf = root.next_field() catch { _ => .None }
+        let .Some(fld) = nf else { break }
+        let c_opt = fld.value.get_field("class_type") catch { _ => .None }
+        let .Some(c) = c_opt else { continue }
+        let ct = c.as_str() catch { _ => "" }
+        if !ct.is_empty() && !out.contains(ct.clone()) { out.push(ct) }
+    }
+    out
+}
+
+priv fn pc_graph_missing_classes(graph_json: str, object_info_json: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if object_info_json.trim().is_empty() { return out }
+    let buf = std.bytes.of_str(graph_json)
+    let root = std.json.Cursor.new(buf.view_of())
+    let obuf = std.bytes.of_str(object_info_json)
+    let oroot = std.json.Cursor.new(obuf.view_of())
+    while true {
+        let nf = root.next_field() catch { _ => .None }
+        let .Some(fld) = nf else { break }
+        let c_opt = fld.value.get_field("class_type") catch { _ => .None }
+        let .Some(c) = c_opt else { continue }
+        let ct = c.as_str() catch { _ => "" }
+        if ct.is_empty() || out.contains(ct.clone()) { continue }
+        let found = oroot.get_field(ct.clone()) catch { _ => .None }
+        if found.is_none() { out.push(ct) }
+    }
+    out
 }
 
 @derive(std.Json)
@@ -1105,7 +1210,28 @@ priv fn pc_note_error_state() -> () needs { sql.Db, std.sys.Clock } fails { ApiE
 priv fn pc_fail_one_job(gen_id: str, msg: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let clean = pc_snip(msg, 600)
     let _ = q_exec(sql"UPDATE generations SET status = 'failed', error = ${clean}, updated_ns = ${now_ns()} WHERE id = ${gen_id} AND status IN ('queued', 'running')")?
-    let _ = q_exec(sql"UPDATE takes SET status = 'failed', error = ${clean} WHERE id IN (SELECT take_id FROM generations WHERE id = ${gen_id})")?
+    let _ = q_exec(sql"UPDATE takes SET status = 'failed', error = ${clean} WHERE id IN (SELECT take_id FROM generations WHERE id = ${gen_id}) AND status IN ('queued', 'running', 'staged')")?
+    pcv_cleanup_job_kv(gen_id)?
+}
+
+priv fn pc_fail_pod_jobs_for_model(model: str, include_running: bool, msg: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if model.is_empty() { return }
+    let rows = q_all<PcIdOnlyRow>(sql"SELECT id FROM generations WHERE provider = 'runpod_pod' AND model = ${model} AND status = 'queued'")?
+    for r in rows { pc_fail_one_job(r.id, msg)? }
+    if include_running {
+        let rr = q_all<PcIdOnlyRow>(sql"SELECT id FROM generations WHERE provider = 'runpod_pod' AND model = ${model} AND status = 'running'")?
+        for r in rr { pc_fail_one_job(r.id, msg)? }
+    }
+}
+
+priv fn pc_fail_waiting_pod_jobs_for_model(model: str, msg: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let rows = q_all<PcIdOnlyRow>(sql"SELECT id FROM generations WHERE provider = 'runpod_pod' AND model = ${model} AND (status = 'queued' OR (status = 'running' AND provider_job_id NOT LIKE 'prompt:%'))")?
+    for r in rows { pc_fail_one_job(r.id, msg)? }
+}
+
+priv fn pc_fail_waiting_pod_jobs(msg: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let rows = q_all<PcIdOnlyRow>(sql"SELECT id FROM generations WHERE provider = 'runpod_pod' AND (status = 'queued' OR (status = 'running' AND provider_job_id NOT LIKE 'prompt:%'))")?
+    for r in rows { pc_fail_one_job(r.id, msg)? }
 }
 
 priv fn pc_fail_pending_pod_jobs(msg: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -1143,7 +1269,7 @@ priv fn pc_choose_setup_profile(keys: GenKeys) -> str needs { sql.Db } fails { A
     if keys.runpod_pod_setup_profile == "video" {
         if !get_kv("h3_video_terms_version")?.is_empty() { return "video" }
         if pc_pending_video_job_count()? > 0 { return "video" }
-        if get_kv("h3_image_terms_version")?.is_empty() == false {
+        if h3_image_terms_accepted()? {
             // Image-only jobs pending (or prewarm) and video terms not accepted: use slim image_only profile.
             return "image_only"
         }
@@ -1165,8 +1291,7 @@ priv fn pc_pod_gate_url(pod_id: str) -> str {
 priv fn pc_clear_deleted_pod(now_wall: i64) -> () needs { sql.Db } fails { ApiError } {
     let next_poll = now_wall + 15 * PC_SEC_NS
     let _ = q_exec(sql"UPDATE pod_cloud SET pod_id = '', pod_token = '', gate_url = '', pending_pod_name = '', status = 'idle', stage = '', detail = '', percent = 0, nodes_verified = 0, stop_at_iso = '', run_started_ns = 0, selected = 0, owned_by_flick = 0, allow_auto_terminate = 1, auto_terminate = 1, error_pod_delete_at_ns = 0, next_poll_ns = ${next_poll}, next_hb_ns = 0, next_lease_extend_ns = 0, next_reconcile_ns = 0, last_activity_ns = ${now_wall}, updated_ns = ${now_wall} WHERE id = 'default'")?
-    put_kv("pod_list_cache_ns", "0")?
-    put_kv("pod_files_cache_ns", "0")?
+    pc_invalidate_pod_caches()?
 }
 
 priv fn pc_enter_error(msg: str, delete_at_ns: i64, fail_jobs: bool, now_wall: i64) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
@@ -1179,9 +1304,11 @@ priv fn pc_enter_error(msg: str, delete_at_ns: i64, fail_jobs: bool, now_wall: i
 priv fn pc_mark_adopted_pod(p: RunPodPod, hour_micros: i64, now_wall: i64) -> () needs { sql.Db } fails { ApiError } {
     pc_append_owned_id(p.id)?
     let gurl = pc_pod_gate_url(p.id)
-    let stop_iso = pod_wall_iso(now_wall + 30 * PC_SEC_NS)
+    let horizon_s = pc_lease_horizon_s(load_gen_keys()?)
+    let p_stop = pc_os(p.stopAt)
+    let stop_iso = if !p_stop.is_empty() { p_stop } else { pod_wall_iso(now_wall + horizon_s * PC_SEC_NS) }
     let hb = now_wall
-    let lease = now_wall
+    let lease = now_wall + pc_lease_refresh_ok_s(horizon_s) * PC_SEC_NS
     let poll = now_wall
     let rec = now_wall + 60 * PC_SEC_NS
     let run_start = now_wall
@@ -1195,7 +1322,7 @@ priv fn pc_mark_adopted_pod(p: RunPodPod, hour_micros: i64, now_wall: i64) -> ()
     if !gid.is_empty() {
         let _ = q_exec(sql"UPDATE pod_cloud SET gpu_id = ${gid} WHERE id = 'default'")?
     }
-    put_kv("pod_list_cache_ns", "0")?
+    pc_invalidate_pod_caches()?
     put_kv("pod_create_candidate_idx", "0")?
 }
 
@@ -1205,12 +1332,20 @@ priv fn pc_hb_and_lease(pc: PodCloudRow, now_wall: i64) -> () needs { sql.Db, st
         let next_hb = now_wall + 60 * PC_SEC_NS
         let _ = q_exec(sql"UPDATE pod_cloud SET next_hb_ns = ${next_hb} WHERE id = 'default'")?
     }
+    let keys = load_gen_keys()?
+    let horizon_s = pc_lease_horizon_s(keys)
     let want_lease = pc.owned_by_flick == 1 || pc.auto_terminate == 1 || pc.allow_auto_terminate == 1
+    if !want_lease && pc.mode == "manual" && !pc.pod_id.is_empty() && !pc.stop_at_iso.is_empty() {
+        let (cst, _) = pc_patch_pod_raw(pc.pod_id, "{\"stopAt\":null}") catch { _ => (0u16, "") }
+        if cst >= 200u16 && cst < 300u16 {
+            let _ = q_exec(sql"UPDATE pod_cloud SET stop_at_iso = '' WHERE id = 'default'")?
+        }
+    }
     if want_lease && !pc.pod_id.is_empty() && now_wall >= pc.next_lease_extend_ns {
-        let iso = pod_wall_iso(now_wall + 30 * PC_SEC_NS)
+        let iso = pod_wall_iso(now_wall + horizon_s * PC_SEC_NS)
         let ok = pc_patch_pod_stop_at(pc.pod_id, iso) catch { _ => false }
-        let interval: i64 = if ok { 180 * PC_SEC_NS } else { 45 * PC_SEC_NS }
-        let next_l = now_wall + interval
+        let interval_s: i64 = if ok { pc_lease_refresh_ok_s(horizon_s) } else { pc_lease_refresh_fail_s(horizon_s) }
+        let next_l = now_wall + interval_s * PC_SEC_NS
         let _ = q_exec(sql"UPDATE pod_cloud SET next_lease_extend_ns = ${next_l} WHERE id = 'default'")?
         if ok {
             let _ = q_exec(sql"UPDATE pod_cloud SET stop_at_iso = ${iso} WHERE id = 'default'")?
@@ -1257,18 +1392,18 @@ priv fn pc_request_wake_throttled(now_wall: i64) -> () needs { sql.Db, std.sys.C
 
 priv fn pc_ready_lazy_preflight(pc: PodCloudRow, keys: GenKeys, now_wall: i64) -> bool needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
     if pc.gate_url.is_empty() { return false }
-    let oldest = q_all<IdModelRow>(sql"SELECT id, model FROM generations WHERE provider = 'runpod_pod' AND status IN ('queued', 'running') ORDER BY created_ns ASC LIMIT 1")?
+    let oldest = q_all<IdModelRow>(sql"SELECT id, model FROM generations WHERE provider = 'runpod_pod' AND (status = 'queued' OR (status = 'running' AND provider_job_id NOT LIKE 'prompt:%')) ORDER BY created_ns ASC LIMIT 1")?
     if oldest.is_empty() { return false }
-    let gid = oldest[0].id.clone()
     let m = oldest[0].model.clone()
     if m.starts_with("podwf_") { return false }
     let gate_bad = try {
-        pc_check_model_terms(m)?
-        pc_check_ltx_gate(m)?
+        pc_check_pod_model_gates(m)?
         ""
     } catch { e => e.detail }
     if !gate_bad.is_empty() {
-        pc_fail_one_job(gid, gate_bad)?
+        pc_fail_pod_jobs_for_model(m, false, gate_bad)?
+        pc_fail_waiting_pod_jobs_for_model(m, gate_bad)?
+        let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${pc_snip(gate_bad, 300)} WHERE id = 'default'")?
         return false
     }
     let files_json = pc_gate_files_json(pc.gate_url, pc.pod_token, 30 * PC_SEC_NS) catch { _ => "" }
@@ -1280,17 +1415,43 @@ priv fn pc_ready_lazy_preflight(pc: PodCloudRow, keys: GenKeys, now_wall: i64) -
         let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${dtxt}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
         return true
     }
-    if fs.state == "error" && !fs.error.is_empty() {
-        let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${"Model pack download error: ${pc_snip(fs.error, 200)}"} WHERE id = 'default'")?
-        return true
+    if fs.state == "error" {
+        let why = if !fs.error.is_empty() { fs.error.clone() } else if !fs.detail.is_empty() { fs.detail.clone() } else { "model downloader reported an error" }
+        let msg = "pod_model_download_failed: model pack download failed for ${m}: ${pc_snip(why, 350)}"
+        pc_fail_waiting_pod_jobs_for_model(m, msg)?
+        put_kv("pod_fetch_backoff_ns_${m}", "${now_wall + 60 * PC_SEC_NS}")?
+        put_kv("pod_gate_status_cache_ns", "0")?
+        let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${pc_snip(msg, 300)}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
+        return false
     }
+    let backoff_until = std.num.parse_i64(get_kv("pod_fetch_backoff_ns_${m}")?) ?? 0
+    if now_wall < backoff_until { return false }
     let hf_opt: Option<str> = if keys.hf_token.is_empty() { .None } else { .Some(keys.hf_token.clone()) }
     let fbody = jenc(PcFetchBody { ids: pod_model_fetch_ids(m), hf: hf_opt })
     let (fst, _) = pc_gate_json(.Post, pc.gate_url, "/flk/fetch", pc.pod_token, fbody, false, 30_000) catch { _ => (0u16, "") }
     let started = fst == 202u16 || fst == 409u16 || fst == 200u16
+    put_kv("pod_fetch_backoff_ns_${m}", "${now_wall + (if started { 30 } else { 60 }) * PC_SEC_NS}")?
     let dtxt = if started { "Downloading model weights for ${m}…" } else { "Waiting to start model download for ${m}" }
     let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${dtxt}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
     true
+}
+
+priv fn pc_start_action_body(owned_i: i64, allow_auto_i: i64, auto_i: i64, now_wall: i64, horizon_s: i64) -> (str, str) {
+    let want_l = owned_i == 1 || allow_auto_i == 1 || auto_i == 1
+    let iso = if want_l { pod_wall_iso(now_wall + horizon_s * PC_SEC_NS) } else { "" }
+    let body = if want_l { "{\"action\":\"start\",\"stopAt\":\"${iso}\"}" } else { "{\"action\":\"start\"}" }
+    (body, iso)
+}
+
+priv fn pc_post_pod_action(pod_id: str, action: str) -> (u16, str) needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    pc_rp_call(.Post, "/pods/${pod_id}/action", "{\"action\":\"${action}\"}", 30_000)?
+}
+
+priv fn pc_clear_remote_stop_at(pod_id: str) -> () needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    let (st, _) = pc_patch_pod_raw(pod_id, "{\"stopAt\":null}") catch { _ => (0u16, "") }
+    if st >= 200u16 && st < 300u16 {
+        let _ = q_exec(sql"UPDATE pod_cloud SET stop_at_iso = '' WHERE id = 'default'")?
+    }
 }
 
 priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
@@ -1320,12 +1481,14 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
                 }
                 if st != 200u16 { return }
                 if p.status == "EXITED" {
-                    if get_kv("pod_manual_start_ok")? == pc.pod_id || get_kv("pod_manual_start_ok")? == "1" {
-                        put_kv("pod_manual_start_ok", "")?
-                        let body = "{\"action\":\"start\",\"stopAt\":\"${pod_wall_iso(now_wall + 30 * PC_SEC_NS)}\"}"
+                    let ok_flag = get_kv("pod_manual_start_ok")?
+                    if ok_flag == pc.pod_id || ok_flag == "1" {
+                        let (body, stop_iso) = pc_start_action_body(pc.owned_by_flick, pc.allow_auto_terminate, pc.auto_terminate, now_wall, pc_lease_horizon_s(keys))
                         let (pst, ptxt) = pc_rp_call(.Post, "/pods/${pc.pod_id}/action", body, 30_000)?
-                        if pst >= 200 && pst < 300 {
-                            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', detail = 'Starting selected manual pod on RunPod', next_poll_ns = 0 WHERE id = 'default'")?
+                        if (pst >= 200u16 && pst < 300u16) || pst == 409u16 {
+                            if stop_iso.is_empty() { pc_clear_remote_stop_at(pc.pod_id)? }
+                            let next_l = now_wall + pc_lease_refresh_ok_s(pc_lease_horizon_s(keys)) * PC_SEC_NS
+                            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', detail = 'Starting selected manual pod on RunPod', stop_at_iso = ${stop_iso}, next_poll_ns = 0, next_lease_extend_ns = ${next_l}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
                         } else {
                             let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${pc_err_detail(ptxt, "RunPod could not start pod")} WHERE id = 'default'")?
                         }
@@ -1370,22 +1533,22 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
                 let pm = q_all<PcModelOnlyRow>(sql"SELECT DISTINCT model FROM generations WHERE provider = 'runpod_pod' AND status IN ('queued', 'running') LIMIT 10")?
                 for mrow in pm {
                     let bad = try {
-                        pc_check_model_terms(mrow.model)?
-                        pc_check_ltx_gate(mrow.model)?
+                        pc_check_pod_model_gates(mrow.model)?
                         ""
                     } catch { e => e.detail }
                     if !bad.is_empty() {
-                        pc_fail_pending_pod_jobs(bad)?
-                        let _ = q_exec(sql"UPDATE pod_cloud SET error = ${bad}, detail = ${bad} WHERE id = 'default'")?
-                        return
+                        pc_fail_pod_jobs_for_model(mrow.model, false, bad)?
+                        let _ = q_exec(sql"UPDATE pod_cloud SET error = ${pc_snip(bad, 300)}, detail = ${pc_snip(bad, 300)} WHERE id = 'default'")?
                     }
                 }
             }
+            let rem_jobs = pc_pending_pod_job_count()?
+            if rem_jobs == 0 && now_wall >= pc.prewarm_until_ns { return }
             let prof = pc_choose_setup_profile(keys)?
-            if prof == "image_only" && get_kv("h3_image_terms_version")?.is_empty() {
-                let msg = "Accept H3 Image terms (or H3 Video terms for video setup) before pre-warming an image-only pod"
+            if prof == "image_only" && !(h3_image_terms_accepted()?) {
+                let msg = "Accept current H3 Image terms (or H3 Video terms for video setup) before pre-warming an image-only pod"
                 let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${msg}, error = ${msg} WHERE id = 'default'")?
-                if pending_jobs > 0 { pc_fail_pending_pod_jobs(msg)? }
+                if pending_jobs > 0 { pc_fail_pod_jobs_for_model("h3-pod-image", false, msg)? }
                 return
             }
             let fails = std.num.parse_i64(get_kv("pod_error_failures")?) ?? 0
@@ -1395,6 +1558,7 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
             }
             if fails > 0 { put_kv("pod_error_failures", "0")? }
             put_kv("pod_create_candidate_idx", "0")?
+            pc_invalidate_pod_caches()?
             let _ = q_exec(sql"UPDATE pod_cloud SET status = 'volume', error = '', detail = 'Ensuring shared network volume', error_pod_delete_at_ns = 0, updated_ns = ${now_wall} WHERE id = 'default'")?
         }
         return
@@ -1440,6 +1604,20 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
         if pc.pending_pod_name.is_empty() || pc.pod_token.is_empty() {
             let _ = q_exec(sql"UPDATE pod_cloud SET pending_pod_name = ${pname}, pod_token = ${token} WHERE id = 'default'")?
         }
+        let max_pods = if keys.runpod_pod_max_running_pods > 0 { keys.runpod_pod_max_running_pods } else { 1 }
+        let active_flick: i64 = 0
+        for ep in pods {
+            if ep.id == pc.pod_id || !ep.name.starts_with("flick-mm-") || ep.status == "TERMINATED" { continue }
+            if ep.status == "RUNNING" || ep.status == "PROVISIONING" || ep.status == "STARTING" { active_flick += 1 }
+        }
+        if active_flick >= max_pods {
+            let msg = "pod_max_running_pods_reached: ${active_flick} other Flick pod(s) are running or starting (limit ${max_pods}) — stop or terminate an existing Flick pod or raise runpod_pod_max_running_pods in Settings"
+            pc_fail_waiting_pod_jobs(msg)?
+            let next_p = now_wall + 60 * PC_SEC_NS
+            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'error', error = ${msg}, detail = ${msg}, error_pod_delete_at_ns = 0, next_poll_ns = ${next_p}, updated_ns = ${now_wall} WHERE id = 'default'")?
+            pc_note_error_state()?
+            return
+        }
         let all_gpus = pc_list_gpus()?
         let dc_gpus: Vec<PodGpuInfo> = Vec.new()
         for g in all_gpus {
@@ -1459,7 +1637,8 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
         if idx < 0 || idx >= order.len().to_i64() {
             let cap_str = format_money_for_server(keys.runpod_pod_max_hour_cents * 10_000)?
             let msg = "No GPU capacity in ${vol.data_center} within hourly price cap ${cap_str} — raise cap in Settings or try later"
-            pc_enter_error(msg, 0, true, now_wall)?
+            pc_fail_waiting_pod_jobs(msg)?
+            pc_enter_error(msg, 0, false, now_wall)?
             return
         }
         let gpu_id = order[idx.to_u64()].clone()
@@ -1468,7 +1647,9 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
         let bundle_b64 = pc_bundle_b64()?
         let prof = pc_choose_setup_profile(keys)?
         let mount_path = if pc.volume_mount_path.is_empty() { "/workspace" } else { pc.volume_mount_path }
-        let body_json = build_pod_create_body_json(gpu_id, vol.data_center, vol.volume_id, mount_path, pname, token, keys.runpod_pod_idle_seconds, keys.runpod_pod_lease_seconds, prof, bundle_b64, pod_wall_iso(now_wall + 30 * PC_SEC_NS))
+        let lease_s = pc_lease_horizon_s(keys)
+        let body_json = build_pod_create_body_json(gpu_id, vol.data_center, vol.volume_id, mount_path, pname, token, keys.runpod_pod_idle_seconds, lease_s, prof, bundle_b64, pod_wall_iso(now_wall + lease_s * PC_SEC_NS))
+        pc_invalidate_pod_caches()?
         let (st, txt) = pc_rp_call(.Post, "/pods", body_json, 60_000) catch {
             _ => {
                 let next_p = now_wall + 20 * PC_SEC_NS
@@ -1496,7 +1677,8 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
         let is_conc = st == 409u16 && txt.contains("GPU_CONCURRENCY_EXCEEDED")
         let hard = is_conc || st == 401u16 || st == 402u16 || st == 403u16 || st == 422u16
         if hard {
-            pc_enter_error("Pod create failed: ${detail_msg}", 0, true, now_wall)?
+            pc_fail_waiting_pod_jobs("Pod create failed: ${detail_msg}")?
+            pc_enter_error("Pod create failed: ${detail_msg}", 0, false, now_wall)?
             return
         }
         let cap_hit = low.contains("capacity") || low.contains("available") || low.contains("no gpu") || low.contains("no machine") || low.contains("no instance") || low.contains("stock") || low.contains("resources") || low.contains("insufficient") || low.contains("placement") || st == 400u16
@@ -1506,29 +1688,64 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
             let _ = q_exec(sql"UPDATE pod_cloud SET pending_pod_name = '', next_poll_ns = ${next_p}, detail = ${"GPU ${gpu_id} unavailable in ${vol.data_center} — trying next GPU candidate"} WHERE id = 'default'")?
             return
         }
-        pc_enter_error("Pod create failed: ${detail_msg}", 0, true, now_wall)?
+        pc_fail_waiting_pod_jobs("Pod create failed: ${detail_msg}")?
+        pc_enter_error("Pod create failed: ${detail_msg}", 0, false, now_wall)?
         return
     }
 
     if pc.status == "booting" {
-        if pc.pod_id.is_empty() || pc.gate_url.is_empty() {
-            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', pod_id = '' WHERE id = 'default'")?
+        if pc.pod_id.is_empty() {
+            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle' WHERE id = 'default'")?
             return
+        }
+        if pc.gate_url.is_empty() {
+            let gurl_fill = pc_pod_gate_url(pc.pod_id)
+            let _ = q_exec(sql"UPDATE pod_cloud SET gate_url = ${gurl_fill} WHERE id = 'default'")?
         }
         pc_hb_and_lease(pc, now_wall)?
         if now_wall >= pc.next_reconcile_ns {
-            let next_r = now_wall + 60 * PC_SEC_NS
+            let next_r = now_wall + 30 * PC_SEC_NS
             let _ = q_exec(sql"UPDATE pod_cloud SET next_reconcile_ns = ${next_r} WHERE id = 'default'")?
             let (pst, pp) = pc_get_pod_rest(pc.pod_id) catch { _ => (0u16, RunPodPod {}) }
-            if pst == 404u16 || pp.status == "TERMINATED" || (pst == 200u16 && pp.status == "EXITED") {
-                let fails = (std.num.parse_i64(get_kv("pod_error_failures")?) ?? 0) + 1
-                put_kv("pod_error_failures", "${fails}")?
-                if fails >= 3 {
+            if pst == 404u16 || pst == 410u16 || pp.status == "TERMINATED" {
+                let gone_n = (std.num.parse_i64(get_kv("pod_boot_gone_count")?) ?? 0) + 1
+                put_kv("pod_boot_gone_count", "${gone_n}")?
+                if gone_n >= 2 {
+                    put_kv("pod_boot_gone_count", "0")?
+                    let was_manual = pc.mode == "manual"
                     pc_clear_deleted_pod(now_wall)?
-                    pc_enter_error("Flick pod disappeared or exited repeatedly during boot — click Create or Wake to retry", 0, true, now_wall)?
+                    if was_manual {
+                        let _ = q_exec(sql"UPDATE pod_cloud SET error = 'Selected pod was deleted on RunPod (404/TERMINATED)', detail = 'Selected pod was deleted on RunPod (404/TERMINATED)' WHERE id = 'default'")?
+                    } else {
+                        let _ = q_exec(sql"UPDATE pod_cloud SET error = 'Pod confirmed deleted on RunPod — retrying placement', last_activity_ns = ${now_wall}, prewarm_until_ns = ${now_wall + 15 * 60 * PC_SEC_NS} WHERE id = 'default'")?
+                    }
+                }
+                return
+            }
+            put_kv("pod_boot_gone_count", "0")?
+            if pst == 200u16 && pp.status == "EXITED" {
+                let ok_flag = get_kv("pod_manual_start_ok")?
+                let manual_ok = ok_flag == pc.pod_id || ok_flag == "1"
+                let recently_woken = pc.prewarm_until_ns > now_wall || (pc.run_started_ns > 0 && now_wall - pc.run_started_ns < 10 * 60 * PC_SEC_NS)
+                let can_start = if pc.mode == "manual" { manual_ok } else { true }
+                if can_start && (pc.mode != "manual" || manual_ok || recently_woken) {
+                    let last_try = std.num.parse_i64(get_kv("pod_exit_start_last_ns")?) ?? 0
+                    if now_wall - last_try >= 30 * PC_SEC_NS || last_try <= 0 {
+                        put_kv("pod_exit_start_last_ns", "${now_wall}")?
+                        let (sbody, siso) = pc_start_action_body(pc.owned_by_flick, pc.allow_auto_terminate, pc.auto_terminate, now_wall, pc_lease_horizon_s(keys))
+                        let (pst2, ptxt2) = pc_rp_call(.Post, "/pods/${pc.pod_id}/action", sbody, 30_000) catch { _ => (0u16, "") }
+                        if (pst2 >= 200u16 && pst2 < 300u16) || pst2 == 409u16 {
+                            if siso.is_empty() { pc_clear_remote_stop_at(pc.pod_id)? }
+                            let next_l = now_wall + pc_lease_refresh_ok_s(pc_lease_horizon_s(keys)) * PC_SEC_NS
+                            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', detail = 'Pod was stopped (EXITED) — start action accepted, waiting for runtime', stop_at_iso = ${siso}, next_poll_ns = ${now_wall + 5 * PC_SEC_NS}, next_lease_extend_ns = ${next_l}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
+                        } else {
+                            let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${"Pod is stopped (EXITED) — RunPod start retry: ${pc_err_detail(ptxt2, "HTTP error")}"} WHERE id = 'default'")?
+                        }
+                    } else {
+                        let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Pod is stopped (EXITED) — waiting before next start retry' WHERE id = 'default'")?
+                    }
                 } else {
-                    pc_clear_deleted_pod(now_wall)?
-                    let _ = q_exec(sql"UPDATE pod_cloud SET error = 'Previous pod vanished during boot — retrying placement', last_activity_ns = ${now_wall}, prewarm_until_ns = ${now_wall + 15 * 60 * PC_SEC_NS} WHERE id = 'default'")?
+                    let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', detail = 'Selected pod is stopped (EXITED) — click Wake with start permission to resume', next_poll_ns = ${now_wall + 30 * PC_SEC_NS} WHERE id = 'default'")?
                 }
                 return
             }
@@ -1543,12 +1760,14 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
                     if pc_verify_nodes(pc.gate_url, pc.pod_token) {
                         let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', stage = 'ready', detail = 'Ready', percent = 100, nodes_verified = 1, last_activity_ns = ${now_wall}, pending_pod_name = '', error = '', error_pod_delete_at_ns = 0, updated_ns = ${now_wall} WHERE id = 'default'")?
                         put_kv("pod_error_failures", "0")?
+                        put_kv("pod_manual_start_ok", "")?
                     } else {
                         let _ = q_exec(sql"UPDATE pod_cloud SET stage = 'ready', detail = 'Gate ready — verifying required ComfyUI node classes', percent = 95 WHERE id = 'default'")?
                     }
                 } else if h.stage == "error" {
                     let em = if h.detail.is_empty() { "Pod setup reported an error on the gate" } else { h.detail.clone() }
-                    pc_enter_error(em, now_wall + 60 * PC_SEC_NS, true, now_wall)?
+                    pc_fail_waiting_pod_jobs(em)?
+                    pc_enter_error(em, now_wall + 60 * PC_SEC_NS, false, now_wall)?
                 } else {
                     let det = if h.detail.is_empty() { "Pod setup stage: ${h.stage}" } else { h.detail.clone() }
                     let _ = q_exec(sql"UPDATE pod_cloud SET stage = ${h.stage}, detail = ${det}, percent = ${h.percent} WHERE id = 'default'")?
@@ -1581,6 +1800,10 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
                 }
                 return
             }
+            if pst == 200u16 && pp.status == "EXITED" {
+                let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', detail = 'Pod is stopped (EXITED) — use Wake to start it again', last_activity_ns = ${now_wall}, next_poll_ns = ${now_wall + 15 * PC_SEC_NS} WHERE id = 'default'")?
+                return
+            }
         }
 
         let active_jobs = pc_pending_pod_job_count()?
@@ -1603,7 +1826,9 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
             return
         }
 
-        if pc.owned_by_flick != 1 && pc.auto_terminate != 1 && pc.allow_auto_terminate != 1 {
+        if pc.owned_by_flick == 1 {
+            if pc.allow_auto_terminate != 1 { return }
+        } else if pc.auto_terminate != 1 && pc.allow_auto_terminate != 1 {
             return
         }
         if now_wall < pc.pin_until_ns || now_wall < pc.prewarm_until_ns { return }
@@ -1614,7 +1839,21 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
         }
         let idle_ns = keys.runpod_pod_idle_seconds * PC_SEC_NS
         if now_wall - last_act >= idle_ns {
-            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'deleting', next_poll_ns = 0, prewarm_until_ns = 0, pin_until_ns = 0, updated_ns = ${now_wall} WHERE id = 'default'")?
+            if pc.owned_by_flick != 1 {
+                let (sst, stxt) = pc_post_pod_action(pc.pod_id, "stop") catch { _ => (0u16, "") }
+                if (sst >= 200u16 && sst < 300u16) || sst == 409u16 {
+                    pc_clear_remote_stop_at(pc.pod_id)?
+                    let next_poll = now_wall + 15 * PC_SEC_NS
+                    let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', detail = 'Stopped pod compute (pod kept)', last_activity_ns = ${now_wall}, next_poll_ns = ${next_poll}, prewarm_until_ns = 0, pin_until_ns = 0, stop_at_iso = '', updated_ns = ${now_wall} WHERE id = 'default'")?
+                } else if sst == 404u16 {
+                    pc_clear_deleted_pod(now_wall)?
+                } else {
+                    let dmsg = "Manual pod idle auto-stop failed (HTTP ${sst}) — retrying later: ${pc_err_detail(stxt, "RunPod action failed")}"
+                    let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${pc_snip(dmsg, 300)}, last_activity_ns = ${now_wall}, updated_ns = ${now_wall} WHERE id = 'default'")?
+                }
+            } else {
+                let _ = q_exec(sql"UPDATE pod_cloud SET status = 'deleting', next_poll_ns = 0, prewarm_until_ns = 0, pin_until_ns = 0, updated_ns = ${now_wall} WHERE id = 'default'")?
+            }
         }
         return
     }
@@ -1682,9 +1921,22 @@ priv fn pc_upload_gate_image(gate_url: str, token: str, disk_path: str, tag: str
     pc_upload_gate_image_px(gate_url, token, disk_path, tag, 1024)?
 }
 
+priv fn pcv_still_disk_for_upload(disk_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if !pcv_is_video_name(disk_path) { return disk_path.clone() }
+    ensure_dir("data/media/ref_frames")?
+    let acc: u64 = 0
+    for i in 0..disk_path.len() { acc += (disk_path.byte(i).to_u64() + 1u64) * 131u64 }
+    let dst = "data/media/ref_frames/pod_img_${core.hex_u64(acc ^ disk_path.len())}.jpg"
+    if std.sys.Fs.exists(dst) ?? false { return dst.clone() }
+    let ok = extract_video_frame_jpg(disk_path, dst, "first", 0)
+    if ok && (std.sys.Fs.exists(dst) ?? false) { return dst }
+    fail api_err(400, "ref_video_frame_failed", "Could not extract a still JPEG frame from reference video for LoadImage")
+}
+
 priv fn pc_upload_gate_image_px(gate_url: str, token: str, disk_path: str, tag: str, max_px: i64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let mp_px = core.clamp_i64(max_px, 64, 3840)
-    let bytes = prepare_ref_jpeg_bytes_for(disk_path, tag, mp_px)?
+    let still_disk = pcv_still_disk_for_upload(disk_path)?
+    let bytes = prepare_ref_jpeg_bytes_for(still_disk, tag, mp_px)?
     let boundary = "----FlickPodBoundary${pc_random_token()[0..24].clone()}"
     let mp = std.bytes.Bytes.new()
     mp.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\ninput\r\n")
@@ -1992,15 +2244,33 @@ priv fn pcv_prep_audio_input(gate_url: str, token: str, src_disk: str, tag: str,
     up
 }
 
-priv fn pcv_image_ref_disks(g: GenRow, p: StageItemIn, max_count: i64) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { ApiError } {
-    let out: Vec<str> = Vec.new()
+priv struct PcvImageRefItem {
+    pub disk: str = "",
+    pub label: str = "",
+}
+
+priv fn pcv_ref_legend_label(raw_label: str, role: str) -> str {
+    let l = raw_label.trim()
+    if !l.is_empty() { return legend_label_phrase(l) }
+    if role == "character" || role == "face" || role == "identity" { return "character reference" }
+    if role == "outfit" || role == "costume" { return "outfit reference" }
+    ""
+}
+
+priv fn pcv_image_ref_items(g: GenRow, p: StageItemIn, max_count: i64) -> Vec<PcvImageRefItem> needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let out: Vec<PcvImageRefItem> = Vec.new()
+    let disks: Vec<str> = Vec.new()
     for sr in p.refs {
         if out.len().to_i64() >= max_count { break }
         if sr.role == "end_frame" || sr.role == "last_frame" || sr.role == "motion_ref" || sr.role == "video_ref" || sr.role == "audio_ref" { continue }
         if sr.kind == "video" || sr.kind == "audio" { continue }
         if pcv_is_video_name(sr.path) || pcv_is_audio_name(sr.path) { continue }
+        let lbl = pcv_ref_legend_label(sr.label, sr.role)
         let d = resolve_still_image_disk(sr.node_id.clone(), sr.path.clone(), "")?
-        if !d.is_empty() && !out.contains(d.clone()) { out.push(d) }
+        if !d.is_empty() && !disks.contains(d.clone()) {
+            disks.push(d.clone())
+            out.push(PcvImageRefItem { disk: d, label: lbl })
+        }
     }
     let resolved = resolve_refs_for_gen(g)?
     for r in resolved {
@@ -2008,20 +2278,77 @@ priv fn pcv_image_ref_disks(g: GenRow, p: StageItemIn, max_count: i64) -> Vec<st
         if r.role == "end_frame" || r.role == "motion_ref" || r.role == "video_ref" || r.role == "audio_ref" { continue }
         if pcv_is_video_name(r.path) || pcv_is_audio_name(r.path) { continue }
         if !(std.sys.Fs.exists(r.path) ?? false) { continue }
-        if !out.contains(r.path.clone()) { out.push(r.path.clone()) }
+        if !disks.contains(r.path.clone()) {
+            let lbl = pcv_ref_legend_label(r.label, r.role)
+            disks.push(r.path.clone())
+            out.push(PcvImageRefItem { disk: r.path.clone(), label: lbl })
+        }
     }
     out
 }
 
-priv fn pcv_h3_last_frame_state(gate: str, token: str, pod_id: str) -> i64 needs { sql.Db, http.Client } fails { ApiError } {
+priv fn pcv_image_ref_disks(g: GenRow, p: StageItemIn, max_count: i64) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let out: Vec<str> = Vec.new()
+    for it in pcv_image_ref_items(g, p, max_count)? { out.push(it.disk.clone()) }
+    out
+}
+
+priv fn pcv_image_ref_labels_for_gen(g: GenRow, p: StageItemIn, max_count: i64) -> Vec<str> needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    let out: Vec<str> = Vec.new()
+    for it in pcv_image_ref_items(g, p, max_count)? { out.push(it.label.clone()) }
+    out
+}
+
+priv fn h3_ref_prompt_legend_labeled(prompt: str, labels: [str], vid_has_audio: [bool], n_aud: i64) -> str {
+    if !labels_any_nonempty(labels) {
+        return h3_ref_prompt_legend(prompt, labels.len().to_i64(), vid_has_audio, n_aud)
+    }
+    let n_img: u64 = if labels.len() > 9 { 9 } else { labels.len() }
+    let n_vid: u64 = if vid_has_audio.len() > 3 { 3 } else { vid_has_audio.len() }
+    let n_a: u64 = if n_aud <= 0 { 0 } else if n_aud > 3 { 3 } else { n_aud.to_u64() }
+    let segs: Vec<str> = Vec.new()
+    for i in 0..n_img {
+        let lb = labels[i].trim()
+        if lb.is_empty() {
+            segs.push("<Picture ${i + 1}> = image ref ${i + 1}")
+        } else {
+            segs.push("<Picture ${i + 1}> = ${lb}")
+        }
+    }
+    let audio_ord: i64 = 0
+    for k in 0..n_vid {
+        let has_snd = vid_has_audio[k]
+        if has_snd {
+            audio_ord += 1
+            segs.push("<Audio ${audio_ord}> = soundtrack of <Video ${k + 1}>")
+        }
+        segs.push("<Video ${k + 1}> = video ref ${k + 1}")
+    }
+    for j in 0..n_a {
+        audio_ord += 1
+        segs.push("<Audio ${audio_ord}> = audio ref ${j + 1}")
+    }
+    if segs.is_empty() { return prompt.clone() }
+    let body = std.text.join(segs, "; ")
+    let base = if prompt.trim().is_empty() { "References: ${body}" } else { "${prompt}\nReferences: ${body}" }
+    "${base}\nKeep each character's exact face, hair and identity faithful to that character's named reference; never swap faces between characters."
+}
+
+priv fn pcv_h3_last_frame_state(gate: str, token: str, pod_id: str) -> i64 needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
     let k = "pod_h3_last_frame_info_${pod_id}"
+    let now_w = std.time.wall_ns()
     let cached = get_kv(k)?
-    if cached == "1" { return 1 }
-    if cached == "0" { return 0 }
+    let parts = cached.split(":")
+    if parts.len() == 2 {
+        let cts = std.num.parse_i64(parts[1].clone()) ?? 0
+        let age = now_w - cts
+        if parts[0] == "1" && age >= 0 && age < 10 * 60 * PC_SEC_NS { return 1 }
+        if parts[0] == "0" && age >= 0 && age < 60 * PC_SEC_NS { return 0 }
+    }
     let (st, txt) = pc_gate_json(.Get, gate, "/object_info/MiniMaxH3ImageToVideo", token, "", true, 15_000) catch { _ => (0u16, "") }
     if st != 200u16 || !pc_json_has_key(txt, "MiniMaxH3ImageToVideo") { return -1 }
     let ok = txt.contains("\"last_frame\"")
-    put_kv(k, if ok { "1" } else { "0" })?
+    put_kv(k, "${if ok { "1" } else { "0" }}:${now_w}")?
     if ok { 1 } else { 0 }
 }
 
@@ -2117,7 +2444,7 @@ priv fn pcv_store_submit_meta(gid: str, prompt_final: str, length: i64, steps: i
 }
 
 priv fn pcv_cleanup_job_kv(gid: str) -> () needs { sql.Db } fails { ApiError } {
-    for k in ["pod_fail_", "pod_hist_poll_", "pod_run_start_wall_", "pod_compiled_prompt_", "pod_length_", "pod_steps_", "pod_res_tier_", "pod_video_action_", "pod_ref_manifest_"] {
+    for k in ["pod_fail_", "pod_hist_poll_", "pod_run_start_wall_", "pod_compiled_prompt_", "pod_length_", "pod_steps_", "pod_res_tier_", "pod_video_action_", "pod_ref_manifest_", "pod_dl_retry_", "pod_dl_next_"] {
         pc_del_kv("${k}${gid}")?
     }
 }
@@ -2151,6 +2478,15 @@ priv struct PcvWfPackObj {
     pub id: str = "",
     pub dir: str = "",
     pub git: str = "",
+    pub commit: str = "",
+}
+
+@derive(std.Json)
+priv struct PcvWfPrepareBody {
+    pub packs: Vec<PcvWfPackObj>,
+    pub models: Vec<PcvWfPrepModel>,
+    pub hf: str,
+    pub check_classes: Vec<str>,
 }
 
 @derive(std.Json)
@@ -2167,6 +2503,7 @@ priv struct PcvWfPlan {
     body: str,
     packs_present: bool,
     models_count: i64,
+    pending_models: Vec<str>,
 }
 
 priv fn pcv_wf_entry_file(e: PcvWfModelEntry) -> str {
@@ -2192,6 +2529,12 @@ priv fn pcv_trim_slashes(s: str) -> str {
     s[start..end_idx].clone()
 }
 
+priv fn pcv_rel_model_path(s: str) -> str {
+    let t = pcv_trim_slashes(s)
+    if t.starts_with("models/") { return pcv_trim_slashes(t[7..].clone()) }
+    t
+}
+
 priv fn pcv_wf_alias_for(aliases_json: str, file_name: str, entry_name: str) -> str {
     if aliases_json.trim().is_empty() { return "" }
     let buf = std.bytes.of_str(aliases_json)
@@ -2202,64 +2545,187 @@ priv fn pcv_wf_alias_for(aliases_json: str, file_name: str, entry_name: str) -> 
     c.str_or(entry_name, "") catch { _ => "" }
 }
 
+priv fn pcv_files_map_has_weight(m: Map<str, i64>, folder: str, name: str) -> bool {
+    if name.is_empty() { return true }
+    let folder_t = pcv_trim_slashes(folder)
+    let raw_rel = pcv_rel_model_path(name)
+    let fp = "${folder_t}/"
+    let rel = if !folder_t.is_empty() && raw_rel.starts_with(fp) { pcv_rel_model_path(raw_rel[fp.len()..].clone()) } else { raw_rel }
+    if rel.is_empty() { return false }
+    let expected = if folder_t.is_empty() { rel.clone() } else { "${folder_t}/${rel}" }
+    if m.contains(expected) || m.contains("models/${expected}") { return true }
+    let suffix = "/${expected}"
+    for k in m.keys_view() {
+        if k.ends_with(suffix) { return true }
+    }
+    false
+}
+
 priv fn pcv_files_has_weight(files_json: str, folder: str, name: str) -> bool {
     if name.is_empty() { return true }
     if files_json.is_empty() { return false }
-    let base = pcv_basename(name)
-    let folder_t = pcv_trim_slashes(folder)
-    let rel = if folder_t.is_empty() { base.clone() } else { "${folder_t}/${base}" }
-    files_json.contains("\"${rel}\"") || files_json.contains("/${base}\"") || files_json.contains("\"${base}\"")
+    let m: Map<str, i64> = std.json.decode<Map<str, i64>>(files_json) catch { _ => Map.new<str, i64>() }
+    pcv_files_map_has_weight(m, folder, name)
 }
 
-priv fn pcv_wf_plan(w: PodWorkflowRow, files_json: str) -> PcvWfPlan {
+
+priv fn pcv_valid_pack_dir(d: str) -> bool {
+    if d.is_empty() || d.len() > 120 || d.starts_with(".") || d.contains("..") || d.contains("/") || d.contains("\\") { return false }
+    for i in 0..d.len() {
+        let b = d.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn pcv_pack_dir_from_url(url: str) -> str {
+    let t = pcv_trim_slashes(url.trim())
+    let tail = pcv_basename(t)
+    let dir = if tail.ends_with(".git") { tail[0..(tail.len() - 4)].clone() } else { tail }
+    if pcv_valid_pack_dir(dir) { dir } else { "" }
+}
+
+priv fn pcv_valid_commit(c: str) -> bool {
+    if c.is_empty() { return true }
+    if c.len() < 7 || c.len() > 64 { return false }
+    for i in 0..c.len() {
+        let b = c.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn pcv_model_url_ok(u: str) -> bool {
+    u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost")
+}
+
+priv fn pcv_model_dl_target(folder_eff: str, raw_clean: str) -> (str, str) {
+    let ft = pcv_trim_slashes(folder_eff)
+    let fp = "${ft}/"
+    let rel = if !ft.is_empty() && raw_clean.starts_with(fp) { pcv_trim_slashes(raw_clean[fp.len()..].clone()) } else { raw_clean.clone() }
+    let parts = rel.split("/")
+    let base = pcv_basename(rel)
+    let dl_folder = if parts.len() <= 1 {
+        ft
+    } else {
+        let sub = std.text.join(parts.slice(0, parts.len() - 1), "/")
+        if ft.is_empty() { sub } else { "${ft}/${sub}" }
+    }
+    (dl_folder, base)
+}
+
+priv fn pcv_wf_plan(w: PodWorkflowRow, files_json: str, hf_token: str) -> PcvWfPlan {
     let entries: Vec<PcvWfModelEntry> = if w.models_json.trim().is_empty() { Vec.new() } else { std.json.decode<Vec<PcvWfModelEntry>>(w.models_json) catch { _ => Vec.new() } }
+    let files_map: Map<str, i64> = std.json.decode<Map<str, i64>>(files_json) catch { _ => Map.new<str, i64>() }
     let unresolved: Vec<str> = Vec.new()
+    let pending_models: Vec<str> = Vec.new()
     let models_body: Vec<PcvWfPrepModel> = Vec.new()
     for e in entries {
         let raw_name = pcv_wf_entry_file(e)
-        if raw_name.is_empty() { continue }
-        let fname = pcv_basename(raw_name)
-        let alias = pcv_wf_alias_for(w.filename_aliases_json, raw_name, e.name.clone())
-        if !alias.is_empty() { continue }
+        if raw_name.trim().is_empty() { continue }
+        let raw_clean = pcv_rel_model_path(raw_name)
         let folder_raw = if !e.folder.trim().is_empty() { e.folder.clone() } else if !e.category.trim().is_empty() { e.category.clone() } else { "diffusion_models" }
         let folder_eff = pcv_trim_slashes(folder_raw)
-        if pcv_files_has_weight(files_json, folder_eff, fname) { continue }
-        if e.url.is_empty() || !e.auto_download || !e.url.starts_with("https://") {
-            unresolved.push(fname.clone())
+        let a1 = pcv_wf_alias_for(w.filename_aliases_json, raw_name, e.name.clone())
+        let alias = if !a1.is_empty() { a1 } else { pcv_wf_alias_for(w.filename_aliases_json, pcv_basename(raw_clean), e.name.clone()) }
+        if !alias.is_empty() {
+            if !pcv_files_map_has_weight(files_map, folder_eff, alias) {
+                unresolved.push("Alias '${alias}' for '${raw_clean}' is missing on volume in ${folder_eff} — point the alias at an existing file")
+            }
+            continue
+        }
+        if pcv_files_map_has_weight(files_map, folder_eff, raw_clean) { continue }
+        let u = e.url.trim()
+        if e.auto_download && pcv_model_url_ok(u) {
+            let (dl_folder, base_name) = pcv_model_dl_target(folder_eff, raw_clean)
+            models_body.push(PcvWfPrepModel { folder: dl_folder, file_match: base_name, url: u, size: (e.size ?? 0), sha256: e.sha256.clone() })
+            pending_models.push(raw_clean)
         } else {
-            models_body.push(PcvWfPrepModel { folder: folder_eff, file_match: fname.clone(), url: e.url.clone(), size: (e.size ?? 0), sha256: e.sha256.clone() })
+            unresolved.push(raw_clean)
         }
     }
 
-    let pack_items: Vec<str> = Vec.new()
+    let pack_objs: Vec<PcvWfPackObj> = Vec.new()
+    let seen_dirs: Vec<str> = Vec.new()
     if !w.node_packs_json.trim().is_empty() {
         let pbuf = std.bytes.of_str(w.node_packs_json)
         let pc = std.json.Cursor.new(pbuf.view_of())
         while true {
             let nx = pc.next_elem() catch { _ => .None }
             let .Some(ec) = nx else { break }
-            let raw_b = ec.raw() catch { _ => [] }
-            let raw = std.text.from_utf8_slice(raw_b) ?? ""
-            let t = raw.trim()
+            let raw_s: [u8] = ec.raw() catch { _ => [] }
+            let t = (std.text.from_utf8_slice(raw_s) ?? "").trim()
             if t.is_empty() { continue }
-            if t.starts_with("{") {
-                pack_items.push(t.clone())
-            } else {
-                let s = std.json.decode<str>(t) catch { _ => "" }
-                if s.starts_with("https://") {
-                    let tail = pcv_basename(s)
-                    let dir = if tail.ends_with(".git") { tail[0..(tail.len() - 4)].clone() } else { tail }
-                    if !dir.is_empty() {
-                        pack_items.push(jenc(PcvWfPackObj { id: dir.clone(), dir, git: s }))
+            if t.starts_with("\"") {
+                let s = ec.as_str() catch { _ => "" }
+                let su = s.trim()
+                let dir = pcv_pack_dir_from_url(su)
+                if su.starts_with("https://") && !dir.is_empty() {
+                    if !seen_dirs.contains(dir) {
+                        seen_dirs.push(dir.clone())
+                        pack_objs.push(PcvWfPackObj { id: dir.clone(), dir, git: su, commit: "" })
                     }
+                } else {
+                    unresolved.push("Invalid node pack '${pc_snip(su, 120)}' — use an https:// git URL or a {id, dir, git, commit} object")
                 }
+            } else if t.starts_with("{") {
+                let git0 = ec.str_or("git", "") catch { _ => "" }
+                let git1 = if git0.trim().is_empty() { ec.str_or("url", "") catch { _ => "" } } else { git0 }
+                let git = git1.trim()
+                let dir0 = ec.str_or("dir", "") catch { _ => "" }
+                let dir_in = if dir0.trim().is_empty() { ec.str_or("id", "") catch { _ => "" } } else { dir0 }
+                let derived = if dir_in.trim().is_empty() { pcv_pack_dir_from_url(git) } else { pcv_trim_slashes(dir_in.trim()) }
+                let dir = derived.clone()
+                if !pcv_valid_pack_dir(dir) {
+                    unresolved.push("Invalid node pack dir '${pc_snip(dir, 120)}' — expected a safe folder name without slashes")
+                    continue
+                }
+                let commit = ec.str_or("commit", "") catch { _ => "" }
+                if !pcv_valid_commit(commit.trim()) {
+                    unresolved.push("Invalid pack commit for ${dir} — expected a 7-64 hex SHA or empty")
+                    continue
+                }
+                if git.is_empty() || !git.starts_with("https://") {
+                    let classes_cur = ec.get_field("classes") catch { _ => .None }
+                    let cls_list: Vec<str> = Vec.new()
+                    match classes_cur {
+                        .Some(cc) => {
+                            let ccc = cc
+                            while true {
+                                let ce = ccc.next_elem() catch { _ => .None }
+                                let .Some(one) = ce else { break }
+                                let cs = one.as_str() catch { _ => "" }
+                                if !cs.is_empty() && !cls_list.contains(cs.clone()) { cls_list.push(cs) }
+                            }
+                        },
+                        .None => (),
+                    }
+                    let label = if cls_list.is_empty() { dir.clone() } else { "${dir} (unknown node classes ${std.text.join(cls_list, ", ")})" }
+                    unresolved.push("Missing git URL for pack ${label} — set a custom git pack URL or install on pod")
+                    continue
+                }
+                if !seen_dirs.contains(dir) {
+                    seen_dirs.push(dir.clone())
+                    pack_objs.push(PcvWfPackObj { id: dir.clone(), dir, git: git, commit: commit.trim() })
+                }
+            } else {
+                unresolved.push("Invalid node pack entry ${pc_snip(t, 120)} — expected https:// git URL string or pack object")
             }
         }
     }
-    let packs_json = "[${std.text.join(pack_items, ",")}]"
-    let models_json = jenc(models_body)
-    let body = "{\"packs\":${packs_json},\"models\":${models_json}}"
-    PcvWfPlan { unresolved, body, packs_present: !pack_items.is_empty(), models_count: models_body.len().to_i64() }
+
+    let check_classes = pc_graph_class_types(w.graph_template)
+    let packs_present_v = !pack_objs.is_empty()
+    let models_count_v = models_body.len().to_i64()
+    let body = jenc(PcvWfPrepareBody {
+        packs: pack_objs,
+        models: models_body,
+        hf: hf_token.clone(),
+        check_classes: check_classes,
+    })
+    PcvWfPlan { unresolved, body, packs_present: packs_present_v, models_count: models_count_v, pending_models: pending_models }
 }
 
 priv fn pcv_podwf_health_ready(g: GenRow, gate: str, token: str) -> bool needs { sql.Db, http.Client } fails { ApiError } {
@@ -2272,58 +2738,135 @@ priv fn pcv_podwf_health_ready(g: GenRow, gate: str, token: str) -> bool needs {
     false
 }
 
-priv fn pcv_podwf_prepare_ready(g: GenRow, w: PodWorkflowRow, plan: PcvWfPlan, gate: str, token: str) -> bool needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
-    let prep_needed = plan.packs_present || plan.models_count > 0
-    if !prep_needed { return true }
+priv fn pcv_json_obj_put_num_text(obj_text: str, key: str, val_text: str) -> str {
+    let t = obj_text.trim()
+    if !t.starts_with("{") { return "{\"${key}\":${val_text}}" }
+    let buf = std.bytes.of_str(t)
+    let root = std.json.Cursor.new(buf.view_of())
+    let parts: Vec<str> = Vec.new()
+    while true {
+        let nf = root.next_field() catch { _ => .None }
+        let .Some(fld) = nf else { break }
+        let k = fld.key_str() catch { _ => "" }
+        if k.is_empty() || k == key { continue }
+        let raw_b = fld.value.raw() catch { _ => [] }
+        let raw_s = std.text.from_utf8_slice(raw_b) ?? "null"
+        parts.push("${std.json.encode(k)}:${raw_s}")
+    }
+    parts.push("${std.json.encode(key)}:${val_text}")
+    "{${std.text.join(parts, ",")}}"
+}
 
-    let mark_key = "wf_prep_mark_${w.id}"
+priv fn pcv_wf_param_overrides(p: StageItemIn, template: str) -> str {
+    let ov = if p.param_overrides_json.trim().is_empty() { "{}" } else { p.param_overrides_json.trim() }
+    if p.steps > 0 && template.contains("__FLK_NUM_steps__") {
+        let ob = std.bytes.of_str(ov)
+        let has_steps = (std.json.Cursor.new(ob.view_of()).get_field("steps") catch { _ => .None }).is_some()
+        if !has_steps { return pcv_json_obj_put_num_text(ov, "steps", "${p.steps}") }
+    }
+    ov
+}
+
+priv fn pcv_podwf_missing_classes(w: PodWorkflowRow, graph_json: str, gate: str, token: str, pod_id: str) -> Option<Vec<str>> needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    let oi = pc_object_info_cached(gate, token, pod_id)?
+    if oi.is_empty() { return .None }
+    let m1 = pwf_missing_node_classes(w, oi.clone())
+    let m2 = pc_graph_missing_classes(graph_json, oi)
+    let all: Vec<str> = Vec.new()
+    for c in m1 { if !all.contains(c.clone()) { all.push(c.clone()) } }
+    for c in m2 { if !all.contains(c.clone()) { all.push(c.clone()) } }
+    .Some(all)
+}
+
+priv fn pcv_podwf_prepare_ready(g: GenRow, w: PodWorkflowRow, plan: PcvWfPlan, gate: str, token: str) -> bool needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    if !plan.unresolved.is_empty() {
+        fail api_err(400, "workflow_models_unresolved", "Custom workflow requirements unresolved: ${std.text.join(plan.unresolved, ", ")} — resolve them in Workflow library before running")
+    }
+    let pc_row = get_pod_cloud_row()?
+    let pod_id = pc_row.pod_id.clone()
+    let mark_key = pwf_prep_mark_key(pc_row.pod_id, w.id)
     let done_mark = "done:${plan.body}"
+    let run_mark = "running:${plan.body}"
     let cur_mark = get_kv(mark_key)?
-    if cur_mark == done_mark {
-        if plan.models_count == 0 { return pcv_podwf_health_ready(g, gate, token)? }
-        let fresh_files = pc_gate_files_json(gate, token, 0)?
-        let pf = pcv_wf_plan(w, fresh_files)
-        if pf.models_count == 0 { return pcv_podwf_health_ready(g, gate, token)? }
-        pc_del_kv(mark_key)?
-        pc_set_progress_if_changed(g.id, g.progress, 40)?
-        return false
+    let prep_needed = plan.packs_present || plan.models_count > 0
+
+    if cur_mark == done_mark || !prep_needed {
+        let fresh_files = try { pc_gate_files_json(gate, token, 0)? } catch { _ => "" }
+        if fresh_files.is_empty() {
+            pc_set_progress_if_changed(g.id, g.progress, 44)?
+            return false
+        }
+        if !fresh_files.is_empty() {
+            let hf_t = load_gen_keys()?.hf_token
+            let pf = pcv_wf_plan(w, fresh_files, hf_t)
+            if pf.models_count == 0 && pf.unresolved.is_empty() {
+                match pcv_podwf_missing_classes(w, w.graph_template, gate, token, pod_id)? {
+                    .Some(miss) => {
+                        if miss.is_empty() {
+                            put_kv(mark_key, done_mark)?
+                            return pcv_podwf_health_ready(g, gate, token)?
+                        }
+                        if !prep_needed {
+                            fail api_err(400, "workflow_graph_rejected", "Missing ComfyUI node classes on pod: ${std.text.join(miss, ", ")} — install the custom node pack on the pod and run Preflight")
+                        }
+                    },
+                    .None => {
+                        pc_set_progress_if_changed(g.id, g.progress, 44)?
+                        return false
+                    },
+                }
+            }
+        }
+        if cur_mark == done_mark { pc_del_kv(mark_key)? }
+        if !prep_needed {
+            fail api_err(400, "workflow_models_unresolved", "Custom workflow weights are missing on the shared volume — open Workflow library and Resolve models")
+        }
     }
 
     let (pst, ptxt) = pc_gate_json(.Get, gate, "/flk/prepare", token, "", true, 15_000) catch { _ => (0u16, "") }
     if pst == 404u16 {
         fail api_err(400, "pod_prepare_unsupported", "This pod gate has no /flk/prepare endpoint needed to install custom workflow node packs/models — update the pod bundle or pre-install packs on the pod")
     }
-    if pst < 200 || pst >= 300 {
-        pc_set_progress_if_changed(g.id, g.progress, 8)?
-        return false
-    }
-    let ps = jdec<PcvWfPrepareState>(ptxt) catch { _ => PcvWfPrepareState {} }
-    let st_name = if !ps.state.is_empty() { ps.state } else { ps.stage }
-    if st_name == "running" || st_name == "installing" || st_name == "downloading" || st_name == "restarting_comfy" || st_name == "restarting" {
-        let prog = core.clamp_i64(5 + core.clamp_i64(ps.percent, 0, 100) * 35 / 100, 5, 40)
-        pc_set_progress_if_changed(g.id, g.progress, prog)?
-        let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${std.time.wall_ns()} WHERE id = 'default'")?
-        return false
-    }
-    if st_name == "error" && cur_mark == plan.body {
-        let detail = if !ps.error.is_empty() { ps.error } else { ps.detail }
-        fail api_err(400, "pod_model_download_failed", "Custom workflow prepare failed on pod: ${pc_snip(detail, 350)}")
-    }
-    if st_name == "done" && cur_mark == plan.body {
-        let fresh_files = pc_gate_files_json(gate, token, 0)?
-        let pf = pcv_wf_plan(w, fresh_files)
-        if pf.models_count > 0 || !pf.unresolved.is_empty() {
-            fail api_err(400, "pod_model_download_failed", "Gate /flk/prepare finished but custom workflow weights are still missing on volume — check volume space or download URL")
+    if pst >= 200u16 && pst < 300u16 {
+        let ps = jdec<PcvWfPrepareState>(ptxt) catch { _ => PcvWfPrepareState {} }
+        let st_name = if !ps.state.is_empty() { ps.state } else { ps.stage }
+        if st_name == "running" || st_name == "installing" || st_name == "downloading" || st_name == "restarting_comfy" || st_name == "restarting" {
+            if cur_mark != run_mark { put_kv(mark_key, run_mark)? }
+            let prog = core.clamp_i64(5 + core.clamp_i64(ps.percent, 0, 100) * 35 / 100, 5, 40)
+            pc_set_progress_if_changed(g.id, g.progress, prog)?
+            let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${std.time.wall_ns()} WHERE id = 'default'")?
+            return false
         }
-        put_kv(mark_key, done_mark)?
-        return pcv_podwf_health_ready(g, gate, token)?
+        if st_name == "error" && cur_mark == run_mark {
+            let detail = if !ps.error.is_empty() { ps.error.clone() } else { ps.detail.clone() }
+            pc_del_kv(mark_key)?
+            fail api_err(400, "pod_model_download_failed", "Custom workflow prepare failed on pod: ${pc_snip(detail, 350)}")
+        }
+        if st_name == "done" && cur_mark == run_mark {
+            let fresh_files = try { pc_gate_files_json(gate, token, 0)? } catch { _ => "" }
+            let hf_t = load_gen_keys()?.hf_token
+            let pf = pcv_wf_plan(w, fresh_files.clone(), hf_t)
+            if fresh_files.is_empty() || pf.models_count > 0 || !pf.unresolved.is_empty() {
+                fail api_err(400, "pod_model_download_failed", "Gate /flk/prepare finished but custom workflow weights are still missing on volume — check volume space or download URL")
+            }
+            match pcv_podwf_missing_classes(w, w.graph_template, gate, token, pod_id)? {
+                .Some(miss) => {
+                    if !miss.is_empty() {
+                        fail api_err(400, "workflow_graph_rejected", "Prepare finished but ComfyUI node classes are still missing on pod: ${std.text.join(miss, ", ")} — install the pack providing these classes")
+                    }
+                },
+                .None => {
+                    pc_set_progress_if_changed(g.id, g.progress, 44)?
+                    return false
+                },
+            }
+            put_kv(mark_key, done_mark)?
+            return pcv_podwf_health_ready(g, gate, token)?
+        }
     }
 
-    let keys_p = load_gen_keys()?
-    let plan_body_open = plan.body[0..(plan.body.len() - 1)].clone()
-    let post_body = if keys_p.hf_token.is_empty() { plan.body.clone() } else { "${plan_body_open},\"hf\":${std.json.encode(keys_p.hf_token.clone())}}" }
     let (cst, ctxt) = try {
-        pc_gate_json(.Post, gate, "/flk/prepare", token, post_body, false, 30_000)?
+        pc_gate_json(.Post, gate, "/flk/prepare", token, plan.body, false, 30_000)?
     } catch {
         _ => fail api_err(503, "pod_prepare_http", "Could not reach pod gate to start /flk/prepare — will retry")
     }
@@ -2331,17 +2874,198 @@ priv fn pcv_podwf_prepare_ready(g: GenRow, w: PodWorkflowRow, plan: PcvWfPlan, g
         fail api_err(400, "pod_prepare_unsupported", "Pod gate lacks /flk/prepare required by this workflow's packs or model weights")
     }
     if cst == 409u16 {
+        put_kv(mark_key, run_mark)?
         pc_set_progress_if_changed(g.id, g.progress, 10)?
         let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${std.time.wall_ns()} WHERE id = 'default'")?
         return false
     }
     if cst < 200 || cst >= 300 {
-        fail api_err(400, "pod_model_download_failed", "Could not start custom workflow prepare on pod (HTTP ${cst}): ${pc_err_detail(ctxt, "prepare rejected")}")
+        fail api_err(400, "workflow_models_unresolved", "Could not start custom workflow prepare on pod (HTTP ${cst}): ${pc_err_detail(ctxt, "prepare rejected — check pack git URLs and model URLs")}")
     }
-    put_kv(mark_key, plan.body.clone())?
+    put_kv(mark_key, run_mark)?
     pc_set_progress_if_changed(g.id, g.progress, 10)?
     let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${std.time.wall_ns()} WHERE id = 'default'")?
     false
+}
+
+
+priv fn pwf_shared_preflight_step(w: PodWorkflowRow) -> WfPreflightOut needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    let pc = get_pod_cloud_row()?
+    if pc.status != "ready" || pc.gate_url.is_empty() {
+        return WfPreflightOut {
+            state: "pod_not_ready",
+            percent: 0,
+            detail: "Start the GPU pod first so preflight can verify workflow weights and node packs",
+            unresolved_models: [],
+            ready: false,
+        }
+    }
+    let gate = pc.gate_url.clone()
+    let token = pc.pod_token.clone()
+    let (fst, ftxt) = pc_gate_json(.Get, gate, "/flk/files", token, "", true, 15_000) catch { _ => (0u16, "") }
+    if fst < 200u16 || fst >= 300u16 {
+        return WfPreflightOut {
+            state: "error",
+            percent: 0,
+            detail: "Could not read pod volume files from gate /flk/files (HTTP ${fst}) — check sidecar gate token and connectivity",
+            unresolved_models: [],
+            ready: false,
+        }
+    }
+    let files_obj = pc_files_object_json(ftxt)
+    let hf_t = load_gen_keys()?.hf_token
+    let plan = pcv_wf_plan(w, files_obj.clone(), hf_t.clone())
+    if !plan.unresolved.is_empty() {
+        let detail = "Unresolved workflow items: ${std.text.join(plan.unresolved, ", ")} — set pack git URLs or resolve model aliases/URLs in Workflow library"
+        return WfPreflightOut { state: "error", percent: 0, detail, unresolved_models: plan.unresolved, ready: false }
+    }
+
+    let mark_key = pwf_prep_mark_key(pc.pod_id, w.id)
+    let done_mark = "done:${plan.body}"
+    let run_mark = "running:${plan.body}"
+    let cur_mark = get_kv(mark_key)?
+    let prep_needed = plan.packs_present || plan.models_count > 0
+
+    if cur_mark == done_mark && plan.models_count == 0 {
+        match pcv_podwf_missing_classes(w, w.graph_template, gate, token, pc.pod_id)? {
+            .Some(miss) => {
+                if miss.is_empty() {
+                    put_kv(mark_key, done_mark)?
+                    return WfPreflightOut { state: "ready", percent: 100, detail: "All workflow model weights and node packs are verified on pod", unresolved_models: [], ready: true }
+                }
+            },
+            .None => (),
+        }
+        pc_del_kv(mark_key)?
+    }
+
+    if !prep_needed {
+        match pcv_podwf_missing_classes(w, w.graph_template, gate, token, pc.pod_id)? {
+            .Some(miss) => {
+                if !miss.is_empty() {
+                    return WfPreflightOut {
+                        state: "error",
+                        percent: 0,
+                        detail: "Missing ComfyUI node classes on pod: ${std.text.join(miss, ", ")} — install custom node packs providing these classes on the pod",
+                        unresolved_models: miss,
+                        ready: false,
+                    }
+                }
+                put_kv(mark_key, done_mark)?
+                return WfPreflightOut { state: "ready", percent: 100, detail: "Workflow weights on volume and all node classes are present", unresolved_models: [], ready: true }
+            },
+            .None => {
+                return WfPreflightOut { state: "preparing", percent: 90, detail: "Fetching /object_info from pod to verify node classes", unresolved_models: [], ready: false }
+            },
+        }
+    }
+
+    let (gst, gtxt) = pc_gate_json(.Get, gate, "/flk/prepare", token, "", true, 15_000) catch { _ => (0u16, "") }
+    if gst == 404u16 {
+        return WfPreflightOut { state: "error", percent: 0, detail: "Pod gate lacks /flk/prepare — update the pod bundle or Set up Flick helper on this pod", unresolved_models: [], ready: false }
+    }
+    if gst >= 200u16 && gst < 300u16 {
+        let ps = jdec<PcvWfPrepareState>(gtxt) catch { _ => PcvWfPrepareState {} }
+        let st_name = if !ps.state.is_empty() { ps.state } else { ps.stage }
+        if st_name == "running" || st_name == "installing" || st_name == "downloading" || st_name == "restarting_comfy" || st_name == "restarting" {
+            if cur_mark != run_mark { put_kv(mark_key, run_mark)? }
+            let gpct = core.clamp_i64(ps.percent, 0, 100)
+            let detail = if !ps.detail.is_empty() { ps.detail.clone() } else if !ps.stage.is_empty() { "Preparing workflow: ${ps.stage}" } else { "Preparing workflow node packs and model weights" }
+            return WfPreflightOut { state: "preparing", percent: gpct, detail, unresolved_models: [], ready: false }
+        }
+        if st_name == "error" && cur_mark == run_mark {
+            let why = if !ps.error.is_empty() { ps.error.clone() } else if !ps.detail.is_empty() { ps.detail.clone() } else { "prepare task failed on pod" }
+            pc_del_kv(mark_key)?
+            return WfPreflightOut { state: "error", percent: core.clamp_i64(ps.percent, 0, 100), detail: "Pod workflow prepare failed: ${pc_snip(why, 400)} — check pack git URLs, HF token and volume space", unresolved_models: [], ready: false }
+        }
+        if st_name == "done" && cur_mark == run_mark {
+            let pf = pcv_wf_plan(w, files_obj, hf_t)
+            if pf.models_count > 0 || !pf.unresolved.is_empty() {
+                let ulist = if !pf.pending_models.is_empty() { pf.pending_models } else { pf.unresolved }
+                return WfPreflightOut { state: "error", percent: 100, detail: "Prepare finished but weights are still missing on volume: ${std.text.join(ulist, ", ")} — check download URL and volume free space", unresolved_models: ulist, ready: false }
+            }
+            match pcv_podwf_missing_classes(w, w.graph_template, gate, token, pc.pod_id)? {
+                .Some(miss) => {
+                    if !miss.is_empty() {
+                        return WfPreflightOut { state: "error", percent: 100, detail: "Weights are present but ComfyUI node classes are missing after prepare: ${std.text.join(miss, ", ")} — install the pack providing these classes", unresolved_models: miss, ready: false }
+                    }
+                    put_kv(mark_key, done_mark)?
+                    return WfPreflightOut { state: "ready", percent: 100, detail: "Workflow weights and node packs prepared and node classes verified", unresolved_models: [], ready: true }
+                },
+                .None => {
+                    return WfPreflightOut { state: "preparing", percent: 95, detail: "Weights prepared — fetching /object_info to confirm node classes", unresolved_models: [], ready: false }
+                },
+            }
+        }
+    }
+
+    let (pst, ptxt) = pc_gate_json(.Post, gate, "/flk/prepare", token, plan.body, false, 30_000) catch { _ => return WfPreflightOut { state: "error", percent: 0, detail: "Could not reach pod gate to POST /flk/prepare — check sidecar gate health and retry", unresolved_models: [], ready: false } }
+    if pst == 404u16 {
+        return WfPreflightOut { state: "error", percent: 0, detail: "Pod gate has no /flk/prepare endpoint — update the pod bundle", unresolved_models: [], ready: false }
+    }
+    if pst == 409u16 {
+        put_kv(mark_key, run_mark)?
+        return WfPreflightOut { state: "preparing", percent: 5, detail: "Another prepare task is already running on pod — monitoring its status", unresolved_models: [], ready: false }
+    }
+    if pst < 200u16 || pst >= 300u16 {
+        return WfPreflightOut {
+            state: "error",
+            percent: 0,
+            detail: "Pod /flk/prepare rejected prepare request (HTTP ${pst}): ${pc_err_detail(ptxt, "check pack git URLs and model URLs")} — fix custom pack URLs in Workflow library and retry",
+            unresolved_models: [],
+            ready: false,
+        }
+    }
+    put_kv(mark_key, run_mark)?
+    let ps = jdec<PcvWfPrepareState>(ptxt) catch { _ => PcvWfPrepareState {} }
+    let ppct = core.clamp_i64(ps.percent, 0, 99)
+    let pdetail = if !ps.detail.is_empty() { ps.detail.clone() } else { "Preparing workflow node packs and model weights on pod" }
+    WfPreflightOut { state: "preparing", percent: ppct, detail: pdetail, unresolved_models: [], ready: false }
+}
+
+priv fn pcv_check_podwf_no_loras(p: StageItemIn) -> () fails { ApiError } {
+    if p.loras.len() > 0 {
+        fail api_err(400, "workflow_loras_unsupported", "Custom ComfyUI workflows use their built-in LoRA nodes (bake them into the exported workflow JSON); Flick LoRA stacks apply to built-in H3/LTX pod models.")
+    }
+}
+
+priv fn pcv_podwf_collect_and_validate_inputs(g: GenRow, p: StageItemIn, w: PodWorkflowRow) -> (Vec<str>, Vec<str>, Vec<str>) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    pcv_check_podwf_no_loras(p)?
+    let caps = pod_workflow_caps(w)
+    let img_disks = pcv_image_ref_disks(g, p, 4096)?
+    if img_disks.is_empty() && (caps.max_images > 0 || caps.needs_image) {
+        let sf = resolve_video_start_frame_disk(g, p)?
+        if !sf.is_empty() { img_disks.push(sf) }
+    }
+    let vid_disks = resolve_video_media_refs(g, p, "video")?
+    if !p.source_take_id.is_empty() {
+        let tu = take_asset_url_sql(p.source_take_id)?
+        let td = local_path_from_url(tu)
+        if pcv_is_video_name(td) && (std.sys.Fs.exists(td) ?? false) && !vid_disks.contains(td) {
+            vid_disks.push(td)
+        }
+    }
+    let aud_disks = resolve_video_media_refs(g, p, "audio")?
+    validate_pod_workflow_inputs(w, img_disks.len().to_i64(), vid_disks.len().to_i64(), aud_disks.len().to_i64())?
+    if img_disks.len() > 32 || vid_disks.len() > 32 || aud_disks.len() > 32 {
+        fail api_err(400, "workflow_refs_too_many", "Custom workflow accepts at most 32 references per media kind (got ${img_disks.len()} image, ${vid_disks.len()} video, ${aud_disks.len()} audio) — detach extra reference cards")
+    }
+    (img_disks, vid_disks, aud_disks)
+}
+
+priv fn pcv_snap32_3840(v: i64, fallback: i64) -> i64 {
+    let base = if v >= 64 { v } else { fallback }
+    core.clamp_i64(((base + 16) / 32) * 32, 64, 3840)
+}
+
+priv fn pcv_podwf_fallback_dur_ms(g: GenRow, p: StageItemIn) -> i64 needs { sql.Db } fails { ApiError } {
+    if p.duration_s > 0 { return p.duration_s * 1000 }
+    if g.duration_ms > 0 { return g.duration_ms }
+    if !g.shot_id.is_empty() {
+        let s = get_shot(g.shot_id)?
+        if s.duration_ms > 0 { return s.duration_ms }
+    }
+    5000
 }
 
 priv fn pcv_podwf_submit(g: GenRow, p: StageItemIn, m: str, gate: str, token: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
@@ -2352,35 +3076,19 @@ priv fn pcv_podwf_submit(g: GenRow, p: StageItemIn, m: str, gate: str, token: st
     if w.enabled != 1 {
         fail api_err(400, "workflow_disabled", "Custom workflow '${w.name}' is disabled — enable it in Workflow library before running")
     }
+    let (img_disks, vid_disks, aud_disks) = pcv_podwf_collect_and_validate_inputs(g, p, w)?
 
     let files_now = pc_gate_files_json(gate, token, 15 * PC_SEC_NS) catch { _ => "" }
-    let plan = pcv_wf_plan(w, files_now)
+    let plan = pcv_wf_plan(w, files_now, load_gen_keys()?.hf_token)
     if !plan.unresolved.is_empty() {
         let list = std.text.join(plan.unresolved, ", ")
-        fail api_err(400, "workflow_models_unresolved", "Custom workflow weights not resolved on volume: ${list} — open Pod Studio → Workflow library → Resolve models (alias, upload or URL)")
+        fail api_err(400, "workflow_models_unresolved", "Custom workflow models/packs not resolved: ${list} — open Pod Studio → Workflow library → Resolve models (alias, upload or URL)")
     }
     if !pcv_podwf_prepare_ready(g, w, plan, gate, token)? { return }
-
-    let caps = pod_workflow_caps(w)
-    let img_disks = pcv_image_ref_disks(g, p, 32)?
-    if img_disks.is_empty() && (caps.max_images > 0 || caps.needs_image) {
-        let sf = resolve_video_start_frame_disk(g, p)?
-        if !sf.is_empty() { img_disks.push(sf) }
-    }
-    let vid_disks = resolve_video_media_refs(g, p, "video")?
-    if vid_disks.is_empty() && !p.source_take_id.is_empty() {
-        let t = get_take_by_id(p.source_take_id)?
-        let td = local_path_from_url(t.asset_path)
-        if pcv_is_video_name(td) && (std.sys.Fs.exists(td) ?? false) { vid_disks.push(td) }
-    }
-    let aud_disks = resolve_video_media_refs(g, p, "audio")?
-
-    validate_pod_workflow_inputs(w, img_disks.len().to_i64(), vid_disks.len().to_i64(), aud_disks.len().to_i64())?
 
     let img_names: Vec<str> = Vec.new()
     let manifest: Vec<PcvRefManItem> = Vec.new()
     for d in img_disks {
-        if img_names.len() >= 32 { break }
         let tag = "wfi_${g.id}_${img_names.len()}"
         let up = pc_upload_gate_image(gate, token, d, tag)?
         manifest.push(PcvRefManItem { kind: "image", name: up.clone() })
@@ -2388,7 +3096,6 @@ priv fn pcv_podwf_submit(g: GenRow, p: StageItemIn, m: str, gate: str, token: st
     }
     let vid_names: Vec<str> = Vec.new()
     for d in vid_disks {
-        if vid_names.len() >= 32 { break }
         let idx = vid_names.len()
         let vm = pcv_prep_video_input(gate, token, d, "wfv_${g.id}_${idx}", false)?
         manifest.push(PcvRefManItem { kind: "video", name: vm.name.clone() })
@@ -2396,7 +3103,6 @@ priv fn pcv_podwf_submit(g: GenRow, p: StageItemIn, m: str, gate: str, token: st
     }
     let aud_names: Vec<str> = Vec.new()
     for d in aud_disks {
-        if aud_names.len() >= 32 { break }
         let idx = aud_names.len()
         let nm = pcv_prep_audio_input(gate, token, d, "wfa_${g.id}_${idx}", 60)?
         manifest.push(PcvRefManItem { kind: "audio", name: nm.clone() })
@@ -2411,28 +3117,48 @@ priv fn pcv_podwf_submit(g: GenRow, p: StageItemIn, m: str, gate: str, token: st
 
     let seed = core.clamp_i64(if g.seed >= 0 { g.seed } else { 12345 }, 0, 9007199254740991)
     let neg = if !p.negative_prompt.is_empty() { p.negative_prompt.clone() } else { g.negative_prompt.clone() }
-    let dur_s = if p.duration_s > 0 { p.duration_s } else if g.duration_ms > 0 { core.clamp_i64((g.duration_ms + 500) / 1000, 1, 120) } else { 5 }
-    let length = if w.frame_mode == "h3_grid" { h3_frames_for_seconds(dur_s) } else if w.frame_mode == "ltx_grid" { ltx_frames_for_seconds(dur_s) } else { core.clamp_i64(dur_s, 1, 120) * 24 }
+    let param_base = if p.param_overrides_json.trim().is_empty() { "{}" } else { p.param_overrides_json.trim() }
+    let param_over = pcv_wf_param_overrides(p, w.graph_template)
+    let obuf = std.bytes.of_str(param_base)
+    let req_len = std.json.Cursor.new(obuf.view_of()).i64_or("length", 0) catch { _ => 0 }
+    let fallback_ms = pcv_podwf_fallback_dur_ms(g, p)?
+    let length0 = pwf_length_for_workflow(w, if req_len > 0 { req_len } else { 0 }, fallback_ms)
+    let length = if length0 > 0 { length0 } else { core.clamp_i64(fallback_ms * 24 / 1000, 1, 3600) }
     let gw_in = if p.width >= 64 { p.width } else { g.width }
     let gh_in = if p.height >= 64 { p.height } else { g.height }
-    let gw = if gw_in >= 64 { gw_in } else { 864 }
-    let gh = if gh_in >= 64 { gh_in } else { 480 }
-    let param_over = if p.param_overrides_json.trim().is_empty() { "{}" } else { p.param_overrides_json.clone() }
-    let graph = build_pod_workflow_graph(w, g.prompt.clone(), neg, seed, gw, gh, length, img_names.view_of(), vid_names.view_of(), aud_names.view_of(), param_over, p.generate_audio)?
+    let gw = pcv_snap32_3840(gw_in, 864)
+    let gh = pcv_snap32_3840(gh_in, 480)
+    let graph = build_pod_workflow_graph(w, g.prompt.clone(), neg, seed, gw, gh, length, img_names.view_of(), vid_names.view_of(), aud_names.view_of(), param_over, p.generate_audio, p.mention_map_json)?
     if graph.contains("__FLK_") {
         fail api_err(400, "workflow_graph_unresolved", "Custom workflow graph still contains unsubstituted __FLK_ tokens — check slot bindings in Workflow library")
     }
     let _pretty = std.json.format_pretty(graph) catch { _ => fail api_err(400, "workflow_graph_invalid_json", "Rendered custom workflow graph is not valid JSON — check template bindings") }
 
+    let pod_id_now = get_pod_cloud_row()?.pod_id
+    match pcv_podwf_missing_classes(w, graph, gate, token, pod_id_now)? {
+        .Some(miss) => {
+            if !miss.is_empty() {
+                fail api_err(400, "workflow_graph_rejected", "Rendered workflow graph uses node classes missing on pod: ${std.text.join(miss, ", ")} — install the custom node packs on the pod before rendering")
+            }
+        },
+        .None => {
+            pc_set_progress_if_changed(g.id, g.progress, 46)?
+            return
+        },
+    }
+
     let prov = jenc(GenProvMeta { workflow: graph.clone(), model: m.clone(), provider: "runpod_pod" })
     let _ = q_exec(sql"UPDATE takes SET meta_json = ${prov} WHERE id = ${g.take_id}")?
     let tier = if p.resolution.is_empty() { "default" } else { p.resolution.clone() }
     let action = if !p.video_action.is_empty() { p.video_action.clone() } else if !w.capability.is_empty() { w.capability.clone() } else { g.kind.clone() }
-    pcv_store_submit_meta(g.id, g.prompt.clone(), length, p.steps, tier, action, manifest)?
+    let pobuf = std.bytes.of_str(param_over)
+    let steps_from_ov = std.json.Cursor.new(pobuf.view_of()).i64_or("steps", 0) catch { _ => 0 }
+    let steps_eff = if p.steps > 0 { p.steps } else { steps_from_ov }
+    pcv_store_submit_meta(g.id, g.prompt.clone(), length, steps_eff, tier, action, manifest)?
     pc_submit_graph(g, graph, gate, token)?
 }
 
-priv fn pc_job_budget_precheck(g: GenRow, m: str) -> () needs { sql.Db } fails { ApiError } {
+priv fn pc_job_budget_precheck(g: GenRow, m: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let proj = get_project(g.project_id)?
     if proj.daily_cap_cents <= 0 { return }
     let keys = load_gen_keys()?
@@ -2442,7 +3168,8 @@ priv fn pc_job_budget_precheck(g: GenRow, m: str) -> () needs { sql.Db } fails {
     let job_est_micros = pod_est_cost_micros(m, g.width, g.height, g.duration_ms)
     let est_micros = job_est_micros + hr_micros * idle_tail_s / 3600
     let est_cents = cost_cents_ceil_micros(est_micros)
-    if proj.spent_cents + est_cents > proj.daily_cap_cents {
+    let daily_spent = daily_spent_cents_for_budget()?
+    if daily_spent + est_cents > proj.daily_cap_cents {
         let cap_s = format_money_for_server(proj.daily_cap_cents * 10_000)?
         fail api_err(400, "budget_cap_exceeded", "Project daily budget cap ${cap_s} would be exceeded by this pod render — raise the daily cap in Project settings")
     }
@@ -2486,6 +3213,21 @@ priv struct PcvBuiltGraph {
     manifest: Vec<PcvRefManItem>,
 }
 
+priv fn pc_ltx_steps_effective(p_steps: i64) -> i64 {
+    if p_steps <= 0 { 8 } else { core.clamp_i64(p_steps, 1, 64) }
+}
+
+priv fn pcv_check_ltx_frame_pair(first_disk: str, end_disk: str) -> () fails { ApiError } {
+    if !end_disk.is_empty() && first_disk.is_empty() {
+        fail api_err(400, "end_frame_requires_start_frame", "LTX 2.5 End Frame requires a Start Frame — attach or wire a Start Frame (or remove End Frame) before running")
+    }
+}
+
+priv fn pcv_h3_image_dims(g: GenRow, p: StageItemIn) -> (i64, i64) needs { sql.Db } fails { ApiError } {
+    let aspect = pcv_aspect_for(g, p)?
+    h3_image_dims_4mp(aspect)
+}
+
 priv fn pcv_build_video_job_graph(g: GenRow, p: StageItemIn, m: str, gate: str, token: str, pod_id: str, base_prompt: str, plor: [PodGraphLora]) -> Option<PcvBuiltGraph> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     if m != "h3-pod-ref-video" {
         for sr in p.refs {
@@ -2501,6 +3243,9 @@ priv fn pcv_build_video_job_graph(g: GenRow, p: StageItemIn, m: str, gate: str, 
     if m == "h3-pod-video" || m == "h3-pod-video-fast" {
         let first_disk = resolve_video_start_frame_disk(g, p)?
         let end_disk = resolve_video_end_frame_disk(g, p)?
+        if end_disk.is_empty() && (!p.end_take_id.is_empty() || !p.end_ref_path.is_empty() || !p.end_frame_node_id.is_empty()) {
+            fail api_err(400, "end_frame_unavailable", "End Frame was requested but its image could not be resolved — re-attach the End Frame image or remove it before running")
+        }
         let mp: f64 = if p.resolution == "standard" || p.quality == "high" || p.resolution == "high" { 0.6 } else { 0.4 }
         let (w, h) = h3_dims_mp32(aspect, mp)
         let max_px = core.clamp_i64(if w > h { w } else { h }, 256, 2560)
@@ -2540,11 +3285,34 @@ priv fn pcv_build_video_job_graph(g: GenRow, p: StageItemIn, m: str, gate: str, 
             fail api_err(400, "pod_node_missing", "MiniMaxH3ReferenceToVideo is not installed on this pod's ComfyUI (requires ComfyUI v0.50.0+) — update ComfyUI on the pod and Retry")
         }
         let img_disks = pcv_image_ref_disks(g, p, 9)?
-        if img_disks.is_empty() && (!p.source_take_id.is_empty() || !p.source_node_id.is_empty()) {
-            let d = resolve_still_image_disk(p.source_node_id.clone(), "", p.source_take_id.clone())?
-            if !d.is_empty() { img_disks.push(d) }
-        }
+        let img_labels = pcv_image_ref_labels_for_gen(g, p, 9)?
         let vid_disks = resolve_video_media_refs(g, p, "video")?
+        if !p.source_take_id.is_empty() || !p.source_node_id.is_empty() {
+            let src_u = if !p.source_take_id.is_empty() { take_asset_url_sql(p.source_take_id)? } else {
+                match node_row_by_id_sql(p.source_node_id)? {
+                    .Some(n) => node_media_url_sql(n)?,
+                    .None => "",
+                }
+            }
+            let src_disk = local_path_from_url(src_u)
+            if !src_disk.is_empty() && (std.sys.Fs.exists(src_disk) ?? false) {
+                if pcv_is_video_name(src_disk) {
+                    if !vid_disks.contains(src_disk) { vid_disks.push(src_disk) }
+                } else if img_disks.is_empty() {
+                    let still_d = resolve_still_image_disk(p.source_node_id.clone(), src_u, p.source_take_id.clone())?
+                    if !still_d.is_empty() {
+                        img_disks.push(still_d)
+                        img_labels.push("")
+                    }
+                }
+            } else if img_disks.is_empty() {
+                let d = resolve_still_image_disk(p.source_node_id.clone(), "", p.source_take_id.clone())?
+                if !d.is_empty() {
+                    img_disks.push(d)
+                    img_labels.push("")
+                }
+            }
+        }
         if vid_disks.len() > 3 {
             fail api_err(400, "video_refs_too_many", "MiniMax H3 Omni Reference accepts at most 3 reference videos (got ${vid_disks.len()})")
         }
@@ -2590,7 +3358,11 @@ priv fn pcv_build_video_job_graph(g: GenRow, p: StageItemIn, m: str, gate: str, 
         let steps = if p.steps > 0 { core.clamp_i64(p.steps, 1, 32) } else { 8 }
         let ris = if p.ref_image_size == "max" { "max" } else { "match" }
         let mapped = map_mentions_to_h3_refs(base_prompt, p.mention_map_json, n_vs)
-        let prompt_final = h3_ref_prompt_legend(mapped, img_names.len().to_i64(), vid_audio_flags.view_of(), aud_names.len().to_i64())
+        let aligned_labels: Vec<str> = Vec.new()
+        for i in 0..img_names.len() {
+            aligned_labels.push(if i < img_labels.len() { img_labels[i].clone() } else { "" })
+        }
+        let prompt_final = h3_ref_prompt_legend_labeled(mapped, aligned_labels.view_of(), vid_audio_flags.view_of(), aud_names.len().to_i64())
         let graph = build_h3_ref_video_graph(prompt_final, w, h, length, seed, img_names.view_of(), vid_names.view_of(), vid_audio_flags.view_of(), aud_names.view_of(), plor, steps, ris)
         let tier = if mp >= 0.5 { "standard" } else { "preview" }
         let action = if !p.video_action.is_empty() { p.video_action.clone() } else { "omni" }
@@ -2607,6 +3379,7 @@ priv fn pcv_build_video_job_graph(g: GenRow, p: StageItemIn, m: str, gate: str, 
     let max_px = core.clamp_i64(side_max * (if finish_pass { 2 } else { 1 }), 256, 2560)
     let first_disk = resolve_video_start_frame_disk(g, p)?
     let end_disk = resolve_video_end_frame_disk(g, p)?
+    pcv_check_ltx_frame_pair(first_disk, end_disk)?
     let first_final = if first_disk.is_empty() { "" } else {
         pc_upload_gate_image_px(gate, token, first_disk, "podltxs_${g.id}", max_px)?
     }
@@ -2614,16 +3387,28 @@ priv fn pcv_build_video_job_graph(g: GenRow, p: StageItemIn, m: str, gate: str, 
         pc_upload_gate_image_px(gate, token, end_disk, "podltxe_${g.id}", max_px)?
     }
     let neg = if !p.negative_prompt.is_empty() { p.negative_prompt.clone() } else { g.negative_prompt.clone() }
-    let graph = build_ltx25_video_graph_opts(base_prompt, neg, w, h, length, seed, first_final, last_final, plor, finish_pass, p.generate_audio)
+    let steps = pc_ltx_steps_effective(p.steps)
+    let graph = build_ltx25_video_graph_opts(base_prompt, neg, w, h, length, seed, first_final, last_final, plor, finish_pass, p.generate_audio, steps)
     let manifest: Vec<PcvRefManItem> = Vec.new()
     if !first_final.is_empty() { manifest.push(PcvRefManItem { kind: "start_frame", name: first_final.clone() }) }
     if !last_final.is_empty() { manifest.push(PcvRefManItem { kind: "end_frame", name: last_final.clone() }) }
     let action = if !p.video_action.is_empty() { p.video_action.clone() } else if !first_final.is_empty() { "frame_to_video" } else { "text_to_video" }
-    let steps = if p.steps > 0 { p.steps } else { 9 }
     .Some(PcvBuiltGraph { graph, prompt_final: base_prompt.clone(), length, steps, tier: preset, action, manifest })
 }
 
 priv fn pc_pod_wait_submit(g: GenRow, p: StageItemIn, m: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    pc_check_pod_model_gates(m)?
+    if m.starts_with("podwf_") {
+        let w_opt = get_pod_workflow_by_model_id(m)?
+        let .Some(w_pre) = w_opt else {
+            fail api_err(400, "unknown_pod_model", "Custom pod workflow model '${m}' was not found")
+        }
+        if w_pre.enabled != 1 {
+            fail api_err(400, "workflow_disabled", "Custom workflow '${w_pre.name}' is disabled — enable it in Workflow library first")
+        }
+        let _checked_inputs = pcv_podwf_collect_and_validate_inputs(g, p, w_pre)?
+    }
+
     let pc = get_pod_cloud_row()?
     if pc.status != "ready" {
         if pc.mode == "auto" {
@@ -2645,12 +3430,21 @@ priv fn pc_pod_wait_submit(g: GenRow, p: StageItemIn, m: str) -> () needs { sql.
             pc_set_progress_if_changed(g.id, g.progress, 42)?
             if !files_json.is_empty() {
                 let fs0 = pc_gate_fetch_state(gate, pc.pod_token) catch { _ => PcFetchState {} }
+                if fs0.state == "error" {
+                    let why = if !fs0.error.is_empty() { fs0.error.clone() } else { fs0.detail.clone() }
+                    fail api_err(400, "pod_model_download_failed", "Pod model download failed for ${m}: ${pc_snip(why, 350)} — fix volume space/HF token and click Retry")
+                }
                 if fs0.state != "running" {
-                    let keys0 = load_gen_keys()?
-                    let hf_opt: Option<str> = if keys0.hf_token.is_empty() { .None } else { .Some(keys0.hf_token.clone()) }
-                    let fbody = jenc(PcFetchBody { ids: pod_model_fetch_ids(m), hf: hf_opt })
-                    let _ = (try { pc_gate_json(.Post, gate, "/flk/fetch", pc.pod_token, fbody, false, 30_000)? } catch { _ => (0u16, "") })
-                    let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${std.time.wall_ns()} WHERE id = 'default'")?
+                    let now_w = std.time.wall_ns()
+                    let backoff_until = std.num.parse_i64(get_kv("pod_fetch_backoff_ns_${m}")?) ?? 0
+                    if now_w >= backoff_until {
+                        let keys0 = load_gen_keys()?
+                        let hf_opt: Option<str> = if keys0.hf_token.is_empty() { .None } else { .Some(keys0.hf_token.clone()) }
+                        let fbody = jenc(PcFetchBody { ids: pod_model_fetch_ids(m), hf: hf_opt })
+                        let _ = (try { pc_gate_json(.Post, gate, "/flk/fetch", pc.pod_token, fbody, false, 30_000)? } catch { _ => (0u16, "") })
+                        put_kv("pod_fetch_backoff_ns_${m}", "${now_w + 30 * PC_SEC_NS}")?
+                        let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${now_w} WHERE id = 'default'")?
+                    }
                 }
             }
             return
@@ -2661,15 +3455,9 @@ priv fn pc_pod_wait_submit(g: GenRow, p: StageItemIn, m: str) -> () needs { sql.
         pc_set_progress_if_changed(g.id, g.progress, 43)?
         return
     }
-    if fs.state == "error" && !fs.error.is_empty() {
-        fail api_err(400, "pod_model_download_failed", "Pod model download failed: ${pc_snip(fs.error, 350)} — fix volume space/HF token and click Retry")
-    }
-    if pc.nodes_verified != 1 {
-        if !pc_verify_nodes(gate, pc.pod_token) {
-            pc_set_progress_if_changed(g.id, g.progress, 44)?
-            return
-        }
-        let _ = q_exec(sql"UPDATE pod_cloud SET nodes_verified = 1 WHERE id = 'default'")?
+    if fs.state == "error" {
+        let why = if !fs.error.is_empty() { fs.error.clone() } else if !fs.detail.is_empty() { fs.detail.clone() } else { "fetch error" }
+        fail api_err(400, "pod_model_download_failed", "Pod model download failed: ${pc_snip(why, 350)} — fix volume space/HF token and click Retry")
     }
     let others_in_flight = q_all<CountRow>(sql"SELECT count(*) AS n FROM generations WHERE provider = 'runpod_pod' AND status = 'running' AND provider_job_id LIKE 'prompt:%' AND id != ${g.id}")?[0].n
     if others_in_flight > 0 {
@@ -2712,32 +3500,43 @@ priv fn pc_pod_wait_submit(g: GenRow, p: StageItemIn, m: str) -> () needs { sql.
         let refs = resolve_refs_for_gen(g)?
         let ref_names: Vec<str> = Vec.new()
         let roles: Vec<str> = Vec.new()
+        let labels: Vec<str> = Vec.new()
         for r in refs {
             if ref_names.len() >= 16 { break }
-            if !(std.sys.Fs.exists(r.path) ?? false) { continue }
+            if pcv_is_audio_name(r.path) || !(std.sys.Fs.exists(r.path) ?? false) { continue }
             let tag = "podimg_${g.id}_${ref_names.len()}"
-            let up_name = pc_upload_gate_image(gate, pc.pod_token, r.path, tag)?
+            let up_name = pc_upload_gate_image_px(gate, pc.pod_token, r.path, tag, 2048)?
             ref_names.push(up_name)
             roles.push(r.role.clone())
+            labels.push(r.label.clone())
         }
-        let base_prompt = h3_prompt_with_legend(g.prompt, roles.view_of(), p.edit_mode)
+        let base_prompt = if is_three_panel_sheet(p) { three_panel_h3_prompt(g.prompt, roles.view_of(), p) } else { h3_prompt_with_legend_labels(g.prompt, roles.view_of(), labels.view_of(), p.edit_mode) }
         let prompt_final = append_lora_triggers(base_prompt, loras.view_of())
-        let w_in = if p.width >= 512 { p.width } else { g.width }
-        let h_in = if p.height >= 512 { p.height } else { g.height }
-        let wh = if w_in >= 512 && h_in >= 512 { (w_in - (w_in % 32), h_in - (h_in % 32)) } else { h3_image_dims_4mp(p.aspect_ratio) }
+        let wh = pcv_h3_image_dims(g, p)?
         let graph = build_h3_pod_image_graph(prompt_final, wh.0, wh.1, seed, ref_names.view_of(), plor.view_of())
         PcvBuiltGraph { graph, prompt_final, length: 0, steps: 6, tier: "image", action: "image", manifest: Vec.new() }
     } else if m == "h3-pod-still" {
         let prompt_final = append_lora_triggers(g.prompt, loras.view_of())
         let aspect = pcv_aspect_for(g, p)?
         let (w, h) = h3_dims_mp32(aspect, 0.6)
-        let graph = build_h3_pod_still_graph(prompt_final, w, h, seed, plor.view_of())
-        PcvBuiltGraph { graph, prompt_final, length: 22, steps: 8, tier: "standard", action: "frame_still", manifest: Vec.new() }
+        let steps = if p.steps > 0 { core.clamp_i64(p.steps, 1, 32) } else { 8 }
+        let graph = build_h3_pod_still_graph(prompt_final, w, h, seed, plor.view_of(), steps)
+        PcvBuiltGraph { graph, prompt_final, length: 22, steps, tier: "standard", action: "frame_still", manifest: Vec.new() }
     } else {
         let prompt_with_triggers = append_lora_triggers(g.prompt, loras.view_of())
         let vb_opt = pcv_build_video_job_graph(g, p, m, gate, pc.pod_token, pc.pod_id, prompt_with_triggers, plor.view_of())?
         let .Some(vb) = vb_opt else { return }
         vb
+    }
+
+    let oi_json = pc_object_info_cached(gate, pc.pod_token, pc.pod_id)?
+    if oi_json.is_empty() {
+        pc_set_progress_if_changed(g.id, g.progress, 46)?
+        return
+    }
+    let missing_cls = pc_graph_missing_classes(built.graph, oi_json)
+    if !missing_cls.is_empty() {
+        fail api_err(400, "pod_node_missing", "Pod ComfyUI is missing node classes required by this graph: ${std.text.join(missing_cls, ", ")} — install/update the node pack on the pod before retrying")
     }
 
     let prov = jenc(GenProvMeta { workflow: built.graph.clone(), model: m.clone(), provider: "runpod_pod" })
@@ -2753,6 +3552,8 @@ priv struct PcOutFile {
     pub subfolder: str = "",
     @std.Json(rename: "type")
     pub out_type: str = "output",
+    pub node_id: str = "",
+    pub media_kind: str = "",
 }
 
 priv struct PcHistInfo {
@@ -2770,6 +3571,35 @@ priv fn pc_cursor_field_opt(c_opt: Option<std.json.Cursor>, key: str) -> Option<
         .Some(c) => (c.get_field(key) catch { _ => .None }),
         .None => .None,
     }
+}
+
+priv fn pcv_history_arr_files(vc: std.json.Cursor, field_name: str, node_id: str, media_kind: str, max_add: i64) -> Vec<PcOutFile> {
+    let out: Vec<PcOutFile> = Vec.new()
+    if max_add <= 0 { return out }
+    let opt = vc.get_field(field_name) catch { _ => .None }
+    match opt {
+        .Some(arr0) => {
+            let arr = arr0
+            while out.len() < max_add.to_u64() {
+                let en = arr.next_elem() catch { _ => .None }
+                let .Some(ec) = en else { break }
+                let item_f = ec.decode<PcOutFile>() catch { _ => PcOutFile {} }
+                if item_f.filename.is_empty() { continue }
+                let low_fn = pc_low(item_f.filename)
+                if media_kind == "video" && !low_fn.ends_with(".mp4") && !low_fn.ends_with(".webm") && !low_fn.ends_with(".mov") { continue }
+                let item_o = PcOutFile {
+                    filename: item_f.filename.clone(),
+                    subfolder: item_f.subfolder.clone(),
+                    out_type: item_f.out_type.clone(),
+                    node_id: node_id.clone(),
+                    media_kind: media_kind.clone(),
+                }
+                out.push(item_o)
+            }
+        },
+        .None => (),
+    }
+    out
 }
 
 priv fn pc_read_history(txt: str, prompt_id: str) -> PcHistInfo {
@@ -2837,50 +3667,13 @@ priv fn pc_read_history(txt: str, prompt_id: str) -> PcHistInfo {
             while true {
                 let nf = oc.next_field() catch { _ => .None }
                 let .Some(fld) = nf else { break }
-                if info.files.len() >= 16 { break }
+                if info.files.len() >= 32 { break }
+                let nid = fld.key_str() catch { _ => "" }
                 let vc = fld.value
-                let im_opt = vc.get_field("images") catch { _ => .None }
-                match im_opt {
-                    .Some(ia0) => {
-                        let ia = ia0
-                        while info.files.len() < 16 {
-                            let en = ia.next_elem() catch { _ => .None }
-                            let .Some(ec) = en else { break }
-                            let of = ec.decode<PcOutFile>() catch { _ => PcOutFile {} }
-                            if !of.filename.is_empty() { info.files.push(of) }
-                        }
-                    }
-                    .None => (),
-                }
-                let gf_opt = vc.get_field("gifs") catch { _ => .None }
-                match gf_opt {
-                    .Some(ga0) => {
-                        let ga = ga0
-                        while info.files.len() < 16 {
-                            let en = ga.next_elem() catch { _ => .None }
-                            let .Some(ec) = en else { break }
-                            let of = ec.decode<PcOutFile>() catch { _ => PcOutFile {} }
-                            let fn_l = pc_low(of.filename)
-                            if !of.filename.is_empty() && (fn_l.ends_with(".mp4") || fn_l.ends_with(".webm")) {
-                                info.files.push(of)
-                            }
-                        }
-                    }
-                    .None => (),
-                }
-                let vd_opt = vc.get_field("videos") catch { _ => .None }
-                match vd_opt {
-                    .Some(va0) => {
-                        let va = va0
-                        while info.files.len() < 16 {
-                            let en = va.next_elem() catch { _ => .None }
-                            let .Some(ec) = en else { break }
-                            let of = ec.decode<PcOutFile>() catch { _ => PcOutFile {} }
-                            if !of.filename.is_empty() { info.files.push(of) }
-                        }
-                    }
-                    .None => (),
-                }
+                for f in pcv_history_arr_files(vc, "images", nid, "image", 32 - info.files.len().to_i64()) { info.files.push(f.clone()) }
+                for f in pcv_history_arr_files(vc, "gifs", nid, "video", 32 - info.files.len().to_i64()) { info.files.push(f.clone()) }
+                for f in pcv_history_arr_files(vc, "videos", nid, "video", 32 - info.files.len().to_i64()) { info.files.push(f.clone()) }
+                for f in pcv_history_arr_files(vc, "audio", nid, "audio", 32 - info.files.len().to_i64()) { info.files.push(f.clone()) }
             }
         }
         .None => (),
@@ -2946,6 +3739,96 @@ priv fn pcv_source_video_disk(g: GenRow, p: StageItemIn) -> str needs { sql.Db, 
     vids[0].clone()
 }
 
+priv fn pcv_wf_output_node_ids(w: PodWorkflowRow) -> Vec<str> {
+    let buf = std.bytes.of_str(w.bindings_json)
+    let root = std.json.Cursor.new(buf.view_of())
+    let f = root.get_field("output_node_ids") catch { _ => .None }
+    match f {
+        .Some(fc) => {
+            let raw_b = fc.raw() catch { _ => [] }
+            let raw_s = std.text.from_utf8_slice(raw_b) ?? "[]"
+            std.json.decode<Vec<str>>(raw_s) catch { _ => Vec.new() }
+        },
+        .None => Vec.new(),
+    }
+}
+
+priv fn pc_is_main_kind_file(f: PcOutFile, is_video_job: bool) -> bool {
+    let low = pc_low(f.filename)
+    if pcv_is_audio_name(low) || f.media_kind == "audio" { return false }
+    if is_video_job {
+        return low.ends_with(".mp4") || low.ends_with(".webm") || low.ends_with(".mov")
+    }
+    low.ends_with(".png") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") || f.media_kind == "image"
+}
+
+priv fn pc_pick_main_output_filtered(files: [PcOutFile], is_video_job: bool, allowed_nodes: [str], filter_nodes: bool) -> u64 {
+    let use_filter = filter_nodes && allowed_nodes.len() > 0
+    let allowed_v = allowed_nodes.to_vec()
+    loop (pass: i64 = 0) {
+        if pass >= 3 { break }
+        for i in 0..files.len() {
+            let f = files[i]
+            if pass < 2 && use_filter && !allowed_v.contains(f.node_id.clone()) { continue }
+            if pass != 1 && pc_is_main_kind_file(f, is_video_job) { return i }
+            if pass == 1 && !pcv_is_audio_name(f.filename) { return i }
+        }
+        continue(pass + 1)
+    }
+    for i in 0..files.len() {
+        if !use_filter || allowed_v.contains(files[i].node_id.clone()) { return i }
+    }
+    0
+}
+
+priv fn pcv_is_audio_file(f: PcOutFile) -> bool {
+    f.media_kind == "audio" || pcv_is_audio_name(f.filename)
+}
+
+priv fn pcv_place_extra_output(g: GenRow, kind: str, asset_url: str, thumb_url: str, dur_ms: i64, label: str, seq: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if asset_url.is_empty() { return }
+    let cat = if kind == "audio" { "audio" } else { "takes" }
+    let final_asset = relocate_media_into_project(asset_url, g.project_id, cat, "")?
+    let final_thumb = if thumb_url.is_empty() { "" } else { relocate_media_into_project(thumb_url, g.project_id, cat, "")? }
+    let tid = new_id("tk")
+    let now = now_ns()
+    let trow = TakeRow {
+        id: tid.clone(), project_id: g.project_id.clone(), shot_id: "", kind: kind.clone(),
+        status: "succeeded", label: label.clone(), asset_path: final_asset.clone(), thumb_path: final_thumb,
+        prompt: g.prompt.clone(), negative_prompt: g.negative_prompt.clone(), seed: g.seed, model: g.model.clone(),
+        provider: "runpod_pod", cost_cents: 0, duration_ms: dur_ms, in_use: 0, error: "", created_ns: now,
+    }
+    let _ = q_exec(take_insert_q(trow))?
+    let _ = q_exec(sql"INSERT OR IGNORE INTO take_extras(take_id) VALUES (${tid})")?
+
+    let an_opt = node_row_by_id_sql(g.node_id)?
+    let anchor_id: str = match an_opt { .Some(n) => n.id.clone(), .None => "" }
+    let cv_a: str = match an_opt { .Some(n) => n.canvas_id.clone(), .None => "" }
+    let scene_a: str = match an_opt { .Some(n) => n.scene_id.clone(), .None => "" }
+    let ax: f64 = match an_opt { .Some(n) => n.x + n.w + 80.0, .None => 0.0 }
+    let ay: f64 = match an_opt { .Some(n) => n.y, .None => 0.0 }
+    let cv_id = if !cv_a.is_empty() { cv_a } else if !g.scene_id.is_empty() { (get_canvas_by_scene(g.scene_id)?).id } else { "" }
+    if cv_id.is_empty() { return }
+    let scene_id_c = if !scene_a.is_empty() { scene_a } else { g.scene_id.clone() }
+    let nkind = if kind == "audio" { "audio_ref" } else if kind == "video" { "gen_video" } else { "gen_frame" }
+    let nw: f64 = if kind == "audio" { 340.0 } else { 390.0 }
+    let nh: f64 = if kind == "audio" { 150.0 } else { 275.0 }
+    let (bx, by) = (ax, ay)
+    let col = (seq % 4).to_f64()
+    let row_i = (seq / 4).to_f64()
+    let n = node_seed_row(cv_id, scene_id_c, NodeSeed {
+        kind: nkind, title: label.clone(), ref_id: tid.clone(), body: if kind == "audio" { final_asset } else { "" },
+        x: bx + col * 415.0, y: by + row_i * 305.0, w: nw, h: nh,
+    })
+    let node_id_new = n.id.clone()
+    let _ = q_exec(node_insert_q(n))?
+    if !anchor_id.is_empty() && anchor_id != node_id_new {
+        let er = EdgeRow { id: new_id("ed"), canvas_id: cv_id.clone(), src_id: anchor_id, dst_id: node_id_new, role: "lineage", label: "" }
+        let _ = q_exec(edge_insert_q(er))?
+    }
+    let _ = q_exec(sql"UPDATE canvases SET rev = rev + 1 WHERE id = ${cv_id}")?
+}
+
 priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let p: StageItemIn = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
     let now_wall = std.time.wall_ns()
@@ -2962,7 +3845,7 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
                 let pcw = get_pod_cloud_row()?
                 if !pcw.pod_id.is_empty() {
                     let (pst, pp) = pc_get_pod_rest(pcw.pod_id) catch { _ => (0u16, RunPodPod {}) }
-                    if pst == 404u16 || pp.status == "TERMINATED" || pp.status == "EXITED" {
+                    if pst == 404u16 || pp.status == "TERMINATED" {
                         pcv_cleanup_job_kv(g.id)?
                         fail api_err(400, "pod_lost_mid_render", "GPU pod was terminated mid-render — click Retry (models stay cached on the network volume)")
                     }
@@ -2994,7 +3877,7 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
             let keys0 = load_gen_keys()?
             if !keys0.runpod_key.is_empty() {
                 let (pst, pp) = pc_get_pod_rest(pc.pod_id) catch { _ => (0u16, RunPodPod {}) }
-                if pst == 404u16 || pp.status == "TERMINATED" || pp.status == "EXITED" {
+                if pst == 404u16 || pp.status == "TERMINATED" {
                     pcv_cleanup_job_kv(g.id)?
                     fail api_err(400, "pod_lost_mid_render", "GPU pod was terminated mid-render — click Retry (models stay cached on the network volume)")
                 }
@@ -3022,51 +3905,84 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
     }
     if info.files.is_empty() {
         pcv_cleanup_job_kv(g.id)?
-        fail api_err(400, "pod_no_output_files", "Pod render finished without image or MP4 outputs")
+        fail api_err(400, "pod_no_output_files", "Pod render finished without image, MP4 or audio outputs")
     }
 
     let cur_gen = get_gen(g.id)?
     if cur_gen.status == "cancelled" { return }
 
-    let is_video_job = g.kind == "video"
-    let chosen_main = pc_pick_main_output(info.files.view_of(), is_video_job)
+    let dl_next = std.num.parse_i64(get_kv("pod_dl_next_${g.id}")?) ?? 0
+    if now_wall < dl_next { return }
+
+    let is_custom_wf = g.model.starts_with("podwf_")
+    let wf_out_nodes: Vec<str> = Vec.new()
+    let wf_filter_nodes = false
+    let wf_kind = g.kind.clone()
+    
+    if is_custom_wf {
+        let wh_opt = get_pod_workflow_by_model_id(g.model)?
+        if wh_opt is .Some(w_h) {
+            let onodes = pcv_wf_output_node_ids(w_h)
+            wf_filter_nodes = !onodes.is_empty()
+            wf_out_nodes = onodes
+            wf_kind = w_h.kind.clone()
+        }
+    }
+    let is_video_job = g.kind == "video" || wf_kind == "video"
+    let chosen_main = pc_pick_main_output_filtered(info.files.view_of(), is_video_job, wf_out_nodes.view_of(), wf_filter_nodes)
 
     ensure_dir("data/media")?
     ensure_dir("data/media/tmp")?
-    let saved_urls: Vec<str> = Vec.new()
-    let saved_thumbs: Vec<str> = Vec.new()
-    let main_url: str = ""
-    let main_thumb: str = ""
-    let dur_override: i64 = 0
 
+    let all_urls: Vec<str> = Vec.new()
+    let all_thumbs: Vec<str> = Vec.new()
+    let all_durs: Vec<i64> = Vec.new()
+    let all_is_aud: Vec<bool> = Vec.new()
+    for _z in 0..info.files.len() {
+        all_urls.push("")
+        all_thumbs.push("")
+        all_durs.push(0)
+        all_is_aud.push(false)
+    }
+
+    let max_view_bytes: u64 = 2_147_483_648u64
     for i in 0..info.files.len() {
         let f = info.files[i].clone()
         let vpath = pc_gate_view_path(f)
-        let (vst, bytes) = pc_gate_bytes(pc.gate_url, vpath, pc.pod_token, 120_000, 256 * 1024 * 1024)?
+        let (vst, bytes) = pc_gate_bytes(pc.gate_url, vpath, pc.pod_token, 300_000, max_view_bytes) catch { _ => (0u16, Vec.new<u8>()) }
         if vst < 200 || vst >= 300 || bytes.is_empty() {
-            fail api_err(400, "pod_output_fetch_failed", "Could not download rendered file from pod (HTTP ${vst}) — click Retry")
+            let tries = (std.num.parse_i64(get_kv("pod_dl_retry_${g.id}")?) ?? 0) + 1
+            if tries <= 8 {
+                let backoff_s = core.clamp_i64(tries * 10, 10, 60)
+                put_kv("pod_dl_retry_${g.id}", "${tries}")?
+                put_kv("pod_dl_next_${g.id}", "${now_wall + backoff_s * PC_SEC_NS}")?
+                let dmsg = "Retrying output download from pod (/view HTTP ${vst}, attempt ${tries}/8) — prompt kept running in history, no re-render"
+                let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${dmsg} WHERE id = 'default'")?
+                return
+            }
+            pcv_cleanup_job_kv(g.id)?
+            let code = if vst == 413u16 { "output_too_large" } else { "pod_output_fetch_failed" }
+            fail api_err(400, code, "Could not download rendered output from pod /view after retries (HTTP ${vst}) — rendered file remains in ComfyUI history on pod; if output_too_large or very large, shorten duration or lower resolution")
         }
         let tag = if i == chosen_main { "" } else { "_${i}" }
         let low_name = pc_low(f.filename)
-        let is_mp4 = low_name.ends_with(".mp4")
-        let is_png = bytes.len() >= 4 && bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
-        let is_jpg = bytes.len() >= 3 && bytes[0] == 255u8 && bytes[1] == 216u8 && bytes[2] == 255u8
-        if is_mp4 {
+        if pcv_is_audio_file(f) || low_name.ends_with(".wav") || low_name.ends_with(".mp3") || low_name.ends_with(".flac") {
+            let ext = if low_name.ends_with(".mp3") { "mp3" } else if low_name.ends_with(".flac") { "flac" } else { "wav" }
+            let apath = "data/media/pod_${g.id}_audio${tag}.${ext}"
+            write_file_bytes(apath, bytes)?
+            all_urls[i] = disk_path_to_media_url(apath)
+            all_durs[i] = pcv_probe_streams(apath).dur_ms
+            all_is_aud[i] = true
+        } else if low_name.ends_with(".mp4") {
             let mp4_disk = "data/media/pod_${g.id}${tag}.mp4"
             write_file_bytes(mp4_disk, bytes)?
             let th_disk = "data/media/pod_${g.id}${tag}_thumb.jpg"
             let ok_th = extract_video_frame_jpg(mp4_disk, th_disk, "first", 0)
-            let u_now = "/media/pod_${g.id}${tag}.mp4"
-            let th_now = if ok_th { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { "/media/pod_${g.id}${tag}.mp4".clone() }
-            saved_urls.push(u_now.clone())
-            saved_thumbs.push(th_now.clone())
-            if i == chosen_main {
-                main_url = u_now
-                main_thumb = th_now
-                let pr = probe_media_info(mp4_disk)
-                dur_override = if pr.2 > 0 { pr.2 } else { g.duration_ms }
-            }
-        } else if is_video_job && !is_png && !is_jpg {
+            all_urls[i] = "/media/pod_${g.id}${tag}.mp4"
+            all_thumbs[i] = if ok_th { "/media/pod_${g.id}${tag}_thumb.jpg" } else { all_urls[i].clone() }
+            let pr = probe_media_info(mp4_disk)
+            all_durs[i] = if pr.2 > 0 { pr.2 } else { g.duration_ms }
+        } else if is_video_job && !low_name.ends_with(".png") && !low_name.ends_with(".jpg") {
             let raw_vid = "data/media/tmp/pod_rawvid_${g.id}${tag}.bin"
             let mp4_disk = "data/media/pod_${g.id}${tag}.mp4"
             write_file_bytes(raw_vid, bytes)?
@@ -3083,43 +3999,26 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
                 }
             }
             let _ = remove_quiet(raw_vid)
-            if !(std.sys.Fs.exists(mp4_disk) ?? false) {
-                fail api_err(400, "pod_output_transcode_failed", "Pod video transcode produced no MP4 file")
-            }
             let th_disk = "data/media/pod_${g.id}${tag}_thumb.jpg"
             let ok_th = extract_video_frame_jpg(mp4_disk, th_disk, "first", 0)
-            let u_now = "/media/pod_${g.id}${tag}.mp4"
-            let th_now = if ok_th { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { "/media/pod_${g.id}${tag}.mp4".clone() }
-            saved_urls.push(u_now.clone())
-            saved_thumbs.push(th_now.clone())
-            if i == chosen_main {
-                main_url = u_now
-                main_thumb = th_now
-                let pr = probe_media_info(mp4_disk)
-                dur_override = if pr.2 > 0 { pr.2 } else { g.duration_ms }
-            }
-        } else if is_png {
+            all_urls[i] = "/media/pod_${g.id}${tag}.mp4"
+            all_thumbs[i] = if ok_th { "/media/pod_${g.id}${tag}_thumb.jpg" } else { all_urls[i].clone() }
+            let pr = probe_media_info(mp4_disk)
+            all_durs[i] = if pr.2 > 0 { pr.2 } else { g.duration_ms }
+        } else if low_name.ends_with(".png") {
             let png_disk = "data/media/pod_${g.id}${tag}.png"
             write_file_bytes(png_disk, bytes)?
             let th_disk = "data/media/pod_${g.id}${tag}_thumb.jpg"
             let th_ok = try { convert_image_to_jpg(png_disk, th_disk, 480)?; true } catch { _ => false }
-            saved_urls.push("/media/pod_${g.id}${tag}.png")
-            saved_thumbs.push(if th_ok { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { "/media/pod_${g.id}${tag}.png".clone() })
-            if i == chosen_main {
-                main_url = "/media/pod_${g.id}${tag}.png"
-                main_thumb = if th_ok { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { "/media/pod_${g.id}${tag}.png".clone() }
-            }
-        } else if is_jpg {
+            all_urls[i] = "/media/pod_${g.id}${tag}.png"
+            all_thumbs[i] = if th_ok { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { all_urls[i].clone() }
+        } else if low_name.ends_with(".jpg") || low_name.ends_with(".jpeg") {
             let jpg_disk = "data/media/pod_${g.id}${tag}.jpg"
             write_file_bytes(jpg_disk, bytes)?
             let th_disk = "data/media/pod_${g.id}${tag}_thumb.jpg"
             let th_ok = try { convert_image_to_jpg(jpg_disk, th_disk, 480)?; true } catch { _ => false }
-            saved_urls.push("/media/pod_${g.id}${tag}.jpg")
-            saved_thumbs.push(if th_ok { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { "/media/pod_${g.id}${tag}.jpg".clone() })
-            if i == chosen_main {
-                main_url = "/media/pod_${g.id}${tag}.jpg"
-                main_thumb = if th_ok { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { "/media/pod_${g.id}${tag}.jpg".clone() }
-            }
+            all_urls[i] = "/media/pod_${g.id}${tag}.jpg"
+            all_thumbs[i] = if th_ok { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { all_urls[i].clone() }
         } else {
             let raw_disk = "data/media/tmp/pod_raw_${g.id}${tag}.bin"
             let png_disk = "data/media/pod_${g.id}${tag}.png"
@@ -3128,46 +4027,20 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
             let _ = remove_quiet(raw_disk)
             let th_disk = "data/media/pod_${g.id}${tag}_thumb.jpg"
             let th_ok = try { convert_image_to_jpg(png_disk, th_disk, 480)?; true } catch { _ => false }
-            saved_urls.push("/media/pod_${g.id}${tag}.png")
-            saved_thumbs.push(if th_ok { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { "/media/pod_${g.id}${tag}.png".clone() })
-            if i == chosen_main {
-                main_url = "/media/pod_${g.id}${tag}.png"
-                main_thumb = if th_ok { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { "/media/pod_${g.id}${tag}.png".clone() }
-            }
+            all_urls[i] = "/media/pod_${g.id}${tag}.png"
+            all_thumbs[i] = if th_ok { "/media/pod_${g.id}${tag}_thumb.jpg".clone() } else { all_urls[i].clone() }
         }
-    }
-    let fresh_after = get_gen(g.id)?
-    if fresh_after.status == "cancelled" {
-        for u in saved_urls { let _ = remove_quiet(local_path_from_url(u)) }
-        for t in saved_thumbs { let _ = remove_quiet(local_path_from_url(t)) }
-        return
     }
 
-    if p.keep_original_audio && is_video_job {
-        let mp4_main_disk = local_path_from_url(if main_url.is_empty() { saved_urls[0].clone() } else { main_url.clone() })
-        let src_vid = pcv_source_video_disk(g, p)?
-        if !src_vid.is_empty() && src_vid != mp4_main_disk && mp4_main_disk.ends_with(".mp4") {
-            let merged = "data/media/tmp/pod_remerged_${g.id}.mp4"
-            let rargs: Vec<str> = Vec.new()
-            for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", mp4_main_disk.clone(), "-i", src_vid.clone(), "-map", "0:v:0", "-map", "1:a?", "-c:v", "copy", "-c:a", "aac", "-shortest", "-movflags", "+faststart", merged.clone()] { rargs.push(a.clone()) }
-            let remux_ok = try {
-                run_cmd_args(rargs)?
-                true
-            } catch {
-                _ => false
-            }
-            if remux_ok && (std.sys.Fs.exists(merged) ?? false) {
-                let mb = std.sys.Fs.read(merged) ?? Vec.new()
-                if mb.len() > 0 {
-                    write_file_bytes(mp4_main_disk, mb)?
-                    let th_disk2 = local_path_from_url(if main_thumb.is_empty() { saved_thumbs[0].clone() } else { main_thumb.clone() })
-                    let _ = extract_video_frame_jpg(mp4_main_disk, th_disk2, "first", 0)
-                    let pr2 = probe_media_info(mp4_main_disk)
-                    if pr2.2 > 0 { dur_override = pr2.2 }
-                }
-            }
-            let _ = remove_quiet(merged)
+    let fresh_after = get_gen(g.id)?
+    if fresh_after.status == "cancelled" {
+        for u in all_urls {
+            if !u.is_empty() { let _ = remove_quiet(local_path_from_url(u)) }
         }
+        for t in all_thumbs {
+            if !t.is_empty() { let _ = remove_quiet(local_path_from_url(t)) }
+        }
+        return
     }
 
     let gen_ms = if info.start_ms > 0 && info.end_ms > info.start_ms {
@@ -3180,19 +4053,68 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
     let hr_micros = if pc.gpu_per_hour_micros > 0 { pc.gpu_per_hour_micros } else { 1090000 }
     let est_micros = hr_micros * core.clamp_i64(gen_ms, 1000, 86_400_000) / 3_600_000
     let cost_cents = cost_cents_ceil_micros(est_micros)
-    let dur_ms = if dur_override > 0 { dur_override } else { g.duration_ms }
-    let out_url = if main_url.is_empty() { saved_urls[0].clone() } else { main_url.clone() }
-    let out_th = if main_thumb.is_empty() { saved_thumbs[0].clone() } else { main_thumb.clone() }
-    finalize_gen_success(g.id, out_url, out_th, dur_ms, cost_cents)?
 
-    let _ = q_exec(sql"INSERT OR IGNORE INTO take_extras(take_id) VALUES (${g.take_id})")?
-    let _ = q_exec(sql"UPDATE take_extras SET cost_micros = ${est_micros} WHERE take_id = ${g.take_id}")?
+    let main_u = all_urls[chosen_main].clone()
+    let main_th = all_thumbs[chosen_main].clone()
+    let dur_override = all_durs[chosen_main]
+    let main_is_audio = all_is_aud[chosen_main]
 
-    let meta_rows = q_all<PcTakeMetaOnlyRow>(sql"SELECT meta_json FROM takes WHERE id = ${g.take_id}")?
-    let prev_workflow: str = if meta_rows.is_empty() { "" } else {
-        let pm = jdec<GenProvMeta>(meta_rows[0].meta_json) catch { _ => GenProvMeta { workflow: "", model: g.model.clone(), provider: "runpod_pod" } }
-        pm.workflow.clone()
+    let out_url = if !main_u.is_empty() { main_u.clone() } else { all_urls[0].clone() }
+    let out_th = if !main_th.is_empty() { main_th.clone() } else { all_thumbs[0].clone() }
+    let dur_out = dur_override
+
+    if !main_is_audio {
+        let mp4_main_disk = local_path_from_url(out_url)
+        if mp4_main_disk.ends_with(".mp4") && !p.generate_audio {
+            let silent_out = "data/media/tmp/pod_silent_${g.id}.mp4"
+            let sargs: Vec<str> = Vec.new()
+            for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", mp4_main_disk.clone(), "-c:v", "copy", "-an", "-movflags", "+faststart", silent_out.clone()] { sargs.push(a.clone()) }
+            let ok_s = try {
+                run_cmd_args(sargs)?
+                true
+            } catch { _ => false }
+            if ok_s && (std.sys.Fs.exists(silent_out) ?? false) {
+                let sb = std.sys.Fs.read(silent_out) ?? Vec.new()
+                if sb.len() > 0 { write_file_bytes(mp4_main_disk, sb)? }
+                if !out_th.is_empty() { let _ = extract_video_frame_jpg(mp4_main_disk, local_path_from_url(out_th), "first", 0) }
+                let ps = probe_media_info(mp4_main_disk)
+                if ps.2 > 0 { dur_out = ps.2 }
+            }
+            let _ = remove_quiet(silent_out)
+        }
+
+        let pbuf_kd = std.bytes.of_str(p.param_overrides_json)
+        let kd_override = std.json.Cursor.new(pbuf_kd.view_of()).bool_or("keep_dialogue", false) catch { _ => false }
+        let keep_dialogue_want = is_custom_wf && p.keep_dialogue && (kd_override || g.prompt.contains("keep_dialogue"))
+        let keep_orig = p.keep_original_audio || keep_dialogue_want
+        if keep_orig && mp4_main_disk.ends_with(".mp4") {
+            let src_vid = pcv_source_video_disk(g, p)?
+            if !src_vid.is_empty() && src_vid != mp4_main_disk {
+                let merged = "data/media/tmp/pod_remerged_${g.id}.mp4"
+                let rargs: Vec<str> = Vec.new()
+                let vdur_now = probe_media_info(mp4_main_disk).2
+                let target_dur_ms = if vdur_now > 0 { vdur_now } else if dur_out > 0 { dur_out } else { 5000 }
+                for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", mp4_main_disk.clone(), "-i", src_vid.clone(), "-map", "0:v:0", "-map", "1:a?", "-c:v", "copy", "-c:a", "aac", "-t", ms_to_secs_str(target_dur_ms), "-movflags", "+faststart", merged.clone()] { rargs.push(a.clone()) }
+                let remux_ok = try {
+                    run_cmd_args(rargs)?
+                    true
+                } catch {
+                    _ => false
+                }
+                if remux_ok && (std.sys.Fs.exists(merged) ?? false) {
+                    let mb = std.sys.Fs.read(merged) ?? Vec.new()
+                    if mb.len() > 0 {
+                        write_file_bytes(mp4_main_disk, mb)?
+                        let _ = extract_video_frame_jpg(mp4_main_disk, local_path_from_url(out_th), "first", 0)
+                        let pr2 = probe_media_info(mp4_main_disk)
+                        if pr2.2 > 0 { dur_out = pr2.2 }
+                    }
+                }
+                let _ = remove_quiet(merged)
+            }
+        }
     }
+
     let cp_kv = get_kv("pod_compiled_prompt_${g.id}")?
     let compiled_p = if cp_kv.is_empty() { g.prompt.clone() } else { cp_kv }
     let length_f = std.num.parse_i64(get_kv("pod_length_${g.id}")?) ?? 0
@@ -3201,6 +4123,12 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
     let action_v = get_kv("pod_video_action_${g.id}")?
     let man_json = get_kv("pod_ref_manifest_${g.id}")?
     let man_list: Vec<PcvRefManItem> = if man_json.trim().is_empty() { Vec.new() } else { std.json.decode<Vec<PcvRefManItem>>(man_json) catch { _ => Vec.new() } }
+
+    let meta_rows_pre = q_all<PcTakeMetaOnlyRow>(sql"SELECT meta_json FROM takes WHERE id = ${g.take_id}")?
+    let prev_wf: str = if meta_rows_pre.is_empty() { "" } else {
+        let pm = jdec<GenProvMeta>(meta_rows_pre[0].meta_json) catch { _ => GenProvMeta { workflow: "", model: g.model.clone(), provider: "runpod_pod" } }
+        pm.workflow.clone()
+    }
     let req_s = if p.duration_s > 0 { p.duration_s } else if g.duration_ms > 0 { g.duration_ms / 1000 } else { 0 }
     let terms_ver = get_kv("h3_video_terms_version")?
     if terms_ver.is_empty() { terms_ver = get_kv("h3_image_terms_version")? }
@@ -3211,7 +4139,7 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
         render_seconds: render_sec,
         gen_time_ms: gen_ms,
         model: g.model.clone(),
-        workflow: prev_workflow,
+        workflow: prev_wf,
         video_action: action_v.clone(),
         action: action_v,
         compiled_prompt: compiled_p,
@@ -3228,29 +4156,63 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
         reference_manifest: man_list,
         variant_role: p.variant_role.clone(),
     })
-    let _ = q_exec(sql"UPDATE takes SET meta_json = ${meta} WHERE id = ${g.take_id}")?
+
+    if main_is_audio {
+        let aud_disk_before = local_path_from_url(out_url)
+        let aud_dur_val = if dur_out > 0 { dur_out } else { all_durs[chosen_main] }
+        if aud_dur_val <= 0 { aud_dur_val = pcv_probe_streams(aud_disk_before).dur_ms }
+        let aud_final_url = relocate_media_into_project(out_url, g.project_id, "audio", "")?
+        let lbl = pc_snip(if g.prompt.trim().is_empty() { "Pod workflow audio" } else { g.prompt.trim() }, 60)
+        let _ = q_exec(sql"UPDATE takes SET kind = 'audio', status = 'succeeded', label = ${lbl}, asset_path = ${aud_final_url}, thumb_path = '', cost_cents = ${cost_cents}, duration_ms = ${aud_dur_val}, error = '', meta_json = ${meta} WHERE id = ${g.take_id}")?
+        let _ = q_exec(sql"INSERT OR IGNORE INTO take_extras(take_id) VALUES (${g.take_id})")?
+        let _ = q_exec(sql"UPDATE take_extras SET cost_micros = ${est_micros} WHERE take_id = ${g.take_id}")?
+        let _ = q_exec(sql"UPDATE generations SET status = 'succeeded', take_id = ${g.take_id}, cost_cents = ${cost_cents}, progress = 100, updated_ns = ${now_ns()} WHERE id = ${g.id}")?
+        if cost_cents > 0 {
+            let _ = q_exec(sql"UPDATE projects SET spent_cents = spent_cents + ${cost_cents} WHERE id = ${g.project_id}")?
+        }
+        if !g.node_id.is_empty() {
+            let _ = q_exec(sql"UPDATE canvas_nodes SET kind = 'audio_ref', ref_id = ${g.take_id}, body = ${aud_final_url}, rev = rev + 1 WHERE id = ${g.node_id}")?
+        }
+    } else {
+        let dur_ms = if dur_out > 0 { dur_out } else { g.duration_ms }
+        finalize_gen_success(g.id, out_url, out_th, dur_ms, cost_cents)?
+
+        let _ = q_exec(sql"INSERT OR IGNORE INTO take_extras(take_id) VALUES (${g.take_id})")?
+        let _ = q_exec(sql"UPDATE take_extras SET cost_micros = ${est_micros} WHERE take_id = ${g.take_id}")?
+        let _ = q_exec(sql"UPDATE takes SET meta_json = ${meta} WHERE id = ${g.take_id}")?
+    }
     let _ = q_exec(sql"UPDATE generations SET cost_cents = ${cost_cents} WHERE id = ${g.id}")?
+
+    let extra_seq: i64 = 0
+    for i in 0..info.files.len() {
+        if i == chosen_main { continue }
+        if wf_filter_nodes && !wf_out_nodes.contains(info.files[i].node_id) { continue }
+        let u = all_urls[i].clone()
+        if u.is_empty() { continue }
+        let ekind = if all_is_aud[i] { "audio" } else if u.ends_with(".mp4") { "video" } else { "frame" }
+        let edur = if all_durs[i] > 0 { all_durs[i] } else { dur_override }
+        let elabel = "Workflow output ${i + 1}"
+        pcv_place_extra_output(g, ekind, u, all_thumbs[i].clone(), edur, elabel, extra_seq)?
+        extra_seq += 1
+    }
+
     pcv_cleanup_job_kv(g.id)?
     let now_w = std.time.wall_ns()
     let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${now_w} WHERE id = 'default'")?
 }
 
-priv fn pc_pick_main_output(files: [PcOutFile], is_video_job: bool) -> u64 {
-    for i in 0..files.len() {
-        let f = files[i]
-        let is_mp4 = pc_low(f.filename).ends_with(".mp4")
-        if (is_video_job && is_mp4) || (!is_video_job && !is_mp4) { return i }
-    }
-    if is_video_job {
-        for i in 0..files.len() {
-            let fn_l = pc_low(files[i].filename)
-            if fn_l.ends_with(".webm") || fn_l.ends_with(".mov") { return i }
+pub fn step_runpod_pod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    try {
+        step_runpod_pod_gen_inner(g)?
+    } catch {
+        e => {
+            pcv_cleanup_job_kv(g.id)?
+            fail e
         }
     }
-    0
 }
 
-pub fn step_runpod_pod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+priv fn step_runpod_pod_gen_inner(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let m = g.model.clone()
     let is_builtin = m == "h3-pod-video" || m == "h3-pod-video-fast" || m == "h3-pod-ref-video" || m == "h3-pod-still" || m == "h3-pod-image" || m == "ltx-pod-video"
     if !is_builtin {
@@ -3268,8 +4230,8 @@ pub fn step_runpod_pod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.s
     let p = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
 
     if g.status == "queued" {
-        pc_check_model_terms(m)?
-        pc_check_ltx_gate(m)?
+        pc_check_pod_model_gates(m)?
+        if m.starts_with("podwf_") { pcv_check_podwf_no_loras(p)? }
         let keys = load_gen_keys()?
         if keys.runpod_key.is_empty() {
             fail api_err(400, "runpod_key_missing", "RunPod API key is not configured — connect RunPod in Settings first")
@@ -3357,6 +4319,7 @@ priv fn pc_adopt_finish_ready(pc: PodCloudRow, now_wall: i64, detail_msg: str) -
     put_kv("pod_adopt_auto", "0")?
     put_kv("pod_adopt_step_idx", "0")?
     pc_try_del_kv("pod_adopt_bundle_b64")
+    pc_invalidate_pod_caches()?
     true
 }
 
@@ -3455,6 +4418,21 @@ priv fn pc_adopt_progress_step(pc: PodCloudRow, from_auto: bool, now_wall: i64) 
     if hst >= 200 && hst < 300 {
         let h = jdec<PcHealth>(htxt) catch { _ => PcHealth {} }
         if h.stage == "ready" {
+            let (auth_st, _) = pc_gate_json(.Get, gate_url, "/flk/status", token, "", true, 10_000) catch { _ => (0u16, "") }
+            if auth_st == 401u16 || auth_st == 403u16 {
+                let reb_key = "pod_adopt_reboot_${pc.pod_id}"
+                if get_kv(reb_key)? != token {
+                    put_kv(reb_key, token.clone())?
+                    let fresh_b64 = pc_bundle_b64()?
+                    put_kv("pod_adopt_bundle_b64", fresh_b64)?
+                    put_kv("pod_adopt_step_idx", "0")?
+                    put_kv("pod_adopt_exec_fails", "0")?
+                    let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Gate rejected pod token (401) — uploading clean bundle and restarting sidecar with current token', next_poll_ns = ${now_wall}, error = '' WHERE id = 'default'")?
+                    return
+                }
+                let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Sidecar gate still rejects pod token after sidecar restart — click Set up Flick helper to retry bootstrap', next_poll_ns = ${now_wall + 30 * PC_SEC_NS} WHERE id = 'default'")?
+                return
+            }
             let pc2 = get_pod_cloud_row()?
             if pc_adopt_finish_ready(pc2, now_wall, "Flick helper installed — sidecar gate ready")? {
                 return
@@ -3586,6 +4564,8 @@ priv fn pc_pod_list_cache_only() -> Vec<RunPodPod> needs { sql.Db } fails { ApiE
 priv fn pc_overview() -> PcOverviewResp needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
     let vol = get_pod_volume_row()?
     let pc = get_pod_cloud_row()?
+    let pc_out = pc.clone()
+    pc_out.pod_token = ""
     let keys = load_gen_keys()?
     let uploads = q_all<PodUploadRow>(sql"SELECT upload_id, file_name, target_relpath, category, size_bytes, chunk_sha256_json, transport, s3_upload_id, parts_json, bytes_staged, bytes_uploaded, status, lora_family, overwrite, error, created_ns, updated_ns FROM pod_uploads WHERE status NOT IN ('done', 'aborted') ORDER BY updated_ns DESC LIMIT 20")?
     let lora_n = q_all<CountRow>(sql"SELECT count(*) AS n FROM pod_lora_library WHERE status IN ('waiting_pod', 'downloading', 'importing')")?[0].n
@@ -3605,10 +4585,10 @@ priv fn pc_overview() -> PcOverviewResp needs { sql.Db, std.sys.Clock, http.Clie
     let fx = get_fx_inr_milli()?
     let fx_t = fx_source_time()?
     let ltx_ok = !get_kv("ltx_hf_license_confirmed")?.is_empty()
-    let warn = if pc.mode == "manual" && pc.status == "ready" && pc.owned_by_flick == 0 && pc.auto_terminate == 0 { "Manual pod — auto-delete OFF (Flick will only detach; RunPod keeps billing until you shut it down)" } else { "" }
+    let warn = if pc.mode == "manual" && pc.status == "ready" && pc.owned_by_flick == 0 && pc.auto_terminate == 0 && pc.allow_auto_terminate == 0 { "Manual pod — auto-stop OFF (Flick keeps pod running until you stop or unassign it)" } else if pc.mode == "manual" && pc.owned_by_flick == 0 { "Manual pod — idle timeout stops compute only (pod kept)" } else { "" }
     PcOverviewResp {
         pod_volume: vol,
-        pod_cloud: pc,
+        pod_cloud: pc_out,
         active_uploads: uploads,
         lora_jobs_active: lora_n,
         running_pod_jobs: run_jobs,
@@ -3619,8 +4599,8 @@ priv fn pc_overview() -> PcOverviewResp needs { sql.Db, std.sys.Clock, http.Clie
         fx_source_time: fx_t,
         server_now_wall_ns: std.time.wall_ns(),
         terms: PcTermsFlags {
-            h3_video_accepted: !get_kv("h3_video_terms_version")?.is_empty(),
-            h3_image_accepted: !get_kv("h3_image_terms_version")?.is_empty(),
+            h3_video_accepted: get_kv("h3_video_terms_version")? == PC_H3_VIDEO_TERMS,
+            h3_image_accepted: h3_image_terms_accepted()?
             ltx_hf_confirmed: ltx_ok,
             has_hf_token: !keys.hf_token.is_empty(),
             has_civitai_key: !keys.civitai_key.is_empty(),
@@ -3977,6 +4957,67 @@ priv fn pc_valid_mount_path(s: str) -> bool {
     true
 }
 
+priv fn pc_network_mounts_with_flick(p: RunPodPod, vol_id: str, requested_path: str) -> (Vec<PcPatchNetItem>, str) {
+    let out: Vec<PcPatchNetItem> = Vec.new()
+    let taken_paths: Vec<str> = Vec.new()
+    match p.mounts {
+        .Some(m) => {
+            match m.network {
+                .Some(list) => {
+                    for n in list {
+                        if !n.path.is_empty() { taken_paths.push(n.path.clone()) }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let found_flick = false
+    match p.mounts {
+        .Some(m) => {
+            match m.network {
+                .Some(list) => {
+                    for n in list {
+                        if n.volumeId.is_empty() { continue }
+                        if n.volumeId == vol_id {
+                            found_flick = true
+                            out.push(PcPatchNetItem { volumeId: n.volumeId.clone(), path: requested_path.clone() })
+                        } else {
+                            out.push(PcPatchNetItem { volumeId: n.volumeId.clone(), path: n.path.clone() })
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if !found_flick && !vol_id.is_empty() {
+        let base_path = if requested_path.is_empty() { "/workspace" } else { requested_path.clone() }
+        if !taken_paths.contains(base_path) {
+            out.push(PcPatchNetItem { volumeId: vol_id.clone(), path: base_path })
+        } else {
+            let added_alt = false
+            for alt in ["/mnt/flick-models", "/mnt/flick-models-2", "/mnt/flick-models-3"] {
+                if !added_alt && !taken_paths.contains(alt) {
+                    out.push(PcPatchNetItem { volumeId: vol_id.clone(), path: alt.clone() })
+                    added_alt = true
+                }
+            }
+        }
+    }
+    let final_path = pcv_flick_mount_path(out, vol_id, requested_path)
+    (out, final_path)
+}
+
+priv fn pcv_flick_mount_path(out: Vec<PcPatchNetItem>, vol_id: str, fallback: str) -> str {
+    for n in out {
+        if n.volumeId == vol_id { return n.path.clone() }
+    }
+    fallback.clone()
+}
+
 priv fn pc_pod_ports_with_8189(p: RunPodPod) -> Vec<str> {
     let ports = p.ports.clone()
     if !ports.contains("8189/http") { ports.push("8189/http") }
@@ -4007,16 +5048,19 @@ priv fn pc_select_api(b: PcSelectBody) -> PodCloudRow needs { sql.Db, std.sys.Cl
         put_kv("pod_preferred_dc", pdc)?
     }
 
+    let same_pod = !pc.pod_id.is_empty() && pc.pod_id == b.pod_id
     let vol_mounted = !vol.volume_id.is_empty() && !pc_vol_mount_path(p, vol.volume_id).is_empty()
     let has_port = p.ports.contains("8189/http")
     let mut_detail = "Selected manual pod — checking gate health on port 8189"
-    if (!vol_mounted && !vol.volume_id.is_empty()) || !has_port {
+    if !same_pod && ((!vol_mounted && !vol.volume_id.is_empty()) || !has_port) {
         if b.confirm_reset_name.is_empty() || b.confirm_reset_name != p.name {
             fail api_err(409, "reset_confirmation_required", "Mounting the shared volume or adding port 8189/http requires PATCHing pod '${p.name}' (${p.id}), which resets its container and erases non-volume container disk data. Mount path: ${mount_path}. Gate port 8189/http added: ${!has_port}. Confirm by re-submitting with confirm_reset_name = '${p.name}'.")
         }
         let body_json = if !vol_mounted && !vol.volume_id.is_empty() {
+            let (net_list, eff_mp) = pc_network_mounts_with_flick(p, vol.volume_id, mount_path)
+            mount_path = eff_mp
             jenc(PcPatchMountsPorts {
-                mounts: PcPatchMounts { network: [PcPatchNetItem { volumeId: vol.volume_id.clone(), path: mount_path.clone() }].to_vec() },
+                mounts: PcPatchMounts { network: net_list },
                 ports: pc_pod_ports_with_8189(p),
             })
         } else {
@@ -4031,11 +5075,24 @@ priv fn pc_select_api(b: PcSelectBody) -> PodCloudRow needs { sql.Db, std.sys.Cl
 
     let owned = (pc_is_flick_owned_id(p.id)?) || (pc.pod_id == p.id && pc.owned_by_flick == 1)
     let owned_i: i64 = if owned { 1 } else { 0 }
-    let auto_t: i64 = if owned { 1 } else { if b.allow_auto_terminate { 1 } else { 0 } }
-    let tok = if pc.pod_id == p.id { pc.pod_token.clone() } else { "" }
-    let gurl = pc_pod_gate_url(p.id)
+    let auto_t: i64 = if b.allow_auto_terminate_set {
+        if b.allow_auto_terminate { 1 } else { 0 }
+    } else if same_pod {
+        pc.allow_auto_terminate
+    } else if owned {
+        1
+    } else {
+        if b.allow_auto_terminate { 1 } else { 0 }
+    }
     let now = std.time.wall_ns()
-    let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'manual', selected = 1, pod_id = ${p.id}, pod_name = ${p.name}, pending_pod_name = '', gate_url = ${gurl}, volume_mount_path = ${mount_path}, owned_by_flick = ${owned_i}, allow_auto_terminate = ${auto_t}, auto_terminate = ${auto_t}, pod_token = ${tok}, nodes_verified = 0, status = 'idle', error = '', pin_until_ns = 0, prewarm_until_ns = 0, next_poll_ns = 0, next_reconcile_ns = 0, next_hb_ns = ${now}, next_lease_extend_ns = ${now}, detail = ${mut_detail}, updated_ns = ${now} WHERE id = 'default'")?
+    if same_pod {
+        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'manual', selected = 1, allow_auto_terminate = ${auto_t}, auto_terminate = ${auto_t}, detail = ${mut_detail}, updated_ns = ${now} WHERE id = 'default'")?
+        return get_pod_cloud_row()?
+    }
+    let tok = ""
+    let gurl = pc_pod_gate_url(p.id)
+    let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'manual', selected = 1, pod_id = ${p.id}, pod_name = ${p.name}, pending_pod_name = '', gate_url = ${gurl}, volume_mount_path = ${mount_path}, owned_by_flick = ${owned_i}, allow_auto_terminate = ${auto_t}, auto_terminate = ${auto_t}, pod_token = ${tok}, nodes_verified = 0, status = 'idle', error = '', stop_at_iso = '', pin_until_ns = 0, prewarm_until_ns = 0, next_poll_ns = 0, next_reconcile_ns = 0, next_hb_ns = ${now}, next_lease_extend_ns = ${now}, detail = ${mut_detail}, updated_ns = ${now} WHERE id = 'default'")?
+    pc_invalidate_pod_caches()?
     get_pod_cloud_row()?
 }
 
@@ -4069,6 +5126,7 @@ priv struct PcWakeInBody {
 @derive(std.Json)
 priv struct PcShutdownInBody {
     pub force: bool = false,
+    pub action: str = "terminate",
 }
 
 @derive(std.Json)
@@ -4149,6 +5207,7 @@ priv fn pc_create_api(b: PcCreateInBody) -> PodCloudRow needs { sql.Db, std.sys.
     put_kv("pod_shutdown_mono", "0")?
     put_kv("pod_error_failures", "0")?
     put_kv("pod_create_candidate_idx", "0")?
+    pc_invalidate_pod_caches()?
     get_pod_cloud_row()?
 }
 
@@ -4166,12 +5225,15 @@ priv fn pc_wake_api(b: PcWakeInBody) -> PodCloudRow needs { sql.Db, std.sys.Cloc
     if pc.mode == "manual" && !pc.pod_id.is_empty() {
         if b.allow_manual_start {
             put_kv("pod_manual_start_ok", pc.pod_id)?
-            let body = "{\"action\":\"start\",\"stopAt\":\"${pod_wall_iso(now + 30 * PC_SEC_NS)}\"}"
+            let keys_w = load_gen_keys()?
+            let horizon_s = pc_lease_horizon_s(keys_w)
+            let (body, stop_iso) = pc_start_action_body(pc.owned_by_flick, pc.allow_auto_terminate, pc.auto_terminate, now, horizon_s)
             let (st, txt) = pc_rp_call(.Post, "/pods/${pc.pod_id}/action", body, 30_000)?
-            if st >= 200 && st < 300 {
-                let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', prewarm_until_ns = ${now + 15 * 60 * PC_SEC_NS}, error = '', error_pod_delete_at_ns = 0, detail = 'Start action accepted by RunPod — booting', next_poll_ns = 0, updated_ns = ${now} WHERE id = 'default'")?
-            } else if st == 409u16 {
-                let _ = q_exec(sql"UPDATE pod_cloud SET prewarm_until_ns = ${now + 15 * 60 * PC_SEC_NS}, error = '', detail = 'Pod already starting — monitoring gate', next_poll_ns = 0 WHERE id = 'default'")?
+            if (st >= 200u16 && st < 300u16) || st == 409u16 {
+                if stop_iso.is_empty() { pc_clear_remote_stop_at(pc.pod_id)? }
+                let next_l = now + pc_lease_refresh_ok_s(horizon_s) * PC_SEC_NS
+                let det = if st == 409u16 { "Pod already starting — monitoring gate" } else { "Start action accepted by RunPod — booting" }
+                let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', prewarm_until_ns = ${now + 15 * 60 * PC_SEC_NS}, error = '', error_pod_delete_at_ns = 0, detail = ${det}, stop_at_iso = ${stop_iso}, next_poll_ns = 0, next_lease_extend_ns = ${next_l}, updated_ns = ${now} WHERE id = 'default'")?
             } else {
                 fail api_err(502, "pod_start_failed", "RunPod could not start manual pod: ${pc_err_detail(txt, "HTTP error")}")
             }
@@ -4190,9 +5252,14 @@ priv fn pc_wake_api(b: PcWakeInBody) -> PodCloudRow needs { sql.Db, std.sys.Cloc
 
 priv fn pc_shutdown_api(b: PcShutdownInBody) -> PodCloudRow needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
     let pc = get_pod_cloud_row()?
+    let act_low = pc_low(b.action.trim())
+    let action = if act_low.is_empty() { "terminate" } else { act_low }
+    if action != "terminate" && action != "stop" && action != "restart" {
+        fail api_err(400, "bad_pod_action", "Pod action must be terminate, stop or restart (got '${b.action}')")
+    }
     let prompts_running = pc_has_running_prompt_jobs()?
     if prompts_running > 0 && !b.force {
-        fail api_err(409, "pod_busy", "Pod is rendering on GPU right now — confirm force shutdown to terminate it anyway")
+        fail api_err(409, "pod_busy", "Pod is rendering on GPU right now — confirm force action to ${action} it anyway")
     }
     let now = std.time.wall_ns()
     let mono = now_ns()
@@ -4203,6 +5270,25 @@ priv fn pc_shutdown_api(b: PcShutdownInBody) -> PodCloudRow needs { sql.Db, std.
     if pc.pod_id.is_empty() {
         let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', pin_until_ns = 0, prewarm_until_ns = 0, next_poll_ns = 0, updated_ns = ${now} WHERE id = 'default'")?
         return get_pod_cloud_row()?
+    }
+    if action == "stop" {
+        let (sst, stxt) = pc_post_pod_action(pc.pod_id, "stop") catch { _ => (0u16, "") }
+        if (sst >= 200u16 && sst < 300u16) || sst == 409u16 {
+            if pc.mode == "manual" { pc_clear_remote_stop_at(pc.pod_id)? }
+            let next_poll = now + 15 * PC_SEC_NS
+            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', detail = 'Stopped pod compute (pod kept)', stop_at_iso = '', pin_until_ns = 0, prewarm_until_ns = 0, next_poll_ns = ${next_poll}, updated_ns = ${now} WHERE id = 'default'")?
+            return get_pod_cloud_row()?
+        }
+        fail api_err(502, "pod_stop_failed", "RunPod could not stop pod compute: ${pc_err_detail(stxt, "HTTP error")}")
+    }
+    if action == "restart" {
+        let (rst, rtxt) = pc_post_pod_action(pc.pod_id, "restart") catch { _ => (0u16, "") }
+        if (rst >= 200u16 && rst < 300u16) || rst == 409u16 {
+            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', stage = 'booting', detail = 'Restart action accepted by RunPod — booting', nodes_verified = 0, pin_until_ns = 0, prewarm_until_ns = ${now + 15 * 60 * PC_SEC_NS}, next_poll_ns = 0, next_reconcile_ns = ${now}, updated_ns = ${now} WHERE id = 'default'")?
+            pc_invalidate_pod_caches()?
+            return get_pod_cloud_row()?
+        }
+        fail api_err(502, "pod_restart_failed", "RunPod could not restart pod: ${pc_err_detail(rtxt, "HTTP error")}")
     }
     let (st, _) = pc_delete_pod_rest(pc.pod_id) catch { _ => (0u16, "") }
     if (st >= 200 && st < 300) || st == 404u16 {
@@ -4216,14 +5302,15 @@ priv fn pc_shutdown_api(b: PcShutdownInBody) -> PodCloudRow needs { sql.Db, std.
 priv fn pc_unassign_api(b: PcUnassignInBody) -> PodCloudRow needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
     let pc = get_pod_cloud_row()?
     let now = std.time.wall_ns()
-    if pc.mode == "manual" && !pc.pod_id.is_empty() && b.clear_stop_at && !pc.stop_at_iso.is_empty() {
-        let _ = (try { pc_patch_pod_raw(pc.pod_id, "{\"stopAt\":null}")? } catch { _ => (0u16, "") })
+    if pc.mode == "manual" && !pc.pod_id.is_empty() && b.clear_stop_at {
+        pc_clear_remote_stop_at(pc.pod_id)?
     }
     let _ = q_exec(sql"UPDATE pod_cloud SET pod_id = '', pod_token = '', gate_url = '', pending_pod_name = '', selected = 0, status = 'idle', stage = '', detail = 'Pod unassigned — detached from Flick without deleting or stopping it', percent = 0, nodes_verified = 0, error = '', stop_at_iso = '', pin_until_ns = 0, prewarm_until_ns = 0, error_pod_delete_at_ns = 0, updated_ns = ${now} WHERE id = 'default'")?
     put_kv("pod_adopt_auto", "0")?
     put_kv("pod_adopt_step_idx", "0")?
     put_kv("pod_manual_start_ok", "")?
     pc_del_kv("pod_adopt_bundle_b64")?
+    pc_invalidate_pod_caches()?
     get_pod_cloud_row()?
 }
 
@@ -4246,9 +5333,10 @@ priv fn pc_adopt_api(b: PcAdoptInBody) -> PodCloudRow needs { sql.Db, std.sys.Cl
         }
         let token = if pc.pod_token.is_empty() { pc_random_token() } else { pc.pod_token.clone() }
         let mount_path = if pc.volume_mount_path.is_empty() { "/workspace" } else { pc.volume_mount_path.clone() }
+        let (net_list, eff_mpath) = pc_network_mounts_with_flick(p, vol.volume_id, mount_path)
         let body_json = if !vol_mounted && !vol.volume_id.is_empty() {
             jenc(PcPatchMountsPorts {
-                mounts: PcPatchMounts { network: [PcPatchNetItem { volumeId: vol.volume_id.clone(), path: mount_path }].to_vec() },
+                mounts: PcPatchMounts { network: net_list },
                 ports: pc_pod_ports_with_8189(p),
             })
         } else {
@@ -4262,7 +5350,7 @@ priv fn pc_adopt_api(b: PcAdoptInBody) -> PodCloudRow needs { sql.Db, std.sys.Cl
         put_kv("pod_adopt_auto", "1")?
         pc_del_kv("pod_adopt_bundle_b64")?
         let next_p = now + 20 * PC_SEC_NS
-        let _ = q_exec(sql"UPDATE pod_cloud SET pod_token = ${token}, gate_url = ${pc_pod_gate_url(p.id)}, status = 'booting', detail = 'Pod restarting with gate port/volume — helper install resumes automatically in ~20 s', next_poll_ns = ${next_p}, nodes_verified = 0, error = '' WHERE id = 'default'")?
+        let _ = q_exec(sql"UPDATE pod_cloud SET pod_token = ${token}, gate_url = ${pc_pod_gate_url(p.id)}, volume_mount_path = ${eff_mpath}, status = 'booting', detail = 'Pod restarting with gate port/volume — helper install resumes automatically in ~20 s', next_poll_ns = ${next_p}, nodes_verified = 0, error = '' WHERE id = 'default'")?
         return get_pod_cloud_row()?
     }
 
@@ -4302,6 +5390,7 @@ priv struct PcTermsView {
 priv struct PcTermsInBody {
     pub kind: str = "",
     pub version: str = "",
+    pub accept: bool = true,
 }
 
 priv fn pc_terms_view() -> PcTermsView needs { sql.Db } fails { ApiError } {
@@ -4310,12 +5399,12 @@ priv fn pc_terms_view() -> PcTermsView needs { sql.Db } fails { ApiError } {
     let i_ver = get_kv("h3_image_terms_version")?
     let ltx_c = !get_kv("ltx_hf_license_confirmed")?.is_empty()
     PcTermsView {
-        h3_video_accepted: !v_ver.is_empty(),
-        h3_image_accepted: !i_ver.is_empty(),
+        h3_video_accepted: v_ver == PC_H3_VIDEO_TERMS,
+        h3_image_accepted: h3_image_terms_accepted()?,
         ltx_hf_confirmed: ltx_c,
         has_hf_token: !keys.hf_token.is_empty(),
         h3_video_version: PC_H3_VIDEO_TERMS,
-        h3_image_version: PC_H3_IMAGE_TERMS,
+        h3_image_version: h3_image_terms_current_version(),
         h3_video_terms_version: v_ver,
         h3_image_terms_version: i_ver,
         ltx_hf_license_confirmed: ltx_c,
@@ -4326,17 +5415,19 @@ priv fn pc_terms_view() -> PcTermsView needs { sql.Db } fails { ApiError } {
 
 priv fn pc_terms_post(b: PcTermsInBody) -> PcTermsView needs { sql.Db } fails { ApiError } {
     if b.kind == "h3_video" {
-        let ver = if b.version.trim().is_empty() { PC_H3_VIDEO_TERMS } else { b.version.trim() }
-        put_kv("h3_video_terms_version", ver)?
+        put_kv("h3_video_terms_version", if b.accept { PC_H3_VIDEO_TERMS } else { "" })?
     } else if b.kind == "h3_image" {
-        let ver = if b.version.trim().is_empty() { PC_H3_IMAGE_TERMS } else { b.version.trim() }
-        put_kv("h3_image_terms_version", ver)?
+        put_kv("h3_image_terms_version", if b.accept { h3_image_terms_current_version() } else { "" })?
     } else if b.kind == "ltx_hf" {
-        let keys = load_gen_keys()?
-        if keys.hf_token.is_empty() {
-            fail api_err(400, "hf_token_missing", "Save your Hugging Face token in Settings before confirming the LTX-2.5 license")
+        if !b.accept {
+            put_kv("ltx_hf_license_confirmed", "")?
+        } else {
+            let keys = load_gen_keys()?
+            if keys.hf_token.is_empty() {
+                fail api_err(400, "hf_token_missing", "Save your Hugging Face token in Settings before confirming the LTX-2.5 license")
+            }
+            put_kv("ltx_hf_license_confirmed", "1")?
         }
-        put_kv("ltx_hf_license_confirmed", "1")?
     } else {
         fail api_err(400, "bad_terms_kind", "terms kind must be h3_video, h3_image or ltx_hf")
     }

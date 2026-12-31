@@ -3,8 +3,32 @@ import { S } from './state.js';
 // Shared cross-view navigation contracts (Story <-> Storyboard <-> Scene Canvas).
 // Pending sessionStorage payloads carry a `ts` so listeners can de-dupe live events vs cold-load recovery.
 
-export function openSceneInCanvas(sceneId, opts = {}) {
+export function openSceneInCanvas(sceneIdOrOpts, shotId = '') {
+  let sceneId = '';
+  let resolvedShotId = '';
+  let resolvedNodeId = '';
+  if (sceneIdOrOpts && typeof sceneIdOrOpts === 'object') {
+    sceneId = sceneIdOrOpts.sceneId || sceneIdOrOpts.scene_id || '';
+    resolvedShotId = sceneIdOrOpts.shotId || sceneIdOrOpts.shot_id || '';
+    resolvedNodeId = sceneIdOrOpts.nodeId || sceneIdOrOpts.node_id || '';
+  } else {
+    sceneId = sceneIdOrOpts || '';
+    if (shotId && typeof shotId === 'object') {
+      resolvedShotId = shotId.shotId || shotId.shot_id || '';
+      resolvedNodeId = shotId.nodeId || shotId.node_id || '';
+    } else {
+      resolvedShotId = shotId || '';
+    }
+  }
   if (!sceneId) return Promise.resolve();
+  sceneId = String(sceneId);
+  try {
+    sessionStorage.setItem('flick:canvas-shot-pending', JSON.stringify({
+      sceneId,
+      shotId: resolvedShotId ? String(resolvedShotId) : '',
+      nodeId: resolvedNodeId ? String(resolvedNodeId) : '',
+    }));
+  } catch {}
   if (S.cvFilters) {
     S.cvFilters.sceneMode = 'active';
     S.cvFilters.query = '';

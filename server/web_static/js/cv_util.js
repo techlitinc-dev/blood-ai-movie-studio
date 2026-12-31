@@ -102,6 +102,9 @@ export const CV = {
   shellEl: null,
   lastGensFetch: 0,
   lastAssetsFetch: 0,
+  _sceneMergeOffsets: new Map(),
+  _nodeRawXY: new Map(),
+  _lastFullFetchAt: 0,
   hookReady: false,
   hooks: {},            // loadCanvasData, syncAll, applyCamera, draw, syncInspector, openGenPanel, refreshAssets
 };
@@ -640,7 +643,7 @@ export function entityInfo(n) {
   const b = S.bundle || {};
   if (n.kind === 'character_card') {
     const c = (b.characters || []).map(x => x.row || x).find(x => x.id === n.ref_id);
-    return c ? { title: c.name, sub: 'Character', img: mediaUrl(c.sheet_path || c.face_path || '') } : { title: n.title || 'Character', sub: 'Character', img: '' };
+    return c ? { title: c.name, sub: 'Character', img: mediaUrl(c.face_path || c.sheet_path || '') } : { title: n.title || 'Character', sub: 'Character', img: '' };
   }
   if (n.kind === 'location_card') {
     const l = (b.locations || []).map(x => x.row || x).find(x => x.id === n.ref_id);
@@ -670,19 +673,23 @@ export function nodeDisplayTitle(n) {
   return n.kind.replace(/_/g, ' ');
 }
 
+export function shotIdForNode(n) {
+  if (!n) return '';
+  if (n.kind === 'shot_card') return n.ref_id || '';
+  const t = takeForNode(n) || (n.ref_id ? CV.takes.get(n.ref_id) : null);
+  return (t && t.shot_id) || '';
+}
+
 export function passNodeFilter(n) {
   if (n.kind === 'section') return true;
   const f = cvFilters();
   if (f.shotStatus || f.sizeFilter) {
-    if (n.kind === 'shot_card') {
-      const sv = CV.shots.get(n.ref_id);
-      const r = sv && sv.row;
-      if (!r) {
-        if (f.shotStatus) return false;
-      } else {
-        if (f.shotStatus && r.status !== f.shotStatus) return false;
-        if (f.sizeFilter && r.size !== f.sizeFilter) return false;
-      }
+    if (n.kind === 'shot_card' || n.kind === 'gen_frame' || n.kind === 'gen_video') {
+      const sv = shotForNode(n) || (n.kind === 'shot_card' ? (CV.shots.get(n.ref_id) || null) : null);
+      const r = sv && (sv.row || sv);
+      if (!r) return false;
+      if (f.shotStatus && r.status !== f.shotStatus) return false;
+      if (f.sizeFilter && r.size !== f.sizeFilter) return false;
     }
   }
   if (f.query && f.query.trim()) {
@@ -739,7 +746,42 @@ export function viewportCenterWorld() {
   return { x: cam.x + w / (2 * cam.zoom), y: cam.y + h / (2 * cam.zoom) };
 }
 
-export async function runBatch(canvasId, ops, clientOpId = '') {
+export function toLocalNodeXY(n, x, y) {
+  const cid = typeof n === 'string' ? n : ((n && n.canvas_id) || '');
+  const off = (CV._sceneMergeOffsets && cid) ? CV._sceneMergeOffsets.get(cid) : null;
+  const dx = (off && Number(off.dx)) || 0;
+  const dy = (off && Number(off.dy)) || 0;
+  return { x: Number(x) - dx, y: Number(y) - dy };
+}
+
+function localizeOpsForCanvas(ops, canvasId) {
+  return (ops || []).map(rawOp => {
+    if (!rawOp || typeof rawOp !== 'object') return rawOp;
+    const hasX = typeof rawOp.x === 'number' && Number.isFinite(rawOp.x);
+    const hasY = typeof rawOp.y === 'number' && Number.isFinite(rawOp.y);
+    if (!hasX && !hasY) return rawOp;
+    const targetNode = rawOp.id ? CV.nodes.get(rawOp.id) : null;
+    const cid = (targetNode && targetNode.canvas_id) || rawOp.canvas_id || canvasId;
+    const curX = hasX ? rawOp.x : (targetNode ? Number(targetNode.x) : 0);
+    const curY = hasY ? rawOp.y : (targetNode ? Number(targetNode.y) : 0);
+    const loc = toLocalNodeXY(cid, curX, curY);
+    const next = Object.assign({}, rawOp);
+    if (hasX) next.x = loc.x;
+    if (hasY) next.y = loc.y;
+    if (next.id && (hasX || hasY)) {
+      const prevRaw = CV._nodeRawXY.get(next.id) || { x: next.x, y: next.y };
+      CV._nodeRawXY.set(next.id, { x: hasX ? next.x : prevRaw.x, y: hasY ? next.y : prevRaw.y });
+    }
+    return next;
+  });
+}
+
+function batchOpCanvasId(op, fallbackCid) {
+  const n = op && op.id ? CV.nodes.get(op.id) : null;
+  return (n && n.canvas_id) || (op && op.canvas_id) || fallbackCid || '';
+}
+
+async function runBatchSingle(canvasId, ops, clientOpId = '') {
   if (!canvasId || !ops || !ops.length) return null;
   const cid = clientOpId || uuid();
   try {
@@ -761,8 +803,34 @@ export async function runBatch(canvasId, ops, clientOpId = '') {
   }
 }
 
+export async function runBatch(canvasId, ops, clientOpId = '') {
+  if (!ops || !ops.length) return null;
+  const groups = new Map();
+  for (const op of ops) {
+    const targetCid = batchOpCanvasId(op, canvasId);
+    if (!targetCid) continue;
+    if (!groups.has(targetCid)) groups.set(targetCid, []);
+    groups.get(targetCid).push(op);
+  }
+  if (!groups.size) return null;
+  const entries = Array.from(groups.entries());
+  let lastRes = null, applied = 0, skipped = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const [cid, rawGroup] = entries[i];
+    const locOps = localizeOpsForCanvas(rawGroup, cid);
+    const res = await runBatchSingle(cid, locOps, entries.length === 1 ? (clientOpId || '') : '');
+    lastRes = res;
+    applied += Number((res && res.applied) || 0);
+    skipped += Number((res && res.skipped) || 0);
+  }
+  if (entries.length > 1 && lastRes) return Object.assign({}, lastRes, { applied, skipped });
+  return lastRes;
+}
+
 export function applyBatchResultLocal(canvasId, res) {
   if (!res) return;
+  if (!CV._nodeRawXY) CV._nodeRawXY = new Map();
+  for (const n of (res.nodes || [])) if (n && n.id) CV._nodeRawXY.set(n.id, { x: n.x, y: n.y });
   const b = CV.bundles.find(x => x.canvas && x.canvas.id === canvasId);
   if (b) {
     if (Array.isArray(res.nodes)) b.data.nodes = res.nodes;

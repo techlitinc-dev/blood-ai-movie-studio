@@ -1,0 +1,154 @@
+namespace server
+
+@derive(sql.Row)
+priv struct MediaProjNameRow {
+    pub name: str,
+}
+
+@derive(sql.Row)
+priv struct MediaCharNameRow {
+    pub name: str,
+}
+
+priv fn pm_alnum_suffix(text: str, count: u64) -> str {
+    let low_id = core.low(text)
+    let clean = std.bytes.Bytes.with_capacity(low_id.len())
+    for i in 0..low_id.len() {
+        let b = low_id.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            clean.push_byte(b)
+        }
+    }
+    let s = clean.to_str() ?? ""
+    if s.is_empty() { return "item" }
+    if s.len() <= count { return s }
+    s[s.len() - count..].clone()
+}
+
+priv fn pm_strip_trailing_dash(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == 45u8 {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+priv fn project_media_slug(text: str) -> str {
+    let low_text = core.low(text)
+    let out = std.bytes.Bytes.with_capacity(low_text.len())
+    let pending_sep = false
+    for i in 0..low_text.len() {
+        let b = low_text.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if ok {
+            if pending_sep && out.len() > 0 {
+                out.push_byte(45u8)
+            }
+            out.push_byte(b)
+            pending_sep = false
+        } else {
+            pending_sep = true
+        }
+    }
+    let joined = out.to_str() ?? ""
+    let cut = if joined.len() > 40 { joined[0..40].clone() } else { joined }
+    let clean = pm_strip_trailing_dash(cut)
+    if clean.is_empty() { "item" } else { clean }
+}
+
+priv fn project_media_folder_name_for_title(title: str, project_id: str) -> str {
+    let slug_full = project_media_slug(title)
+    let slug32_raw = if slug_full.len() > 32 { slug_full[0..32].clone() } else { slug_full }
+    let slug32 = pm_strip_trailing_dash(slug32_raw)
+    let base = if slug32.is_empty() { "item" } else { slug32 }
+    let suffix = pm_alnum_suffix(project_id, 4)
+    "${base}_${suffix}"
+}
+
+priv fn project_media_folder_for(project_id: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let _ = std.sys.Clock.now()
+    let cached = get_kv("media_folder_${project_id}")?
+    if !cached.is_empty() { return cached }
+    let row = q_opt<MediaProjNameRow>(sql"SELECT name FROM projects WHERE id = ${project_id}")?
+    let title = match row {
+        .Some(r) => r.name.clone(),
+        .None => "film",
+    }
+    let folder = project_media_folder_name_for_title(title, project_id)
+    put_kv("media_folder_${project_id}", folder)?
+    folder
+}
+
+priv fn project_media_subfolder(category: str) -> str {
+    if category == "uploads" || category == "character_sheets" || category == "costumes" || category == "props" || category == "takes" || category == "audio" || category == "exports" || category == "characters" {
+        return category.clone()
+    }
+    "uploads"
+}
+
+priv fn project_media_url_for(disk_path: str) -> str {
+    if disk_path.starts_with("data/media/") {
+        return "/media/${disk_path[11..].clone()}"
+    }
+    if disk_path.starts_with("/media/") {
+        return disk_path.clone()
+    }
+    disk_path.clone()
+}
+
+priv fn project_media_dir(project_id: str, category: str, character_id: str = "") -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    let folder = project_media_folder_for(project_id)?
+    let sub = project_media_subfolder(category)
+    let base_dir = "data/media/projects/${folder}/${sub}"
+    let dir = if category == "characters" && !character_id.is_empty() {
+        let crow = q_opt<MediaCharNameRow>(sql"SELECT name FROM characters WHERE id = ${character_id}")?
+        let cname = match crow {
+            .Some(r) => r.name.clone(),
+            .None => "",
+        }
+        let cslug = project_media_slug(cname)
+        let csuffix = pm_alnum_suffix(character_id, 4)
+        "${base_dir}/${cslug}_${csuffix}"
+    } else {
+        base_dir
+    }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail api_err(500, "media_dir", "Cannot create media directory ${dir}: ${e}") }
+    dir
+}
+
+priv fn project_media_char_dir(project_id: str, character_id: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    project_media_dir(project_id, "characters", character_id)?
+}
+
+priv fn safe_media_filename(name: str) -> str {
+    let start = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len() - start)
+    for i in start..name.len() {
+        let b = name.byte(i)
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8 || b == 45u8 {
+            out.push_byte(b)
+        }
+    }
+    let filtered = out.to_str() ?? ""
+    let dot_start = 0
+    while dot_start < filtered.len() && filtered.byte(dot_start) == 46u8 {
+        dot_start += 1
+    }
+    let trimmed = filtered[dot_start..].clone()
+    let clean = trimmed.replace("..", "_")
+    if clean.is_empty() { "image.png" } else { clean }
+}
+
+priv fn project_media_write_bytes(bytes: Vec<u8>, project_id: str, category: str, filename: str, character_id: str = "") -> (str, str) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    let dir = project_media_dir(project_id, category, character_id)?
+    let safe = safe_media_filename(filename)
+    let disk_path = "${dir}/${safe}"
+    try { std.sys.Fs.write(disk_path, bytes)? } catch { e => fail api_err(500, "media_write", "Cannot write media file ${disk_path}: ${e}") }
+    (disk_path.clone(), project_media_url_for(disk_path))
+}

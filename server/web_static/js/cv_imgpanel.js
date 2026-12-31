@@ -4,7 +4,7 @@ import { showExtMenu } from './ui_ext.js';
 import {
   CV, modelInfo, modelsForKind, pickModel, nodePrompt, nodeDisplayTitle,
   imageUrlForNode, imageNodeGroups, loadAssetImageItems, ratioDimsForResolution,
-  genForNode, ASPECT_LIST, runBatch, isCanvasSurfaceTab,
+  genForNode, ASPECT_LIST, runBatch, isCanvasSurfaceTab, takeForNode, shotIdForNode,
 } from './cv_util.js';
 import { scheduleNoteSave } from './cv_nodes.js';
 import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
@@ -40,12 +40,65 @@ const P = {
   suppressedWired: [],
   refineStage: 'idle',
   inlineBar: null,
+  shotId: '',
+  shotUnlinked: false,
+  shotManual: false,
+  autoRefine: false,
+  autoRefineTouched: false,
+  lastNotice: '',
+  inlineError: null,
+  preflight: null,
   running: false,
   quality: 'medium',
   complexity: 'medium',
   background: 'auto',
   loras: [],
+  paramOverrides: {},
 };
+
+export function parseWfExtraParams(m) {
+  if (!m || typeof m.wf_extra_params !== 'string' || !m.wf_extra_params) return [];
+  try {
+    const arr = JSON.parse(m.wf_extra_params);
+    return Array.isArray(arr) ? arr.filter(p => p && p.token) : [];
+  } catch { return []; }
+}
+
+export function wfParamDefault(p) {
+  try { return JSON.parse(p.default_raw_json); } catch { return p && p.kind === 'bool' ? false : (p && p.kind === 'num' ? 0 : ''); }
+}
+
+export function validateWfParamOverrides(specs, overrides) {
+  const out = {};
+  const ov = overrides && typeof overrides === 'object' ? overrides : {};
+  for (const p of specs || []) {
+    if (!Object.prototype.hasOwnProperty.call(ov, p.token)) continue;
+    const raw = ov[p.token];
+    const label = p.label || p.token;
+    if (p.kind === 'num') {
+      if (raw === '' || raw === null || raw === undefined || !Number.isFinite(Number(raw))) return { ok: false, error: `${label} must be a number` };
+      const n = Number(raw);
+      if (p.has_min && p.min !== '' && n < Number(p.min)) return { ok: false, error: `${label} must be at least ${p.min}` };
+      if (p.has_max && p.max !== '' && n > Number(p.max)) return { ok: false, error: `${label} must be at most ${p.max}` };
+      out[p.token] = n;
+    } else if (p.kind === 'bool') {
+      out[p.token] = typeof raw === 'string' ? raw === 'true' : !!raw;
+    } else {
+      out[p.token] = String(raw);
+    }
+  }
+  return { ok: true, value: out };
+}
+
+function isPodWfModel(id = P.model) {
+  return String(id || '').startsWith('podwf_');
+}
+
+function podLoraFamilyFor(id = P.model) {
+  if (id === 'h3-pod-image') return 'h3image';
+  if (id === 'ltx-pod-video') return 'ltx';
+  return 'h3';
+}
 
 let listenersInit = false;
 let posRaf = 0;
@@ -497,9 +550,46 @@ function isOpenAiPanel() {
   return !!(m && (m.provider === 'openai' || m.pricing_mode === 'token_image'));
 }
 
+function workflowParamsHtml(m) {
+  const specs = parseWfExtraParams(m);
+  if (!isPodWfModel() || !specs.length) return '';
+  const rows = specs.map(p => {
+    const tok = String(p.token);
+    const hasOv = Object.prototype.hasOwnProperty.call(P.paramOverrides || {}, tok);
+    const val = hasOv ? P.paramOverrides[tok] : wfParamDefault(p);
+    const label = esc(p.label || tok);
+    let ctrl = '';
+    if (p.kind === 'num') {
+      const mn = p.has_min ? ` min="${esc(p.min)}"` : '';
+      const mx = p.has_max ? ` max="${esc(p.max)}"` : '';
+      ctrl = `<input type="number" class="cs-ig-inp" step="any"${mn}${mx} value="${esc(val)}" data-ig-wf-param="${esc(tok)}" style="width:100%" />`;
+    } else if (p.kind === 'bool') {
+      const checked = val === true || val === 'true';
+      ctrl = `<input type="checkbox" data-ig-wf-param="${esc(tok)}" ${checked ? 'checked' : ''} />`;
+    } else if (p.kind === 'combo') {
+      let opts = [];
+      try { const o = JSON.parse(p.options_json || '[]'); if (Array.isArray(o)) opts = o; } catch {}
+      if (opts.length) {
+        ctrl = `<select class="cs-ig-sel" data-ig-wf-param="${esc(tok)}" style="width:100%">${opts.map(o => `<option value="${esc(o)}" ${String(val) === String(o) ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+      } else {
+        ctrl = `<input type="text" class="cs-ig-inp" value="${esc(val)}" data-ig-wf-param="${esc(tok)}" style="width:100%" />`;
+      }
+    } else {
+      ctrl = `<input type="text" class="cs-ig-inp" value="${esc(val)}" data-ig-wf-param="${esc(tok)}" style="width:100%" />`;
+    }
+    return `<label style="display:flex;flex-direction:column;gap:3px;font-size:10.5px;font-weight:600;color:#374151;min-width:0">${label}${ctrl}</label>`;
+  }).join('');
+  return `<details open style="margin:6px 0;padding:7px 8px;background:#f7f8fb;border:1px solid #e3e7f0;border-radius:8px">
+    <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:#374151">Workflow parameters</summary>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-top:7px">${rows}</div>
+  </details>`;
+}
+
 function computeRunState() {
   const m = modelInfo(P.model);
-  const promptOk = !!effectivePromptText().trim();
+  const promptless = !!(m && m.wf_has_prompt === false);
+  const promptOk = promptless || !!effectivePromptText().trim();
+  const paramCheck = isPodWfModel() ? validateWfParamOverrides(parseWfExtraParams(m), P.paramOverrides) : { ok: true };
   const hasBase = !!(P.sourceNodeId || P.anchorNodeId);
   const baseRefCount = (P.fixedBase && P.sourceNodeId) ? 1 : 0;
   const effRefs = P.refs.length + baseRefCount;
@@ -510,10 +600,12 @@ function computeRunState() {
     if (m && m.provider === 'openai') reason = 'Save your OpenAI API key in Settings to run this model';
     else if (m && m.provider === 'runpod_pod') reason = m.id === 'ltx-pod-video' ? 'Enable RunPod Pod and save RunPod + Hugging Face tokens in Settings' : 'Enable RunPod Pod and save your RunPod API key in Settings';
     else reason = m && m.provider === 'runpod' ? 'Save your RunPod API key in Settings to run this model' : 'Model unavailable — pick an available model';
+  } else if (!paramCheck.ok) {
+    disabled = true; reason = paramCheck.error;
   } else if (P.editMode) {
     if (m.provider === 'local') {
       disabled = true; reason = 'Local preview cannot edit images — choose a RunPod Edit model (add RunPod key in Settings)';
-    } else if (m.supports_edit === false || Number(m.max_identity_refs || 0) === 0) {
+    } else if (!isPodWfModel() && (m.supports_edit === false || Number(m.max_identity_refs || 0) === 0)) {
       disabled = true; reason = 'Pick an Edit model — this text-to-image model cannot edit images';
     } else if (!promptOk) {
       disabled = true; reason = 'Describe what to change first';
@@ -522,7 +614,7 @@ function computeRunState() {
     }
   } else {
     if (!promptOk) { disabled = true; reason = 'Write a prompt first'; }
-    else if (m.supports_t2i === false && effRefs === 0) { disabled = true; reason = 'Attach at least one reference image for this edit model'; }
+    else if (m.supports_t2i === false && effRefs === 0 && !isPodWfModel()) { disabled = true; reason = 'Attach at least one reference image for this edit model'; }
   }
   const [w, h] = m && m.pricing_mode === 'token_image' ? openaiSizeDimsJs(P.ratio, P.resolution) : ratioDimsForResolution(P.ratio, P.resolution);
   const micros = m ? estimateModelCostMicros(m, {
@@ -571,6 +663,94 @@ function renderRefChipsHtml() {
   return parts.join('');
 }
 
+function effectivePanelShotId() {
+  return P.shotUnlinked ? '' : (P.shotId || '');
+}
+
+function nanoBanana2Model() {
+  const m = (S.models || []).find(x => x && x.id === 'google-nano-banana-2-edit') || modelInfo('google-nano-banana-2-edit');
+  return (m && m.available) ? m : null;
+}
+
+function shotSceneLabel(sceneId) {
+  const sc = (S.sceneTiles || []).map(x => x.row || x).find(s => s.id === sceneId)
+    || CV.bundles.map(b => b.scene).find(s => s && s.id === sceneId);
+  return sc ? `Scene ${sc.scene_num}` : 'Scene';
+}
+
+function shotLinkBarHtml() {
+  const sid = effectivePanelShotId();
+  const sv = sid ? (CV.shots.get(sid) || null) : null;
+  const r = sv ? (sv.row || sv) : null;
+  const linkedTitle = sid ? (r && r.shot_number !== undefined && r.shot_number !== '' ? `Shot ${r.shot_number}` : 'Linked shot') : '';
+  const preKey = `${sid}|${P.model}|${P.refs.length}|${(P.fixedBase && P.sourceNodeId) ? 1 : 0}`;
+  const preHtml = (P.preflight && P.preflight._key === preKey && P.preflight.fits === false && P.preflight.message)
+    ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>${esc(P.preflight.message)}</span>${nanoBanana2Model() ? '<button type="button" class="cs-ig-pill-btn" data-ig-act="use-nano-banana" style="font-size:10.5px">Use Google Nano Banana 2</button>' : ''}</div>` : '';
+  const noticeHtml = P.lastNotice
+    ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;font-size:11px;display:flex;align-items:flex-start;justify-content:space-between;gap:8px"><span>${esc(P.lastNotice)}</span><button type="button" data-ig-act="dismiss-notice" title="Dismiss notice" style="border:none;background:none;color:#1e40af;cursor:pointer;font-size:14px;line-height:1">×</button></div>` : '';
+  const errHtml = P.inlineError
+    ? `<div style="margin-top:6px;padding:7px 9px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:11.5px"><div>${esc(P.inlineError.message || 'Generation failed')}</div>${P.inlineError.code === 'identity_refs_unfit' && nanoBanana2Model() ? '<button type="button" class="cs-ig-pill-btn" data-ig-act="use-nano-banana" style="margin-top:6px;font-size:11px">Use Google Nano Banana 2</button>' : ''}</div>` : '';
+  return `<div class="cs-ig-shot-link-bar" style="margin-bottom:8px;padding:7px 9px;border-radius:7px;background:#f8fafc;border:1px solid #e5e7eb">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      ${sid ? `<div style="min-width:0"><div style="font-size:11.5px;font-weight:600;color:#1f2937">${r ? `Linked to Shot ${esc(String(r.shot_number))}` : esc(linkedTitle)}</div><div style="font-size:10px;color:#6b7280">Result &amp; selected take feed Storyboard</div></div>
+        <div style="display:flex;gap:5px"><button type="button" class="cs-ig-pill-btn" data-ig-act="open-linked-shot" style="font-size:10.5px">Open shot</button><button type="button" class="cs-ig-pill-btn" data-ig-act="unlink-shot" style="font-size:10.5px">Unlink</button></div>`
+        : `<span style="font-size:10.5px;color:#6b7280">Loose generation — not linked to a shot</span><button type="button" class="cs-ig-pill-btn" data-ig-act="pick-shot-link" style="font-size:10.5px">Link to shot…</button>`}
+    </div>
+    <div id="cs-ig-preflight-host">${preHtml}</div>
+    ${noticeHtml}${errHtml}
+  </div>`;
+}
+
+let directorPrefsPromise = null;
+function ensureDirectorPrefsLoaded() {
+  if (S.directorPrefs) return Promise.resolve(S.directorPrefs);
+  if (directorPrefsPromise) return directorPrefsPromise;
+  if (!S.projectId) return Promise.resolve(null);
+  directorPrefsPromise = api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/director-prefs`)
+    .then(res => { if (!S.directorPrefs && res) S.directorPrefs = res; return S.directorPrefs || res; })
+    .catch(() => null)
+    .finally(() => { directorPrefsPromise = null; });
+  return directorPrefsPromise;
+}
+
+let preflightSeq = 0;
+let preflightTimer = null;
+function scheduleShotRefPreflight() {
+  const sid = effectivePanelShotId();
+  const refsCount = P.refs.length + ((P.fixedBase && P.sourceNodeId) ? 1 : 0);
+  const key = `${sid}|${P.model}|${refsCount}`;
+  const seq = ++preflightSeq;
+  if (preflightTimer) clearTimeout(preflightTimer);
+  if (!sid || !S.projectId) {
+    P.preflight = null;
+    const host = document.getElementById('cs-ig-preflight-host');
+    if (host) host.innerHTML = '';
+    return;
+  }
+  if (P.preflight && P.preflight._key === key) return;
+  preflightTimer = setTimeout(async () => {
+    try {
+      const res = await api('/api/v1/generations/preflight-refs', 'POST', {
+        shot_id: sid, model: P.model, kind: 'frame', refs_count: refsCount,
+        scene_id: (CV.nodes.get(P.anchorNodeId) || {}).scene_id || S.activeSceneId || '',
+      });
+      if (seq !== preflightSeq || !P.open || effectivePanelShotId() !== sid) return;
+      P.preflight = Object.assign({ _key: key }, res || {});
+      const host = document.getElementById('cs-ig-preflight-host');
+      if (host) {
+        const showBtn = res && res.fits === false && nanoBanana2Model();
+        host.innerHTML = (res && res.fits === false && res.message)
+          ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>${esc(res.message)}</span>${showBtn ? '<button type="button" class="cs-ig-pill-btn" data-ig-act="use-nano-banana" style="font-size:10.5px">Use Google Nano Banana 2</button>' : ''}</div>` : '';
+      }
+    } catch {}
+  }, 180);
+}
+
+function panelRunButtonLabel() {
+  if (!P.autoRefine) return 'Generate Image';
+  return P.refineStage === 'refined' ? 'Generate Image (2 of 2)' : 'Refine prompt (1 of 2)';
+}
+
 export function renderImagePanel(opts = {}) {
   if (!P.open) return;
   const panel = panelEl();
@@ -580,7 +760,7 @@ export function renderImagePanel(opts = {}) {
   const ae = document.activeElement;
   let focusKey = '', selStart = null, selEnd = null;
   if (keepFocus && ae && panel.contains(ae)) {
-    focusKey = ae.id || (ae.dataset && (ae.dataset.igChange || ae.dataset.igInput || ae.dataset.igAct)) || '';
+    focusKey = ae.id || (ae.dataset && (ae.dataset.igWfParam !== undefined ? `wf:${ae.dataset.igWfParam}` : (ae.dataset.igChange || ae.dataset.igInput || ae.dataset.igAct))) || '';
     if (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT') {
       try { selStart = ae.selectionStart; selEnd = ae.selectionEnd; } catch {}
     }
@@ -598,7 +778,8 @@ export function renderImagePanel(opts = {}) {
 
   const resOpts = supportedResolutions(m);
   const isOpenAi = !!(m && (m.provider === 'openai' || m.pricing_mode === 'token_image'));
-  const isPodModel = !!(m && m.provider === 'runpod_pod');
+  const isPodModel = !!(m && m.provider === 'runpod_pod' && !isPodWfModel());
+  const promptlessWf = !!(m && m.wf_has_prompt === false);
   if (P.background === 'transparent') P.format = 'png';
   const fmtOpts = isOpenAi || String((m && m.formats) || '').includes('webp')
     ? [['png', 'PNG'], ['jpeg', 'JPEG'], ['webp', 'WebP']]
@@ -608,7 +789,7 @@ export function renderImagePanel(opts = {}) {
   const oaBgOpts = [['auto', 'Auto'], ['transparent', 'Transparent (PNG)'], ['opaque', 'Opaque']];
 
   const hints = [];
-  if (maxRefs === 0) {
+  if (maxRefs === 0 && !isPodWfModel()) {
     hints.push(`<div class="cs-ig-noref-note"><span>This text-to-image model doesn't use reference images</span> <button type="button" data-ig-act="use-edit-model">Use an Edit model</button></div>`);
   }
   if (P.editMode && m && m.available && m.provider !== 'local' && m.supports_edit === false) {
@@ -630,7 +811,7 @@ export function renderImagePanel(opts = {}) {
         <select class="cs-ig-sel cs-ig-fmt" data-ig-change="format" title="Image format">
           ${fmtOpts.map(([v, l]) => `<option value="${v}" ${P.format === v ? 'selected' : ''} ${P.background === 'transparent' && v !== 'png' ? 'disabled' : ''}>${l}</option>`).join('')}
         </select>
-        <button type="button" class="cs-ig-icon-btn ${P.showGear ? 'active' : ''}" data-ig-act="gear" title="Seed & negative prompt">${icon('settings', 15)}</button>
+        <button type="button" class="cs-ig-icon-btn ${P.showGear ? 'active' : ''}" data-ig-act="gear" title="Advanced: Seed, negative prompt & 2-step refine option">${icon('settings', 15)}</button>
         <button type="button" class="cs-ig-icon-btn" data-ig-act="close" title="Close panel">${icon('x', 16)}</button>
       </div>
       ${badge ? `<div class="cs-ig-subhead"><span class="cs-ig-mode-pill">${esc(badge)}</span><span class="cs-ig-subhead-model">${m ? esc(String(m.label).replace(/\s*\(RunPod Public\)\s*/g, '')) : ''}</span></div>` : ''}
@@ -639,9 +820,11 @@ export function renderImagePanel(opts = {}) {
           ? '<span class="cs-ig-neg-off" style="font-size:11px;color:#6a6e77" title="OpenAI GPT Image 2.6 does not support seed">Seed not used by this model</span>'
           : `<label>Seed <input type="number" class="cs-ig-inp cs-ig-seed" data-ig-input="seed" value="${esc(P.seed)}" title="Seed (-1 = random)" /></label>`}
         ${m && m.supports_negative === false ? '<span class="cs-ig-neg-off" style="font-size:11px;color:#6a6e77">Negative prompt not used by this model</span>' : `<label class="cs-ig-neg-lbl">Negative <input type="text" class="cs-ig-inp cs-ig-neg" data-ig-input="negative" value="${esc(P.negativePrompt)}" placeholder="Negative prompt…" /></label>`}
+        <label style="font-size:10.5px;color:#374151;cursor:pointer" title="When enabled, first click refines the prompt and second click generates"><input type="checkbox" data-ig-change="autoRefine" ${P.autoRefine ? 'checked' : ''} /> Refine before generating (2-step)</label>
       </div>
     </div>
     <div class="cs-ig-body" data-stop-drag="1">
+      ${shotLinkBarHtml()}
       <div class="cs-ig-refs-line">
         <span class="cs-ig-refs-lbl">Reference Image(s):</span>
         <span class="cs-ig-ref-cnt" data-role="refcount">${esc(refCountLabel())}</span>
@@ -679,6 +862,8 @@ export function renderImagePanel(opts = {}) {
           <button type="button" data-ig-lora-rm="${i}" title="Remove LoRA" style="border:none;background:none;cursor:pointer;color:#6b7280;font-size:14px;line-height:1;padding:0 2px">×</button>
         </span>`).join('')}</div>` : '<div style="font-size:10.5px;color:#6b7280;margin-top:4px">Optional Civitai LoRA chain — family must match this model graph.</div>'}
       </div>` : ''}
+      ${workflowParamsHtml(m)}
+      ${promptlessWf ? '<div style="font-size:11px;color:#6b7280;margin:6px 0 2px">Prompt (not bound in this workflow — optional)</div>' : ''}
       ${linkedEdge ? `<div class="cs-ig-linked-row">${icon('link', 12)} <span>From connected text note</span> <button type="button" data-ig-act="disconnect" data-eid="${esc(linkedEdge.id)}">Disconnect</button></div>` : ''}
       <div class="cs-ig-prompt-wrap">
         <textarea id="cs-ig-prompt" class="cs-ig-prompt ${linkedEdge ? 'linked' : ''}" placeholder="${esc(placeholder)}" spellcheck="true">${esc(promptVal)}</textarea>
@@ -695,8 +880,8 @@ export function renderImagePanel(opts = {}) {
           <select class="cs-ig-sel cs-ig-count" data-ig-change="count" title="Number of images">
             ${[1, 2, 3, 4].map(n => `<option value="${n}" ${P.count === n ? 'selected' : ''}>${n}x</option>`).join('')}
           </select>
-          <button type="button" class="cs-ig-run ${rs.disabled || P.running ? 'disabled' : ''}" data-ig-act="run" ${rs.disabled || P.running ? 'disabled' : ''} title="${esc(P.running ? 'Refining prompt & generating…' : (rs.disabled ? rs.reason : 'Run image generation'))}">
-            <span class="cs-ig-run-dot"></span><span class="cs-ig-run-cost">${esc(rs.costLabel)}</span><span class="cs-ig-run-arr">↑</span>
+          <button type="button" class="cs-ig-run ${rs.disabled || P.running ? 'disabled' : ''}" data-ig-act="run" ${rs.disabled || P.running ? 'disabled' : ''} style="padding:0 12px;gap:6px" title="${esc(P.running ? (P.refineStage === 'refining' ? 'Refining prompt…' : 'Generating…') : (rs.disabled ? rs.reason : panelRunButtonLabel()))}">
+            <span class="cs-ig-run-label" style="font-size:11.5px;white-space:nowrap">${esc(panelRunButtonLabel())}</span><span class="cs-ig-run-cost" style="font-size:10.5px;opacity:.85;white-space:nowrap">${esc(rs.costLabel)}</span><span class="cs-ig-run-arr">↑</span>
           </button>
         </div>
       </div>
@@ -708,10 +893,12 @@ export function renderImagePanel(opts = {}) {
   panel.style.display = 'block';
   positionImagePanel();
   renderMentionDropdown();
+  scheduleShotRefPreflight();
 
   if (focusKey) {
     let target = null;
     if (focusKey === 'cs-ig-prompt' || focusKey === 'prompt') target = panel.querySelector('#cs-ig-prompt');
+    if (!target && focusKey.startsWith('wf:')) target = panel.querySelector(`[data-ig-wf-param="${CSS.escape(focusKey.slice(3))}"]`);
     if (!target) target = panel.querySelector(`[data-ig-change="${CSS.escape(focusKey)}"]`) || panel.querySelector(`[data-ig-input="${CSS.escape(focusKey)}"]`) || panel.querySelector(`[data-ig-act="${CSS.escape(focusKey)}"]`);
     if (target) {
       try { target.focus({ preventScroll: true }); } catch {}
@@ -735,9 +922,11 @@ function updateRunAndLintOnly() {
   if (btn) {
     btn.disabled = rs.disabled || P.running;
     btn.classList.toggle('disabled', rs.disabled || P.running);
-    btn.title = P.running ? (P.refineStage === 'refining' ? 'Refining prompt…' : 'Generating…') : (rs.disabled ? rs.reason : (P.refineStage === 'refined' ? 'Generate image' : 'Refine prompt with AI first'));
+    btn.title = P.running ? (P.refineStage === 'refining' ? 'Refining prompt…' : 'Generating…') : (rs.disabled ? rs.reason : panelRunButtonLabel());
     const c = btn.querySelector('.cs-ig-run-cost');
     if (c) c.textContent = rs.costLabel;
+    const l = btn.querySelector('.cs-ig-run-label');
+    if (l) l.textContent = panelRunButtonLabel();
   }
   const lh = panel.querySelector('.cs-ig-lint-host');
   if (lh) lh.innerHTML = lintTipsHtml(effectivePromptText());
@@ -1010,17 +1199,20 @@ async function runInlineRefineStep(rawPrompt, m) {
   updateRunAndLintOnly();
 }
 
-async function runPanelGenerate() {
+async function runPanelGenerate(opts = {}) {
   if (P.running) return;
-  if (P.refs.length > 0 && maxModelRefs() === 0) ensureRefCapableModelForRefs();
+  const isWf = isPodWfModel();
+  if (!isWf && P.refs.length > 0 && maxModelRefs() === 0) ensureRefCapableModelForRefs();
   const mPre = modelInfo(P.model);
+  const promptless = !!(mPre && mPre.wf_has_prompt === false);
 
-  if (P.refineStage !== 'refined') {
+  if (!promptless && (opts.manualRefine || (P.autoRefine && P.refineStage !== 'refined'))) {
     const ta0 = document.querySelector('#cv-imgpanel #cs-ig-prompt');
     const { note: n0 } = linkedPromptInfo(P.anchorNodeId);
     const raw = (ta0 && ta0.value.trim()) || (n0 ? noteText(n0).trim() : (P.prompt || '').trim());
     if (!raw) { toast('Write a prompt first', true); return; }
     P.running = true;
+    P.inlineError = null;
     try {
       await runInlineRefineStep(raw, mPre);
     } catch (e) {
@@ -1041,17 +1233,24 @@ async function runPanelGenerate() {
     if (!(await ensureH3ImageTermsAccepted())) return;
   }
   if (!(await ensurePodTermsForModel(P.model))) return;
-  let negForRun = (m && m.supports_negative === false) ? '' : (P.negativePrompt || '');
+  const negForRun = (m && m.supports_negative === false) ? '' : (P.negativePrompt || '');
   const fmtForRun = P.background === 'transparent' ? 'png' : P.format;
+  const shotIdForRun = effectivePanelShotId();
   const extraParams = {
     quality: P.quality || 'medium',
     complexity: P.complexity || 'medium',
     background: P.background || 'auto',
   };
-  if (m && m.provider === 'runpod_pod') {
+  if (m && m.provider === 'runpod_pod' && !isWf) {
     extraParams.loras = P.loras.map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(x => x.lora_id);
   }
+  if (isWf) {
+    const chk = validateWfParamOverrides(parseWfExtraParams(m), P.paramOverrides);
+    if (!chk.ok) { toast(chk.error, true, 4200); return; }
+    if (Object.keys(chk.value).length) extraParams.param_overrides_json = JSON.stringify(chk.value);
+  }
   P.running = true;
+  P.inlineError = null;
   P.inlineBar = { mode: 'generating', text: 'Generating image…' };
   updateRunAndLintOnly();
   updateInlineBarOnly();
@@ -1060,7 +1259,7 @@ async function runPanelGenerate() {
     const anchor = CV.nodes.get(P.anchorNodeId);
     const ta = document.querySelector('#cv-imgpanel #cs-ig-prompt');
     const prompt = (ta && ta.value.trim()) || (note ? noteText(note).trim() : (P.prompt || '').trim());
-    if (!prompt) { P.running = false; renderImagePanel({ keepFocus: true }); return; }
+    if (!prompt && !(m && m.wf_has_prompt === false)) { P.running = false; toast('Write a prompt first', true); renderImagePanel({ keepFocus: true }); return; }
     if (note) {
       try { await runBatch(note.canvas_id, [{ op: 'update', id: note.id, body: prompt }]); } catch {}
     }
@@ -1080,7 +1279,7 @@ async function runPanelGenerate() {
         const ph = await api('/api/v1/generations/placeholder', 'POST', {
           project_id: S.projectId, scene_id: (anchor && anchor.scene_id) || S.activeSceneId || '',
           canvas_id: (anchor && anchor.canvas_id) || '', model: P.model, provider: m.provider, title: 'Image',
-          aspect_ratio: P.ratio, resolution: P.resolution, format: fmtForRun,
+          aspect_ratio: P.ratio, resolution: P.resolution, format: fmtForRun, shot_id: shotIdForRun,
           ...extraParams,
         });
         gid = ph.gen_id;
@@ -1098,6 +1297,7 @@ async function runPanelGenerate() {
         }),
         edit_mode: '', style_prompt_override: P.styleOverride || '',
         source_node_id: P.sourceNodeId || '',
+        shot_id: shotIdForRun,
         ...extraParams,
       };
       if (m.supports_seed !== false && P.seed !== '' && P.seed !== null && Number(P.seed) >= 0) body.seed = Number(P.seed);
@@ -1105,8 +1305,11 @@ async function runPanelGenerate() {
     } else {
       const srcNode = P.sourceNodeId ? CV.nodes.get(P.sourceNodeId) : null;
       const sourceImgUrl = srcNode ? imageUrlForNode(srcNode) : '';
+      const linkedShotCard = shotIdForRun ? Array.from(CV.nodes.values()).find(sn => sn.kind === 'shot_card' && sn.ref_id === shotIdForRun) : null;
+      const stageEditAnchorId = linkedShotCard ? linkedShotCard.id : ((anchor && shotIdForNode(anchor) === shotIdForRun) ? anchor.id : '');
       res = await api('/api/v1/images/stage-edit', 'POST', {
         project_id: S.projectId, scene_id: (srcNode && srcNode.scene_id) || (anchor && anchor.scene_id) || S.activeSceneId || '',
+        anchor_node_id: stageEditAnchorId, shot_id: shotIdForRun,
         source_node_id: P.sourceNodeId, source_url: sourceImgUrl, edit_mode: P.editMode || 'edit',
         prompt, model: P.model, provider: m.provider,
         width: rs.w, height: rs.h, aspect_ratio: P.ratio, resolution: P.resolution, format: fmtForRun,
@@ -1115,6 +1318,10 @@ async function runPanelGenerate() {
       });
     }
 
+    if (res && res.model_switch_notice) {
+      P.lastNotice = String(res.model_switch_notice);
+      toast(P.lastNotice, false, 5600);
+    }
     if (res && res.approval_id) {
       P.inlineBar = { mode: 'warn', text: 'Staged for approval — click Approvals (bell icon in top bar) to approve and start rendering.' };
       toast('Staged for approval — open Approvals from the top bar to review', false, 4200);
@@ -1130,8 +1337,15 @@ async function runPanelGenerate() {
     scheduleGensSettle(res && res.gen_ids);
     positionImagePanel();
   } catch (e) {
-    P.inlineBar = { mode: 'warn', text: `Generation failed: ${(e && e.message) ? e.message : 'error'}` };
-    toast(e && e.message ? e.message : 'Generation failed', true, 5600);
+    const code = (e && e.code) || '';
+    if (code === 'identity_refs_unfit') {
+      P.inlineError = { code, message: (e && e.message) || 'Locked character references do not fit this model.' };
+      P.inlineBar = null;
+    } else {
+      P.inlineError = { code, message: `Generation failed: ${(e && e.message) ? e.message : 'error'}` };
+      P.inlineBar = { mode: 'warn', text: `Generation failed: ${(e && e.message) ? e.message : 'error'}` };
+      toast(e && e.message ? e.message : 'Generation failed', true, 5600);
+    }
   } finally {
     P.running = false;
     if (P.open) renderImagePanel({ keepFocus: true });
@@ -1171,7 +1385,9 @@ export function openImagePanel(opts = {}) {
   if (P.background === 'transparent') P.format = 'png';
   else if (!['png', 'jpeg', 'webp'].includes(P.format)) P.format = 'png';
   const rawLoras = Array.isArray(opts.loras) ? opts.loras : (Array.isArray(params.loras) ? params.loras : []);
-  P.loras = rawLoras.map(l => ({ lora_id: String(l.lora_id || l.id || ''), strength: Number(l.strength !== undefined ? l.strength : 1), name: l.name || '', family: l.family || '' })).filter(l => l.lora_id);
+  P.loras = isPodWfModel() ? [] : rawLoras.map(l => ({ lora_id: String(l.lora_id || l.id || ''), strength: Number(l.strength !== undefined ? l.strength : 1), name: l.name || '', family: l.family || '' })).filter(l => l.lora_id);
+  const priorPo = params.param_overrides_json ? (() => { try { const v = JSON.parse(params.param_overrides_json); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; } })() : {};
+  P.paramOverrides = isPodWfModel() ? Object.assign({}, opts.paramOverrides || {}, priorPo) : {};
   if (P.loras.length && P.loras.some(l => !l.name)) {
     const curLoras = P.loras;
     api('/api/v1/runpod-pod/loras').then(rows => {
@@ -1184,12 +1400,20 @@ export function openImagePanel(opts = {}) {
   if (!ASPECT_LIST.includes(P.ratio)) P.ratio = '16:9';
   P.count = Math.max(1, Math.min(8, Number(opts.count || 1) || 1));
   P.negativePrompt = opts.negativePrompt !== undefined ? opts.negativePrompt : (params.negative_prompt || (g && g.negative_prompt) || '');
-  P.seed = opts.seed !== undefined ? opts.seed : -1;
+  P.seed = opts.seed !== undefined ? opts.seed : (params.seed !== undefined && params.seed !== null && Number.isFinite(Number(params.seed)) && Number(params.seed) >= -1 ? Number(params.seed) : -1);
   P.styleOverride = opts.stylePromptOverride || '';
   P.showGear = false;
   P.running = false;
   P.refineStage = 'idle';
   P.inlineBar = null;
+  P.shotId = opts.shotId !== undefined ? String(opts.shotId || '') : (shotIdForNode(n) || (g && g.shot_id) || params.shot_id || '');
+  P.shotUnlinked = !!opts.unlinkShot;
+  P.shotManual = false;
+  P.autoRefine = S.directorPrefs ? S.directorPrefs.auto_refine_before_generate === true : false;
+  P.autoRefineTouched = false;
+  P.lastNotice = '';
+  P.inlineError = null;
+  P.preflight = null;
   mention = null;
 
   const { note: linkedNote } = linkedPromptInfo(n.id);
@@ -1207,9 +1431,16 @@ export function openImagePanel(opts = {}) {
   }
   P.refs = mergedRefsWithWired(P.refs);
 
+  const openedAnchorId = n.id;
   panelEl();
   renderImagePanel({ keepFocus: false });
   startPosLoop();
+  ensureDirectorPrefsLoaded().then(prefs => {
+    if (P.open && P.anchorNodeId === openedAnchorId && !P.autoRefineTouched && prefs) {
+      P.autoRefine = prefs.auto_refine_before_generate === true;
+      renderImagePanel({ keepFocus: true });
+    }
+  }).catch(() => {});
   return { close: closeImagePanel };
 }
 
@@ -1274,11 +1505,37 @@ export function initImageStudioPanel() {
       renderImagePanel({ keepFocus: false });
       return;
     }
-    if (e.target.closest('[data-inline-rerun-refine]')) { P.refineStage = 'idle'; await runPanelGenerate(); return; }
+    if (e.target.closest('[data-inline-rerun-refine]')) { P.refineStage = 'idle'; await runPanelGenerate({ manualRefine: true }); return; }
     const b = e.target.closest('[data-ig-act]');
     if (!b) return;
     const act = b.dataset.igAct;
     if (act === 'close') { closeImagePanel(); }
+    else if (act === 'open-linked-shot') {
+      const sid = effectivePanelShotId();
+      if (sid) import('./views_storyboard.js').then(m => m.openTakesModal(sid)).catch(err => toast(err.message || 'Could not open shot', true));
+    }
+    else if (act === 'unlink-shot') {
+      P.shotId = ''; P.shotUnlinked = true; P.shotManual = true; P.preflight = null;
+      renderImagePanel({ keepFocus: true });
+    }
+    else if (act === 'pick-shot-link') {
+      import('./cv_imgactions.js').then(m => {
+        if (typeof m.pickShotForProject !== 'function') { toast('Shot picker unavailable', true); return; }
+        m.pickShotForProject(async sv => {
+          const r = sv.row || sv;
+          if (!r || !r.id) return false;
+          P.shotId = r.id; P.shotUnlinked = false; P.shotManual = true; P.preflight = null;
+          renderImagePanel({ keepFocus: true });
+          return true;
+        }, { title: 'Link image panel to shot', subtitle: 'Results and selected takes from this run feed the chosen shot', currentShotId: effectivePanelShotId() });
+      }).catch(err => toast(err.message || 'Could not open shot picker', true));
+    }
+    else if (act === 'dismiss-notice') { P.lastNotice = ''; renderImagePanel({ keepFocus: true }); }
+    else if (act === 'use-nano-banana') {
+      const nb = nanoBanana2Model();
+      if (nb) { P.model = nb.id; normalizeResolution(); P.inlineError = null; P.preflight = null; renderImagePanel({ keepFocus: true }); }
+      else toast('Google Nano Banana 2 Edit is not available — check RunPod settings', true);
+    }
     else if (act === 'gear') { P.showGear = !P.showGear; renderImagePanel(); }
     else if (act === 'add-ref') { openImageRefPicker(b); }
     else if (act === 'wire-selected') {
@@ -1291,7 +1548,7 @@ export function initImageStudioPanel() {
     else if (act === 'style') { openStyleExplorer(); }
     else if (act === 'run') { await runPanelGenerate(); }
     else if (act === 'add-lora') {
-      const fam = P.model === 'h3-pod-image' ? 'h3image' : (P.model === 'ltx-pod-video' ? 'ltx' : 'h3');
+      const fam = podLoraFamilyFor(P.model);
       openLoraStackPicker(fam, P.loras, next => {
         P.loras = Array.isArray(next) ? next : [];
         if (P.open) renderImagePanel({ keepFocus: false });
@@ -1300,7 +1557,7 @@ export function initImageStudioPanel() {
     else if (act === 'open-lora-studio') { openLoraStudio({ zIndex: 1010 }); }
     else if (act === 'refine') {
       P.refineStage = 'idle';
-      await runPanelGenerate();
+      await runPanelGenerate({ manualRefine: true });
     }
     else if (act === 'disconnect') {
       const eid = b.dataset.eid;
@@ -1321,14 +1578,32 @@ export function initImageStudioPanel() {
     if (!t || !t.dataset || !P.open) return;
     const panel = document.getElementById('cv-imgpanel');
     if (!panel || !panel.contains(t)) return;
+    if (t.dataset.igWfParam !== undefined) {
+      const specs = parseWfExtraParams(modelInfo(P.model));
+      const spec = specs.find(p => String(p.token) === t.dataset.igWfParam);
+      if (spec) P.paramOverrides[spec.token] = spec.kind === 'bool' ? !!t.checked : t.value;
+      updateRunAndLintOnly();
+      return;
+    }
     const kind = t.dataset.igChange;
-    if (kind === 'model') {
+    if (kind === 'autoRefine') {
+      P.autoRefine = !!t.checked;
+      P.autoRefineTouched = true;
+      if (!P.autoRefine && P.refineStage !== 'refining') P.refineStage = 'idle';
+      renderImagePanel({ keepFocus: true });
+    } else if (kind === 'model') {
+      const prevWf = isPodWfModel();
       const m = modelInfo(t.value);
       if (m && m.available) P.model = m.id;
+      P.paramOverrides = {};
+      if (isPodWfModel()) P.loras = [];
+      else if (prevWf) P.loras = [];
+      P.inlineError = null;
+      P.preflight = null;
       normalizeResolution();
       if (P.refs.length > maxSelectableRefs() && maxModelRefs() > 0) P.refs = P.refs.slice(0, maxSelectableRefs());
-      if (m && m.provider === 'runpod_pod') {
-        const fam = P.model === 'h3-pod-image' ? 'h3image' : 'h3';
+      if (m && m.provider === 'runpod_pod' && !isPodWfModel()) {
+        const fam = podLoraFamilyFor(P.model);
         P.loras = P.loras.filter(l => !l.family || l.family === fam);
       }
       renderImagePanel({ keepFocus: true });
@@ -1358,6 +1633,13 @@ export function initImageStudioPanel() {
     if (!t || !t.dataset || !P.open) return;
     const panel = document.getElementById('cv-imgpanel');
     if (!panel || !panel.contains(t)) return;
+    if (t.dataset.igWfParam !== undefined) {
+      const specs = parseWfExtraParams(modelInfo(P.model));
+      const spec = specs.find(p => String(p.token) === t.dataset.igWfParam);
+      if (spec && spec.kind !== 'bool') P.paramOverrides[spec.token] = t.value;
+      updateRunAndLintOnly();
+      return;
+    }
     if (t.dataset.igLoraStr !== undefined) {
       const l = P.loras[Number(t.dataset.igLoraStr)];
       if (l) l.strength = Math.max(0, Math.min(2, Number(t.value) || 0));

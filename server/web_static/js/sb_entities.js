@@ -1,7 +1,7 @@
 import { api, esc, icon, toast, openModal, closeModal, mediaUrl } from './api.js';
 import { S } from './state.js';
 import { showExtMenu, showAnchoredMenu } from './ui_ext.js';
-import { stageItemsModal, defaultModelId, modelOptionsHtml } from './sb_stage.js';
+import { stageItemsModal, defaultModelId, modelOptionsHtml, ensureModelsLoaded } from './sb_stage.js';
 
 function bundleChars() { return (S.bundle && S.bundle.characters) || []; }
 function bundleLocs() { return (S.bundle && S.bundle.locations) || []; }
@@ -317,7 +317,40 @@ export function bindEntityBars(root, handlers) {
   if (mrBtn) mrBtn.addEventListener('click', () => openMakeReferencesModal(handlers.onChanged || handlers.onEntitiesChanged));
 }
 
-export function openMakeReferencesModal(onDone) {
+function bestSheetModel(hasRefs) {
+  const all = (S.models || []).filter(m => m && m.kind === 'frame');
+  if (hasRefs) {
+    const editPool = all.filter(m => m.available && m.provider !== 'local' && Number(m.max_identity_refs || 0) >= 1 && !String(m.id).startsWith('podwf_'));
+    const pref = ['google-nano-banana-2-edit', 'nano-banana-pro-edit', 'seedream-v4-edit', 'qwen-image-edit-2511', 'minimax-h3-image', 'gpt-image-2.6-flare'];
+    for (const id of pref) {
+      const hit = editPool.find(m => m.id === id);
+      if (hit) return { model: hit.id, provider: hit.provider };
+    }
+    if (editPool.length) return { model: editPool[0].id, provider: editPool[0].provider };
+    const fb = defaultModelId('frame');
+    const fm = all.find(m => m.id === fb) || all[0];
+    return { model: fm ? fm.id : 'studio_concept', provider: fm ? fm.provider : 'local' };
+  }
+  const t2iPool = all.filter(m => m.available && m.provider !== 'local' && Number(m.max_identity_refs || 0) === 0);
+  const prefT2i = ['black-forest-labs-flux-1-schnell', 'flux-1-schnell', 'seedream-v4-t2i', 'z-image-turbo', 'qwen-image-t2i', 'p-image-t2i'];
+  for (const id of prefT2i) {
+    const hit = t2iPool.find(m => m.id === id);
+    if (hit) return { model: hit.id, provider: hit.provider };
+  }
+  if (t2iPool.length) return { model: t2iPool[0].id, provider: t2iPool[0].provider };
+  const cloudAny = all.filter(m => m.available && m.provider !== 'local');
+  if (cloudAny.length) {
+    const defCloud = cloudAny.find(m => m.id === defaultModelId('frame'));
+    if (defCloud) return { model: defCloud.id, provider: defCloud.provider };
+    return { model: cloudAny[0].id, provider: cloudAny[0].provider };
+  }
+  const defId = defaultModelId('frame');
+  const dm = all.find(m => m.id === defId);
+  return { model: dm ? dm.id : 'studio_concept', provider: dm ? dm.provider : 'local' };
+}
+
+export async function openMakeReferencesModal(onDone) {
+  await ensureModelsLoaded();
   const scenes = sceneRows();
   const defSceneId = sceneIdForRefs();
   const sc = activeSceneRow();
@@ -325,7 +358,9 @@ export function openMakeReferencesModal(onDone) {
   if (!['day', 'night', 'dusk', 'dawn'].some(t => tod.includes(t))) tod = 'day';
   else tod = ['day', 'night', 'dusk', 'dawn'].find(t => tod.includes(t));
 
-  let modelId = defaultModelId('frame');
+  const initialEditPick = bestSheetModel(true);
+  let modelId = initialEditPick.model || defaultModelId('frame');
+  let modelTouched = false;
   let anglePresets = new Set();
   const angleDefs = [
     { deg: 0, code: 'angle_0', label: '0°' },
@@ -344,8 +379,8 @@ export function openMakeReferencesModal(onDone) {
       const k2 = `fc:${c.id}`;
       if (!(k1 in checkedMap)) checkedMap[k1] = true;
       if (!(k2 in checkedMap)) checkedMap[k2] = !c.face_path;
-      rows.push({ key: k1, group: 'Characters', kind: 'character_sheet', target_id: c.id, label: `${c.name} · 3-view turnaround`, hint: 'Front / side / three-quarter', checked: checkedMap[k1], thumb: c.face_path || c.sheet_path || '', prompt: manualPrompts[k1] || '' });
-      rows.push({ key: k2, group: 'Characters', kind: 'face_closeup', target_id: c.id, label: `${c.name} · face close-up`, hint: 'Neutral portrait close-up', checked: checkedMap[k2], thumb: c.face_path || '', prompt: manualPrompts[k2] || '' });
+      rows.push({ key: k1, group: 'Characters', kind: 'character_sheet', target_id: c.id, label: `${c.name} · 3-view turnaround`, hint: c.face_path ? 'Uses face ref' : 'Front / side / three-quarter', checked: checkedMap[k1], thumb: c.face_path || c.sheet_path || '', prompt: manualPrompts[k1] || '' });
+      rows.push({ key: k2, group: 'Characters', kind: 'face_closeup', target_id: c.id, label: `${c.name} · face close-up`, hint: c.face_path ? 'Refines locked face' : 'Initial portrait (text)', checked: checkedMap[k2], thumb: c.face_path || '', prompt: manualPrompts[k2] || '' });
       const k3 = `ex:${c.id}`;
       if (!(k3 in checkedMap)) checkedMap[k3] = false;
       rows.push({ key: k3, group: 'Characters', kind: 'expression_sheet', target_id: c.id, label: `${c.name} · expression sheet`, hint: '6 emotion portraits grid', checked: checkedMap[k3], thumb: c.face_path || '', prompt: manualPrompts[k3] || '' });
@@ -370,6 +405,7 @@ export function openMakeReferencesModal(onDone) {
 
   openModal('Make references', `
     <div class="muted" style="font-size:12px;line-height:1.5">Stage turnaround sheets, clean location plates and prop sheets as reference nodes on a scene canvas. Leave a prompt blank to use the built-in film reference spec.</div>
+    <div id="sb-mr-smart-note" style="margin-top:10px;padding:8px 11px;border-radius:8px;background:#f4f7fb;border:1px solid #dde6f2;color:#334155;font-size:11.5px;line-height:1.45"></div>
     <div style="display:grid;grid-template-columns:1.25fr 1fr 0.8fr;gap:12px;margin-top:12px">
       <div><label class="field-label"><span>Frame model</span></label><select class="sel" id="sb-mr-model" style="width:100%">${modelOptionsHtml('frame', modelId)}</select></div>
       <div><label class="field-label"><span>Place on scene canvas</span></label><select class="sel" id="sb-mr-scene" style="width:100%">${scenes.map(s => `<option value="${esc(s.id)}" ${s.id === defSceneId ? 'selected' : ''}>Sc ${esc(String(s.scene_num || ''))} · ${esc((s.heading || s.location_name || '').slice(0, 42))}</option>`).join('')}</select></div>
@@ -428,6 +464,27 @@ export function openMakeReferencesModal(onDone) {
       el.addEventListener('input', updateCost);
     });
     updateCost();
+    updateSmartNote();
+  };
+
+  const updateSmartNote = () => {
+    const el = scope.querySelector('#sb-mr-smart-note');
+    if (!el) return;
+    const editSel = bestSheetModel(true);
+    const t2iSel = bestSheetModel(false);
+    const editM = (S.models || []).find(x => x.id === editSel.model);
+    const t2iM = (S.models || []).find(x => x.id === t2iSel.model);
+    const hasFaces = bundleChars().some(c => c.face_path);
+    const localOnly = !((S.models || []).some(m => m.kind === 'frame' && m.available && m.provider !== 'local'));
+    if (localOnly) {
+      el.textContent = 'Local concept painter draws generic shapes and ignores face refs. Add a cloud image API key in Settings for photoreal face-locked sheets.';
+    } else if (modelTouched) {
+      el.textContent = `Manual model override active — the selected model applies to every staged row. Default smart pairing uses ${(editM && editM.label) || editSel.model} with attached face refs and ${(t2iM && t2iM.label) || t2iSel.model} for text-only first faces.`;
+    } else {
+      el.textContent = hasFaces
+        ? `Smart defaults: sheets & existing-face portraits attach the character's face ref and run on ${(editM && editM.label) || editSel.model}; first-time face close-ups without a face ref run text-to-image on ${(t2iM && t2iM.label) || t2iSel.model}.`
+        : `Smart defaults: no saved face refs yet, so first face close-ups use ${(t2iM && t2iM.label) || t2iSel.model} from text and turnaround sheets run on ${(editM && editM.label) || editSel.model}. Once a face ref is set it auto-attaches.`;
+    }
   };
 
   const updateCost = () => {
@@ -450,7 +507,7 @@ export function openMakeReferencesModal(onDone) {
       renderList();
     });
   });
-  scope.querySelector('#sb-mr-model').addEventListener('change', updateCost);
+  scope.querySelector('#sb-mr-model').addEventListener('change', () => { modelTouched = true; updateCost(); updateSmartNote(); });
   scope.querySelector('#sb-mr-tod').addEventListener('change', (e) => {
     syncFromDom();
     tod = e.target.value;
@@ -461,15 +518,26 @@ export function openMakeReferencesModal(onDone) {
     syncFromDom();
     const rows = buildRows().filter(r => checkedMap[r.key]);
     if (!rows.length) return;
-    const m = (S.models || []).find(x => x.id === scope.querySelector('#sb-mr-model').value);
+    const chosenM = (S.models || []).find(x => x.id === scope.querySelector('#sb-mr-model').value);
     const sceneId = scope.querySelector('#sb-mr-scene').value || defSceneId;
-    const items = rows.map(r => ({
-      kind: r.kind, target_id: r.target_id, prompt: (manualPrompts[r.key] || '').trim(),
-      shot_id: '', scene_id: sceneId, place_node: true,
-      model: m ? m.id : 'studio_concept', provider: m ? m.provider : 'local',
-      angle_deg: r.angle_deg || 0, angle_code: r.angle_code || '',
-      time_of_day: (r.kind === 'clean_plate' || r.kind === 'plate_angle') ? tod : '',
-    }));
+    const items = rows.map(r => {
+      const c = r.group === 'Characters' ? bundleChars().find(x => x.id === r.target_id) : null;
+      const attachFace = !!(c && c.face_path && (r.kind === 'character_sheet' || r.kind === 'face_closeup' || r.kind === 'expression_sheet'));
+      let m = chosenM;
+      if (!modelTouched && r.group === 'Characters') {
+        const pick = bestSheetModel(attachFace);
+        m = (S.models || []).find(x => x.id === pick.model) || chosenM;
+      }
+      const it = {
+        kind: r.kind, target_id: r.target_id, prompt: (manualPrompts[r.key] || '').trim(),
+        shot_id: '', scene_id: sceneId, place_node: true,
+        model: m ? m.id : 'studio_concept', provider: m ? m.provider : 'local',
+        angle_deg: r.angle_deg || 0, angle_code: r.angle_code || '',
+        time_of_day: (r.kind === 'clean_plate' || r.kind === 'plate_angle') ? tod : '',
+      };
+      if (attachFace) it.refs = [{ path: c.face_path, role: 'face', kind: 'image', label: `${c.name} (face)` }];
+      return it;
+    });
     closeModal();
     await stageItemsModal(items, 'Make references', { direct: true });
     if (onDone) onDone();

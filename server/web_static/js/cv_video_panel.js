@@ -6,7 +6,7 @@ import { ensurePodTermsForModel } from './prompt_refine_ui.js';
 import { openLoraStackPicker } from './lora_picker.js';
 import {
   CV, takeForNode, genForNode, modelInfo, imageUrlForNode, resolveVideoSrc,
-  resolveAudioInfo, nodePrompt, nodeDisplayTitle, nodeDims, runBatch, isCanvasSurfaceTab,
+  resolveAudioInfo, nodePrompt, nodeDisplayTitle, nodeDims, runBatch, isCanvasSurfaceTab, shotIdForNode, toLocalNodeXY,
 } from './cv_util.js';
 
 const LS_MODE_KEY = 'flick_video_panel_mode';
@@ -104,7 +104,7 @@ export function videoDimsFor(modelId, aspect = '16:9', resolution = 'preview', q
   if (aspect === '1:1') return [960, 960];
   if (aspect === '21:9') return [1280, 544];
   if (aspect === '4:3') return [1024, 768];
-  return [1280, 720];
+  return String(modelId || '').startsWith('podwf_') ? [1280, 736] : [1280, 720];
 }
 
 function durationInfoFor(modelId, seconds) {
@@ -269,16 +269,78 @@ function maxAudRefsFor(m) {
   return Number(m.max_audio_refs) || 0;
 }
 
+export function podWfInTab(m, mode) {
+  if (!m || !String(m.id || '').startsWith('podwf_')) return true;
+  const mv = Number(m.max_video_refs || 0), ma = Number(m.max_audio_refs || 0);
+  if (mode === 'omni') {
+    return mv > 0 || ma > 0 || !!m.supports_motion_ref || !!m.supports_video_edit || m.wf_capability === 'motion_ref' || m.wf_capability === 'edit_video';
+  }
+  return mv === 0 && ma === 0;
+}
+
+export function validateVideoParamOverrides(specs, overrides) {
+  const out = {};
+  const ov = overrides && typeof overrides === 'object' ? overrides : {};
+  const list = Array.isArray(specs) ? specs : [];
+  for (const [tok, raw] of Object.entries(ov)) {
+    const p = list.find(s => s && String(s.token) === tok);
+    if (p) {
+      const label = p.label || tok;
+      if (p.kind === 'num') {
+        if (raw === '' || raw === null || raw === undefined || !Number.isFinite(Number(raw))) return { ok: false, error: `${label} must be a number` };
+        const n = Number(raw);
+        if (p.has_min !== undefined ? !!p.has_min : (p.min !== undefined && p.min !== null && p.min !== '')) {
+          if (n < Number(p.min)) return { ok: false, error: `${label} must be at least ${p.min}` };
+        }
+        if (p.has_max !== undefined ? !!p.has_max : (p.max !== undefined && p.max !== null && p.max !== '')) {
+          if (n > Number(p.max)) return { ok: false, error: `${label} must be at most ${p.max}` };
+        }
+        out[tok] = n;
+      } else if (p.kind === 'bool') {
+        out[tok] = typeof raw === 'string' ? raw === 'true' : !!raw;
+      } else {
+        out[tok] = String(raw);
+      }
+    } else {
+      out[tok] = raw;
+    }
+  }
+  return { ok: true, value: out };
+}
+
+let videoLoraNames = {};
+let videoLoraNamesPromise = null;
+function loadVideoLoraNames() {
+  if (videoLoraNamesPromise) return videoLoraNamesPromise;
+  videoLoraNamesPromise = api('/api/v1/runpod-pod/loras').then(rows => {
+    const arr = Array.isArray(rows) ? rows : ((rows && rows.items) || []);
+    const map = {};
+    for (const r of arr) if (r && r.id) map[r.id] = r.name || r.file_name || r.id;
+    videoLoraNames = map;
+    return map;
+  }).catch(() => videoLoraNames).finally(() => { videoLoraNamesPromise = null; });
+  return videoLoraNamesPromise;
+}
+
+function wfSpecsForModel(m, row) {
+  if (m && typeof m.wf_extra_params === 'string' && m.wf_extra_params) {
+    const a = safeParse(m.wf_extra_params, []);
+    if (Array.isArray(a) && a.length) return a;
+  }
+  const b = row ? safeParse(row.extra_params_json, []) : [];
+  return Array.isArray(b) ? b : [];
+}
+
 function isOmniCapableModel(m) {
   if (!m || m.kind !== 'video') return false;
   if (m.id === 'h3-pod-ref-video') return true;
-  if (m.id.startsWith('podwf_')) return maxImgRefsFor(m) > 0 || maxVidRefsFor(m) > 0 || maxAudRefsFor(m) > 0;
+  if (m.id.startsWith('podwf_')) return podWfInTab(m, 'omni');
   return false;
 }
 
 function defaultStepsFor(modelId) {
   if (modelId === 'h3-pod-video-fast') return 4;
-  if (modelId === 'ltx-pod-video') return 9;
+  if (modelId === 'ltx-pod-video') return 8;
   if (modelId === 'h3-pod-video' || modelId === 'h3-pod-ref-video') return 8;
   return 0;
 }
@@ -652,6 +714,21 @@ function pickAutoModel(st) {
   return (S.models || []).find(m => m.kind === 'video' && m.available) || null;
 }
 
+function shotIdFromVideoContext(opts, srcNode) {
+  if (opts.unlinkShot) return '';
+  if (opts.shotId !== undefined) return String(opts.shotId || '');
+  const fromNode = shotIdForNode(srcNode);
+  if (fromNode) return fromNode;
+  const anchorNode = opts.anchorNodeId ? (CV.nodes.get(opts.anchorNodeId) || null) : null;
+  const fromAnchor = shotIdForNode(anchorNode);
+  if (fromAnchor) return fromAnchor;
+  const stTake = opts.sourceTakeId && CV.takes.get(opts.sourceTakeId);
+  if (stTake && stTake.shot_id) return stTake.shot_id;
+  const startTid = opts.startFrame && opts.startFrame.takeId;
+  const startTake = startTid && CV.takes.get(startTid);
+  return (startTake && startTake.shot_id) || '';
+}
+
 function createPanelState(opts = {}) {
   const srcNode = opts.sourceNode || null;
   const srcTake = srcNode ? takeForNode(srcNode) : null;
@@ -701,6 +778,8 @@ function createPanelState(opts = {}) {
     videoAction: videoAction || (mode === 'omni' ? 'omni' : 'frame_to_video'),
     sourceNodeId: opts.sourceNodeId !== undefined ? opts.sourceNodeId : (srcNode ? srcNode.id : ''),
     sourceTakeId: opts.sourceTakeId || '',
+    shotId: shotIdFromVideoContext(opts, srcNode),
+    shotUnlinked: !!opts.unlinkShot,
     sourceIsAudio: srcIsAudio,
     sceneId: opts.sceneId || (srcNode && srcNode.scene_id) || S.activeSceneId || '',
     canvasId: opts.canvasId || (srcNode && srcNode.canvas_id) || '',
@@ -758,6 +837,7 @@ function normalizeStateForModel(st, m, isInit = false) {
   }
   if (m.supports_seed === false) st.seed = -1;
   if (m.supports_negative === false) st.negativePrompt = '';
+  if (m.id.startsWith('podwf_')) st.loras = [];
 }
 
 function stateFromExistingGen(g, node, opts = {}) {
@@ -852,6 +932,8 @@ function stateFromExistingGen(g, node, opts = {}) {
     sourceTakeId: p.source_take_id || '',
     sceneId: g.scene_id || (node && node.scene_id) || '',
     canvasId: node ? node.canvas_id : '',
+    shotId: opts.unlinkShot ? '' : (opts.shotId !== undefined ? String(opts.shotId || '') : (p.shot_id || g.shot_id || shotIdForNode(node) || shotIdForNode(opts.fallbackSourceNode) || '')),
+    shotUnlinked: !!opts.unlinkShot,
     genId: g.id,
     placeholderNodeId: phNodeId,
     anchorNodeId: phNodeId,
@@ -869,6 +951,9 @@ function effectiveModel(st) {
 
 function modelOptionReason(m, st) {
   if (!m || m.kind !== 'video') return 'Not a video model';
+  if (m.id.startsWith('podwf_') && !podWfInTab(m, st.mode)) {
+    return st.mode === 'omni' ? 'Frame to Video workflow — use Frame to Video tab' : 'Omni Reference workflow — switch to Omni Reference tab';
+  }
   if (!m.available) return modelUnavailReason(m);
   if (st.modelId !== 'auto') {
     if (st.mode === 'omni') {
@@ -911,11 +996,13 @@ function computeRunState(st, promptText) {
     } else if (m.id.startsWith('podwf_')) {
       const wfCapImg = maxImgRefsFor(m), wfCapVid = maxVidRefsFor(m), wfCapAud = maxAudRefsFor(m);
       if (wfCapImg > 0 && st.imageRefs.length + (st.startFrame ? 1 : 0) > wfCapImg) { disabled = true; reason = `Workflow accepts at most ${wfCapImg} image input(s)`; }
+      const pv = validateVideoParamOverrides(safeParse(m.wf_extra_params, []), st.paramOverrides);
+      if (pv.ok === false) { disabled = true; reason = pv.error; }
     }
     if (!disabled) {
       const pt = String(promptText !== undefined ? promptText : st.prompt || '').trim();
       const activeRefCount = st.mode === 'omni' ? (st.imageRefs.length + st.videoRefs.length + st.audioRefs.length) : (st.startFrame ? 1 : 0);
-      if (!pt && activeRefCount === 0 && m.provider !== 'local') {
+      if (!pt && activeRefCount === 0 && m.provider !== 'local' && m.wf_has_prompt !== false) {
         disabled = true; reason = 'Write a motion prompt first (or attach a Start Frame / reference)';
       }
     }
@@ -1115,7 +1202,7 @@ function buildStageRefs(st, m) {
   const out = [];
   const pushR = (it, role, kind) => {
     if (!it) return;
-    out.push({ node_id: it.nodeId || '', path: it.path || '', role: role || 'reference', kind: kind || it.kind || 'image' });
+    out.push({ node_id: it.nodeId || '', path: it.path || '', role: role || 'reference', kind: kind || it.kind || 'image', label: (it && (it.label || it.title || it.name)) || '' });
   };
   if (st.mode === 'omni' || (m && isOmniCapableModel(m) && (st.imageRefs.length || st.videoRefs.length || st.audioRefs.length))) {
     for (const r of st.imageRefs) pushR(r, 'reference', 'image');
@@ -1230,7 +1317,7 @@ function renderResolutionOptions(st, m) {
     opts.push(`<option value="preview" selected>Wan size (${w} × ${h})</option>`);
   } else if (m) {
     const rOpts = resolutionsForModel(m);
-    const list = rOpts.length ? rOpts : [{ key: 'preview', label: 'Preview' }];
+    const list = rOpts.length ? rOpts : [{ key: 'preview', label: m.id.startsWith('podwf_') ? 'Workflow size' : 'Preview' }];
     for (const r of list) {
       let lbl = r.label || r.key;
       if (m.id === 'ltx-pod-video') {
@@ -1449,6 +1536,23 @@ function renderCraftHtml(st) {
   </div>`;
 }
 
+function videoShotChipHtml(st) {
+  const sid = st && !st.shotUnlinked ? (st.shotId || '') : '';
+  if (!sid) return '';
+  const sv = CV.shots.get(sid) || null;
+  const r = sv ? (sv.row || sv) : null;
+  const label = r && r.shot_number !== undefined && r.shot_number !== '' ? `Shot ${r.shot_number}` : 'Shot';
+  return `<div style="display:flex;justify-content:flex-start;padding:4px 12px 0;background:#ffffff" data-stop-drag="1"><span style="display:inline-flex;align-items:center;gap:6px;font-size:10.5px;font-weight:600;padding:3px 8px;border-radius:999px;background:#eff6ff;color:#1e40af;border:1px solid #bfdbfe">For ${esc(label)} — uses locked frame / refs<button type="button" data-vp-act="unlink-video-shot" title="Unlink shot for this run" style="border:none;background:none;color:#1e40af;cursor:pointer;font-size:13px;line-height:1;padding:0 1px">×</button></span></div>`;
+}
+
+function syncVideoShotChip(inst) {
+  if (!inst || inst.destroyed || !inst.rootEl) return;
+  const host = inst.rootEl.querySelector('[data-vp-shot-chip-host]');
+  if (!host) return;
+  const html = videoShotChipHtml(inst.st);
+  if (host._chipHtml !== html) { host.innerHTML = html; host._chipHtml = html; }
+}
+
 function renderPanelHtml(inst) {
   const st = inst.st;
   const m = effectiveModel(st);
@@ -1505,6 +1609,7 @@ function renderPanelHtml(inst) {
         ${!inst.ctx.modal ? `<button type="button" class="vp-icon-btn" data-vp-act="close" title="Close panel (staged placeholder stays on canvas)">×</button>` : ''}
       </div>
     </div>
+    <div data-vp-shot-chip-host>${videoShotChipHtml(st)}</div>
     <div class="vp-panel-body">
       <div class="vp-seg" role="tablist">
         <button type="button" class="vp-seg-btn ${st.mode === 'frame' ? 'active' : ''}" data-vp-act="mode-frame" ${frameTabDisabled ? 'disabled' : ''} title="${frameTabDisabled ? esc('Frame to Video takes images only — disconnect video/audio references or switch to Omni Reference') : 'Frame to Video (Start / optional End frame)'}">Frame to Video</button>
@@ -1531,7 +1636,7 @@ function renderPanelHtml(inst) {
         ${selField('duration', durData.html)}
         ${speakerBtnHtml}
         <button type="button" class="vp-pill-icon ${st.popoverOpen ? 'active' : ''}" data-vp-act="toggle-popover" title="Seed, steps, negative prompt & advanced settings">${slidersSvg(14)}</button>
-        ${m && m.provider === 'runpod_pod' ? `<button type="button" class="vp-pill-icon" data-vp-act="pick-loras" title="Pod LoRA stack">${icon('layers', 12)}<span style="font-size:10.5px">LoRA${st.loras.length ? ` ${st.loras.length}` : ''}</span></button>` : ''}
+        ${m && m.provider === 'runpod_pod' && !m.id.startsWith('podwf_') ? `<button type="button" class="vp-pill-icon" data-vp-act="pick-loras" title="Pod LoRA stack">${icon('layers', 12)}<span style="font-size:10.5px">LoRA${st.loras.length ? ` ${st.loras.length}` : ''}</span></button>` : ''}
       </div>
       <div class="vp-muted" data-vp-dur-hint data-full-hint="${esc(durData.hint)}" title="${esc(durData.hint)}" style="font-size:10.5px;margin-top:4px">${esc(durData.shortHint)}</div>
       ${orangeNote ? `<div class="vp-note-orange" title="Model snaps dimensions to 32-grid megapixel targets">${esc(orangeNote)}</div>` : ''}
@@ -1689,6 +1794,7 @@ function renderPanel(inst, opts = {}) {
 function refreshLiveStrips(inst) {
   if (!inst || inst.destroyed || !inst.rootEl) return;
   const st = inst.st;
+  syncVideoShotChip(inst);
   const rs = computeRunState(st, st.prompt);
   const labels = runCostLabels(rs);
   const mainEl = inst.rootEl.querySelector('[data-vp-run-main]');
@@ -1799,9 +1905,9 @@ function renderPopover(inst) {
     } else {
       parts.push('<div class="vp-muted" style="margin-bottom:8px">Local motion preview is deterministic (no seed control).</div>');
     }
-    if (m.provider === 'runpod_pod') {
-      const chips = m.id === 'ltx-pod-video' ? [8, 9, 12, 16] : [4, 8, 12, 16];
-      parts.push(`<div class="vp-field-row"><div class="vp-field-lbl"><span>Steps</span><span class="vp-muted" style="font-weight:400;font-size:10px">${m.id === 'h3-pod-video-fast' ? 'Fast default 4' : m.id.startsWith('h3-pod') ? 'H3 default 8' : 'LTX default 9'}</span></div>
+    if (m.provider === 'runpod_pod' && !m.id.startsWith('podwf_')) {
+      const chips = m.id === 'ltx-pod-video' ? [8, 12, 16, 20] : [4, 8, 12, 16];
+      parts.push(`<div class="vp-field-row"><div class="vp-field-lbl"><span>Steps</span><span class="vp-muted" style="font-weight:400;font-size:10px">${m.id === 'h3-pod-video-fast' ? 'Fast default 4' : m.id.startsWith('h3-pod') ? 'H3 default 8' : 'LTX default 8'}</span></div>
         <input type="number" class="vp-input" style="width:100%" data-vp-input="steps" value="${st.steps || defaultStepsFor(m.id)}" min="1" max="32" step="1" />
         <div class="vp-chip-row">${chips.map(n => `<button type="button" class="vp-chip-opt ${Number(st.steps) === n ? 'active' : ''}" data-steps-chip="${n}">${n}</button>`).join('')}</div></div>`);
     }
@@ -1817,8 +1923,14 @@ function renderPopover(inst) {
         </select>
         <div class="vp-note-orange" style="margin-top:6px">${st.refImageSize === 'max' ? 'Warning: max is much slower — reference images are encoded at full size.' : 'max is much slower; keep match unless fine reference detail is lost.'}</div></div>`);
     }
-    if (m.provider === 'runpod_pod' && st.loras.length) {
-      parts.push(`<div class="vp-field-row"><div class="vp-field-lbl"><span>LoRA stack</span></div><div class="vp-muted">${st.loras.map(l => esc(l.lora_id)).join(', ')}</div></div>`);
+    if (m.provider === 'runpod_pod' && !m.id.startsWith('podwf_') && st.loras.length) {
+      loadVideoLoraNames();
+      parts.push(`<div class="vp-field-row"><div class="vp-field-lbl"><span>LoRA stack</span><button type="button" class="vp-link-btn" data-vp-pop-lora-edit="1">Edit stack</button></div>
+        ${st.loras.map(l => `<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
+          <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px" title="${esc(l.lora_id)}">${esc(videoLoraNames[l.lora_id] || l.lora_id)}</span>
+          <input type="number" class="vp-input" style="width:72px;padding:3px 6px;font-size:11px" data-vl-strength="${esc(l.lora_id)}" min="-2" max="2" step="0.05" value="${esc(l.strength)}" title="LoRA strength (-2 to 2)" />
+          <button type="button" class="vp-icon-btn" data-vl-rm="${esc(l.lora_id)}" title="Remove LoRA" style="min-width:24px">×</button>
+        </div>`).join('')}</div>`);
     }
     if (m.id.startsWith('podwf_')) {
       parts.push(`<div class="vp-field-row"><div class="vp-field-lbl"><span>Workflow parameters</span></div><div data-pop-wfparams><div class="vp-muted">Loading workflow parameters…</div></div></div>`);
@@ -1861,11 +1973,38 @@ function renderPopover(inst) {
       const k = el.dataset.vpInput;
       if (k === 'negative') st.negativePrompt = el.value;
       else if (k === 'seed') st.seed = el.value.trim() === '' ? -1 : Math.max(0, Number(el.value) || 0);
-      else if (k === 'steps') st.steps = clampNum(Number(el.value) || 0, 0, 64);
+      else if (k === 'steps') st.steps = clampNum(Number(el.value) || 1, 1, 32);
       refreshLiveStrips(inst);
       schedulePatch(inst);
     });
   });
+  pop.querySelectorAll('[data-vl-strength]').forEach(el => {
+    el.addEventListener('input', () => {
+      const it = st.loras.find(l => l.lora_id === el.dataset.vlStrength);
+      if (it) {
+        it.strength = clampNum(Number(el.value) || 0, -2, 2);
+        schedulePatch(inst);
+      }
+    });
+  });
+  pop.querySelectorAll('[data-vl-rm]').forEach(b => {
+    b.onclick = () => {
+      st.loras = st.loras.filter(l => l.lora_id !== b.dataset.vlRm);
+      schedulePatch(inst);
+      renderPanel(inst, { restoreFocus: false });
+      renderPopover(inst);
+    };
+  });
+  const loraEditBtn = pop.querySelector('[data-vp-pop-lora-edit]');
+  if (loraEditBtn) loraEditBtn.onclick = () => {
+    const fam = m.id === 'ltx-pod-video' ? 'ltx' : 'h3';
+    openLoraStackPicker(fam, st.loras, clean => {
+      st.loras = (clean || []).map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(l => l.lora_id);
+      schedulePatch(inst);
+      if (!inst.destroyed) renderPanel(inst, { restoreFocus: false });
+      if (inst.popEl && inst.popEl.isConnected) renderPopover(inst);
+    }, { zIndex: 1320 });
+  };
   const risSel = pop.querySelector('[data-vp-sel-input="ref_image_size"]');
   if (risSel) risSel.onchange = () => {
     st.refImageSize = risSel.value === 'max' ? 'max' : 'match';
@@ -1882,33 +2021,48 @@ async function loadWfParamsInto(inst, modelId, popEl) {
   const box = popEl.querySelector('[data-pop-wfparams]');
   if (!box) return;
   if (!row) { box.innerHTML = '<div class="vp-muted">Workflow definition not found — re-import or check Pod Workflows.</div>'; return; }
-  const extras = safeParse(row.extra_params_json, []);
+  const extras = wfSpecsForModel(modelInfo(modelId), row);
   if (!Array.isArray(extras) || !extras.length) { box.innerHTML = '<div class="vp-muted">This workflow exposes no extra parameters.</div>'; return; }
   box.innerHTML = extras.map(p => {
     const token = String(p.token || '');
     if (!token) return '';
-    if (inst.st.paramOverrides[token] === undefined) {
-      let dv = safeParse(p.default_raw_json, p.kind === 'num' ? 0 : '');
-      if (p.kind === 'num') dv = Number(dv) || 0; else dv = String(dv === null || dv === undefined ? '' : dv);
-      inst.st.paramOverrides[token] = dv;
+    const hasOv = Object.prototype.hasOwnProperty.call(inst.st.paramOverrides, token);
+    const dvRaw = safeParse(p.default_raw_json, p.kind === 'num' ? 0 : (p.kind === 'bool' ? false : ''));
+    const val = hasOv ? inst.st.paramOverrides[token] : dvRaw;
+    const minAttr = p.has_min && p.min !== undefined && p.min !== null ? `min="${Number(p.min)}"` : '';
+    const maxAttr = p.has_max && p.max !== undefined && p.max !== null ? `max="${Number(p.max)}"` : '';
+    let ctrl = '';
+    if (p.kind === 'num') {
+      ctrl = `<input type="number" step="any" class="vp-input" style="width:100%" data-param-token="${esc(token)}" data-param-kind="num" ${minAttr} ${maxAttr} value="${esc(val === undefined || val === null ? '' : String(val))}" />`;
+    } else if (p.kind === 'bool') {
+      const checked = val === true || val === 'true';
+      ctrl = `<input type="checkbox" data-param-token="${esc(token)}" data-param-kind="bool" ${checked ? 'checked' : ''} />`;
+    } else if (p.kind === 'combo') {
+      const opts = safeParse(p.options_json, []);
+      if (Array.isArray(opts) && opts.length) {
+        ctrl = `<select class="vp-select" style="width:100%" data-param-token="${esc(token)}" data-param-kind="combo">${opts.map(o => `<option value="${esc(o)}" ${String(val) === String(o) ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
+      } else {
+        ctrl = `<input type="text" class="vp-input" style="width:100%" data-param-token="${esc(token)}" data-param-kind="str" value="${esc(val === undefined || val === null ? '' : String(val))}" />`;
+      }
+    } else {
+      ctrl = `<input type="text" class="vp-input" style="width:100%" data-param-token="${esc(token)}" data-param-kind="str" value="${esc(val === undefined || val === null ? '' : String(val))}" />`;
     }
-    const val = inst.st.paramOverrides[token];
-    const kind = p.kind === 'num' ? 'num' : 'str';
-    const minAttr = p.min !== undefined && p.min !== null ? `min="${Number(p.min)}"` : '';
-    const maxAttr = p.max !== undefined && p.max !== null ? `max="${Number(p.max)}"` : '';
     return `<div style="margin-bottom:7px">
       <label class="vp-muted" style="display:block;font-size:10.5px;margin-bottom:3px">${esc(p.label || token)}</label>
-      <input type="${kind === 'num' ? 'number' : 'text'}" class="vp-input" style="width:100%" data-param-token="${esc(token)}" data-param-kind="${kind}" ${minAttr} ${maxAttr} value="${esc(val === undefined || val === null ? '' : String(val))}" />
+      ${ctrl}
     </div>`;
   }).join('');
   box.querySelectorAll('[data-param-token]').forEach(el => {
-    el.addEventListener('input', () => {
+    const onEdit = () => {
       const tok = el.dataset.paramToken;
-      inst.st.paramOverrides[tok] = el.dataset.paramKind === 'num' ? (el.value === '' ? 0 : Number(el.value)) : String(el.value);
+      const kind = el.dataset.paramKind;
+      if (kind === 'bool') inst.st.paramOverrides[tok] = !!el.checked;
+      else inst.st.paramOverrides[tok] = el.value;
       schedulePatch(inst);
-    });
+    };
+    el.addEventListener('input', onEdit);
+    el.addEventListener('change', onEdit);
   });
-  schedulePatch(inst);
 }
 
 // ---------------- @ Mention autocomplete menu ----------------
@@ -2069,6 +2223,12 @@ async function handlePanelClick(inst, e) {
   e.stopPropagation();
 
   if (act === 'close') { closeInst(inst); return; }
+  if (act === 'unlink-video-shot') {
+    st.shotId = '';
+    st.shotUnlinked = true;
+    syncVideoShotChip(inst);
+    return;
+  }
   if (act === 'mode-frame' || act === 'mode-omni') { setPanelMode(inst, act === 'mode-omni' ? 'omni' : 'frame'); return; }
   if (act === 'discard') { await discardStagedPlaceholder(inst); return; }
   if (act === 'pick-start') { openSlotPicker(inst, 'start'); return; }
@@ -2117,6 +2277,7 @@ async function handlePanelClick(inst, e) {
   }
   if (act === 'pick-loras') {
     const m = effectiveModel(st);
+    if (m && String(m.id).startsWith('podwf_')) return;
     const fam = m && m.id === 'ltx-pod-video' ? 'ltx' : 'h3';
     openLoraStackPicker(fam, st.loras, clean => {
       st.loras = (clean || []).map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(l => l.lora_id);
@@ -2239,7 +2400,9 @@ async function handlePanelChange(inst, e) {
   const val = el.value;
   if (field === 'model') {
     st.modelId = val;
+    st.paramOverrides = {};
     const m = val === 'auto' ? pickAutoModel(st) : modelInfo(val);
+    if (m && String(m.id).startsWith('podwf_')) st.loras = [];
     if (m && val !== 'auto') {
       st.provider = m.provider;
       st.steps = defaultStepsFor(m.id);
@@ -2738,8 +2901,8 @@ function buildPatchBody(inst) {
     generate_audio: m.video_audio_mode === 'always' || audioModeFor(m) === 'always' ? true : (audioModeFor(m) === 'none' ? false : !!st.generateAudio),
     video_action: isFrame ? (st.videoAction && st.videoAction !== 'omni' ? st.videoAction : 'frame_to_video') : (st.videoAction || 'omni'),
     param_overrides_json: JSON.stringify(st.paramOverrides || {}),
-    steps: Number(st.steps) || 0,
-    loras: (st.loras || []).map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(l => l.lora_id),
+    steps: m.id.startsWith('podwf_') ? 0 : (Number(st.steps) || 0),
+    loras: m.provider === 'runpod_pod' && !m.id.startsWith('podwf_') ? (st.loras || []).map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(l => l.lora_id) : [],
     refs: buildStageRefs(st, m),
     seed: m.supports_seed === false ? -1 : (Number(st.seed) >= 0 ? Number(st.seed) : -1),
   };
@@ -2752,24 +2915,24 @@ function schedulePatch(inst, delay = 700) {
 }
 
 async function patchNow(inst) {
-  if (inst.destroyed || !inst.st.genId || inst.st.running) return;
+  if (inst.destroyed || !inst.st.genId || inst.st.running) return true;
   const m = effectiveModel(inst.st);
-  if (!m || !m.available) return;
+  if (!m || !m.available) return true;
   const body = buildPatchBody(inst);
-  if (!body) return;
+  if (!body) return true;
   try {
     const g = await api(`/api/v1/generations/${encodeURIComponent(inst.st.genId)}`, 'PATCH', body);
     inst.savedTick = true;
+    inst.lastPatchError = '';
     if (g && !inst.destroyed) {
       const topLbl = inst.rootEl && inst.rootEl.querySelector('.vp-float-top > .vp-muted');
       if (topLbl) topLbl.textContent = `${inst.st.mode === 'omni' ? 'Omni Reference video' : 'Image to Video settings'} · Saved`;
     }
     if (g && CV.gensById) CV.gensById.set(g.id, g);
+    return true;
   } catch (err) {
-    if (err && err.status !== 409 && inst.rootEl) {
-      // Keep editing smooth; surface only on explicit Run if still failing
-      inst.lastPatchError = err.message || '';
-    }
+    inst.lastPatchError = (err && err.message) || 'Save failed';
+    return false;
   }
 }
 
@@ -2830,9 +2993,10 @@ function buildStageItemFromState(inst, m, countOverride) {
   const isFrame = st.mode === 'frame';
   const endOk = isFrame && !!m.supports_end_frame;
   const pText = st.prompt || '';
+  const stateShotId = st.shotUnlinked ? '' : (st.shotId || '');
   return {
     kind: 'video',
-    shot_id: '',
+    shot_id: stateShotId,
     scene_id: st.sceneId || S.activeSceneId || '',
     prompt: pText,
     motion_prompt: pText,
@@ -2854,7 +3018,7 @@ function buildStageItemFromState(inst, m, countOverride) {
     quality,
     complexity: 'medium',
     background: 'auto',
-    loras: (st.loras || []).map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(l => l.lora_id),
+    loras: m.provider === 'runpod_pod' && !m.id.startsWith('podwf_') ? (st.loras || []).map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(l => l.lora_id) : [],
     duration_s: Math.round(Number(st.durationS) || 5),
     end_take_id: endOk && st.endFrame ? (st.endFrame.takeId || '') : '',
     end_frame_node_id: endOk && st.endFrame ? (st.endFrame.nodeId || '') : '',
@@ -2863,7 +3027,7 @@ function buildStageItemFromState(inst, m, countOverride) {
     generate_audio: audioBoolForModel(st, m),
     video_action: videoActionForState(st, m),
     param_overrides_json: JSON.stringify(st.paramOverrides || {}),
-    steps: Number(st.steps) || 0,
+    steps: m.id.startsWith('podwf_') ? 0 : (Number(st.steps) || 0),
     variant_role: '',
     mention_map_json: JSON.stringify(buildMentionMap(st, inst ? inst.editorEl : null)),
     ref_image_size: st.refImageSize || 'match',
@@ -2902,6 +3066,9 @@ function buildRunPanelBody(inst, m) {
     video_action: item.video_action,
     steps: item.steps,
     mention_map_json: item.mention_map_json,
+    param_overrides_json: item.param_overrides_json || '',
+    ref_image_size: item.ref_image_size || st.refImageSize || 'match',
+    shot_id: item.shot_id || '',
   };
 }
 
@@ -2917,6 +3084,7 @@ function placeholderBodyFromState(st, m, pos, editorEl) {
     project_id: S.projectId || '',
     scene_id: st.sceneId || (S.designBoardCtx ? ('board:' + S.designBoardCtx.boardId) : S.activeSceneId) || '',
     canvas_id: st.canvasId || (S.designBoardCtx ? S.designBoardCtx.canvasId : '') || '',
+    shot_id: st.shotUnlinked ? '' : (st.shotId || ''),
     model: m.id,
     provider: m.provider,
     title: st.mode === 'omni' || m.id === 'h3-pod-ref-video' ? 'Omni Reference' : 'Image to Video',
@@ -2940,11 +3108,16 @@ function placeholderBodyFromState(st, m, pos, editorEl) {
     steps: Number(st.steps) || 0,
     mention_map_json: JSON.stringify(buildMentionMap(st, editorEl)),
     refs: buildStageRefs(st, m),
-    loras: (st.loras || []).map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(l => l.lora_id),
+    loras: m.provider === 'runpod_pod' && !m.id.startsWith('podwf_') ? (st.loras || []).map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(l => l.lora_id) : [],
+    param_overrides_json: JSON.stringify(st.paramOverrides || {}),
+    ref_image_size: st.refImageSize || 'match',
     seed: m.supports_seed === false ? -1 : (Number(st.seed) >= 0 ? Number(st.seed) : -1),
   };
   void itemStub;
-  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { body.x = pos.x; body.y = pos.y; }
+  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+    const loc = toLocalNodeXY(body.canvas_id, pos.x, pos.y);
+    body.x = Math.round(loc.x); body.y = Math.round(loc.y);
+  }
   return body;
 }
 
@@ -2971,32 +3144,33 @@ async function runPanelInstance(inst) {
     return;
   }
   const m = rs.m;
+  if (m.id.startsWith('podwf_')) {
+    const pv = validateVideoParamOverrides(wfSpecsForModel(m, null), st.paramOverrides);
+    if (!pv.ok) { toast(pv.error || 'Check workflow parameter values', true, 4800); return; }
+  }
   if (!(await ensureVideoTermsForModel(m))) return;
 
   const runBody = buildRunPanelBody(inst, m);
-  const useStageFull = Object.keys(st.paramOverrides || {}).length > 0 || st.refImageSize === 'max';
+  const pvRun = validateVideoParamOverrides(wfSpecsForModel(m, null), st.paramOverrides);
+  if (pvRun.ok) runBody.param_overrides_json = Object.keys(st.paramOverrides || {}).length ? JSON.stringify(pvRun.value) : '';
 
   st.running = true;
   st.runError = '';
   refreshLiveStrips(inst);
   let res = null;
-  let createdPlaceholderInRun = false;
+  const createdPlaceholderInRun = false;
 
   try {
-    if (st.genId && !useStageFull) {
+    if (st.genId) {
       if (inst.patchTimer) { clearTimeout(inst.patchTimer); inst.patchTimer = null; }
-      res = await api(`/api/v1/generations/${encodeURIComponent(st.genId)}/run-panel`, 'POST', runBody);
-    } else if (useStageFull) {
-      const item = buildStageItemFromState(inst, m, st.count || 1);
-      res = await api('/api/v1/generations/stage', 'POST', { project_id: S.projectId || '', items: [item], chat_id: '' });
-      // Remove the superseded staged placeholder so user isn't left with a duplicate staged card.
-      if (st.genId) {
-        const oldGid = st.genId, oldNid = st.placeholderNodeId;
-        st.genId = ''; st.placeholderNodeId = '';
-        api(`/api/v1/generations/${encodeURIComponent(oldGid)}/cancel`, 'POST', {}).catch(() => null);
-        const n = oldNid ? CV.nodes.get(oldNid) : null;
-        if (n) await runBatch(n.canvas_id, [{ op: 'delete', id: oldNid, node_ids: [oldNid] }]).catch(() => null);
+      st.running = false;
+      const savedOk = await patchNow(inst);
+      st.running = true;
+      if (!savedOk) {
+        toast(`Could not save video settings before Run: ${inst.lastPatchError || 'PATCH failed'}`, true, 5600);
+        return;
       }
+      res = await api(`/api/v1/generations/${encodeURIComponent(st.genId)}/run-panel`, 'POST', runBody);
     } else {
       // Modal / embedded form without placeholder: create placeholder beside source then run-panel.
       const srcNode = st.sourceNodeId ? CV.nodes.get(st.sourceNodeId) : null;
@@ -3019,6 +3193,7 @@ async function runPanelInstance(inst) {
       res = await api(`/api/v1/generations/${encodeURIComponent(newGid)}/run-panel`, 'POST', runBody);
     }
 
+    if (res && res.model_switch_notice) toast(res.model_switch_notice, false, 5600);
     if (res && res.approval_id) {
       handleApprovalOrBatchResult(res);
     } else if (m.provider === 'local') {
@@ -3318,6 +3493,8 @@ function startFloatLoop() {
 }
 
 function mountPanelInto(container, st, ctx = {}) {
+  if (st.modelId.startsWith('podwf_')) st.loras = [];
+  loadVideoLoraNames();
   container.innerHTML = '';
   const inst = makeInstance(container, st, ctx);
   if (ctx.modal) container.classList.add('vp-modal-host');
@@ -3397,7 +3574,7 @@ export async function openVideoPanelForNode(nodeId, opts = {}) {
 
   if (existingGen && existingGen.status === 'staged' && !opts.forceNew) {
     const gNode = (existingGen.node_id && CV.nodes.get(existingGen.node_id)) || n;
-    const st = stateFromExistingGen(existingGen, gNode, { fallbackSourceNode: n, mode: opts.mode });
+    const st = stateFromExistingGen(existingGen, gNode, Object.assign({}, opts, { fallbackSourceNode: n, mode: opts.mode }));
     if (opts.modelId) st.modelId = opts.modelId;
     if (opts.provider) st.provider = opts.provider;
     if (opts.prompt !== undefined) st.prompt = opts.prompt;
