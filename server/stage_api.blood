@@ -305,7 +305,7 @@ pub fn export_stage_video_full(id: str, b: StageVideoExportBody) -> StageExportO
     StageExportOut { take_id: tid, node_id, url, thumb_url, duration_ms: dur_ms }
 }
 
-pub fn dispatch_stage_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+pub fn dispatch_stage_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     if rid == 520 { return ok_json(StageListOut { items: list_stage_scene_metas(param_or(req, 0))? }) }
     if rid == 521 {
         let b = req_json<StageCreateBody>(req)?
@@ -328,5 +328,6 @@ pub fn dispatch_stage_ext(rid: i64, mut req: http.Request) -> http.Response need
         let b = req_json<StageVideoExportBody>(req)?
         return ok_json(export_stage_video_full(param_or(req, 0), b)?)
     }
+    if rid >= 527 && rid <= 529 { return bp_dispatch(rid, mut req)? }
     http.Response.text(404, "unknown stage ext route")
 }

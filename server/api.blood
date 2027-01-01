@@ -290,6 +290,9 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Post, "/api/v1/stage-scenes/{id}/thumbnail", 524)?
         b.add(.Post, "/api/v1/stage-scenes/{id}/export-still", 525)?
         b.add(.Post, "/api/v1/stage-scenes/{id}/export-video", 526)?
+        b.add(.Post, "/api/v1/bloodshot-previz/start", 527)?
+        b.add(.Post, "/api/v1/bloodshot-previz/status", 528)?
+        b.add(.Post, "/api/v1/bloodshot-previz/cancel", 529)?
         b.add(.Get, "/api/v1/inspirations/search", 600)?
         b.add(.Post, "/api/v1/inspirations/import-url", 601)?
         b.add(.Post, "/api/v1/inspirations/youtube-shot", 602)?

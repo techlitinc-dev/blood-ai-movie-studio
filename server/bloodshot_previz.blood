@@ -1,0 +1,608 @@
+namespace server
+
+@derive(std.Json)
+pub struct BpStartBody {
+    pub source_node_id: str = "",
+    pub stage_scene_id: str = "",
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+    pub project_id: str = "",
+    pub motion: str = "auto",
+    pub frames: i64 = 0,
+    pub instruction: str = "",
+    pub render_bs_video: bool = true,
+    pub focal_mm: f64 = 0.0,
+    pub spawn_worker: bool = true,
+}
+
+@derive(std.Json)
+pub struct BpStartOut {
+    pub ok: bool = true,
+    pub job_id: str = "",
+    pub stage_scene_id: str = "",
+    pub stage_node_id: str = "",
+    pub state: str = "",
+    pub bs_available: bool = false,
+    pub frames: i64 = 0,
+    pub message: str = "",
+}
+
+@derive(std.Json)
+pub struct BpStatusBody {
+    pub job_id: str = "",
+    pub ingest: bool = true,
+}
+
+@derive(std.Json)
+pub struct BpCancelBody {
+    pub job_id: str = "",
+}
+
+@derive(std.Json)
+pub struct BpCancelOut {
+    pub ok: bool = true,
+    pub state: str = "cancelled",
+}
+
+@derive(std.Json)
+pub struct BpTakeOut {
+    pub take_id: str = "",
+    pub node_id: str = "",
+    pub url: str = "",
+    pub label: str = "",
+}
+
+@derive(std.Json)
+pub struct BpStatusOut {
+    pub job_id: str = "",
+    pub state: str = "",
+    pub stage_name: str = "",
+    pub stage_scene_id: str = "",
+    pub stage_node_id: str = "",
+    pub stage_ready: bool = true,
+    pub bs_available: bool = false,
+    pub motion: str = "",
+    pub frames: i64 = 0,
+    pub fps: i64 = 24,
+    pub chars_count: i64 = 0,
+    pub boxes_count: i64 = 0,
+    pub prompt_hint: str = "",
+    pub aspect: str = "16:9",
+    pub bs_stills: Vec<BpTakeOut> = [],
+    pub bs_video: BpTakeOut = BpTakeOut {},
+    pub has_video: bool = false,
+    pub ingested: bool = false,
+    pub error: str = "",
+}
+
+@derive(sql.Row)
+priv struct BpNodeSrcRow {
+    pub id: str,
+    pub canvas_id: str,
+    pub scene_id: str,
+    pub kind: str,
+    pub ref_id: str,
+    pub title: str,
+    pub body: str,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+}
+
+@derive(sql.Row)
+priv struct BpPathRow {
+    pub asset_path: str,
+}
+
+@derive(std.Json)
+priv struct BpParamsWrap {
+    pub scene_json: str,
+}
+
+@derive(std.Json)
+priv struct BpJobStatusFile {
+    pub state: str = "rendering",
+    pub stage: str = "starting",
+    pub video_done: i64 = 0,
+    pub error: str = "",
+}
+
+@derive(std.Json)
+priv struct BpJobMeta {
+    pub job_id: str = "",
+    pub project_id: str = "",
+    pub stage_scene_id: str = "",
+    pub stage_node_id: str = "",
+    pub source_node_id: str = "",
+    pub title: str = "",
+    pub motion: str = "",
+    pub frames: i64 = 124,
+    pub fps: i64 = 24,
+    pub mid_frame: i64 = 61,
+    pub last_frame: i64 = 123,
+    pub stills_w: i64 = 1280,
+    pub stills_h: i64 = 720,
+    pub vid_w: i64 = 854,
+    pub vid_h: i64 = 480,
+    pub render_video: bool = true,
+    pub bs_available: bool = false,
+    pub prompt_hint: str = "",
+    pub aspect: str = "16:9",
+}
+
+@derive(std.Json)
+priv struct BpIngestSaved {
+    pub stills: Vec<BpTakeOut> = [],
+    pub video: BpTakeOut = BpTakeOut {},
+    pub has_video: bool = false,
+}
+
+@derive(std.Json)
+priv struct BpOaTextPart {
+    pub type: str = "text",
+    pub text: str = "",
+}
+
+@derive(std.Json)
+priv struct BpOaImgUrl {
+    pub url: str = "",
+}
+
+@derive(std.Json)
+priv struct BpOaImagePart {
+    pub type: str = "image_url",
+    pub image_url: BpOaImgUrl = BpOaImgUrl {},
+}
+
+priv fn bp_safe_job_id(id_s: str) -> bool {
+    if id_s.len() < 4 || id_s.len() > 40 { return false }
+    for i in 0..id_s.len() {
+        let b = id_s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn bp_disk_from_media(u_in: str) -> str {
+    let u = u_in.trim()
+    if u.contains("..") { return "" }
+    if u.starts_with("/media/") { return local_path_from_url(u) }
+    if u.starts_with("data/media/") { return u.clone() }
+    ""
+}
+
+priv fn bp_is_image_ext(p: str) -> bool {
+    let l = core.low(p)
+    l.ends_with(".png") || l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".webp") || l.ends_with(".bmp")
+}
+
+priv fn bp_take_asset_path(tid: str) -> str needs { sql.Db } {
+    if tid.is_empty() { return "" }
+    let r = q_opt<BpPathRow>(sql"SELECT asset_path FROM takes WHERE id = ${tid} LIMIT 1") catch { _ => .None }
+    match r {
+        .Some(row) => row.asset_path.clone(),
+        .None => "",
+    }
+}
+
+priv fn bp_resolve_source_disk(n: BpNodeSrcRow, job_id: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let cand1 = bp_take_asset_path(n.ref_id)
+    let cand2 = if !cand1.is_empty() { cand1.clone() } else {
+        let a = q_opt<BpPathRow>(sql"SELECT asset_path FROM reference_assets WHERE id = ${n.ref_id} LIMIT 1") catch { _ => .None }
+        match a {
+            .Some(r) => r.asset_path.clone(),
+            .None => "",
+        }
+    }
+    let cand3 = if !cand2.is_empty() { cand2.clone() } else {
+        let g = q_opt<BpPathRow>(sql"SELECT asset_path FROM takes WHERE id IN (SELECT take_id FROM generations WHERE node_id = ${n.id} AND take_id != '' ORDER BY created_ns DESC LIMIT 1) LIMIT 1") catch { _ => .None }
+        match g {
+            .Some(r) => r.asset_path.clone(),
+            .None => "",
+        }
+    }
+    let cand = if !cand3.is_empty() { cand3 } else { n.body.trim().clone() }
+    let disk = bp_disk_from_media(cand)
+    if disk.is_empty() || !(std.sys.Fs.exists(disk) ?? false) {
+        fail api_err(400, "bp_source_missing", "Could not find the source image file on disk for this card")
+    }
+    if bp_is_image_ext(disk) { return disk }
+
+    let jpg = "data/tmp/bp_srcframe_${job_id}.jpg"
+    let args: Vec<str> = ["timeout", "40", "ffmpeg", "-y", "-loglevel", "error", "-ss", "0.2", "-i", disk, "-frames:v", "1", jpg.clone()].to_vec()
+    try { run_cmd_args(args)? } catch { _ => {} }
+    if (std.sys.Fs.exists(jpg) ?? false) { return jpg }
+    fail api_err(400, "bp_source_not_image", "Source card is not a readable image — pick an image card")
+}
+
+pub fn bp_gcd_i64(a: i64, b: i64) -> i64 {
+    let mut_a = if a < 0 { -a } else { a }
+    let mut_b = if b < 0 { -b } else { b }
+    while mut_b > 0 {
+        let t = mut_a % mut_b
+        mut_a = mut_b
+        mut_b = t
+    }
+    if mut_a > 0 { mut_a } else { 1 }
+}
+
+pub fn bp_aspect_ratio_str(w: i64, h: i64) -> str {
+    if w <= 0 || h <= 0 { return "16:9" }
+    let g = bp_gcd_i64(w, h)
+    "${w / g}:${h / g}"
+}
+
+pub fn bp_dims_for_aspect(w: i64, h: i64, target_h: i64) -> (i64, i64) {
+    let rw = if w > 0 { w.to_f64() } else { 16.0 }
+    let rh = if h > 0 { h.to_f64() } else { 9.0 }
+    let raw_px = target_h.to_f64() * rw / rh
+    let raw_w = std.f64.floor((raw_px + 1.0) / 2.0).to_i64() * 2
+    let max_w = if target_h > 600 { 2560 } else { 1920 }
+    (core.clamp_i64(raw_w, 256, max_w), target_h)
+}
+
+priv fn bp_llm_url(base_in: str) -> str {
+    let b0 = base_in.trim()
+    let b = if b0.ends_with("/") { b0[0..b0.len() - 1].clone() } else { b0.clone() }
+    if b.ends_with("/chat/completions") { b } else { "${b}/chat/completions" }
+}
+
+priv fn bp_http_llm_post(url: str, body: str, key: str) -> (u16, str) needs { http.Client } fails { ApiError } {
+    let b = http.ClientRequest.post(url).with_json_body(body).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 180_000, total_ms: 240_000, idle_ms: 90_000 }).with_max_response_bytes(16 * 1024 * 1024)
+    let req = try { b.with_bearer(key)? } catch { _ => fail api_err(400, "header", "Invalid LLM API key header") }
+    let resp = try { http.Client.execute(req)? } catch { _ => fail api_err(502, "bp_llm_net", "Could not reach LLM vision endpoint") }
+    let st = resp.status
+    let txt = try { resp.text()? } catch { _ => "" }
+    (st, txt)
+}
+
+priv fn bp_extract_json_obj(s_in: str) -> str {
+    let s = s_in.trim()
+    let first = s.find("{") ?? std.u64.MAX
+    if first == std.u64.MAX { return s.clone() }
+    let last_end: u64 = bp_last_close(s, first)
+    if last_end == std.u64.MAX || last_end <= first { return s[first..].clone() }
+    s[first..last_end + 1].clone()
+}
+
+priv fn bp_last_close(s: str, from_p: u64) -> u64 {
+    let out: u64 = std.u64.MAX
+    let p: u64 = from_p
+    while p < s.len() {
+        let f = s.find_from("}", p) ?? std.u64.MAX
+        if f == std.u64.MAX { break }
+        out = f
+        p = f + 1
+    }
+    out
+}
+
+priv fn bp_call_vision_previz_llm(sys_p: str, user_p: str, data_uri: str, keys: GenKeys) -> str needs { http.Client } fails { ApiError } {
+    if keys.llm_key.trim().is_empty() || keys.llm_mode == "local_only" {
+        fail api_err(400, "bp_llm_key_missing", "Vision LLM needs an LLM key in Settings (with LLM mode not local_only)")
+    }
+    let url = bp_llm_url(keys.llm_base)
+    let tpart = jenc(BpOaTextPart { text: user_p.clone() })
+    let ipart = jenc(BpOaImagePart { image_url: BpOaImgUrl { url: data_uri.clone() } })
+    let msgs_clean = "[{\"role\":\"system\",\"content\":${jenc(sys_p)}},{\"role\":\"user\",\"content\":[${tpart},${ipart}]}]"
+    let temps: Vec<str> = if core.low(url).contains("api.kimi.com/coding") { ["1.0", "1.0"].to_vec() } else { ["0.4", "1.0"].to_vec() }
+    for ti in 0..2 {
+        let body = "{\"model\":${jenc(keys.llm_model)},\"messages\":${msgs_clean},\"temperature\":${temps[ti]}}" 
+        let (st, txt) = bp_http_llm_post(url.clone(), body, keys.llm_key.clone())?
+        if st >= 200 && st < 300 {
+            let parsed = std.json.decode<LlmChatResp>(txt) catch { _ => fail api_err(502, "bp_llm_bad_json", "Vision LLM response format unexpected") }
+            if parsed.choices.len() > 0 {
+                let c = parsed.choices[0].message.content.trim().clone()
+                if !c.is_empty() { return c }
+            }
+            fail api_err(502, "bp_llm_empty", "Vision LLM returned an empty response — try again")
+        }
+        if ti == 1 || st != 400 {
+            let snip = if txt.len() > 300 { txt[0..300].clone() } else { txt.clone() }
+            fail api_err(502, "bp_llm_failed", "Vision LLM failed HTTP ${st}: ${snip}")
+        }
+    }
+    ""
+}
+
+priv fn bp_previz_llm_prompts(ar_str: str, motion_opt: str, instruction: str, src_label: str) -> (str, str) {
+    let sys_p = "You are a film previsualization supervisor and cinematographer converting a single reference image into a clean 3D blockout scene. Output ONLY valid JSON (no markdown fences, no commentary). Preserve the exact visible human count and relative staging; never invent or remove people."
+    let m_note = if motion_opt.is_empty() || motion_opt == "auto" { "Pick a tasteful slow cinematic camera move suited to this frame (dolly_in, orbit_left or static preferred)" } else { "MUST use ${motion_opt} for cam.motion" }
+    let extra_i = if instruction.trim().is_empty() { "" } else { "Director note: ${instruction.trim()}. " }
+    let user_p = "Image: ${src_label}. Aspect ratio: ${ar_str}. ${extra_i}Coordinates in meters, Y up, ground plane y=0. Character x,y,z is FEET ground position (y usually 0, or seat height if seated on a platform). World +Z is toward the camera/viewer side. Character yaw_deg: 0 = facing +Z toward viewer, 90 = facing +X screen-right (viewed from +Z), -90 = facing -X screen-left, 180 = facing away. Box x,z are horizontal CENTER positions, box y is BOTTOM height above floor (0 for objects resting on ground), w,h,d are width,height,depth in meters, ry_deg is yaw in degrees. Keep primary characters near world origin (x within -3..3, z within -2..2). Camera eye ex,ey,ez looks at target tx,ty,tz (aim near chest/head height ~1.2..1.5m). Match reference framing: close-up use distance ~1.5..3m and focal_mm ~50..85; medium use distance ~3..6m and focal_mm ~35..50; wide use distance ~5..12m and focal_mm ~20..35. Keep camera at least 1.3m away from every character. pose MUST be one of: stand, sit, walk, run, point, wave, crouch, lean, kneel, cheer, look_down, fight. body MUST be one of: female, male, child, youth, neutral. cam.motion: ${m_note} (allowed: static, dolly_in, dolly_out, orbit_left, orbit_right, pan_left, pan_right, rise, drop), strength 0.6..1.2. Include ONLY major environment structures and props as boxes (walls, doorways, tables, chairs, counters, vehicles, buildings): at most 28 boxes, color muted gray like #8d939c (or empty string). Leave character color and joint_color as empty strings so server assigns unique colors. Return EXACT JSON shape with these exact field names: {\"title\":\"Scene previz\",\"chars\":[{\"name\":\"Mara\",\"body\":\"female\",\"x\":-0.5,\"y\":0,\"z\":0,\"has_move\":false,\"end_x\":-0.5,\"end_y\":0,\"end_z\":0,\"yaw_deg\":10,\"scale\":1,\"pose\":\"stand\",\"color\":\"\",\"joint_color\":\"\"}],\"boxes\":[{\"name\":\"Back wall\",\"x\":0,\"y\":0,\"z\":-4,\"w\":10,\"h\":3.2,\"d\":0.2,\"ry_deg\":0,\"color\":\"#8d939c\"}],\"cam\":{\"ex\":0.4,\"ey\":1.65,\"ez\":5.5,\"tx\":0,\"ty\":1.25,\"tz\":0,\"focal_mm\":40,\"motion\":\"dolly_in\",\"strength\":0.8}}"
+    (sys_p, user_p)
+}
+
+pub fn bp_h3_prompt_hint_for_spec(spec: BpPvSpec) -> str {
+    let map_parts: Vec<str> = Vec.new()
+    for i in 0..spec.chars.len() {
+        let ch = spec.chars[i]
+        let nm = if ch.name.trim().is_empty() { "Character ${i + 1}" } else { ch.name.trim() }
+        let pic_n = i + 2
+        map_parts.push("in <Video 1> the ${ch.color} body / ${ch.joint_color} joint mannequin represents ${nm}, whose identity and outfit come from <Picture ${pic_n}>")
+    }
+    let mapping = std.text.join(map_parts, "; ")
+    let map_sentence = if mapping.is_empty() { "" } else { "${mapping}. " }
+    "Reference legend: <Video 1> is a 3D previz camera and blocking motion guide; <Picture 1> is its keyframe composition reference. ${map_sentence}Use <Video 1> ONLY for camera movement, framing changes, character positions and action timing — never copy the gray mannequins, plastic surfaces or blockout colors. Render photoreal cinematic live-action footage keeping exact faces and outfits from <Picture 2..N> and the scene described by the characters."
+}
+
+priv fn bp_spec_from_llm_text(txt: str, motion_opt: str, frames_req: i64, focal_opt: f64) -> BpPvSpec {
+    let jtxt = bp_extract_json_obj(txt)
+    let parsed = std.json.decode<BpPvSpec>(jtxt) catch { _ => BpPvSpec {} }
+    bp_normalize_pv_spec(parsed, motion_opt, frames_req, focal_opt)
+}
+
+priv fn bp_read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => fallback.clone() }
+}
+
+priv fn bp_write_job_status(job_dir: str, st: BpJobStatusFile) -> () needs { std.sys.Fs } fails { ApiError } {
+    write_file_text("${job_dir}/status.json", jenc(st))?
+}
+
+pub fn bp_start_full(b: BpStartBody) -> BpStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let n = q_opt<BpNodeSrcRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, title, body, x, y, w FROM canvas_nodes WHERE id = ${b.source_node_id}")?
+    let .Some(src) = n else { fail api_err(404, "node_not_found", "Source node not found on canvas") }
+
+    let job_id = new_id("bpj")
+    let job_dir = "data/bloodshot_jobs/${job_id}"
+    ensure_dir(job_dir)?
+
+    let disk_src = bp_resolve_source_disk(src, job_id)?
+    let probe = probe_media_info(disk_src)
+    let ar_str = bp_aspect_ratio_str(probe.0, probe.1)
+    let (still_w, still_h) = bp_dims_for_aspect(probe.0, probe.1, 720)
+    let (vid_w, vid_h) = bp_dims_for_aspect(probe.0, probe.1, 480)
+
+    let jpg_for_vlm = "${job_dir}/source_vlm.jpg"
+    let fargs: Vec<str> = ["timeout", "45", "ffmpeg", "-y", "-loglevel", "error", "-i", disk_src, "-vf", "scale=960:-2", "-q:v", "3", jpg_for_vlm.clone()].to_vec()
+    run_cmd_args(fargs)?
+    let img_bytes = try { std.sys.Fs.read(jpg_for_vlm)? } catch { e => fail api_err(500, "io", "Read failed: ${e}") }
+    let data_uri = "data:image/jpeg;base64,${b64_encode(img_bytes.view_of())}"
+
+    let keys = load_gen_keys()?
+    let (sys_p, user_p) = bp_previz_llm_prompts(ar_str, b.motion, b.instruction, src.title)
+    let llm_txt = bp_call_vision_previz_llm(sys_p, user_p, data_uri, keys)?
+    let spec = bp_spec_from_llm_text(llm_txt, b.motion, b.frames, b.focal_mm)
+    let hint = bp_h3_prompt_hint_for_spec(spec)
+    let frames_i = spec.frames.to_i64()
+    let last_f = if frames_i > 1 { frames_i - 1 } else { 1 }
+    let mid_f = last_f / 2
+
+    let title = if spec.title.trim().is_empty() { "${src.title} · Bloodshot Previz" } else { "${spec.title.trim()}" }
+    let (doc_j, fc_j) = bp_build_stage_doc_and_fcurves(spec, ar_str, title)
+
+    let pid_for_node = get_project_id_for_canvas(src.canvas_id.clone())
+    let stage_sid: str = b.stage_scene_id.trim().clone()
+    let stage_nid: str = ""
+    if !b.stage_scene_id.trim().is_empty() {
+        let existing = get_stage_scene_row(b.stage_scene_id.trim())?
+        let _ = save_stage_scene_full(existing.id, StageSaveBody { base_rev: existing.rev, doc_json: doc_j, fcurves_json: fc_j, name: title.clone(), camera_count: 1 })?
+        stage_sid = existing.id.clone()
+        stage_nid = existing.canvas_node_id.clone()
+    } else {
+        let sc = create_stage_scene_full(pid_for_node.clone(), StageCreateBody {
+            scene_id: src.scene_id.clone(),
+            canvas_id: src.canvas_id.clone(),
+            name: title.clone(),
+            doc_json: doc_j,
+            fcurves_json: fc_j,
+            camera_count: 1,
+            source_node_id: src.id.clone(),
+            x: src.x + src.w + 120.0,
+            y: src.y,
+            w: 440.0,
+            h: 320.0,
+        })?
+        stage_sid = sc.scene.id.clone()
+        stage_nid = sc.node_id.clone()
+    }
+
+    let bs_root_cfg = get_kv("bloodshot_root")?
+    let bs_root = if bs_root_cfg.trim().is_empty() { "/home/techlit/bloodshot" } else { bs_root_cfg.trim().clone() }
+    let bs_available = (std.sys.Fs.exists("${bs_root}/scripts/bloodshot") ?? false) && (std.sys.Fs.exists("/home/techlit/.local/opt/bs-deps/cc") ?? false)
+
+    let cwd_cmd = std.sys.command("pwd")
+    let cwd_res = try { std.sys.Process.run_status(cwd_cmd)? } catch { _ => fail api_err(500, "cwd", "Could not resolve working directory") }
+    let repo_abs = cwd_res.stdout.trim().clone()
+    let job_dir_abs = "${repo_abs}/${job_dir}"
+
+    write_file_text("${job_dir}/spec.json", jenc(spec))?
+    write_file_text("${job_dir}/params.json", jenc(BpParamsWrap { scene_json: jenc(spec) }))?
+
+    let rv_flag = if b.render_bs_video && bs_available { "1" } else { "0" }
+    let env_txt = "BS_ROOT='${bs_root}'\nREPO_DIR='${repo_abs}'\nJOB_DIR='${job_dir_abs}'\nFRAMES='${frames_i}'\nFPS='24'\nSTILL_W='${still_w}'\nSTILL_H='${still_h}'\nVID_W='${vid_w}'\nVID_H='${vid_h}'\nRENDER_VIDEO='${rv_flag}'\n"
+    write_file_text("${job_dir}/job.env", env_txt)?
+
+    let meta = BpJobMeta {
+        job_id: job_id.clone(),
+        project_id: pid_for_node,
+        stage_scene_id: stage_sid.clone(),
+        stage_node_id: stage_nid.clone(),
+        source_node_id: src.id.clone(),
+        title: title.clone(),
+        motion: spec.cam.motion.clone(),
+        frames: frames_i,
+        fps: 24,
+        mid_frame: mid_f,
+        last_frame: last_f,
+        stills_w: still_w,
+        stills_h: still_h,
+        vid_w: vid_w,
+        vid_h: vid_h,
+        render_video: b.render_bs_video && bs_available,
+        bs_available: bs_available,
+        prompt_hint: hint.clone(),
+        aspect: ar_str.clone(),
+    }
+    write_file_text("${job_dir}/job_meta.json", jenc(meta))?
+
+    if !bs_available {
+        bp_write_job_status(job_dir, BpJobStatusFile { state: "stage_only", stage: "stage_only", video_done: 0, error: "Bloodshot checkout or build wrapper not found at ${bs_root} — 3D Stage scene is ready" })?
+        return BpStartOut {
+            ok: true, job_id: job_id, stage_scene_id: stage_sid, stage_node_id: stage_nid,
+            state: "stage_only", bs_available: false, frames: frames_i,
+            message: "3D Stage scene created — Bloodshot renderer not found locally",
+        }
+    }
+
+    if !b.spawn_worker {
+        bp_write_job_status(job_dir, BpJobStatusFile { state: "queued", stage: "queued", video_done: 0, error: "" })?
+        return BpStartOut {
+            ok: true, job_id: job_id, stage_scene_id: stage_sid, stage_node_id: stage_nid,
+            state: "queued", bs_available: bs_available, frames: frames_i,
+            message: "3D Stage scene created (worker not spawned)",
+        }
+    }
+
+    bp_write_job_status(job_dir, BpJobStatusFile { state: "rendering", stage: "build", video_done: 0, error: "" })?
+    let script_path = "${repo_abs}/server/bloodshot_previz/run_previz_job.sh"
+    let dollar = "$"
+    let launch_script = "nohup setsid bash '${script_path}' '${job_dir_abs}' >'${job_dir_abs}/worker.log' 2>&1 < /dev/null & echo ${dollar}! > '${job_dir_abs}/pid.txt'"
+    let cmd_argv: Vec<str> = ["bash", "-c", launch_script].to_vec()
+    let cmd = std.sys.argv_command(cmd_argv)
+    let _ = try { std.sys.Process.run(cmd)? } catch { _ => fail api_err(500, "bp_launch_failed", "Failed to launch Bloodshot previz worker") }
+
+    BpStartOut {
+        ok: true, job_id: job_id, stage_scene_id: stage_sid, stage_node_id: stage_nid,
+        state: "rendering", bs_available: true, frames: frames_i,
+        message: "3D Stage scene created — Bloodshot previz rendering in background",
+    }
+}
+
+priv fn get_project_id_for_canvas(cid: str) -> str needs { sql.Db } {
+    let r = q_opt<BpPathRow>(sql"SELECT project_id AS asset_path FROM canvases WHERE id = ${cid} LIMIT 1") catch { _ => .None }
+    match r {
+        .Some(row) => row.asset_path.clone(),
+        .None => "",
+    }
+}
+
+fn bp_ingest_job(meta: BpJobMeta) -> (Vec<BpTakeOut>, BpTakeOut, bool) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let cache_key = "bp_ing_json_${meta.job_id}"
+    let cached = get_kv(cache_key)?
+    if !cached.is_empty() {
+        let s = std.json.decode<BpIngestSaved>(cached) catch { _ => BpIngestSaved {} }
+        if !s.stills.is_empty() || s.has_video { return (s.stills, s.video, s.has_video) }
+    }
+    let job_dir = "data/bloodshot_jobs/${meta.job_id}"
+    let stills: Vec<BpTakeOut> = Vec.new()
+    let f_first: i64 = 0
+    let frames_to_try: Vec<i64> = [f_first, meta.mid_frame, meta.last_frame].to_vec()
+    for fr in frames_to_try {
+        let p = "${job_dir}/stills/f${fr}.png"
+        if std.sys.Fs.exists(p) ?? false {
+            let bytes = try { std.sys.Fs.read(p)? } catch { e => fail api_err(500, "io", "Read failed: ${e}") }
+            let label = "${meta.title} · Bloodshot f${fr}"
+            let out = export_stage_still_full(meta.stage_scene_id, StageStillExportBody { label: label.clone(), png_b64: b64_encode(bytes.view_of()), width: meta.stills_w, height: meta.stills_h, frame: fr })?
+            stills.push(BpTakeOut { take_id: out.take_id, node_id: out.node_id, url: out.url, label: label })
+        }
+    }
+
+    let mut_vid = BpTakeOut {}
+    let mut_has_vid = false
+    let vp = "${job_dir}/bs_previz_silent.mp4"
+    if meta.render_video && (std.sys.Fs.exists(vp) ?? false) {
+        let vbytes = try { std.sys.Fs.read(vp)? } catch { e => fail api_err(500, "io", "Read failed: ${e}") }
+        let vlabel = "${meta.title} · Bloodshot motion previz"
+        let vout = export_stage_video_full(meta.stage_scene_id, StageVideoExportBody {
+            label: vlabel.clone(), video_b64: b64_encode(vbytes.view_of()), container: "mp4",
+            duration_ms: (meta.frames * 1000) / (if meta.fps > 1 { meta.fps } else { 1 }), width: meta.vid_w, height: meta.vid_h,
+        })?
+        mut_vid = BpTakeOut { take_id: vout.take_id, node_id: vout.node_id, url: vout.url, label: vlabel }
+        mut_has_vid = true
+    }
+
+    if !stills.is_empty() || mut_has_vid {
+        let sv = jenc(BpIngestSaved { stills: stills.clone(), video: mut_vid.clone(), has_video: mut_has_vid })
+        put_kv(cache_key, sv)?
+    }
+    (stills, mut_vid, mut_has_vid)
+}
+
+pub fn bp_status_full(b: BpStatusBody) -> BpStatusOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if !bp_safe_job_id(b.job_id) { fail api_err(400, "bad_job_id", "Invalid previz job id") }
+    let job_dir = "data/bloodshot_jobs/${b.job_id}"
+    let meta_txt = bp_read_text_or("${job_dir}/job_meta.json", "")
+    if meta_txt.is_empty() { fail api_err(404, "job_not_found", "Previz job not found") }
+    let meta = std.json.decode<BpJobMeta>(meta_txt) catch { _ => fail api_err(500, "bad_job_meta", "Previz job metadata corrupt") }
+    let sf = std.json.decode<BpJobStatusFile>(bp_read_text_or("${job_dir}/status.json", "{}")) catch { _ => BpJobStatusFile {} }
+
+    let mut_stills: Vec<BpTakeOut> = Vec.new()
+    let mut_vid = BpTakeOut {}
+    let mut_hv = false
+    let mut_ing = false
+
+    if sf.state == "done" && b.ingest {
+        let (st, vd, hv) = bp_ingest_job(meta)?
+        mut_stills = st
+        mut_vid = vd
+        mut_hv = hv
+        mut_ing = mut_stills.len() > 0 || mut_hv
+    }
+
+    let mut_err = sf.error.clone()
+    if !mut_err.is_empty() {
+        let detail = bp_read_text_or("${job_dir}/error_detail.txt", "")
+        if !detail.trim().is_empty() { mut_err = "${mut_err}: ${detail.trim()}" }
+    }
+
+    let spec = std.json.decode<BpPvSpec>(bp_read_text_or("${job_dir}/spec.json", "{}")) catch { _ => BpPvSpec {} }
+    BpStatusOut {
+        job_id: meta.job_id,
+        state: sf.state,
+        stage_name: sf.stage,
+        stage_scene_id: meta.stage_scene_id,
+        stage_node_id: meta.stage_node_id,
+        stage_ready: true,
+        bs_available: meta.bs_available,
+        aspect: if meta.aspect.trim().is_empty() { "16:9" } else { meta.aspect.trim().clone() },
+        motion: meta.motion,
+        frames: meta.frames,
+        fps: meta.fps,
+        chars_count: spec.chars.len().to_i64(),
+        boxes_count: spec.boxes.len().to_i64(),
+        prompt_hint: meta.prompt_hint,
+        bs_stills: mut_stills,
+        bs_video: mut_vid,
+        has_video: mut_hv,
+        ingested: mut_ing,
+        error: mut_err,
+    }
+}
+
+pub fn bp_cancel_full(b: BpCancelBody) -> BpCancelOut needs { std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if !bp_safe_job_id(b.job_id) { fail api_err(400, "bad_job_id", "Invalid previz job id") }
+    let job_dir = "data/bloodshot_jobs/${b.job_id}"
+    write_file_text("${job_dir}/cancel", "1")?
+    let pid_txt = bp_read_text_or("${job_dir}/pid.txt", "").trim().clone()
+    let mut_all_digits = !pid_txt.is_empty()
+    for i in 0..pid_txt.len() {
+        let bb = pid_txt.byte(i)
+        if bb < 48u8 || bb > 57u8 { mut_all_digits = false }
+    }
+    if mut_all_digits {
+        let neg = "-${pid_txt}"
+        let args: Vec<str> = ["/bin/kill", "-TERM", "--", neg].to_vec()
+        try { run_cmd_args(args)? } catch { _ => {} }
+    }
+    bp_write_job_status(job_dir, BpJobStatusFile { state: "cancelled", stage: "cancelled", video_done: 0, error: "" })?
+    BpCancelOut { ok: true, state: "cancelled" }
+}
+
+pub fn bp_dispatch(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 527 {
+        let b = req_json<BpStartBody>(req)?
+        return ok_json(bp_start_full(b)?)
+    }
+    if rid == 528 {
+        let b = req_json<BpStatusBody>(req)?
+        return ok_json(bp_status_full(b)?)
+    }
+    if rid == 529 {
+        let b = req_json<BpCancelBody>(req)?
+        return ok_json(bp_cancel_full(b)?)
+    }
+    fail api_err(404, "no_route", "Unknown bloodshot previz route")
+}

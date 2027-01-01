@@ -595,3 +595,65 @@ test "prompt_enh_05 root base_prompt fallback branch labels base_negative and is
         assert crow_none.is_none()
     }
 }
+
+test "prompt_enh_06 gen_frame generation prompt and non-URL body sources feed distinct node prompts" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "PE Source Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. HARBOR - NIGHT" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let p_a = PeParams { subtype: "shot_size", shot_size: "close_up" }
+        let p_b = PeParams { subtype: "focal_lens", lens_mm: 35 }
+        let gnode_op = pe_t_add_node("pe_gen_src_a", "gen_frame", "Gen A", "ALPHA_GEN_PROMPT Mara on red ferry bow")
+        gnode_op.x = .Some(100.0)
+        let gnode_op2 = pe_t_add_node("pe_gen_src_b", "gen_frame", "Gen B", "BETA_GEN_PROMPT lighthouse cliff in storm")
+        gnode_op2.x = .Some(500.0)
+        let img_ref_op = pe_t_add_node("pe_img_ref_only", "image_ref", "Ref image", "/media/assets/photo_only.png")
+
+        let ph_r = http.call(.Post, "/api/v1/generations/placeholder", "Content-Type: application/json", jenc(PlaceholderBody { project_id: p.id.clone(), scene_id: sc.id.clone(), model: "studio_concept", title: "Linked Gen Prompt", x: .Some(900.0), y: .Some(100.0) }))
+        assert ph_r.status == 201u16
+        let ph = jdec<PlaceholderOut>(pe_t_resp_body(ph_r))?
+        let _ = q_exec(sql"UPDATE generations SET prompt = 'GENS_TABLE_UNIQUE_PROMPT neon harbor rain' WHERE id = ${ph.gen_id}")?
+        let _ = q_exec(sql"UPDATE canvas_nodes SET body = '' WHERE id = ${ph.node_id}")?
+
+        let ops: Vec<CanvasOpItem> = [
+            gnode_op,
+            gnode_op2,
+            img_ref_op,
+            pe_t_add_node("pe_enh_a", "prompt_enh", "Enh A", jenc(p_a)),
+            pe_t_add_node("pe_enh_b", "prompt_enh", "Enh B", jenc(p_b)),
+            pe_t_add_node("pe_enh_gen", "prompt_enh", "Enh from gen row", jenc(PeParams { subtype: "style_director" })),
+            pe_t_add_node("pe_enh_imgonly", "prompt_enh", "Enh from image ref", jenc(PeParams { subtype: "prefix_suffix", prefix_text: "CLEAN_PREFIX" })),
+            pe_t_edge("pe_gen_src_a", "pe_enh_a", "prompt"),
+            pe_t_edge("pe_gen_src_b", "pe_enh_b", "prompt"),
+            pe_t_edge(ph.node_id, "pe_enh_gen", "prompt"),
+            pe_t_edge("pe_img_ref_only", "pe_enh_imgonly", "prompt"),
+        ]
+        let br = pe_t_batch_http(cv.id, ops)?
+        assert br.skipped == 0
+
+        let pv = pe_t_preview_http(PePreviewReq {
+            project_id: p.id.clone(),
+            canvas_id: cv.id.clone(),
+            base_prompt: "PANEL_BASE_MUST_NOT_LEAK",
+            base_negative: "",
+            model: "studio_concept",
+            kind: "image",
+            all: true,
+        })?
+        let na = pe_t_find_preview_node(pv, "pe_enh_a")
+        let nb = pe_t_find_preview_node(pv, "pe_enh_b")
+        let ng = pe_t_find_preview_node(pv, "pe_enh_gen")
+        let ni = pe_t_find_preview_node(pv, "pe_enh_imgonly")
+
+        assert na.in_text.contains("ALPHA_GEN_PROMPT Mara on red ferry bow") && !na.in_text.contains("PANEL_BASE_MUST_NOT_LEAK")
+        assert na.out.contains("ALPHA_GEN_PROMPT") && na.out.contains("close-up")
+        assert nb.in_text.contains("BETA_GEN_PROMPT lighthouse cliff in storm") && nb.in_text != na.in_text
+        assert ng.in_text == "GENS_TABLE_UNIQUE_PROMPT neon harbor rain"
+        assert ng.out.contains("GENS_TABLE_UNIQUE_PROMPT")
+        assert !ni.in_text.contains("/media/assets/photo_only.png")
+        assert !ni.out.contains("/media/assets/photo_only.png")
+    }
+}

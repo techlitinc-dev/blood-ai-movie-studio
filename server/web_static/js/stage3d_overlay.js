@@ -280,12 +280,14 @@ export async function openStageSceneEditor(stageSceneId) {
         <option value="1080">1080p</option>
       </select>
       <select class="stg-dur-sel" title="Take length to record (uses camera motion & keyframes in this span)" style="height:30px;border:1px solid #d8d5ce;border-radius:7px;background:#fff;font-size:11.5px;padding:0 6px">
+        <option value="timeline" selected>Full timeline</option>
         <option value="2">2s take</option>
-        <option value="5" selected>5s take</option>
+        <option value="5">5s take</option>
         <option value="10">10s take</option>
       </select>
       <button type="button" class="btn sm" data-stg-act="still" style="white-space:nowrap">Capture Still</button>
       <button type="button" class="btn sm" data-stg-act="record" style="white-space:nowrap" title="Renders deterministic camera frames and saves an H.264 MP4 take onto the canvas">Record Camera Take</button>
+      <button type="button" class="btn sm" data-stg-act="to-h3" style="white-space:nowrap" title="Records this camera take + still and opens MiniMax H3 Omni video panel preloaded with the motion guide">Send to MiniMax H3</button>
       <button type="button" class="btn sm" data-stg-act="cancel-record" style="display:none;white-space:nowrap">Cancel</button>
       <button type="button" class="btn sm primary" data-stg-act="close" style="white-space:nowrap">Save &amp; Close</button>
     </div>
@@ -509,13 +511,14 @@ export async function openStageSceneEditor(stageSceneId) {
         });
       });
       const b64 = await blobToBase64(blob);
-      await api(`/api/v1/stage-scenes/${encodeURIComponent(stageSceneId)}/export-still`, 'POST', {
+      const stillOut = await api(`/api/v1/stage-scenes/${encodeURIComponent(stageSceneId)}/export-still`, 'POST', {
         label: `${row.name} · ${cam.name || 'Camera'}`, png_b64: b64, width: w, height: h, frame: (apiRef.useStore.getState().frame || 0),
       });
       setStatus('Still added to canvas', 'ok');
       toast('3D camera still placed on canvas');
       await refreshCanvasQuiet();
       try { apiRef.session.save({ captureCover: true }); } catch {}
+      return stillOut;
     } catch (e) {
       setStatus('Still capture failed', 'error');
       toast(e.message || 'Still capture failed', true, 5000);
@@ -534,8 +537,9 @@ export async function openStageSceneEditor(stageSceneId) {
     const frameStart = Number(tl.frameStart) || 0;
     const tlEnd = Number(tl.frameEnd) || (frameStart + fps * 5);
     const durSel = root.querySelector('.stg-dur-sel');
+    const isFullSpan = durSel && durSel.value === 'timeline';
     const secs = durSel ? (Number(durSel.value) || 5) : 5;
-    const frameEnd = Math.max(frameStart + 1, Math.min(tlEnd, frameStart + Math.round(fps * secs)));
+    const frameEnd = isFullSpan ? Math.max(frameStart + 1, tlEnd) : Math.max(frameStart + 1, Math.min(tlEnd, frameStart + Math.round(fps * secs)));
     const h = Number(resSel.value) || 720;
     const ar = doc && doc.content ? parseAspect(doc.content.aspectRatio) : 16 / 9;
     const w = Math.round((h * ar) / 2) * 2;
@@ -545,6 +549,7 @@ export async function openStageSceneEditor(stageSceneId) {
     recordBtn.disabled = true;
     cancelRecordBtn.style.display = '';
     setStatus(`Rendering take 0/${frameEnd - frameStart + 1}…`, 'busy');
+    let exportOut = null;
     try {
       await withCleanFlags(() => apiRef.stage.recordRange({
         cameraId: cam.id, label: cam.name || 'Camera', width: w, height: h,
@@ -559,7 +564,7 @@ export async function openStageSceneEditor(stageSceneId) {
           const b64 = await blobToBase64(blob);
           const container = blob.type.includes('mp4') ? 'mp4' : 'webm';
           const durMs = Math.round(((frameEnd - frameStart + 1) / fps) * 1000);
-          await api(`/api/v1/stage-scenes/${encodeURIComponent(stageSceneId)}/export-video`, 'POST', {
+          exportOut = await api(`/api/v1/stage-scenes/${encodeURIComponent(stageSceneId)}/export-video`, 'POST', {
             label: `${row.name} · ${cam.name || 'Camera'}`, video_b64: b64, container, duration_ms: durMs, width: w, height: h,
           });
         },
@@ -573,6 +578,7 @@ export async function openStageSceneEditor(stageSceneId) {
         await refreshCanvasQuiet();
         try { apiRef.session.save({ captureCover: true }); } catch {}
       }
+      return ac.signal.aborted ? null : exportOut;
     } catch (e) {
       setStatus(ac.signal.aborted ? 'Take cancelled' : 'Take render failed', ac.signal.aborted ? 'neutral' : 'error');
       toast(e.message || 'Camera take render failed', true, 5200);
@@ -580,6 +586,38 @@ export async function openStageSceneEditor(stageSceneId) {
       stateObj.recordAbort = null;
       recordBtn.disabled = false;
       cancelRecordBtn.style.display = 'none';
+    }
+  }
+
+  async function onSendPrevizToH3() {
+    if (!apiRef || stateObj.destroyed) return;
+    const btn = root.querySelector('[data-stg-act="to-h3"]');
+    if (btn) btn.disabled = true;
+    try {
+      setStatus('Capturing keyframe still…', 'busy');
+      const stillOut = await onCaptureStill();
+      setStatus('Recording camera motion guide…', 'busy');
+      const vidOut = await onRecordTake();
+      if (!vidOut || !vidOut.take_id) {
+        setStatus('Recording cancelled or failed', 'neutral');
+        return;
+      }
+      const doc = lastDoc || apiRef.useStore.getState().doc;
+      const tl = (doc && doc.content && doc.content.timeline) || {};
+      const fps = Number(tl.fps) || 24;
+      const frames = Math.max(1, (Number(tl.frameEnd) || 0) - (Number(tl.frameStart) || 0) + 1);
+      const m = await import('./bloodshot_previz_ui.js');
+      await m.openH3WithPreviz({
+        videoTakeId: vidOut.take_id, videoNodeId: vidOut.node_id, videoUrl: vidOut.url,
+        stillTakeId: stillOut ? stillOut.take_id : '', stillNodeId: stillOut ? stillOut.node_id : '', stillUrl: stillOut ? stillOut.url : '',
+        sceneId: row.scene_id || S.activeSceneId, canvasId: row.canvas_id || '',
+        label: `${row.name} · Previz motion`, durationFrames: frames, fps,
+      });
+    } catch (e) {
+      toast(e.message || 'Could not send previz to MiniMax H3', true, 6000);
+      setStatus('Send to H3 failed — see message', 'error');
+    } finally {
+      if (btn && document.body.contains(btn)) btn.disabled = false;
     }
   }
 
@@ -595,6 +633,7 @@ export async function openStageSceneEditor(stageSceneId) {
 
   root.querySelector('[data-stg-act="still"]').onclick = () => onCaptureStill();
   root.querySelector('[data-stg-act="record"]').onclick = () => onRecordTake();
+  root.querySelector('[data-stg-act="to-h3"]').onclick = () => onSendPrevizToH3();
   root.querySelector('[data-stg-act="cancel-record"]').onclick = () => { if (stateObj.recordAbort) stateObj.recordAbort.abort(); };
   root.querySelector('[data-stg-act="close"]').onclick = () => stateObj.close();
 

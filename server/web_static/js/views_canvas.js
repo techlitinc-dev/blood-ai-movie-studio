@@ -2696,11 +2696,21 @@ function openNodeContextMenu(x, y, n) {
       label: 'Convert to 3D Previz', icon: 'grid', subtitle: 'Mannequin blocking + graybox → image composition reference',
       action: () => import('./previz_convert.js').then(m => m.openPrevizConvertModal(n.id)).catch(e => toast(e.message || 'Could not open 3D Previz converter', true)),
     });
+    quickItems.push({
+      label: 'Bloodshot 3D Previz → H3…', icon: 'grid', subtitle: 'Image → Bloodshot 3D previz + camera → 3D Stage edit → render to canvas',
+      action: () => import('./bloodshot_previz_ui.js').then(m => m.openBloodshotPrevizModal(n.id)).catch(e => toast(e.message || 'Could not open Bloodshot previz', true)),
+    });
   }
   if (isVid && t && !t._synth && t.id) {
     quickItems.push({
       label: 'Mark as shot…', icon: 'board', subtitle: 'Pick a scene and add this video as a new or existing shot',
       action: () => openVideoMarkAsShot(n, t),
+    });
+  }
+  if (isVid && t && t.model === 'stage_3d_video' && t.asset_path) {
+    quickItems.push({
+      label: 'Use in MiniMax H3 (motion guide)…', icon: 'video', subtitle: 'Open H3 Omni video panel with this previz clip as <Video 1>',
+      action: () => import('./bloodshot_previz_ui.js').then(m => m.openH3WithPreviz({ videoTakeId: t.id, videoNodeId: n.id, videoUrl: t.asset_path, sceneId: n.scene_id, canvasId: n.canvas_id, label: (n.title || 'Previz') + ' → H3', durationMs: t.duration_ms || 0 })).catch(e => toast(e.message || 'Could not open MiniMax H3 panel', true, 6000)),
     });
   }
 

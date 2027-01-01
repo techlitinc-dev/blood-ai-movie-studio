@@ -129,6 +129,44 @@ priv fn pe_env_load(canvas_id: str, project_id: str, model: str, kind: str, base
     }
 }
 
+@derive(sql.Row)
+priv struct PePromptTextRow {
+    pub prompt: str = "",
+}
+
+priv fn pe_is_trivial_prompt(p: str) -> bool {
+    let t = core.low(p.trim())
+    t.is_empty() || t == "image" || t == "video" || t == "image prompt" || t == "untitled"
+}
+
+priv fn pe_is_media_url_str(s: str) -> bool {
+    let t = s.trim()
+    t.starts_with("/media/") || t.starts_with("http://") || t.starts_with("https://") || t.starts_with("data:") || t.starts_with("blob:")
+}
+
+priv fn pe_node_source_prompt_text(sn: NodeRow) -> str needs { sql.Db } fails { ApiError } {
+    let fallback: str = ""
+    if !sn.ref_id.is_empty() {
+        let tr = q_all<PePromptTextRow>(sql"SELECT prompt FROM takes WHERE id = ${sn.ref_id} LIMIT 1")?
+        for r in tr {
+            let p = r.prompt.trim().clone()
+            if !pe_is_media_url_str(p) && !pe_is_trivial_prompt(p) { return p }
+            if fallback.is_empty() && !pe_is_media_url_str(p) && !p.is_empty() { fallback = p }
+        }
+    }
+    let gr = q_all<PePromptTextRow>(sql"SELECT prompt FROM generations WHERE node_id = ${sn.id} OR (${sn.ref_id} != '' AND take_id = ${sn.ref_id}) ORDER BY created_ns DESC LIMIT 12")?
+    for r in gr {
+        let p = r.prompt.trim().clone()
+        if !pe_is_media_url_str(p) && !pe_is_trivial_prompt(p) { return p }
+        if fallback.is_empty() && !pe_is_media_url_str(p) && !p.is_empty() { fallback = p }
+    }
+    let bt = sn.body.trim().clone()
+    if !bt.is_empty() && !pe_is_media_url_str(bt) && !pe_is_trivial_prompt(bt) { return bt }
+    if !fallback.is_empty() { return fallback }
+    if !bt.is_empty() && !pe_is_media_url_str(bt) { return bt }
+    ""
+}
+
 priv fn pe_incoming_src_ids(edges: [EdgeRow], dst_id: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     for e in edges {
@@ -333,6 +371,11 @@ priv fn pe_eval_enh(mut env: PeEvalEnv, node_id: str, depth: i64, path: Vec<str>
                             sources.push(PeSourceInput { node_id: sid.clone(), kind: "prop_card", text: pt, neg: "", ref_id: pr.id.clone() })
                         },
                         .None => (),
+                    }
+                } else {
+                    let stxt = pe_node_source_prompt_text(sn)?
+                    if !stxt.trim().is_empty() {
+                        sources.push(PeSourceInput { node_id: sn.id.clone(), kind: sn.kind.clone(), text: stxt, neg: "", ref_id: sn.ref_id.clone() })
                     }
                 }
             },

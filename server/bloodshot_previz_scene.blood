@@ -1,0 +1,380 @@
+namespace server
+
+@derive(std.Json)
+pub struct BpPvChar {
+    pub name: str = "",
+    pub body: str = "neutral",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub z: f64 = 0.0,
+    pub has_move: bool = false,
+    pub end_x: f64 = 0.0,
+    pub end_y: f64 = 0.0,
+    pub end_z: f64 = 0.0,
+    pub yaw_deg: f64 = 0.0,
+    pub scale: f64 = 1.0,
+    pub pose: str = "stand",
+    pub color: str = "",
+    pub joint_color: str = "",
+}
+
+@derive(std.Json)
+pub struct BpPvBox {
+    pub name: str = "",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub z: f64 = 0.0,
+    pub w: f64 = 1.0,
+    pub h: f64 = 1.0,
+    pub d: f64 = 1.0,
+    pub ry_deg: f64 = 0.0,
+    pub color: str = "",
+}
+
+@derive(std.Json)
+pub struct BpPvCam {
+    pub ex: f64 = 0.0,
+    pub ey: f64 = 1.65,
+    pub ez: f64 = 7.0,
+    pub tx: f64 = 0.0,
+    pub ty: f64 = 1.2,
+    pub tz: f64 = 0.0,
+    pub focal_mm: f64 = 50.0,
+    pub motion: str = "dolly_in",
+    pub strength: f64 = 1.0,
+}
+
+@derive(std.Json)
+pub struct BpPvSpec {
+    pub title: str = "Previz",
+    pub fps: f64 = 24.0,
+    pub frames: f64 = 124.0,
+    pub chars: Vec<BpPvChar> = [],
+    pub boxes: Vec<BpPvBox> = [],
+    pub cam: BpPvCam = BpPvCam {},
+    pub sky: str = "#cfd6df",
+    pub exposure: f64 = 1.15,
+    pub spp: f64 = 6.0,
+    pub seed: f64 = 101.0,
+}
+
+priv fn bpn(x: f64) -> str { "${x}" }
+
+priv fn bpn_i(x: i64) -> str { "${x}" }
+
+priv fn bp_clean_num(v: f64, fallback: f64, lo: f64, hi: f64) -> f64 {
+    if v != v { return fallback }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn bp_j(s: str) -> str { jenc(s) }
+
+pub fn bp_pv_body_color(i: u64) -> str {
+    let p = ["#f2efe9", "#d7dbe2", "#f5eed8", "#ddd4f2", "#d4f0f5", "#e6dcc6", "#f0d6d6", "#d6eedc", "#e2e6f0", "#f2e2c8"]
+    p[i % 10].clone()
+}
+
+pub fn bp_pv_joint_color(i: u64) -> str {
+    let p = ["#ff7a1a", "#2563eb", "#dc2626", "#16a34a", "#eab308", "#7c3aed", "#db2777", "#0d9488", "#475569", "#b45309"]
+    p[i % 10].clone()
+}
+
+pub fn bp_pv_valid_pose(s: str) -> bool {
+    s == "stand" || s == "sit" || s == "walk" || s == "run" || s == "point" || s == "wave" || s == "crouch" || s == "lean" || s == "kneel" || s == "cheer" || s == "look_down" || s == "fight"
+}
+
+pub fn bp_pv_valid_motion(s: str) -> bool {
+    s == "static" || s == "dolly_in" || s == "dolly_out" || s == "orbit_left" || s == "orbit_right" || s == "pan_left" || s == "pan_right" || s == "rise" || s == "crane_up" || s == "drop" || s == "handheld"
+}
+
+priv fn bp_pv_valid_body(s: str) -> bool {
+    s == "female" || s == "male" || s == "child" || s == "youth" || s == "neutral"
+}
+
+pub fn bp_pose_preset_for(pose: str) -> str {
+    if pose == "sit" { return "a3d_pose_sit-arms-resting-on-knees" }
+    if pose == "walk" { return "a3d_pose_loco-walk-fwd" }
+    if pose == "run" { return "a3d_pose_loco-run-fwd" }
+    if pose == "point" { return "a3d_pose_action-examine-fwd" }
+    if pose == "wave" { return "a3d_pose_stand-r-arm-up-l-hip" }
+    if pose == "crouch" { return "a3d_pose_crouch-look-fwd-f" }
+    if pose == "lean" { return "a3d_pose_stand-lean-back-l-hip" }
+    if pose == "kneel" { return "a3d_pose_crouch-on-knees-arms-up" }
+    if pose == "cheer" { return "a3d_pose_dance-r-toe-arms-up" }
+    if pose == "look_down" { return "a3d_pose_stand-look-down-r" }
+    if pose == "fight" { return "a3d_pose_action-jab-with-right-hand" }
+    "a3d_pose_stand-look-fwd"
+}
+
+priv fn bp_char_model_for(body: str) -> (str, str, str, str) {
+    if body == "child" {
+        return ("a3d_char_461b4f4b76ae4b198f439fa4f6f743b6", "3d-builder/library/characters/a3d_char_461b4f4b76ae4b198f439fa4f6f743b6-10f31d59.glb", "mixamorig", "unknown")
+    }
+    if body == "youth" {
+        return ("a3d_char_de37873a79244fbe8a0660ea08d1b4ab", "3d-builder/library/characters/a3d_char_de37873a79244fbe8a0660ea08d1b4ab-b6ca36e2.glb", "mixamorig", "unknown")
+    }
+    if body == "male" {
+        return ("a3d_char_7d220ac359844c80a8faaf0e25478477", "3d-builder/library/characters/a3d_char_7d220ac359844c80a8faaf0e25478477-74da5e96.glb", "mixamorig", "male")
+    }
+    ("a3d_char_30ec53c93eae4173946b38639691ebe0", "3d-builder/library/characters/a3d_char_30ec53c93eae4173946b38639691ebe0-d4ce3fb1.glb", "mixamorig", "female")
+}
+
+pub fn bp_h3_snap_frames(req: i64) -> i64 {
+    if req <= 0 { return 124 }
+    let c = core.clamp_i64(req, 41, 345)
+    let snapped = ((c - 5 + 16) / 17) * 17 + 5
+    core.clamp_i64(snapped, 41, 345)
+}
+
+pub fn bp_normalize_pv_spec(spec_in: BpPvSpec, motion_override: str, frames_req: i64, focal_override: f64) -> BpPvSpec {
+    let chars: Vec<BpPvChar> = Vec.new()
+    let max_c = if spec_in.chars.len() < 24 { spec_in.chars.len() } else { 24 }
+    for i in 0..max_c {
+        let c0 = spec_in.chars[i]
+        let clean_scale = bp_clean_num(c0.scale, 1.0, 0.4, 2.5)
+        let pose_s = if bp_pv_valid_pose(c0.pose) { c0.pose.clone() } else { "stand" }
+        let body_s = if bp_pv_valid_body(c0.body) { c0.body.clone() } else { "neutral" }
+        let c = BpPvChar {
+            name: c0.name.trim().clone(),
+            body: body_s,
+            x: bp_clean_num(c0.x, 0.0, -40.0, 40.0),
+            y: bp_clean_num(c0.y, 0.0, -1.0, 20.0),
+            z: bp_clean_num(c0.z, 0.0, -40.0, 40.0),
+            has_move: c0.has_move,
+            end_x: bp_clean_num(c0.end_x, c0.x, -40.0, 40.0),
+            end_y: bp_clean_num(c0.end_y, c0.y, -1.0, 20.0),
+            end_z: bp_clean_num(c0.end_z, c0.z, -40.0, 40.0),
+            yaw_deg: bp_clean_num(c0.yaw_deg, 0.0, -360.0, 360.0),
+            scale: clean_scale,
+            pose: pose_s,
+            color: if c0.color.trim().len() >= 4 { c0.color.trim().clone() } else { bp_pv_body_color(i) },
+            joint_color: if c0.joint_color.trim().len() >= 4 { c0.joint_color.trim().clone() } else { bp_pv_joint_color(i) },
+        }
+        chars.push(c)
+    }
+
+    let boxes: Vec<BpPvBox> = Vec.new()
+    let max_b = if spec_in.boxes.len() < 80 { spec_in.boxes.len() } else { 80 }
+    for i in 0..max_b {
+        let b0 = spec_in.boxes[i]
+        let w = bp_clean_num(b0.w, 1.0, 0.05, 50.0)
+        let h = bp_clean_num(b0.h, 1.0, 0.05, 50.0)
+        let d = bp_clean_num(b0.d, 1.0, 0.05, 50.0)
+        boxes.push(BpPvBox {
+            name: b0.name.trim().clone(),
+            x: bp_clean_num(b0.x, 0.0, -40.0, 40.0),
+            y: bp_clean_num(b0.y, 0.0, -1.0, 40.0),
+            z: bp_clean_num(b0.z, 0.0, -40.0, 40.0),
+            w, h, d,
+            ry_deg: bp_clean_num(b0.ry_deg, 0.0, -360.0, 360.0),
+            color: if b0.color.trim().len() >= 4 { b0.color.trim().clone() } else { "#8d939c" },
+        })
+    }
+
+    let m0 = bp_pv_lower(spec_in.cam.motion)
+    let mo = if !motion_override.trim().is_empty() && motion_override.trim() != "auto" { bp_pv_lower(motion_override.trim()) } else { m0 }
+    let motion_s = if bp_pv_valid_motion(mo) { mo } else { "dolly_in" }
+    let fr_s = if frames_req > 0 { bp_h3_snap_frames(frames_req) } else { bp_h3_snap_frames(spec_in.frames.to_i64()) }
+    let focal_s = if focal_override > 0.0 { focal_override } else { bp_clean_num(spec_in.cam.focal_mm, 50.0, 12.0, 135.0) }
+
+    let cam = BpPvCam {
+        ex: bp_clean_num(spec_in.cam.ex, 0.0, -80.0, 80.0),
+        ey: bp_clean_num(spec_in.cam.ey, 1.65, 0.15, 60.0),
+        ez: bp_clean_num(spec_in.cam.ez, 7.0, -80.0, 80.0),
+        tx: bp_clean_num(spec_in.cam.tx, 0.0, -40.0, 40.0),
+        ty: bp_clean_num(spec_in.cam.ty, 1.2, -10.0, 40.0),
+        tz: bp_clean_num(spec_in.cam.tz, 0.0, -40.0, 40.0),
+        focal_mm: bp_clean_num(focal_s, 50.0, 12.0, 135.0),
+        motion: motion_s,
+        strength: bp_clean_num(spec_in.cam.strength, 1.0, 0.1, 2.5),
+    }
+
+    BpPvSpec {
+        title: if spec_in.title.trim().is_empty() { "Previz" } else { spec_in.title.trim().clone() },
+        fps: 24.0,
+        frames: fr_s.to_f64(),
+        chars,
+        boxes,
+        cam,
+        sky: if spec_in.sky.trim().is_empty() { "#cfd6df" } else { spec_in.sky.trim().clone() },
+        exposure: bp_clean_num(spec_in.exposure, 1.15, 0.3, 3.0),
+        spp: bp_clean_num(spec_in.spp, 6.0, 1.0, 32.0),
+        seed: 101.0,
+    }
+}
+
+priv fn bp_pv_lower(s: str) -> str { core.low(s) }
+
+priv fn bp_bezier_coord(t: f64, p1: f64, p2: f64) -> f64 {
+    let c = 3.0 * p1
+    let b = 3.0 * (p2 - p1) - c
+    let a = 1.0 - c - b
+    ((a * t + b) * t + c) * t
+}
+
+pub fn bp_bezier_ease01(x1: f64, y1: f64, x2: f64, y2: f64, u_in: f64) -> f64 {
+    if u_in <= 0.0 { return 0.0 }
+    if u_in >= 1.0 { return 1.0 }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    for _ in 0..32 {
+        let mid = 0.5 * (lo + hi)
+        if bp_bezier_coord(mid, x1, x2) < u_in { lo = mid } else { hi = mid }
+    }
+    bp_bezier_coord(0.5 * (lo + hi), y1, y2)
+}
+
+pub fn bp_cam_pose_at(cam: BpPvCam, u_in: f64) -> (f64, f64, f64, f64, f64, f64) {
+    let u = bp_clean_num(u_in, 0.0, 0.0, 1.0)
+    let e = bp_bezier_ease01(0.42, 0.0, 0.58, 1.0, u)
+    let st = bp_clean_num(cam.strength, 1.0, 0.0, 3.0)
+    let ex = cam.ex
+    let ey = cam.ey
+    let ez = cam.ez
+    let tx = cam.tx
+    let ty = cam.ty
+    let tz = cam.tz
+    let dx = cam.ex - cam.tx
+    let dy = cam.ey - cam.ty
+    let dz = cam.ez - cam.tz
+    let dist = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let inv_d = if dist > 0.0001 { 1.0 / dist } else { 0.0 }
+    let ax = dx * inv_d
+    let ay = dy * inv_d
+    let az = dz * inv_d
+
+    if cam.motion == "dolly_in" {
+        let f = dist * 0.26 * st * e
+        ex = cam.ex - ax * f
+        ey = cam.ey - ay * f
+        ez = cam.ez - az * f
+    } else if cam.motion == "dolly_out" {
+        let f = dist * 0.28 * st * e
+        ex = cam.ex + ax * f
+        ey = cam.ey + ay * f
+        ez = cam.ez + az * f
+    } else if cam.motion == "orbit_left" || cam.motion == "orbit_right" {
+        let sign: f64 = if cam.motion == "orbit_right" { 1.0 } else { -1.0 }
+        let ang = sign * 0.55 * st * e
+        let c = std.f64.cos(ang)
+        let s = std.f64.sin(ang)
+        ex = cam.tx + (dx * c + dz * s)
+        ey = cam.ey
+        ez = cam.tz + (-dx * s + dz * c)
+    } else if cam.motion == "pan_left" || cam.motion == "pan_right" {
+        let sign: f64 = if cam.motion == "pan_right" { 1.0 } else { -1.0 }
+        let len_xz = std.f64.sqrt((-dx) * (-dx) + (-dz) * (-dz))
+        let fx = if len_xz > 0.0001 { -dx / len_xz } else { 0.0 }
+        let fz = if len_xz > 0.0001 { -dz / len_xz } else { -1.0 }
+        let rx = -fz
+        let rz = fx
+        let off = sign * 0.95 * st * e
+        ex = cam.ex + rx * off
+        ey = cam.ey
+        ez = cam.ez + rz * off
+        tx = cam.tx + rx * off
+        ty = cam.ty
+        tz = cam.tz + rz * off
+    } else if cam.motion == "rise" || cam.motion == "crane_up" {
+        ey = cam.ey + 1.0 * st * e
+    } else if cam.motion == "drop" {
+        let m = if (ey - 0.35) < (0.65 * st * e) { ey - 0.35 } else { 0.65 * st * e }
+        ey = cam.ey - m
+    } else if cam.motion == "handheld" {
+        let t_sec = u * (124.0 / 24.0)
+        let ox = std.f64.sin(t_sec * 2.3 + 0.4) * 0.035 * st
+        let oy = std.f64.cos(t_sec * 3.1) * 0.03 * st
+        ex = cam.ex + ox
+        ey = cam.ey + oy
+    }
+    (ex, ey, ez, tx, ty, tz)
+}
+
+pub fn bp_fov_for_mm(focal_mm: f64) -> f64 {
+    let f = bp_clean_num(focal_mm, 50.0, 12.0, 135.0)
+    let deg = 2.0 * std.f64.atan2(12.0, f) * 180.0 / std.f64.PI
+    bp_clean_num(deg, 27.0, 12.0, 120.0)
+}
+
+pub fn bp_cam_euler_deg(ex: f64, ey: f64, ez: f64, tx: f64, ty: f64, tz: f64) -> (f64, f64, f64) {
+    let dx = tx - ex
+    let dy = ty - ey
+    let dz = tz - ez
+    let d = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    if d < 0.0001 { return (0.0, 0.0, 0.0) }
+    let uy = bp_clean_num(dy / d, 0.0, -0.999, 0.999)
+    let cx = std.f64.sqrt(1.0 - uy * uy)
+    let pitch = std.f64.atan2(uy, cx) * 180.0 / std.f64.PI
+    let yaw = std.f64.atan2(-dx, -dz) * 180.0 / std.f64.PI
+    (pitch, yaw, 0.0)
+}
+
+priv fn bp_v3_json(x: f64, y: f64, z: f64) -> str {
+    "{\"x\":${bpn(x)},\"y\":${bpn(y)},\"z\":${bpn(z)}}"
+}
+
+priv fn bp_node_json(id_s: str, type_s: str, name_s: str, pos_j: str, rot_j: str, scale_j: str, extra_key: str, extra_j: str, meta_j: str) -> str {
+    let meta_part = if meta_j.is_empty() { "" } else { ",\"metadata\":${meta_j}" }
+    "{\"id\":${bp_j(id_s)},\"type\":${bp_j(type_s)},\"name\":${bp_j(name_s)},\"visible\":true,\"locked\":false,\"transform\":{\"position\":${pos_j},\"rotation\":${rot_j},\"scale\":${scale_j}}${meta_part},\"${extra_key}\":${extra_j}}"
+}
+
+pub fn bp_build_stage_doc_and_fcurves(spec: BpPvSpec, aspect_str: str, title: str) -> (str, str) {
+    let cam_id = "camera_previz"
+    let nodes: Vec<str> = Vec.new()
+
+    let (c0x, c0y, c0z, t0x, t0y, t0z) = bp_cam_pose_at(spec.cam, 0.0)
+    let (rx0, ry0, rz0) = bp_cam_euler_deg(c0x, c0y, c0z, t0x, t0y, t0z)
+    let fov0 = bp_fov_for_mm(spec.cam.focal_mm)
+    let cam_extra = "{\"projection\":\"perspective\",\"fov\":${bpn(fov0)},\"fovAxis\":\"vertical\",\"near\":0.1,\"far\":2000,\"isPrimary\":true,\"lookAt\":${bp_v3_json(t0x, t0y, t0z)}}"
+    nodes.push(bp_node_json(cam_id, "camera", "Previz Camera", bp_v3_json(c0x, c0y, c0z), bp_v3_json(rx0, ry0, rz0), bp_v3_json(1.0, 1.0, 1.0), "camera", cam_extra, ""))
+
+    for i in 0..spec.chars.len() {
+        let ch = spec.chars[i]
+        let (mid, murl, rig_s, gen_s) = bp_char_model_for(ch.body)
+        let sc = ch.scale
+        let anim = "{\"mode\":\"pose\",\"posePresetId\":${bp_j(bp_pose_preset_for(ch.pose))},\"controlValues\":{},\"rootPositionOffset\":{\"x\":0,\"y\":0,\"z\":0}}"
+        let char_extra = "{\"placeholder\":false,\"gender\":${bp_j(gen_s)},\"appearance\":{\"color\":${bp_j(ch.color)}},\"label\":{\"showLabel\":false,\"scale\":1,\"yOffset\":0},\"animation\":${anim}}"
+        let meta = "{\"modelUrl\":${bp_j(murl)},\"assetId\":${bp_j(mid)},\"rig\":${bp_j(rig_s)}}"
+        let label_name = if ch.name.trim().is_empty() { "Character ${i + 1}" } else { ch.name.trim() }
+        nodes.push(bp_node_json("chr_${i}", "character", label_name, bp_v3_json(ch.x, ch.y, ch.z), bp_v3_json(0.0, ch.yaw_deg, 0.0), bp_v3_json(sc, sc, sc), "character", char_extra, meta))
+    }
+
+    for i in 0..spec.boxes.len() {
+        let b = spec.boxes[i]
+        let cy = b.y + b.h * 0.5
+        let prim_extra = "{\"kind\":\"BoxGeometry\",\"parameters\":{\"width\":${bpn(b.w)},\"height\":${bpn(b.h)},\"depth\":${bpn(b.d)}},\"appearance\":{\"color\":${bp_j(b.color)}}}"
+        let pname = if b.name.trim().is_empty() { "Box ${i + 1}" } else { b.name.trim() }
+        nodes.push(bp_node_json("prim_${i}", "primitive", pname, bp_v3_json(b.x, cy, b.z), bp_v3_json(0.0, b.ry_deg, 0.0), bp_v3_json(1.0, 1.0, 1.0), "primitive", prim_extra, ""))
+    }
+
+    let node_join = std.text.join(nodes, ",")
+    let last_f = spec.frames.to_i64() - 1
+    let fr_end = if last_f < 1 { 1 } else { last_f }
+
+    let doc_j = "{\"type\":\"biz/scene3d-director-document\",\"pippitAssetId\":\"\",\"extra\":{\"customDraftName\":${bp_j(title)}},\"content\":{\"version\":1,\"aspectRatio\":${bp_j(aspect_str)},\"activeShotCameraNodeId\":\"${cam_id}\",\"environment\":{\"background\":{\"mode\":\"color\",\"skyColor\":\"#d5dbe3\"},\"display\":{\"characterLabelsVisible\":false,\"groundVisible\":true,\"groundHeight\":0,\"groundOpacity\":0.5}},\"asset\":{\"motionPath\":[]},\"nodes\":[${node_join}],\"physicalConstraints\":[],\"timeline\":{\"version\":1,\"fps\":24,\"frameStart\":0,\"frameEnd\":${fr_end},\"usePreviewRange\":false,\"animation\":{\"fcurves\":[],\"cameraMotionClips\":[],\"motionTransitions\":[],\"motionClips\":[],\"pathMotionClips\":[]}},\"editorial\":{\"version\":1,\"activeSequenceId\":\"sequence_1\",\"sequences\":[{\"id\":\"sequence_1\",\"clips\":[]}]}}}"
+
+    let pos_keys: Vec<str> = Vec.new()
+    let look_keys: Vec<str> = Vec.new()
+    let last_u_d = if fr_end > 0 { fr_end.to_f64() } else { 1.0 }
+    for i in 0..25u64 {
+        let u = (i.to_f64() * last_u_d) / (24.0 * last_u_d)
+        let fr_f = (u * fr_end.to_f64() + 0.5).to_i64()
+        if i == 24u64 { fr_f = fr_end }
+        if fr_f < 0 { fr_f = 0 }
+        let uu = fr_f.to_f64() / last_u_d
+        let (px, py, pz, lx, ly, lz) = bp_cam_pose_at(spec.cam, uu)
+        let pv = bp_v3_arr_json(px, py, pz)
+        let lv = bp_v3_arr_json(lx, ly, lz)
+        pos_keys.push("{\"id\":\"kp${i}\",\"frame\":${bpn_i(fr_f)},\"value\":${pv},\"interpolation\":\"linear\"}")
+        look_keys.push("{\"id\":\"kl${i}\",\"frame\":${bpn_i(fr_f)},\"value\":${lv},\"interpolation\":\"linear\"}")
+    }
+    let pos_j_arr = std.text.join(pos_keys, ",")
+    let look_j_arr = std.text.join(look_keys, ",")
+    let ukeys = "{\"${cam_id}\":{\"position\":[${pos_j_arr}],\"lookAt\":[${look_j_arr}]}}"
+    let fc_j = "{\"version\":1,\"encoding\":\"compact-v1\",\"fcurves\":[],\"userKeys\":${ukeys}}"
+    (doc_j, fc_j)
+}
+
+priv fn bp_v3_arr_json(x: f64, y: f64, z: f64) -> str {
+    "[${bpn(x)},${bpn(y)},${bpn(z)}]"
+}
