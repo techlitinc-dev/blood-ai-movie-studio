@@ -10,9 +10,9 @@ FINAL_DONE=0
 CANCELLED=0
 
 write_status() {
-  local st="$1" stg="$2" vd="$3" err="$4"
+  local st="$1" stg="$2" vd="$3" err="$4" pg="${5:-0}"
   local tmp="$JOB_DIR_ABS/status.json.tmp"
-  printf '{"state":"%s","stage":"%s","video_done":%s,"error":"%s"}' "$st" "$stg" "$vd" "$err" > "$tmp"
+  printf '{"state":"%s","stage":"%s","video_done":%s,"progress":%s,"error":"%s"}' "$st" "$stg" "$vd" "$pg" "$err" > "$tmp"
   mv -f "$tmp" "$JOB_DIR_ABS/status.json"
 }
 
@@ -25,15 +25,15 @@ check_cancel() {
   if [ -f "$JOB_DIR_ABS/cancel" ]; then
     CANCELLED=1
     FINAL_DONE=1
-    write_status "cancelled" "cancelled" 0 ""
+    write_status "cancelled" "cancelled" 0 "" 0
     exit 0
   fi
 }
 
-trap 'if [ "$FINAL_DONE" -ne 1 ]; then write_status "error" "crashed" 0 "Worker exited unexpectedly"; fi' EXIT
+trap 'if [ "$FINAL_DONE" -ne 1 ]; then write_status "error" "crashed" 0 "Worker exited unexpectedly" 0; fi' EXIT
 
 echo $$ > "$JOB_DIR_ABS/pid.txt"
-write_status "rendering" "build" 0 ""
+write_status "rendering" "build" 0 "" 68
 
 SRC_DST="$BS_ROOT/src/examples/studies/flick_previz/main.blood"
 SRC_CANON="$REPO_DIR/server/bloodshot_previz/flick_previz.blood.tpl"
@@ -60,7 +60,7 @@ if [ "$NEED_BUILD" -eq 1 ]; then
   if [ ! -x "$BIN" ]; then
     copy_tail "$JOB_DIR_ABS/build.log"
     FINAL_DONE=1
-    write_status "error" "build" 0 "Bloodshot build failed — see build log tail"
+    write_status "error" "build" 0 "Bloodshot build failed — see build log tail" 0
     exit 1
   fi
   check_cancel
@@ -71,7 +71,7 @@ MID=$(( LAST / 2 ))
 if [ "$LAST" -lt 1 ]; then LAST=1; MID=0; fi
 
 mkdir -p "$JOB_DIR_ABS/stills"
-write_status "rendering" "stills" 0 ""
+write_status "rendering" "stills" 0 "" 72
 
 (
   cd "$BS_ROOT" || exit 1
@@ -85,7 +85,7 @@ write_status "rendering" "stills" 0 ""
 if [ ! -f "$JOB_DIR_ABS/stills/f0.png" ]; then
   copy_tail "$JOB_DIR_ABS/stills.log"
   FINAL_DONE=1
-  write_status "error" "stills" 0 "Bloodshot still render failed — see stills log tail"
+  write_status "error" "stills" 0 "Bloodshot still render failed — see stills log tail" 72
   exit 1
 fi
 
@@ -93,7 +93,7 @@ check_cancel
 
 VDONE=0
 if [ "$RENDER_VIDEO" = "1" ]; then
-  write_status "rendering" "video" 0 ""
+  write_status "rendering" "video" 0 "" 85
   (
     cd "$BS_ROOT" || exit 1
     env BLOODSHOT_TRACE=cpu BLOODSHOT_SPP=4 \
@@ -115,12 +115,12 @@ fi
 
 if [ "$VDONE" -eq 1 ]; then
   FINAL_DONE=1
-  write_status "done" "done" 1 ""
+  write_status "done" "done" 1 "" 100
 else
   if [ "$RENDER_VIDEO" = "1" ]; then
     printf '%s' "Bloodshot motion clip render did not finish — keyframe stills and 3D Stage scene are ready." > "$JOB_DIR_ABS/error_detail.txt"
   fi
   FINAL_DONE=1
-  write_status "done" "done" "$VDONE" ""
+  write_status "done" "done" "$VDONE" "" 100
 fi
 exit 0

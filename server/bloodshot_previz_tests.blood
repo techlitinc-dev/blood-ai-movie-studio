@@ -70,6 +70,23 @@ test "bloodshot_previz_01 pure spec normalizer camera motion and Topview doc bui
 
     let hint = bp_h3_prompt_hint_for_spec(norm)
     assert hint.contains("<Video 1>") && hint.contains("<Picture 2>")
+
+    let rich = bp_normalize_pv_spec(BpPvSpec {
+        props: [
+            BpPvProp { kind: "chair", x: 0.0, y: 0.0, z: 0.0 },
+            BpPvProp { kind: "table", x: 1.2, y: 0.0, z: 0.0 },
+            BpPvProp { kind: "car", x: -3.0, y: 0.0, z: -2.0, ry_deg: 30.0 },
+            BpPvProp { kind: "tree", x: 4.0, y: 0.0, z: -3.0 },
+            BpPvProp { kind: "lamp", x: 1.2, y: 0.78, z: 0.0 },
+        ].to_vec(),
+        chars: [BpPvChar { name: "Sitting", pose: "sit" }].to_vec(),
+    }, "auto", 124, 0.0)
+    assert rich.boxes.len() == 26
+    assert rich.chars[0].pose == "sit"
+    let (rdoc, _rfc) = bp_build_stage_doc_and_fcurves(rich, "2.39:1", "Rich Props")
+    let rdc = std.json.decode<TopDocCheck>(rdoc)?
+    assert rdc.content.nodes.len() == rich.boxes.len() + 2
+    assert rdoc.contains("\"CylinderGeometry\"") && rdoc.contains("\"SphereGeometry\"") && rdoc.contains("\"ConeGeometry\"")
 }
 
 @derive(std.Json)
@@ -95,7 +112,7 @@ priv struct TopTimelineCheck {
     pub frameEnd: i64 = 0,
 }
 
-test "bloodshot_previz_02 HTTP start with stubbed vision LLM creates stage scene and idempotent ingest" {
+test "bloodshot_previz_02 async start then finalize on status poll with progress and idempotent ingest" {
     provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
         run_migrations()?
         let p = create_project_with_structure(CreateProjectBody { name: "BP Prev Film", act_mode: "preset3" })?
@@ -110,47 +127,65 @@ test "bloodshot_previz_02 HTTP start with stubbed vision LLM creates stage scene
         let src_nid = "bp_src_node"
         let _ = bpt_batch(cv.id, [bpt_add_node(src_nid.clone(), "image_ref", "Ref Photo", src_url, "")].to_vec())?
 
-        let llm_json = "{\"title\":\"Pier Standoff\",\"chars\":[{\"name\":\"Mara\",\"body\":\"female\",\"x\":-0.6,\"y\":0,\"z\":0,\"yaw_deg\":15,\"pose\":\"point\"},{\"name\":\"Jon\",\"body\":\"male\",\"x\":0.8,\"y\":0,\"z\":-0.4,\"yaw_deg\":-20,\"pose\":\"stand\"}],\"boxes\":[{\"name\":\"Pier wall\",\"x\":0,\"y\":0,\"z\":-4,\"w\":9,\"h\":3,\"d\":0.3}],\"cam\":{\"ex\":0.2,\"ey\":1.7,\"ez\":5.8,\"tx\":0,\"ty\":1.2,\"tz\":0,\"focal_mm\":35,\"motion\":\"dolly_in\",\"strength\":1.0}}"
-        let stub_body = "{\"choices\":[{\"message\":{\"content\":${jenc(llm_json)}}}]}"
-        save_gen_keys(GenKeys { llm_key: "sk-bp-test", llm_base: "http://stub-bp.local/v1", llm_model: "bp-vis-model", llm_mode: "ai_only" })?
-        http.ClientStubCtrl.on(.Post, .Url { url: "http://stub-bp.local/v1/chat/completions" }, 200, stub_body)
-
         let start_hr = http.call(.Post, "/api/v1/bloodshot-previz/start", "Content-Type: application/json", jenc(BpStartBody {
             source_node_id: src_nid.clone(), project_id: p.id.clone(), canvas_id: cv.id.clone(),
             motion: "auto", frames: 124, render_bs_video: false, spawn_worker: false,
         }))
         assert start_hr.status == 200u16
         let st = jdec<BpStartOut>(bpt_body(start_hr))?
-        assert st.ok && st.state == "queued"
-        assert !st.stage_scene_id.is_empty() && !st.stage_node_id.is_empty()
-        assert st.frames == 124
-        let lc = bpt_count_lineage(src_nid.clone(), st.stage_node_id)?
-        assert lc == 1
-
-        let stg_row = get_stage_scene_row(st.stage_scene_id)?
-        assert stg_row.project_id == p.id
-        assert stg_row.canvas_node_id == st.stage_node_id
-        assert stg_row.doc_json.contains("\"Pier Standoff\"") && stg_row.doc_json.contains("\"BoxGeometry\"")
-        assert stg_row.doc_json.contains("\"posePresetId\"")
-        assert stg_row.fcurves_json.contains("\"userKeys\"") && stg_row.fcurves_json.contains("\"lookAt\"")
-        assert stg_row.doc_json.contains("\"fov\":") && stg_row.doc_json.contains("\"aspectRatio\":\"16:9\"")
+        assert st.ok && st.state == "analyzing"
+        assert st.stage_scene_id == ""
+        assert st.job_id.len() > 4
 
         let job_dir = "data/bloodshot_jobs/${st.job_id}"
-        assert std.sys.Fs.exists("${job_dir}/params.json") ?? false
+        assert std.sys.Fs.exists("${job_dir}/job.json") ?? false
         assert std.sys.Fs.exists("${job_dir}/job_meta.json") ?? false
+
+        let cand = BpPvSpec {
+            title: "Pier Standoff",
+            chars: [
+                BpPvChar { name: "Mara", body: "female", x: -1.2, y: 0.0, z: -8.0, pose: "point" },
+                BpPvChar { name: "Jon", body: "male", x: 1.4, y: 0.0, z: -8.4, pose: "talk" },
+            ].to_vec(),
+            props: [
+                BpPvProp { kind: "chair", name: "chair1", x: -1.2, y: 0.0, z: -8.0, w: 0.52, h: 0.94, d: 0.52, ry_deg: 0.0 },
+                BpPvProp { kind: "truss", name: "roof truss", x: 0.0, y: 3.4, z: -9.0, w: 6.0, h: 0.7, d: 0.3, ry_deg: 0.0 },
+                BpPvProp { kind: "window", name: "win", x: 2.0, y: 1.0, z: -12.0, w: 2.0, h: 1.4, d: 0.18, ry_deg: 0.0 },
+            ].to_vec(),
+            cam: BpPvCam { ex: 0.0, ey: 1.6, ez: 0.0, tx: 0.0, ty: 1.5, tz: -8.0, focal_mm: 35.0, motion: "dolly_in", strength: 0.85 },
+        }
+        write_file_text("${job_dir}/spec_candidate.json", jenc(cand))?
+        write_file_text("${job_dir}/analysis_summary.txt", "Two figures on a pier with truss and posts")?
+        write_file_text("${job_dir}/status.json", "{\"state\":\"layout_ready\",\"stage\":\"layout_ready\",\"progress\":65,\"error\":\"\"}")?
+
+        let f_hr = http.call(.Post, "/api/v1/bloodshot-previz/status", "Content-Type: application/json", jenc(BpStatusBody { job_id: st.job_id.clone(), ingest: false }))
+        assert f_hr.status == 200u16
+        let fs1 = jdec<BpStatusOut>(bpt_body(f_hr))?
+        assert fs1.stage_ready && fs1.stage_scene_id.len() > 4 && fs1.stage_node_id.len() > 4
+        assert fs1.chars_count == 2 && fs1.boxes_count == 41
+        assert fs1.progress == 100
+        assert fs1.analysis_summary.contains("Two figures")
+
+        let stg_row = get_stage_scene_row(fs1.stage_scene_id)?
+        assert stg_row.project_id == p.id
+        assert stg_row.canvas_node_id == fs1.stage_node_id
+        assert stg_row.doc_json.contains("\"CylinderGeometry\"") && stg_row.doc_json.contains("\"BoxGeometry\"")
+        assert stg_row.fcurves_json.contains("\"userKeys\"") && stg_row.fcurves_json.contains("\"lookAt\"")
+        assert stg_row.doc_json.contains("\"aspectRatio\":\"16:9\"")
+        let lc = bpt_count_lineage(src_nid.clone(), fs1.stage_node_id)?
+        assert lc == 1
+
+        assert std.sys.Fs.exists("${job_dir}/params.json") ?? false
         assert std.sys.Fs.exists("${job_dir}/job.env") ?? false
 
         ensure_dir("${job_dir}/stills")?
-        let png_bytes = std.sys.Fs.read(src_png)?
+        let png_bytes = std.sys.Fs.read(src_png.clone())?
         write_file_bytes("${job_dir}/stills/f0.png", png_bytes)?
-        write_file_text("${job_dir}/status.json", "{\"state\":\"done\",\"stage\":\"done\",\"video_done\":0,\"error\":\"\"}")?
+        write_file_text("${job_dir}/status.json", "{\"state\":\"done\",\"stage\":\"done\",\"progress\":100,\"video_done\":0,\"error\":\"\"}")?
 
         let s1_hr = http.call(.Post, "/api/v1/bloodshot-previz/status", "Content-Type: application/json", jenc(BpStatusBody { job_id: st.job_id.clone(), ingest: true }))
-        assert s1_hr.status == 200u16
         let s1 = jdec<BpStatusOut>(bpt_body(s1_hr))?
-        assert s1.ingested && s1.bs_stills.len() == 1
-        assert s1.bs_stills[0].take_id.len() > 0 && s1.bs_stills[0].node_id.len() > 0
-        assert s1.prompt_hint.contains("<Video 1>")
+        assert s1.ingested && s1.bs_stills.len() == 1 && s1.progress == 100
 
         let s2_hr = http.call(.Post, "/api/v1/bloodshot-previz/status", "Content-Type: application/json", jenc(BpStatusBody { job_id: st.job_id.clone(), ingest: true }))
         let s2 = jdec<BpStatusOut>(bpt_body(s2_hr))?

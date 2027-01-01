@@ -193,13 +193,25 @@ function startPrevizWatcher(jobId, startInfo, ctx) {
   let doneShown = false;
   let netErrs = 0;
 
-  const renderShell = (title, badgeHtml, bodyHtml, buttonsHtml, accent) => {
+  let lastProg = Number(ctx && ctx.startProgress) || 0;
+  const progressBarHtml = (pct, color) => {
+    const p = Math.max(0, Math.min(100, Math.round(pct || 0)));
+    return `<div style="display:flex;align-items:center;gap:8px;margin-bottom:7px">
+      <div style="flex:1;height:9px;background:#e5e7eb;border-radius:999px;overflow:hidden">
+        <div data-bpf-bar style="height:100%;width:${p}%;background:${color || 'linear-gradient(90deg,#3b82f6,#2563eb)'};transition:width .4s ease;border-radius:999px"></div>
+      </div>
+      <span data-bpf-pct style="font-size:11.5px;font-weight:700;color:#1f2937;min-width:34px;text-align:right">${p}%</span>
+    </div>`;
+  };
+  const renderShell = (title, badgeHtml, bodyHtml, buttonsHtml, accent, pct, barColor) => {
+    const barBlock = (typeof pct === 'number') ? progressBarHtml(pct, barColor) : '';
     el.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px">
         <div style="font-weight:700;font-size:13px;color:#111827">${esc(title)}</div>
         <button type="button" data-bpf="hide" title="${closedByUser ? 'Dismiss' : 'Hide card (render keeps running in background)'}" style="border:none;background:transparent;color:#6b7280;font-size:16px;line-height:1;cursor:pointer;padding:0 2px">×</button>
       </div>
       <div style="margin-bottom:8px">${badgeHtml}</div>
+      ${barBlock}
       ${bodyHtml ? `<div style="font-size:12px;color:#374151;line-height:1.45;margin-bottom:9px">${bodyHtml}</div>` : ''}
       <div style="display:flex;flex-wrap:wrap;gap:6px">${buttonsHtml}</div>
     `;
@@ -218,7 +230,10 @@ function startPrevizWatcher(jobId, startInfo, ctx) {
   const openStageBtn = `<button type="button" data-bpf="stage" class="btn sm" style="font-size:11.5px">Open 3D Stage</button>`;
   const bindCommon = () => {
     const b = el.querySelector('[data-bpf="stage"]');
-    if (b) b.onclick = () => { import('./stage3d_overlay.js').then(m => m.openStageSceneEditor(startInfo.stage_scene_id)).catch(e => toast(e.message || 'Could not open 3D Stage', true)); };
+    if (b) b.onclick = () => {
+      const sid = startInfo.stage_scene_id || b.getAttribute('data-stage-id') || '';
+      if (sid) import('./stage3d_overlay.js').then(m => m.openStageSceneEditor(sid)).catch(e => toast(e.message || 'Could not open 3D Stage', true));
+    };
     const h3 = el.querySelector('[data-bpf="h3"]');
     if (h3) h3.onclick = () => {
       doneShown = true;
@@ -237,12 +252,16 @@ function startPrevizWatcher(jobId, startInfo, ctx) {
       const elapsed = Math.round((Date.now() - t0) / 1000);
       const sceneHint = `<div style="color:#6b7280;font-size:11.5px">3D Stage scene is ready and editable while Bloodshot renders. Use <b>Full timeline</b> in 3D Stage to record all frames.</div>`;
 
-      if (st.state === 'rendering' || st.state === 'queued') {
-        const stgLabel = st.stage_name === 'build' ? 'Preparing / building Bloodshot previz program…'
+      if (st.state === 'rendering' || st.state === 'queued' || st.state === 'analyzing') {
+        lastProg = Math.max(lastProg, Number(st.progress) || 0);
+        const stgLabel = st.stage_detail
+          || (st.stage_name === 'build' ? 'Preparing / building Bloodshot previz program…'
           : st.stage_name === 'stills' ? 'Rendering keyframe stills…'
-          : st.stage_name === 'video' ? 'Rendering Bloodshot motion guide video…' : 'Working…';
-        renderShell('Bloodshot 3D Previz', pill(`Rendering · ${elapsed}s`, 'busy'), `<div style="margin-bottom:5px">${esc(stgLabel)}</div>${sceneHint}`,
-          `${openStageBtn}<button type="button" data-bpf="cancel" class="btn sm" style="font-size:11.5px">Cancel render</button>`, '#f59e0b');
+          : st.stage_name === 'video' ? 'Rendering Bloodshot motion guide video…'
+          : st.state === 'analyzing' ? 'Analyzing image and building 3D layout…' : 'Working…');
+        const sumLine = st.analysis_summary ? `<div style="color:#4b5563;font-size:11px;margin-bottom:5px;max-height:48px;overflow:hidden">${esc(st.analysis_summary.slice(0, 220))}</div>` : '';
+        renderShell('Bloodshot 3D Previz', pill(st.state === 'analyzing' ? `Building layout · ${elapsed}s` : `Rendering · ${elapsed}s`, 'busy'), `${sumLine}<div style="margin-bottom:5px">${esc(stgLabel)}</div>${st.stage_scene_id ? sceneHint : ''}`,
+          `${startInfo.stage_scene_id || st.stage_scene_id ? openStageBtn : ''}<button type="button" data-bpf="cancel" class="btn sm" style="font-size:11.5px">Cancel</button>`, '#f59e0b', lastProg);
         bindCommon();
         const cb = el.querySelector('[data-bpf="cancel"]');
         if (cb) cb.onclick = () => api('/api/v1/bloodshot-previz/cancel', 'POST', { job_id: jobId }).catch(() => {});
@@ -255,7 +274,7 @@ function startPrevizWatcher(jobId, startInfo, ctx) {
         const msg = `${ns} keyframe still${ns === 1 ? '' : 's'}${st.has_video ? ' + Bloodshot motion MP4' : ''} placed on canvas.`;
         const h3Btn = st.has_video ? `<button type="button" data-bpf="h3" class="btn sm primary" style="font-size:11.5px;background:#2563eb;color:#fff;border-color:#2563eb">Use in MiniMax H3</button>` : '';
         renderShell('Bloodshot Previz Ready', pill('Complete', 'ok'), `<div>${esc(msg)}</div><div style="color:#6b7280;font-size:11.5px;margin-top:4px">Cards are wired beside your 3D Stage card. In 3D Stage click <b>Send to MiniMax H3</b> after animating the camera further.</div>`,
-          `${h3Btn}${openStageBtn}`, '#1b6b3d');
+          `${h3Btn}${openStageBtn}`, '#1b6b3d', 100, '#16a34a');
         bindCommon();
         const h3 = el.querySelector('[data-bpf="h3"]');
         if (h3) {
@@ -297,10 +316,10 @@ function startPrevizWatcher(jobId, startInfo, ctx) {
         return;
       }
     }
-    timer = setTimeout(poll, 4000);
+    timer = setTimeout(poll, 2000);
   };
 
-  renderShell('Bloodshot 3D Previz', pill('Starting', 'busy'), 'Building 3D scene and starting render…', openStageBtn, '#f59e0b');
+  renderShell('Bloodshot 3D Previz', pill('Starting', 'busy'), 'Building 3D scene and starting render…', startInfo.stage_scene_id ? openStageBtn : '', '#f59e0b', lastProg);
   bindCommon();
   timer = setTimeout(poll, 1500);
 }
@@ -340,7 +359,7 @@ export function openBloodshotPrevizModal(sourceNodeId, opts = {}) {
         </div>
         <button type="button" data-bp-close class="btn sm" aria-label="Close" style="font-size:15px">✕</button>
       </div>
-      <div style="padding:18px 20px">
+      <div data-bp-form-wrap style="padding:18px 20px">
         <div style="display:flex;gap:16px;align-items:flex-start;flex-wrap:wrap">
           <div style="width:200px;flex:0 0 200px">
             <div style="border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;background:#f3f4f6;aspect-ratio:16/10;display:flex;align-items:center;justify-content:center">
@@ -396,10 +415,30 @@ export function openBloodshotPrevizModal(sourceNodeId, opts = {}) {
           <b>What happens:</b> AI vision reconstructs mannequins, poses and graybox set + camera motion from the image. Flick creates an editable <b>3D Stage</b> card on canvas (camera keyframes preloaded) and renders keyframe stills + previz clip with <b>Bloodshot</b>. In <b>3D Stage</b> edit poses/set or animate the camera further, then click <b>Record Camera Take</b> or <b>Send to MiniMax H3</b> to place the video on canvas and open H3 Omni Reference.
         </div>
         <div data-bp-err style="display:none;margin-top:10px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;border-radius:8px;padding:9px 11px;font-size:12.5px;white-space:pre-wrap"></div>
-        <div data-bp-busy style="display:none;margin-top:10px;background:#eff6ff;border:1px solid #bfdbfe;color:#1d4ed8;border-radius:8px;padding:9px 11px;font-size:12.5px">Analyzing image with vision model and building 3D scene… (usually 10–30s)</div>
+      </div>
+      <div data-bp-progress-panel style="display:none;padding:0 20px 18px">
+        <div style="border:1px solid #dbe4f0;background:#f8fbff;border-radius:12px;padding:18px">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px">
+            <div data-bp-ptitle style="font-size:14px;font-weight:700;color:#1e293b">Analyzing reference image…</div>
+            <div data-bp-ppct style="font-size:18px;font-weight:800;color:#2563eb">0%</div>
+          </div>
+          <div style="height:12px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-bottom:10px">
+            <div data-bp-pfill style="height:100%;width:0%;background:linear-gradient(90deg,#3b82f6,#2563eb);border-radius:999px;transition:width .4s ease"></div>
+          </div>
+          <div data-bp-pstage style="font-size:12.5px;color:#475569;margin-bottom:8px">Starting vision worker…</div>
+          <div data-bp-psummary style="display:none;background:#fff;border:1px solid #e2e8f0;border-radius:8px;padding:9px 11px;font-size:12px;color:#334155;line-height:1.5;max-height:130px;overflow:auto;white-space:pre-wrap;margin-bottom:10px"></div>
+          <div data-bp-perr style="display:none;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;border-radius:8px;padding:9px 11px;font-size:12.5px;white-space:pre-wrap;margin-bottom:10px"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+            <button type="button" data-bp-popenstage class="btn primary" style="display:none;background:#2563eb;color:#fff;border-color:#2563eb">Open 3D Stage now</button>
+            <button type="button" data-bp-pcancel class="btn">Cancel build</button>
+            <button type="button" data-bp-pretry class="btn" style="display:none">Back &amp; retry</button>
+          </div>
+          <div style="font-size:11.5px;color:#64748b;margin-top:10px">3D Stage opens automatically as soon as the 3D scene is built. Bloodshot stills &amp; motion video keep rendering in the background and land on canvas.</div>
+        </div>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;padding:13px 20px;border-top:1px solid #eceae5;background:#fafaf9;border-radius:0 0 14px 14px">
         <button type="button" data-bp-close class="btn">Cancel</button>
+        <button type="button" data-bp-cancel-footer style="display:none" class="btn">Cancel build</button>
         <button type="button" data-bp-start class="btn primary" style="background:#2563eb;color:#fff;border-color:#2563eb;padding:7px 16px">Build 3D Previz</button>
       </div>
     </div>
@@ -424,6 +463,7 @@ export function openBloodshotPrevizModal(sourceNodeId, opts = {}) {
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
+      cancelPoll();
       close();
     }
   };
@@ -433,9 +473,15 @@ export function openBloodshotPrevizModal(sourceNodeId, opts = {}) {
   };
   document.addEventListener('keydown', onKey, true);
   backdrop.querySelectorAll('[data-bp-close]').forEach(b => { b.onclick = close; });
-  backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) close(); });
+  backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) { cancelPoll(); close(); } });
 
   const startBtn = backdrop.querySelector('[data-bp-start]');
+  let pollTimer = null;
+  let handedOff = false;
+  const cancelPoll = () => { if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } };
+  const closeClean = () => { cancelPoll(); close(); };
+  backdrop.querySelectorAll('[data-bp-close]').forEach(b => { b.onclick = closeClean; });
+
   startBtn.onclick = async () => {
     const motion = backdrop.querySelector('#bp-pv-motion').value || 'auto';
     const frames = Number(backdrop.querySelector('#bp-pv-frames').value) || 124;
@@ -443,11 +489,9 @@ export function openBloodshotPrevizModal(sourceNodeId, opts = {}) {
     const renderBsVideo = backdrop.querySelector('#bp-pv-bsvid').checked;
     const characterIds = Array.from(charSel.selectedOptions || []).map(o => o.value).filter(Boolean);
     const errBox = backdrop.querySelector('[data-bp-err]');
-    const busyBox = backdrop.querySelector('[data-bp-busy]');
     errBox.style.display = 'none';
-    busyBox.style.display = '';
     startBtn.disabled = true;
-    startBtn.textContent = 'Building…';
+    startBtn.textContent = 'Starting…';
     try {
       const res = await api('/api/v1/bloodshot-previz/start', 'POST', {
         source_node_id: sourceNodeId,
@@ -457,21 +501,110 @@ export function openBloodshotPrevizModal(sourceNodeId, opts = {}) {
         render_bs_video: renderBsVideo,
         spawn_worker: true,
       });
-      close();
-      try { window.dispatchEvent(new CustomEvent('flick:refresh-canvas')); } catch {}
-      if (res.stage_scene_id) {
-        import('./stage3d_overlay.js')
-          .then(m => m.openStageSceneEditor(res.stage_scene_id))
-          .catch(e => toast(e.message || '3D Stage scene created — open its card to edit', true, 5000));
-      }
-      if (res.job_id && res.state !== 'stage_only') {
-        startPrevizWatcher(res.job_id, res, { scene_id: n.scene_id || S.activeSceneId, canvas_id: n.canvas_id || '', instruction, characterIds });
-      } else {
-        toast(res.message || '3D Stage scene created');
-      }
-      toast('3D Stage scene created with camera animation — opening in 3D Stage');
+      const jobId = res.job_id;
+      backdrop.querySelector('[data-bp-form-wrap]').style.display = 'none';
+      startBtn.style.display = 'none';
+      backdrop.querySelector('[data-bp-cancel-footer]').style.display = 'none';
+      const panel = backdrop.querySelector('[data-bp-progress-panel]');
+      panel.style.display = '';
+      const pfill = panel.querySelector('[data-bp-pfill]');
+      const ppct = panel.querySelector('[data-bp-ppct]');
+      const ptitle = panel.querySelector('[data-bp-ptitle]');
+      const pstage = panel.querySelector('[data-bp-pstage]');
+      const psum = panel.querySelector('[data-bp-psummary]');
+      const perr = panel.querySelector('[data-bp-perr]');
+      const popen = panel.querySelector('[data-bp-popenstage]');
+      const pcancel = panel.querySelector('[data-bp-pcancel]');
+      const pretry = panel.querySelector('[data-bp-pretry]');
+      let lastProg = 0;
+      let currentStageId = res.stage_scene_id || '';
+
+      const handoffToStage = (st) => {
+        if (handedOff) return;
+        handedOff = true;
+        cancelPoll();
+        const sid = (st && st.stage_scene_id) || currentStageId;
+        try { window.dispatchEvent(new CustomEvent('flick:refresh-canvas')); } catch {}
+        closeClean();
+        if (sid) {
+          import('./stage3d_overlay.js')
+            .then(m => m.openStageSceneEditor(sid))
+            .catch(e => toast(e.message || '3D Stage scene created — open its card to edit', true, 5000));
+        }
+        startPrevizWatcher(jobId, { job_id: jobId, stage_scene_id: sid, state: (st && st.state) || 'rendering' }, {
+          scene_id: n.scene_id || S.activeSceneId,
+          canvas_id: n.canvas_id || '',
+          instruction,
+          characterIds,
+          startProgress: (st && st.progress) || lastProg || 65,
+        });
+      };
+
+      const cancelJob = async () => {
+        pcancel.disabled = true;
+        try { await api('/api/v1/bloodshot-previz/cancel', 'POST', { job_id: jobId }); } catch {}
+        closeClean();
+      };
+      pcancel.onclick = cancelJob;
+      backdrop.querySelector('[data-bp-cancel-footer]').onclick = cancelJob;
+      pretry.onclick = () => {
+        cancelPoll();
+        panel.style.display = 'none';
+        backdrop.querySelector('[data-bp-form-wrap]').style.display = '';
+        startBtn.style.display = '';
+        startBtn.disabled = false;
+        startBtn.textContent = 'Retry Build 3D Previz';
+      };
+      popen.onclick = () => handoffToStage({ stage_scene_id: currentStageId, progress: lastProg });
+
+      const setProgress = (pct, detail, title) => {
+        lastProg = Math.max(lastProg, Math.min(100, Number(pct) || 0));
+        pfill.style.width = lastProg + '%';
+        ppct.textContent = Math.round(lastProg) + '%';
+        if (detail) pstage.textContent = detail;
+        if (title) ptitle.textContent = title;
+      };
+      setProgress(5, 'Vision worker starting — reading characters, props and camera geometry…', 'Analyzing reference image…');
+
+      const tick = async () => {
+        if (!document.body.contains(backdrop) || handedOff) return;
+        try {
+          const st = await api('/api/v1/bloodshot-previz/status', 'POST', { job_id: jobId, ingest: false });
+          if (st.stage_scene_id) {
+            currentStageId = st.stage_scene_id;
+            popen.style.display = '';
+          }
+          if (st.analysis_summary) {
+            psum.textContent = st.analysis_summary;
+            psum.style.display = '';
+          }
+          if (st.state === 'error' || st.state === 'cancelled') {
+            perr.textContent = st.error || (st.state === 'cancelled' ? 'Cancelled by user' : 'Previz analysis failed');
+            perr.style.display = '';
+            pcancel.style.display = 'none';
+            pretry.style.display = '';
+            setProgress(lastProg, st.error || 'Stopped', st.state === 'cancelled' ? 'Cancelled' : 'Error');
+            return;
+          }
+          const stLabel = st.state === 'analyzing' ? 'Analyzing image & reconstructing 3D layout…'
+            : st.state === 'rendering' ? '3D Stage scene ready — Bloodshot rendering stills & motion video…'
+            : (st.stage_detail || st.state || 'Working…');
+          setProgress(st.progress, st.stage_detail || stLabel, st.state === 'analyzing' ? 'Analyzing reference image…' : 'Building 3D Previz');
+          if (st.stage_scene_id) {
+            handoffToStage(st);
+            return;
+          }
+          if (st.state === 'stage_only') {
+            handoffToStage({ stage_scene_id: currentStageId, progress: 100 });
+            return;
+          }
+        } catch (e) {
+          pstage.textContent = 'Status poll error: ' + ((e && e.message) || 'retrying…');
+        }
+        pollTimer = setTimeout(tick, 1200);
+      };
+      pollTimer = setTimeout(tick, 700);
     } catch (e) {
-      busyBox.style.display = 'none';
       errBox.textContent = (e && e.message) ? e.message : 'Could not build Bloodshot previz';
       errBox.style.display = '';
       startBtn.disabled = false;
