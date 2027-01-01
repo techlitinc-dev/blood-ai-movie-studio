@@ -389,6 +389,8 @@ pub struct ModelInfoView {
     pub wf_capability: str = "",
     pub wf_extra_params: str = "[]",
     pub wf_has_prompt: bool = true,
+    pub wf_size_bound: bool = false,
+    pub wf_min_image_refs: i64 = 0,
 }
 
 pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError } {
@@ -525,7 +527,14 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
         let is_vid = w.kind == "video"
         let kind_s = if is_vid { "video" } else { "frame" }
         let has_neg = w.graph_template.contains("__FLK_STR_negative__") || pod_wf_has_negative(w.bindings_json)
-        let pod_c_mic = 1090000 * (if is_vid { 120 } else { 60 }) / 3600
+        let hr_rate: i64 = try {
+            let pr = get_pod_cloud_row()?.gpu_per_hour_micros
+            if pr > 0 { pr } else { 1090000 }
+        } catch { _ => 1090000 }
+        let def_sec: i64 = if is_vid { 120 } else { 60 }
+        let avg_ms_raw = get_kv("wf_avg_gpu_podwf_${w.id}")?
+        let est_sec = if !avg_ms_raw.trim().is_empty() { core.clamp_i64((std.num.parse_i64(avg_ms_raw) ?? (def_sec * 1000)) / 1000, 5, 3600) } else { def_sec }
+        let pod_c_mic = hr_rate * est_sec / 3600
         let can_t2 = caps.max_images == 0
         let v_audio_mode = if caps.audio_mode == "always" { "toggle_default_on" } else { "none" }
         let wf_extra_j = if w.extra_params_json.trim().is_empty() { "[]" } else { w.extra_params_json.clone() }
@@ -533,14 +542,14 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
             id: "podwf_${w.id}", label: w.name.clone(), provider: "runpod_pod", kind: kind_s.clone(),
             est_cost_cents: cost_cents_ceil_micros(pod_c_mic), max_identity_refs: caps.max_images,
             supports_start_frame: is_vid && caps.max_images > 0, supports_end_frame: false,
-            supports_negative: has_neg, supports_seed: true,
+            supports_negative: has_neg, supports_seed: w.graph_template.contains("__FLK_NUM_seed__"),
             available: k.runpod_key.len() > 0 && k.runpod_pod_enabled,
             note: "Custom imported ComfyUI workflow (${w.capability} capability tag) running on your RunPod Pod with hourly GPU billing and auto-stop. Slot limits from workflow bindings: ${caps.max_images} image(s), ${caps.max_videos} video(s), ${caps.max_audios} audio(s). You are responsible for third-party model and LoRA licences on this workflow.",
             eta_ms: if is_vid { 180000 } else { 90000 }, cost_usd_micros: pod_c_mic,
             price_detail: "Hourly pod GPU · custom workflow",
             supports_t2i: can_t2, supports_edit: !is_vid && caps.max_images > 0, supports_resolution: false,
             formats: if is_vid { "mp4" } else { "png,jpeg" }, pricing_mode: "hourly_pod",
-            est_job_gpu_seconds: if is_vid { 120 } else { 60 },
+            est_job_gpu_seconds: est_sec,
             video_audio_mode: v_audio_mode, video_fps: 24,
             max_image_refs: caps.max_images, max_video_refs: caps.max_videos, max_audio_refs: caps.max_audios,
             supports_t2v: is_vid && can_t2, supports_video_ref: caps.max_videos > 0,
@@ -548,8 +557,9 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
             supports_video_edit: w.capability == "edit_video" || w.capability == "v2v" || w.capability == "edit",
             supports_extend: w.capability == "extend",
             supports_dialogue_lipsync: w.capability == "dialogue" || w.capability == "lipsync",
-            pod_hourly_rate_micros: 1090000, ref_token_style: caps.ref_token_style.clone(), wf_capability: w.capability.clone(),
+            pod_hourly_rate_micros: hr_rate, ref_token_style: caps.ref_token_style.clone(), wf_capability: w.capability.clone(),
             wf_extra_params: wf_extra_j, wf_has_prompt: pwf_workflow_has_prompt(w),
+            wf_size_bound: w.graph_template.contains("__FLK_NUM_width__"), wf_min_image_refs: pod_workflow_min_images(w),
         })
     }
     out_list

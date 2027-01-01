@@ -58,8 +58,17 @@ class DownloadCancelled(RuntimeError):
         self.cancelled = True
 
 
+_AUTH_CIVITAI_HOSTS = {
+    "civitai.com", "www.civitai.com", "civitai.red", "www.civitai.red",
+}
+
+
+def _is_auth_host(host):
+    return host == "huggingface.co" or host in _AUTH_CIVITAI_HOSTS
+
+
 class HfAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Follows redirects but never leaks Authorization off huggingface.co or across hosts."""
+    """Follows redirects but keeps Authorization only on same-host HF/Civitai origins."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -67,7 +76,7 @@ class HfAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
             return None
         old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
         new_host = (urllib.parse.urlsplit(newurl).hostname or "").lower()
-        if new_host != old_host or new_host != "huggingface.co":
+        if new_host != old_host or not _is_auth_host(new_host):
             for hdr_container in (getattr(new, "headers", {}), getattr(new, "unredirected_hdrs", {})):
                 for key in list(hdr_container.keys()):
                     if key.lower() == "authorization":
@@ -85,7 +94,7 @@ def _is_hf_host(url):
 
 
 def _hf_headers(url, token):
-    if token and (urllib.parse.urlsplit(url).hostname or "").lower() == "huggingface.co":
+    if token and _is_auth_host((urllib.parse.urlsplit(url).hostname or "").lower()):
         return {"Authorization": f"Bearer {token}"}
     return {}
 
@@ -1057,7 +1066,7 @@ def download_civitai(dest, version_id, site, token, expected_size=0, sha256="", 
             if expected_size and existing > expected_size:
                 part.unlink(missing_ok=True)
                 existing = 0
-            headers = {"User-Agent": "FlickStudio-Pod/1.0"}
+            headers = {**_hf_headers(url, token), "User-Agent": "FlickStudio-Pod/1.0"}
             if existing > 0:
                 headers["Range"] = f"bytes={existing}-"
             req = urllib.request.Request(url, headers=headers)

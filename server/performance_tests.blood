@@ -1,0 +1,772 @@
+namespace server
+
+@derive(sql.Row)
+priv struct PerfTCountRow {
+    pub n: i64,
+}
+
+@derive(sql.Row)
+priv struct PerfTMetaRow {
+    pub meta_json: str,
+}
+
+@derive(std.Json)
+priv struct PerfTPlanResp {
+    pub segments: Vec<PerfSegmentPlan> = [],
+}
+
+@derive(std.Json)
+priv struct PerfTSessionResp {
+    pub found: bool = false,
+    pub session_json: str = "null",
+}
+
+@derive(std.Json)
+priv struct PerfTOkResp {
+    pub ok: bool = false,
+}
+
+@derive(std.Json)
+priv struct PerfTJobsResp {
+    pub items: Vec<MediaJobRow> = [],
+}
+
+priv fn perf_test_prepared_floor(ms_in: i64) -> i64 {
+    let ms = if ms_in < 0 { 0 } else if ms_in > 15000 { 15000 } else { ms_in }
+    let raw = (ms * 24) / 1000
+    let nf = if raw < 5 { 5 } else { raw }
+    let k = (nf - 5) / 17
+    17 * k + 5
+}
+
+priv fn perf_test_tokens_equal(a: str, b: str) -> bool {
+    let wa = perf_words(a)
+    let wb = perf_words(b)
+    if wa.len() != wb.len() { return false }
+    for i in 0..wa.len() {
+        if wa[i] != wb[i] { return false }
+    }
+    true
+}
+
+priv fn perf_test_stage_item() -> StageItemIn {
+    StageItemIn {
+        model: "h3-pod-ref-video",
+        kind: "video",
+        perf_preset: "acting",
+        ref_target_length: 209,
+    }
+}
+
+priv fn perf_test_expect_stage_err(it: StageItemIn, code: str) -> bool {
+    let ok: bool = try {
+        perf_validate_stage_rules(it)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == code
+    }
+    ok
+}
+
+priv fn perf_test_read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ApiError } {
+    std.sys.Fs.read(path) catch { _ => fail api_err(500u16, "io", "Could not read test fixture ${path}") }
+}
+
+priv fn perf_test_rm_file(path: str) needs { std.sys.Fs } {
+    if !path.is_empty() {
+        let _ = remove_quiet(path)
+    }
+}
+
+priv fn perf_test_resp_text(resp: http.Response) -> str {
+    std.text.from_utf8_slice(resp.body.as_bytes()) ?? ""
+}
+
+priv fn perf_test_node_row(node_id: str) -> NodeRow needs { sql.Db } fails { ApiError } {
+    q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${node_id}")?
+}
+
+priv fn perf_test_advance_until_finished(project_id: str, job_id: str) -> MediaJobRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    for _i in 0..30 {
+        advance_media_jobs()?
+        let jobs = list_media_jobs(project_id, job_id)?
+        if jobs.len() > 0 {
+            let r = jobs[0].clone()
+            if r.status == "done" || r.status == "failed" { return r }
+        }
+    }
+    let tail = list_media_jobs(project_id, job_id)?
+    if tail.len() > 0 { return tail[0].clone() }
+    fail api_err(500u16, "perf_test_job_missing", "Media job disappeared while polling")
+}
+
+test "perf target length exact boundaries and full sweep grid bounds non truncation and ref floor" {
+    assert perf_target_length_for_ms(-100) == 124
+    assert perf_target_length_for_ms(0) == 124
+    assert perf_target_length_for_ms(500) == 124
+    assert perf_target_length_for_ms(5166) == 124
+    assert perf_target_length_for_ms(5167) == 141
+    assert perf_target_length_for_ms(8400) == 209
+    assert perf_target_length_for_ms(12000) == 294
+    assert perf_target_length_for_ms(14000) == 345
+    assert perf_target_length_for_ms(15000) == 345
+    for ms_u in 0..14_001 {
+        let ms: i64 = ms_u.to_i64()
+        let l = perf_target_length_for_ms(ms)
+        assert l >= 124 && l <= 345
+        assert l % 17 == 5
+        assert l * 1000 >= ms * 24
+        assert l * 1000 < 15000 * 24
+        assert perf_test_prepared_floor(ms) <= l
+    }
+}
+
+test "perf speech estimate and text planner preserve words bounds and segment fields" {
+    assert perf_estimate_speech_ms("") == 800
+    assert perf_estimate_speech_ms("one two three") < perf_estimate_speech_ms("one, two; three.")
+    assert perf_plan_text_segments("  \n\t ", 12000).len() == 0
+
+    let words_in: Vec<str> = Vec.new()
+    for i in 0..200 { words_in.push("w${i}") }
+    let long_text = std.text.join(words_in, " ")
+    let segs = perf_plan_text_segments(long_text, 12000)
+    assert segs.len() >= 4
+    let joined: Vec<str> = Vec.new()
+    let cursor: i64 = 0
+    for i in 0..segs.len() {
+        let s = segs[i]
+        assert s.order == i.to_i64()
+        assert s.segment_id == "seg_${i.to_i64() + 1}"
+        assert s.label == "S${i.to_i64() + 1}"
+        assert s.target_ms > 0 && s.target_ms <= 14000
+        assert s.target_length >= 124 && s.target_length <= 345
+        assert s.scene_start_ms == cursor
+        assert s.planned_in_ms == 0 && s.planned_out_ms == s.target_ms
+        cursor += s.target_ms
+        joined.push(s.text.clone())
+    }
+    assert perf_test_tokens_equal(std.text.join(joined, " "), long_text)
+
+    let script = "I thought you were gone. How could you leave me here, alone?\nDon't look at the water! Listen to me, we have one chance. Stay with me, please. The ferry is leaving now. Hold my hand. Trust me!"
+    let script_segs = perf_plan_text_segments(script, 6000)
+    assert script_segs.len() >= 2
+    let script_join: Vec<str> = Vec.new()
+    let saw_punct_break = false
+    for s in script_segs {
+        assert s.target_ms <= 14000
+        assert s.target_ms <= 13000
+        script_join.push(s.text.clone())
+        if s.text.ends_with(".") || s.text.ends_with("?") || s.text.ends_with("!") { saw_punct_break = true }
+    }
+    assert saw_punct_break
+    assert perf_test_tokens_equal(std.text.join(script_join, " "), script)
+    let clamped = perf_plan_text_segments(long_text, 999999)
+    for s in clamped { assert s.target_ms <= 14000 }
+}
+
+test "perf audio slice planner contiguous non overlapping and 500 to 14000 bounded" {
+    let totals_v: Vec<i64> = Vec.new()
+    totals_v.push(500)
+    totals_v.push(9000)
+    totals_v.push(13900)
+    totals_v.push(14000)
+    totals_v.push(14001)
+    totals_v.push(14400)
+    totals_v.push(28900)
+    totals_v.push(45000)
+    totals_v.push(120000)
+    let targets_v: Vec<i64> = Vec.new()
+    targets_v.push(1000)
+    targets_v.push(12000)
+    targets_v.push(13000)
+    targets_v.push(20000)
+    for ti in 0..totals_v.len() {
+        let total: i64 = totals_v[ti]
+        for tj in 0..targets_v.len() {
+            let target: i64 = targets_v[tj]
+            let slices = plan_audio_slices_for_ms(total, target)
+            assert slices.len() >= 1
+            assert slices[0].in_ms == 0
+            assert slices[slices.len() - 1].out_ms == total
+            for i in 0..slices.len() {
+                let s = slices[i]
+                assert s.out_ms > s.in_ms
+                let span = s.out_ms - s.in_ms
+                assert span >= 500 && span <= 14000
+                assert s.label == "S${i.to_i64() + 1}"
+                assert s.segment_id == "seg_${i.to_i64() + 1}"
+                if i > 0 { assert s.in_ms == slices[i - 1].out_ms }
+            }
+            let n = slices.len()
+            if total == 14001 && target == 12000 {
+                assert n == 2
+                assert slices[0].out_ms - slices[0].in_ms < 8000
+            }
+            assert perf_target_length_for_ms(slices[0].out_ms - slices[0].in_ms) <= 345
+        }
+    }
+    assert plan_audio_slices_for_ms(0, 12000).len() == 0
+    assert plan_audio_slices_for_ms(-50, 12000).len() == 0
+}
+
+test "perf stage rules validation matrix for model length refs and audio path" {
+    let base = perf_test_stage_item()
+    perf_validate_stage_rules(base)?
+
+    let ok_len = StageItemIn { ref_target_length: 124, ..base }
+    perf_validate_stage_rules(ok_len)?
+    let ok_zero = StageItemIn { ref_target_length: 0, model: "h3-pod-ref-video", perf_preset: "acting", original_audio_path: "data/media/projects/x/voice.wav" }
+    perf_validate_stage_rules(ok_zero)?
+
+    let mut_wrong = perf_test_stage_item()
+    mut_wrong.model = "h3-pod-video"
+    assert perf_test_expect_stage_err(mut_wrong, "perf_preset_unsupported_model")
+
+    let bad_ls: Vec<i64> = Vec.new()
+    bad_ls.push(100)
+    bad_ls.push(123)
+    bad_ls.push(346)
+    bad_ls.push(362)
+    for bi in 0..bad_ls.len() {
+        let bad_l: i64 = bad_ls[bi]
+        let it = StageItemIn { ref_target_length: bad_l, model: "h3-pod-ref-video", perf_preset: "acting" }
+        assert perf_test_expect_stage_err(it, "performance_target_length_invalid")
+    }
+
+    let refs3: Vec<StageRefIn> = Vec.new()
+    for i in 0..3 {
+        refs3.push(StageRefIn { kind: "video", role: "motion_ref", node_id: "n${i}" })
+    }
+    let three_v = StageItemIn { model: "h3-pod-ref-video", perf_preset: "acting", refs: refs3.clone() }
+    perf_validate_stage_rules(three_v)?
+
+    let refs4 = refs3.clone()
+    refs4.push(StageRefIn { kind: "", role: "video_ref" })
+    let four_v = StageItemIn { model: "h3-pod-ref-video", perf_preset: "acting", refs: refs4 }
+    assert perf_test_expect_stage_err(four_v, "video_refs_too_many")
+
+    let arefs: Vec<StageRefIn> = Vec.new()
+    for _i in 0..4 { arefs.push(StageRefIn { kind: "audio", role: "audio_ref" }) }
+    let four_a = StageItemIn { model: "h3-pod-ref-video", perf_preset: "acting", refs: arefs }
+    assert perf_test_expect_stage_err(four_a, "video_refs_too_many")
+
+    let irefs: Vec<StageRefIn> = Vec.new()
+    for i in 0..10 {
+        if i % 2 == 0 { irefs.push(StageRefIn { kind: "image", role: "face" }) } else { irefs.push(StageRefIn { kind: "", role: "costume" }) }
+    }
+    let ten_i = StageItemIn { model: "h3-pod-ref-video", perf_preset: "acting", refs: irefs }
+    assert perf_test_expect_stage_err(ten_i, "video_refs_too_many")
+
+    for p in ["/etc/passwd", "../secret.wav", "data/media/../outside.wav"] {
+        let bad_p = StageItemIn { model: "h3-pod-ref-video", perf_preset: "acting", original_audio_path: p.clone() }
+        assert perf_test_expect_stage_err(bad_p, "invalid_original_audio_path")
+    }
+}
+
+test "perf mux args exact flags -t formatting and no shortest" {
+    let args = perf_mux_args("data/media/r.mp4", "/tmp/v.wav", 8400, "data/media/out.mp4")
+    assert args.len() == 25
+    assert args[0] == "ffmpeg" && args[1] == "-y"
+    assert args[5] == "data/media/r.mp4" && args[7] == "/tmp/v.wav"
+    assert args[12] == "-c:v" && args[13] == "copy"
+    assert args[14] == "-c:a" && args[15] == "aac"
+    assert args[16] == "-b:a" && args[17] == "192k"
+    assert args[18] == "-ar" && args[19] == "48000"
+    assert args[20] == "-t" && args[21] == "8.400"
+    assert !args.contains("-shortest")
+    let fallback = perf_mux_args("r.mp4", "a.wav", 0, "o.mp4")
+    assert fallback[21] == "5.000"
+}
+
+test "perf container magic span slice overlap and base64 size guards" {
+    let ebml: Vec<u8> = [26u8, 69u8, 223u8, 163u8, 1u8, 2u8].to_vec()
+    let ftyp: Vec<u8> = [0u8, 0u8, 0u8, 24u8, 102u8, 116u8, 121u8, 112u8, 0u8, 0u8, 0u8, 0u8].to_vec()
+    let wav: Vec<u8> = [82u8, 73u8, 70u8, 70u8, 4u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8].to_vec()
+    let id3: Vec<u8> = [73u8, 68u8, 51u8, 4u8, 0u8, 0u8].to_vec()
+    let sync1: Vec<u8> = [255u8, 251u8, 144u8].to_vec()
+    let sync2: Vec<u8> = [255u8, 227u8, 0u8].to_vec()
+    assert perf_detect_ext(ebml, "video")? == "webm"
+    assert perf_detect_ext(ftyp, "video")? == "mp4"
+    assert perf_detect_ext(wav, "audio")? == "wav"
+    assert perf_detect_ext(id3, "audio")? == "mp3"
+    assert perf_detect_ext(sync1, "audio")? == "mp3"
+    assert perf_detect_ext(sync2, "audio")? == "mp3"
+    let bad = std.bytes.of_str("plain text is not a media container at all")
+    let v_err: bool = try {
+        let _ = perf_detect_ext(bad.view_of(), "video")?
+        false
+    } catch { e => e.status == 400u16 && e.code == "performance_bad_container" }
+    let a_err: bool = try {
+        let _ = perf_detect_ext(bad.view_of(), "audio")?
+        false
+    } catch { e => e.status == 400u16 && e.code == "performance_bad_audio_container" }
+    assert v_err && a_err
+    let wav_as_vid: bool = try {
+        let _ = perf_detect_ext(wav.view_of(), "video")?
+        false
+    } catch { e => e.code == "performance_bad_container" }
+    assert wav_as_vid
+
+    perf_validate_b64_len(96000000)?
+    let sz_err: bool = try {
+        perf_validate_b64_len(96000001)?
+        false
+    } catch { e => e.code == "performance_payload_too_large" }
+    assert sz_err
+
+    perf_validate_single_window(0, 0)?
+    perf_validate_single_window(100, 14100)?
+    let short_e: bool = try {
+        perf_validate_single_window(0, 300)?
+        false
+    } catch { e => e.code == "bad_trim_range" }
+    let over_e: bool = try {
+        perf_validate_single_window(0, 14001)?
+        false
+    } catch { e => e.code == "performance_segment_over_limit" }
+    assert short_e && over_e
+
+    let slices: Vec<PerfSliceIn> = [
+        PerfSliceIn { segment_id: "b", in_ms: 6000, out_ms: 10000 },
+        PerfSliceIn { segment_id: "a", in_ms: 0, out_ms: 6000 },
+    ].to_vec()
+    let sorted = perf_validate_and_sort_slices(slices.view_of())?
+    assert sorted.len() == 2 && sorted[0].segment_id == "a" && sorted[1].segment_id == "b"
+
+    let overlap: Vec<PerfSliceIn> = [
+        PerfSliceIn { in_ms: 0, out_ms: 6000 },
+        PerfSliceIn { in_ms: 5000, out_ms: 11000 },
+    ].to_vec()
+    let ov_err: bool = try {
+        let _ = perf_validate_and_sort_slices(overlap.view_of())?
+        false
+    } catch { e => e.status == 400u16 && e.code == "bad_slice_overlap" }
+    assert ov_err
+}
+
+test "perf import route rejects invalid payloads spans slices and snapshots with 400 codes" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let proj = create_project_with_structure(CreateProjectBody { name: "Perf Import Validation Film", act_mode: "preset3" })?
+        let hdr = "Content-Type: application/json"
+
+        let no_pid = http.call(.Post, "/api/v1/performance/import", hdr, jenc(PerfImportIn { project_id: "", data_b64: "AAAA" }))
+        assert no_pid.status == 400u16 && jdec<ApiError>(perf_test_resp_text(no_pid))?.code == "project_id_required"
+
+        let no_src = http.call(.Post, "/api/v1/performance/import", hdr, jenc(PerfImportIn { project_id: proj.id.clone() }))
+        assert no_src.status == 400u16 && jdec<ApiError>(perf_test_resp_text(no_src))?.code == "performance_source_required"
+
+        let ftyp: Vec<u8> = [0u8, 0u8, 0u8, 24u8, 102u8, 116u8, 121u8, 112u8, 0u8, 0u8, 0u8, 0u8].to_vec()
+        let fake_b64 = b64_encode(ftyp.view_of())
+        let bad_v = std.bytes.of_str("not a webm or mp4 container at all........")
+        let bad_vr = http.call(.Post, "/api/v1/performance/import", hdr, jenc(PerfImportIn { project_id: proj.id.clone(), media_kind: "video", data_b64: b64_encode(bad_v.view_of()) }))
+        assert bad_vr.status == 400u16 && jdec<ApiError>(perf_test_resp_text(bad_vr))?.code == "performance_bad_container"
+
+        let bad_ar = http.call(.Post, "/api/v1/performance/import", hdr, jenc(PerfImportIn { project_id: proj.id.clone(), media_kind: "audio", data_b64: b64_encode(bad_v.view_of()) }))
+        assert bad_ar.status == 400u16 && jdec<ApiError>(perf_test_resp_text(bad_ar))?.code == "performance_bad_audio_container"
+
+        let long_r = http.call(.Post, "/api/v1/performance/import", hdr, jenc(PerfImportIn { project_id: proj.id.clone(), media_kind: "video", data_b64: fake_b64.clone(), in_ms: 0, out_ms: 14500 }))
+        assert long_r.status == 400u16 && jdec<ApiError>(perf_test_resp_text(long_r))?.code == "performance_segment_over_limit"
+
+        let tiny_r = http.call(.Post, "/api/v1/performance/import", hdr, jenc(PerfImportIn { project_id: proj.id.clone(), media_kind: "video", data_b64: fake_b64.clone(), in_ms: 0, out_ms: 300 }))
+        assert tiny_r.status == 400u16 && jdec<ApiError>(perf_test_resp_text(tiny_r))?.code == "bad_trim_range"
+
+        let ov_slices: Vec<PerfSliceIn> = [
+            PerfSliceIn { in_ms: 0, out_ms: 5000 },
+            PerfSliceIn { in_ms: 4500, out_ms: 9000 },
+        ].to_vec()
+        let ov_r = http.call(.Post, "/api/v1/performance/import", hdr, jenc(PerfImportIn { project_id: proj.id.clone(), media_kind: "audio", data_b64: fake_b64.clone(), slices: ov_slices }))
+        assert ov_r.status == 400u16 && jdec<ApiError>(perf_test_resp_text(ov_r))?.code == "bad_slice_overlap"
+
+        let wide_slices: Vec<PerfSliceIn> = [PerfSliceIn { in_ms: 0, out_ms: 14001 }].to_vec()
+        let wide_r = http.call(.Post, "/api/v1/performance/import", hdr, jenc(PerfImportIn { project_id: proj.id.clone(), media_kind: "audio", data_b64: fake_b64.clone(), slices: wide_slices }))
+        assert wide_r.status == 400u16 && jdec<ApiError>(perf_test_resp_text(wide_r))?.code == "performance_segment_over_limit"
+
+        let bad_snap = b64_encode(std.bytes.of_str("not a jpeg at all").view_of())
+        let snap_r = http.call(.Post, "/api/v1/performance/import", hdr, jenc(PerfImportIn { project_id: proj.id.clone(), media_kind: "video", data_b64: fake_b64.clone(), snapshot_b64: bad_snap }))
+        assert snap_r.status == 400u16 && jdec<ApiError>(perf_test_resp_text(snap_r))?.code == "bad_snapshot_jpeg"
+
+        assert list_media_jobs(proj.id, "")?.len() == 0
+    }
+}
+
+test "perf plan and session routes work and auth gate covers performance APIs" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let proj = create_project_with_structure(CreateProjectBody { name: "Perf Route Film", act_mode: "preset3" })?
+        let hdr = "Content-Type: application/json"
+
+        let empty_plan = http.call(.Post, "/api/v1/performance/plan-segments", hdr, "{}")
+        assert empty_plan.status == 200u16
+        assert jdec<PerfTPlanResp>(perf_test_resp_text(empty_plan))?.segments.len() == 0
+
+        let plan_r = http.call(.Post, "/api/v1/performance/plan-segments", hdr, "{\"text\":\"First line here.\\nSecond question? Yes!\",\"max_target_ms\":8000}")
+        assert plan_r.status == 200u16
+        let po = jdec<PerfTPlanResp>(perf_test_resp_text(plan_r))?
+        assert po.segments.len() >= 1 && po.segments[0].label == "S1" && po.segments[0].segment_id == "seg_1"
+        assert po.segments[0].planned_in_ms == 0
+
+        let au_plan = http.call(.Post, "/api/v1/performance/plan-segments", hdr, "{\"mode\":\"audio\",\"total_audio_ms\":14001,\"max_target_ms\":12000}")
+        assert au_plan.status == 200u16
+        let apo = jdec<PerfTPlanResp>(perf_test_resp_text(au_plan))?
+        assert apo.segments.len() == 2
+        assert apo.segments[0].planned_in_ms == 0
+        assert apo.segments[1].planned_out_ms == 14001
+        assert apo.segments[1].scene_start_ms == apo.segments[0].target_ms
+
+        let s_missing = http.call(.Get, "/api/v1/performance/session?project_id=${proj.id}", hdr)
+        assert s_missing.status == 200u16
+        let sm = jdec<PerfTSessionResp>(perf_test_resp_text(s_missing))?
+        assert !sm.found && sm.session_json == "null"
+
+        let payload = "{\"segments\":[{\"id\":\"seg_1\",\"in\":0,\"out\":3000}]}"
+        let save_r = http.call(.Post, "/api/v1/performance/session", hdr, jenc(PerfSessionIn { project_id: proj.id.clone(), scene_id: "", session_json: payload.clone() }))
+        assert save_r.status == 200u16 && jdec<PerfTOkResp>(perf_test_resp_text(save_r))?.ok
+
+        let s_global = http.call(.Get, "/api/v1/performance/session?project_id=${proj.id}", "")
+        assert s_global.status == 200u16
+        let sg = jdec<PerfTSessionResp>(perf_test_resp_text(s_global))?
+        assert sg.found && sg.session_json == payload
+        assert get_kv("perf_session_${proj.id}_global")? == payload
+
+        let s_scoped_missing = http.call(.Get, "/api/v1/performance/session?project_id=${proj.id}&scene_id=sc_x", "")
+        assert !jdec<PerfTSessionResp>(perf_test_resp_text(s_scoped_missing))?.found
+
+        let bad_json = http.call(.Post, "/api/v1/performance/session", hdr, jenc(PerfSessionIn { project_id: proj.id.clone(), session_json: "{" }))
+        assert bad_json.status == 400u16 && jdec<ApiError>(perf_test_resp_text(bad_json))?.code == "bad_session_json"
+        let arr_json = http.call(.Post, "/api/v1/performance/session", hdr, jenc(PerfSessionIn { project_id: proj.id.clone(), session_json: "[1,2]" }))
+        assert arr_json.status == 400u16
+
+        let big = "{\"k\":\""
+        for _i in 0..524400 { big.push("a") }
+        big.push("\"}")
+        let big_r = http.call(.Post, "/api/v1/performance/session", hdr, jenc(PerfSessionIn { project_id: proj.id.clone(), session_json: big }))
+        assert big_r.status == 400u16
+
+        let dir_prefs = http.call(.Get, "/api/v1/projects/${proj.id}/director-prefs", "")
+        assert dir_prefs.status == 200u16
+
+        put_kv("auth_gate_enabled", "1")?
+        let gated_plan = http.call(.Post, "/api/v1/performance/plan-segments", hdr, "{\"text\":\"Secret line\"}")
+        assert gated_plan.status == 401u16 && jdec<ApiError>(perf_test_resp_text(gated_plan))?.code == "auth_required"
+        let gated_sess = http.call(.Get, "/api/v1/performance/session?project_id=${proj.id}", "")
+        assert gated_sess.status == 401u16
+        put_kv("auth_gate_enabled", "")?
+        let ungated_plan = http.call(.Post, "/api/v1/performance/plan-segments", hdr, "{\"text\":\"Back in studio\"}")
+        assert ungated_plan.status == 200u16
+
+        let clear_r = http.call(.Post, "/api/v1/performance/session", hdr, jenc(PerfSessionIn { project_id: proj.id.clone(), action: "clear" }))
+        assert clear_r.status == 200u16 && jdec<PerfTOkResp>(perf_test_resp_text(clear_r))?.ok
+        assert get_kv("perf_session_${proj.id}_global")? == ""
+    }
+}
+
+test "perf webcam video import worker produces master silent voice poster take and face ref without stealing shot" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+            run_migrations()?
+            let p = create_project_with_structure(CreateProjectBody { name: "Perf Webcam E2E Film", act_mode: "preset3" })?
+            let acts = list_acts(p.id)?
+            let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. CABIN - NIGHT" }, Vec.new())?
+            let cv = ensure_canvas_for_scene(sc.id, p.id)?
+            let ch = create_character_full(p.id, CharacterBody { name: "Mara", role_tier: "lead" })?
+            let shot_view = create_manual_shot_full(sc.id, ShotInput { description: "Mara close up" }, "")?
+            let shot_id = shot_view.row.id.clone()
+
+            let dummy_tid = new_id("tk")
+            let dummy_take = TakeRow {
+                id: dummy_tid.clone(), project_id: p.id.clone(), shot_id: shot_id.clone(), kind: "video",
+                status: "succeeded", label: "Existing chosen shot video", asset_path: "/media/dummy_chosen.mp4", thumb_path: "",
+                prompt: "", negative_prompt: "", seed: 0, model: "test_seed", provider: "local", cost_cents: 0,
+                duration_ms: 4000, in_use: 0, error: "", created_ns: now_ns(),
+            }
+            let _ = vmo_insert_take_full(dummy_take, "{}", 0, 0)?
+            let _ = q_exec(sql"UPDATE shots SET video_take_id = ${dummy_tid} WHERE id = ${shot_id}")?
+
+            let near = vmo_make_node(cv.id, sc.id, "image_ref", "", "Anchor card", "", "", 360.0, 240.0)?
+            let tmp_dir = "data/media/test_tmp/perf_vid_${new_id("t")}"
+            ensure_dir(tmp_dir)?
+            let src_fixture = "${tmp_dir}/fixture.mp4"
+            let snap_fixture = "${tmp_dir}/snap.jpg"
+            let gen_args: Vec<str> = Vec.new()
+            for a in ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3.5", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", src_fixture.clone()] { gen_args.push(a.clone()) }
+            run_cmd_args(gen_args)?
+            assert extract_video_frame_jpg(src_fixture, snap_fixture, "first", 0)
+            let src_bytes = perf_test_read_bytes(src_fixture)?
+            let snap_bytes = perf_test_read_bytes(snap_fixture)?
+
+            let req_body = PerfImportIn {
+                project_id: p.id.clone(),
+                scene_id: sc.id.clone(),
+                canvas_id: cv.id.clone(),
+                segment_id: "seg_1",
+                label: "S1 Acting",
+                media_kind: "video",
+                data_b64: b64_encode(src_bytes.view_of()),
+                in_ms: 250,
+                out_ms: 3250,
+                dialogue_text: "I thought you were gone",
+                character_id: ch.id.clone(),
+                shot_id: shot_id.clone(),
+                near_node_id: near.id.clone(),
+                x: 120.0,
+                y: 240.0,
+                save_face_ref: true,
+                set_primary_face: true,
+                make_silent_ref: true,
+                snapshot_b64: b64_encode(snap_bytes.view_of()),
+            }
+            let start_r = http.call(.Post, "/api/v1/performance/import", "Content-Type: application/json", jenc(req_body))
+            assert start_r.status == 201u16 || start_r.status == 200u16
+            let st = jdec<MediaJobStartOut>(perf_test_resp_text(start_r))?
+            assert st.status == "queued" && st.node_id != ""
+
+            let jr = perf_test_advance_until_finished(p.id, st.job_id)?
+            if jr.status != "done" {
+                fail api_err(500u16, "perf_test_job_failed", jr.error)
+            }
+            assert jr.out_take_id != "" && jr.out_asset_path.starts_with("/media/")
+
+            let vp = jdec<VmoJobParams>(jr.params_json)?
+            assert vp.segments_out.len() == 1
+            let so = vp.segments_out[0].clone()
+            assert so.segment_id == "seg_1" && so.label == "S1 Acting"
+            assert so.take_id == jr.out_take_id
+            assert so.video_url.starts_with("/media/") && so.silent_video_url.starts_with("/media/")
+            assert so.voice_wav_url.starts_with("/media/") && so.poster_url.starts_with("/media/")
+            assert so.has_audio && so.in_ms == 250 && so.out_ms == 3250
+            assert so.duration_ms < 15000
+            let dd = if so.duration_ms > 3000 { so.duration_ms - 3000 } else { 3000 - so.duration_ms }
+            assert dd <= 150
+            assert so.face_ref_id != ""
+
+            let master_disk = local_path_from_url(so.video_url)
+            let silent_disk = local_path_from_url(so.silent_video_url)
+            let wav_disk = local_path_from_url(so.voice_wav_url)
+            let poster_disk = local_path_from_url(so.poster_url)
+            assert std.sys.Fs.exists(master_disk)? && std.sys.Fs.exists(silent_disk)? && std.sys.Fs.exists(wav_disk)? && std.sys.Fs.exists(poster_disk)?
+
+            let m_sp = pcv_probe_streams(master_disk)
+            let s_sp = pcv_probe_streams(silent_disk)
+            let w_sp = pcv_probe_streams(wav_disk)
+            assert m_sp.has_audio && m_sp.has_video && m_sp.dur_ms > 0
+            assert !s_sp.has_audio && s_sp.has_video
+            assert w_sp.dur_ms > 0 && w_sp.dur_ms < 15000
+
+            let take = get_take_by_id(so.take_id)?
+            assert take.kind == "video" && take.model == "webcam_performance" && take.provider == "local"
+            assert take.in_use == 0 && take.shot_id == shot_id && take.duration_ms == so.duration_ms
+            let mrow = q_one<PerfTMetaRow>(sql"SELECT meta_json FROM takes WHERE id = ${take.id}")?
+            assert mrow.meta_json.contains("\"perf_ref\":true")
+            assert get_shot(shot_id)?.video_take_id == dummy_tid
+
+            let n_row = perf_test_node_row(st.node_id)?
+            assert n_row.kind == "gen_video" && n_row.ref_id == so.take_id
+
+            let cref = q_one<CharacterRefRow>(sql"SELECT id, character_id, project_id, kind, asset_path, take_id, label, created_ns FROM character_refs WHERE id = ${so.face_ref_id}")?
+            assert cref.kind == "face_closeup" && cref.character_id == ch.id
+            assert get_character(ch.id)?.face_path == cref.asset_path
+            let face_disk = local_path_from_url(cref.asset_path)
+
+            let audio_assets = q_one<PerfTCountRow>(sql"SELECT COUNT(*) AS n FROM reference_assets WHERE project_id = ${p.id} AND kind = 'audio'")?
+            assert audio_assets.n >= 1
+            assert get_kv("perf_job_assets_${st.job_id}")?.contains("\"state\":\"done\"")
+
+            let poll = http.call(.Get, "/api/v1/media/jobs?job_id=${st.job_id}", "")
+            assert poll.status == 200u16
+            let jobs_out = jdec<PerfTJobsResp>(perf_test_resp_text(poll))?
+            assert jobs_out.items.len() == 1 && jobs_out.items[0].params_json.contains("\"segments_out\"")
+
+            perf_test_rm_file(jr.src_path)
+            perf_test_rm_file(master_disk)
+            perf_test_rm_file(silent_disk)
+            perf_test_rm_file(wav_disk)
+            perf_test_rm_file(poster_disk)
+            perf_test_rm_file(face_disk)
+            perf_test_rm_file(vp.snapshot_path)
+            try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+        }
+    }
+}
+
+test "perf MP3 multi slice worker and audio asset id single slice produce voice WAV cards and segments out" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+            run_migrations()?
+            let p = create_project_with_structure(CreateProjectBody { name: "Perf MP3 Slices Film", act_mode: "preset3" })?
+            let acts = list_acts(p.id)?
+            let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. STUDIO - DAY" }, Vec.new())?
+            let cv = ensure_canvas_for_scene(sc.id, p.id)?
+
+            let tmp_dir = "data/media/test_tmp/perf_mp3_${new_id("t")}"
+            ensure_dir(tmp_dir)?
+            let mp3_fixture = "${tmp_dir}/long.mp3"
+            let gen_args: Vec<str> = Vec.new()
+            for a in ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=44100", "-t", "26", "-c:a", "libmp3lame", "-b:a", "128k", mp3_fixture.clone()] { gen_args.push(a.clone()) }
+            run_cmd_args(gen_args)?
+            let mp3_bytes = perf_test_read_bytes(mp3_fixture)?
+            assert perf_detect_ext(mp3_bytes.view_of(), "audio")? == "mp3"
+
+            let input_slices: Vec<PerfSliceIn> = [
+                PerfSliceIn { segment_id: "seg_c", label: "S3", in_ms: 18000, out_ms: 26000, text: "Third part" },
+                PerfSliceIn { segment_id: "seg_a", label: "S1", in_ms: 0, out_ms: 9000, text: "First part" },
+                PerfSliceIn { segment_id: "seg_b", label: "S2", in_ms: 9000, out_ms: 18000, text: "Second part" },
+            ].to_vec()
+            let job1 = start_performance_import_job(PerfImportJobArgs {
+                project_id: p.id.clone(),
+                scene_id: sc.id.clone(),
+                canvas_id: cv.id.clone(),
+                label: "Long dialogue",
+                media_kind: "audio",
+                data: mp3_bytes.clone(),
+                ext: "mp3",
+                slices: input_slices,
+            })?
+            assert job1.status == "queued" && job1.node_id.is_empty()
+            let jr1 = perf_test_advance_until_finished(p.id, job1.job_id)?
+            if jr1.status != "done" {
+                fail api_err(500u16, "perf_test_job_failed", jr1.error)
+            }
+            let vp1 = jdec<VmoJobParams>(jr1.params_json)?
+            assert vp1.segments_out.len() == 3
+            let expected_ids = ["seg_a", "seg_b", "seg_c"]
+            let cleanup_wavs: Vec<str> = Vec.new()
+            for i in 0..vp1.segments_out.len() {
+                let so = vp1.segments_out[i].clone()
+                assert so.segment_id == expected_ids[i]
+                assert so.video_url.is_empty() && so.silent_video_url.is_empty()
+                assert so.voice_wav_url.starts_with("/media/") && so.has_audio
+                assert so.take_id != "" && so.in_ms >= 0 && so.out_ms - so.in_ms <= 14000
+                let expected_span = so.out_ms - so.in_ms
+                let diff = if so.duration_ms > expected_span { so.duration_ms - expected_span } else { expected_span - so.duration_ms }
+                assert so.duration_ms > 0 && so.duration_ms < 15000 && diff <= 250
+                let w_disk = local_path_from_url(so.voice_wav_url)
+                assert std.sys.Fs.exists(w_disk)?
+                cleanup_wavs.push(w_disk)
+                let tk = get_take_by_id(so.take_id)?
+                assert tk.kind == "audio" && tk.in_use == 0
+                let w_row = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE ref_id = ${so.take_id} AND kind = 'audio_ref' LIMIT 1")?
+                let w_node = perf_test_node_row(w_row.id)?
+                assert w_node.ref_id == so.take_id
+            }
+            assert vp1.segments_out[0].in_ms == 0
+            assert vp1.segments_out[0].out_ms == vp1.segments_out[1].in_ms
+            assert vp1.segments_out[1].out_ms == vp1.segments_out[2].in_ms
+            assert vp1.segments_out[2].out_ms == 26000
+
+            let mp3_url = project_media_url_for(mp3_fixture)
+            let asset_id = vmo_insert_asset("audio", "Uploaded long mp3", mp3_url, "", "audio/mpeg", 0, 0, 26000, mp3_bytes.len().to_i64(), p.id)?
+            let job2 = start_performance_import_job(PerfImportJobArgs {
+                project_id: p.id.clone(),
+                scene_id: sc.id.clone(),
+                canvas_id: cv.id.clone(),
+                segment_id: "seg_asset_1",
+                label: "Asset audio segment",
+                media_kind: "audio",
+                audio_asset_id: asset_id,
+                in_ms: 1000,
+                out_ms: 7000,
+            })?
+            assert job2.node_id != ""
+            let jr2 = perf_test_advance_until_finished(p.id, job2.job_id)?
+            if jr2.status != "done" {
+                fail api_err(500u16, "perf_test_job_failed", jr2.error)
+            }
+            let vp2 = jdec<VmoJobParams>(jr2.params_json)?
+            assert vp2.segments_out.len() == 1
+            let so2 = vp2.segments_out[0].clone()
+            assert so2.video_url.is_empty() && so2.silent_video_url.is_empty() && so2.has_audio
+            assert so2.in_ms == 1000 && so2.out_ms == 7000 && so2.duration_ms > 0 && so2.duration_ms < 15000
+            let w2_disk = local_path_from_url(so2.voice_wav_url)
+            assert std.sys.Fs.exists(w2_disk)?
+            let tk2 = get_take_by_id(so2.take_id)?
+            assert tk2.kind == "audio" && tk2.in_use == 0
+            let n2 = perf_test_node_row(job2.node_id)?
+            assert n2.kind == "audio_ref" && n2.ref_id == so2.take_id
+
+            perf_test_rm_file(jr1.src_path)
+            perf_test_rm_file(jr2.src_path)
+            perf_test_rm_file(w2_disk)
+            for f in cleanup_wavs { perf_test_rm_file(f) }
+            try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+        }
+    }
+}
+
+test "perf VmoJobParams segments_out serialization carries exact frontend contract keys" {
+    let item = PerfSegmentOut {
+        segment_id: "seg_2",
+        label: "S2",
+        take_id: "tk_1",
+        video_url: "/media/a.mp4",
+        silent_video_url: "/media/s.mp4",
+        voice_wav_url: "/media/v.wav",
+        poster_url: "/media/p.jpg",
+        has_audio: true,
+        duration_ms: 2345,
+        in_ms: 100,
+        out_ms: 2445,
+        face_ref_id: "cr_1",
+    }
+    let enc = jenc(VmoJobParams { segments_out: [item].to_vec(), segment_id: "seg_2" })
+    for key in ["segments_out", "segment_id", "label", "take_id", "video_url", "silent_video_url", "voice_wav_url", "poster_url", "has_audio", "duration_ms", "in_ms", "out_ms", "face_ref_id"] {
+        assert enc.contains("\"${key}\":")
+    }
+    let dec = jdec<VmoJobParams>(enc)?
+    assert dec.segments_out.len() == 1
+    assert dec.segments_out[0].video_url == "/media/a.mp4"
+    assert dec.segments_out[0].silent_video_url == "/media/s.mp4"
+    assert dec.segments_out[0].face_ref_id == "cr_1"
+    let defaults = jdec<VmoJobParams>("{}")?
+    assert defaults.segments_out.len() == 0 && defaults.make_silent_ref
+}
+
+test "perf silent source video import with make_silent_ref false uses auto window and no voice wav" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            run_migrations()?
+            let p = create_project_with_structure(CreateProjectBody { name: "Perf Silent Source Film", act_mode: "preset3" })?
+            let acts = list_acts(p.id)?
+            let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. FIELD - DAY" }, Vec.new())?
+            let cv = ensure_canvas_for_scene(sc.id, p.id)?
+
+            let tmp_dir = "data/media/test_tmp/perf_silent_${new_id("t")}"
+            ensure_dir(tmp_dir)?
+            let src_fixture = "${tmp_dir}/mute.mp4"
+            let gen_args: Vec<str> = Vec.new()
+            for a in ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=480x270:rate=24", "-t", "2.2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-an", src_fixture.clone()] { gen_args.push(a.clone()) }
+            run_cmd_args(gen_args)?
+            let src_bytes = perf_test_read_bytes(src_fixture)?
+
+            let job = start_performance_import_job(PerfImportJobArgs {
+                project_id: p.id.clone(),
+                scene_id: sc.id.clone(),
+                canvas_id: cv.id.clone(),
+                segment_id: "seg_mute",
+                label: "Silent mouthing",
+                media_kind: "video",
+                data: src_bytes,
+                ext: "mp4",
+                make_silent_ref: false,
+            })?
+            let jr = perf_test_advance_until_finished(p.id, job.job_id)?
+            if jr.status != "done" {
+                fail api_err(500u16, "perf_test_job_failed", jr.error)
+            }
+            let vp = jdec<VmoJobParams>(jr.params_json)?
+            assert vp.segments_out.len() == 1
+            let so = vp.segments_out[0].clone()
+            assert so.video_url.starts_with("/media/") && so.has_audio == false
+            assert so.silent_video_url.is_empty() && so.voice_wav_url.is_empty()
+            assert so.in_ms == 0 && so.out_ms >= 2000 && so.out_ms <= 2300 && so.duration_ms < 15000
+            assert so.face_ref_id.is_empty()
+            let master_disk = local_path_from_url(so.video_url)
+            let m_sp = pcv_probe_streams(master_disk)
+            assert m_sp.has_video && !m_sp.has_audio
+            perf_test_rm_file(jr.src_path)
+            perf_test_rm_file(master_disk)
+            perf_test_rm_file(local_path_from_url(so.poster_url))
+            try { std.sys.Fs.remove_tree(tmp_dir)? } catch { _ => {} }
+        }
+    }
+}

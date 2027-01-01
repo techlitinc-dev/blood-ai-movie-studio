@@ -347,19 +347,23 @@ export function modelOptionsHtmlRich(models, selectedId, opts = {}) {
     if (!allowLocal && m.provider === 'local') return false;
     return true;
   });
-  const html = list.map(m => {
+  const optHtml = m => {
     const label = String(m.label || m.id) + ' — ' + modelCostRangeLabel(m) + (!m.available ? ' (' + modelUnavailableHint(m) + ')' : '');
     const sel = m.id === selectedId ? ' selected' : '';
     const dis = m.available ? '' : ' disabled';
     const micros = estimateModelCostMicros(m, { resolution: '1k', quality: opts.quality || 'medium', aspect_ratio: opts.aspect_ratio });
     return `<option value="${esc(m.id)}" data-micros="${micros}"${sel}${dis}>${esc(label)}</option>`;
-  });
+  };
+  const regular = list.filter(m => !String(m.id || '').startsWith('podwf_'));
+  const wfModels = list.filter(m => String(m.id || '').startsWith('podwf_'));
+  const html = regular.map(optHtml);
   if (selectedId && !list.some(m => m.id === selectedId)) {
     const orig = (models || []).find(m => m && m.id === selectedId);
     const label = orig ? String(orig.label || orig.id) + ' — ' + modelCostRangeLabel(orig) : String(selectedId);
     const micros = estimateModelCostMicros(orig || null, { resolution: '1k' });
     html.push(`<option value="${esc(selectedId)}" data-micros="${micros}" selected>${esc(label)}</option>`);
   }
+  if (wfModels.length) html.push(`<optgroup label="My ComfyUI workflows (RunPod Pod)">${wfModels.map(optHtml).join('')}</optgroup>`);
   return html.join('');
 }
 

@@ -380,6 +380,7 @@ function makeSlotItem(o) {
     thumb: o.thumb || (o.kind === 'image' ? (o.url || '') : ''),
     url: o.url || (path ? mediaUrl(path) : ''),
     kind: o.kind || 'image',
+    role: o.role || '',
   };
 }
 
@@ -764,6 +765,10 @@ function createPanelState(opts = {}) {
     negativePrompt: opts.negativePrompt || '',
     seed: opts.seed !== undefined && opts.seed !== null ? Number(opts.seed) : -1,
     refImageSize: opts.refImageSize || 'match',
+    refTargetLength: Number(opts.refTargetLength) || 0,
+    voiceMode: opts.voiceMode || '',
+    originalAudioPath: opts.originalAudioPath || '',
+    perfPreset: opts.perfPreset || '',
     paramOverrides: Object.assign({}, opts.paramOverrides || {}),
     count: [1, 2, 4].includes(Number(opts.count)) ? Number(opts.count) : 1,
     startFrame: opts.startFrame || null,
@@ -854,17 +859,20 @@ function stateFromExistingGen(g, node, opts = {}) {
     const a = (r.path && CV.assets && CV.assets.find(x => x.asset_path === r.path)) || null;
     const rawPath = r.path || (a && a.asset_path) || '';
     const thumb = (a && a.thumb_path) ? mediaUrl(a.thumb_path) : (!isVideoExt(rawPath) && rawPath ? mediaUrl(rawPath) : '');
-    return makeSlotItem({ nodeId: r.node_id || '', path: rawPath, label: (a && a.name) || (nodeObj && nodeDisplayTitle(nodeObj)) || r.role || 'Reference', kind: kindGuess === 'video' ? 'video' : (kindGuess === 'audio' ? 'audio' : 'image'), thumb, url: thumb });
+    return makeSlotItem({ nodeId: r.node_id || '', path: rawPath, label: (a && a.name) || (nodeObj && nodeDisplayTitle(nodeObj)) || r.role || 'Reference', kind: kindGuess === 'video' ? 'video' : (kindGuess === 'audio' ? 'audio' : 'image'), thumb, url: thumb, role: r.role || '' });
   };
   for (const r of refs) {
     if (!r) continue;
     const rk = String(r.kind || '').toLowerCase();
+    const roleStr = String(r.role || '');
     const pathIsV = isVideoExt(r.path || '');
     const nodeObj = r.node_id ? CV.nodes.get(r.node_id) : null;
-    const isVid = rk === 'video' || (!rk && (pathIsV || (nodeObj && (nodeObj.kind === 'video_ref' || nodeObj.kind === 'gen_video'))));
-    const isAud = rk === 'audio' || (!rk && (nodeObj && nodeObj.kind === 'audio_ref' || /\.(wav|mp3|m4a|ogg)(\?|$)/i.test(r.path || '')));
+    const isVid = rk === 'video' || (!rk && (pathIsV || roleStr === 'motion_ref' || (nodeObj && (nodeObj.kind === 'video_ref' || nodeObj.kind === 'gen_video'))));
+    const isAud = rk === 'audio' || (!rk && (roleStr === 'audio_ref' || (nodeObj && nodeObj.kind === 'audio_ref') || /\.(wav|mp3|m4a|ogg)(\?|$)/i.test(r.path || '')));
     const it = itemFromRef(r);
     if (!it || !it.key) continue;
+    it.kind = isAud ? 'audio' : (isVid ? 'video' : 'image');
+    it.role = it.role || r.role || '';
     if (isAud) { if (!audRefs.some(x => x.key === it.key)) audRefs.push(it); }
     else if (isVid) { if (!vidRefs.some(x => x.key === it.key)) vidRefs.push(it); }
     else { if (!imgRefs.some(x => x.key === it.key)) imgRefs.push(it); }
@@ -921,6 +929,10 @@ function stateFromExistingGen(g, node, opts = {}) {
     negativePrompt: p.negative_prompt || g.negative_prompt || '',
     seed: p.seed !== undefined && p.seed !== null ? Number(p.seed) : (g.seed !== undefined ? Number(g.seed) : -1),
     refImageSize: p.ref_image_size || 'match',
+    refTargetLength: Number(p.ref_target_length) || Number(opts.refTargetLength) || 0,
+    voiceMode: p.voice_mode || opts.voiceMode || '',
+    originalAudioPath: p.original_audio_path || opts.originalAudioPath || '',
+    perfPreset: p.perf_preset || opts.perfPreset || '',
     paramOverrides,
     count: Number(opts.count) || 1,
     startFrame, endFrame,
@@ -1204,6 +1216,12 @@ function buildStageRefs(st, m) {
     if (!it) return;
     out.push({ node_id: it.nodeId || '', path: it.path || '', role: role || 'reference', kind: kind || it.kind || 'image', label: (it && (it.label || it.title || it.name)) || '' });
   };
+  if (st.perfPreset === 'acting') {
+    for (const r of st.imageRefs) if (r && r.path) out.push({ node_id: r.nodeId || '', path: r.path, role: r.role || 'character', kind: 'image', label: r.label || '' });
+    for (const r of st.videoRefs) if (r && r.path) out.push({ node_id: r.nodeId || '', path: r.path, role: r.role || 'motion_ref', kind: 'video', label: r.label || '' });
+    for (const r of st.audioRefs) if (r && r.path) out.push({ node_id: r.nodeId || '', path: r.path, role: r.role || 'audio_ref', kind: 'audio', label: r.label || '' });
+    return out;
+  }
   if (st.mode === 'omni' || (m && isOmniCapableModel(m) && (st.imageRefs.length || st.videoRefs.length || st.audioRefs.length))) {
     for (const r of st.imageRefs) pushR(r, 'reference', 'image');
     for (const r of st.videoRefs) pushR(r, 'reference', 'video');
@@ -1354,11 +1372,13 @@ function renderDurationOptions(st, m) {
 
 function slotThumbHtml(item, removeAct, idx, labelText) {
   if (!item) return '';
-  const thumb = item.thumb || item.url || '';
-  const media = thumb
-    ? `<img src="${esc(thumb)}" alt="" />`
-    : (item.kind === 'video' && item.url
-      ? `<video src="${esc(item.url)}" muted preload="metadata"></video>`
+  const isVid = item.kind === 'video' || /\.(mp4|webm|mov|mkv)(\?|$)/i.test(String(item.url || item.path || ''));
+  const vidSrc = item.url || item.path || '';
+  const thumb = item.thumb || '';
+  const media = isVid && vidSrc
+    ? `<video src="${esc(vidSrc)}#t=0.1" muted preload="auto"></video>`
+    : (thumb || vidSrc
+      ? `<img src="${esc(thumb || vidSrc)}" alt="" />`
       : `<span>${icon('image', 18)}</span>`);
   return `<div class="vp-thumb-slot" title="${esc(item.label || labelText)}">
     <div class="vp-thumb-box">${media}</div>
@@ -1627,6 +1647,7 @@ function renderPanelHtml(inst) {
         <div class="vp-row" style="margin-top:4px;justify-content:flex-end;gap:12px">
           ${m && m.provider === 'runpod_pod' ? `<button type="button" class="vp-link-btn" data-vp-act="pod-studio-open">Pod Studio…</button>` : ''}
           <button type="button" class="vp-link-btn" data-vp-act="import-wf">Import ComfyUI workflow…</button>
+          <button type="button" class="vp-link-btn" data-vp-act="perf-studio-open">Record webcam performance…</button>
         </div>
       </div>
 
@@ -1638,7 +1659,9 @@ function renderPanelHtml(inst) {
         <button type="button" class="vp-pill-icon ${st.popoverOpen ? 'active' : ''}" data-vp-act="toggle-popover" title="Seed, steps, negative prompt & advanced settings">${slidersSvg(14)}</button>
         ${m && m.provider === 'runpod_pod' && !m.id.startsWith('podwf_') ? `<button type="button" class="vp-pill-icon" data-vp-act="pick-loras" title="Pod LoRA stack">${icon('layers', 12)}<span style="font-size:10.5px">LoRA${st.loras.length ? ` ${st.loras.length}` : ''}</span></button>` : ''}
       </div>
-      <div class="vp-muted" data-vp-dur-hint data-full-hint="${esc(durData.hint)}" title="${esc(durData.hint)}" style="font-size:10.5px;margin-top:4px">${esc(durData.shortHint)}</div>
+      ${(() => { const dHint = st.refTargetLength > 0 ? `${st.refTargetLength} frames · ${(st.refTargetLength / 24).toFixed(2)}s at 24 fps · acting ref length override` : durData.shortHint; return `<div class="vp-muted" data-vp-dur-hint data-full-hint="${esc(dHint)}" title="${esc(dHint)}" style="font-size:10.5px;margin-top:4px">${esc(dHint)}</div>`; })()}
+      ${st.refTargetLength > 0 ? `<div class="vp-pill-note" style="display:flex;align-items:center;gap:6px;margin-top:4px;font-size:10.5px">Auto &lt;15s · ${st.refTargetLength} frames (${(st.refTargetLength / 24).toFixed(2)}s) <button type="button" class="vp-link-btn" data-vp-act="clear-ref-length" title="Clear auto length and use Duration dropdown">×</button></div>` : ''}
+      ${(st.originalAudioPath || st.perfPreset === 'acting') ? `<div class="vp-row" style="margin-top:6px;gap:8px;align-items:center"><span class="vp-muted" style="font-size:10.5px;white-space:nowrap">Voice track</span><select class="vp-select" data-vp-voice-mode="1" style="flex:1;font-size:11px"><option value="original" ${st.voiceMode !== 'h3_native' ? 'selected' : ''}>Original recorded / uploaded voice</option><option value="h3_native" ${st.voiceMode === 'h3_native' ? 'selected' : ''}>H3 native voice</option></select></div>` : ''}
       ${orangeNote ? `<div class="vp-note-orange" title="Model snaps dimensions to 32-grid megapixel targets">${esc(orangeNote)}</div>` : ''}
 
       ${st.mode === 'frame' ? renderFrameSlotsHtml(st, m) : renderOmniSlotsHtml(st, m)}
@@ -1818,7 +1841,7 @@ function refreshLiveStrips(inst) {
   if (hintEl) {
     const m = rs.m;
     const dInfo = durationInfoFor(rs.modelId, st.durationS);
-    const shortHint = `${dInfo.frames} frames · ${dInfo.outSec.toFixed(2)}s at ${m && m.id === 'wan22-i2v' ? 16 : 24} fps`;
+    const shortHint = st.refTargetLength > 0 ? `${st.refTargetLength} frames · ${(st.refTargetLength / 24).toFixed(2)}s at 24 fps · acting ref length override` : `${dInfo.frames} frames · ${dInfo.outSec.toFixed(2)}s at ${m && m.id === 'wan22-i2v' ? 16 : 24} fps`;
     if (hintEl.textContent !== shortHint) hintEl.textContent = shortHint;
   }
 }
@@ -2303,6 +2326,28 @@ async function handlePanelClick(inst, e) {
     import('./pod_studio.js').then(m => { if (m.openPodStudio) m.openPodStudio(); }).catch(err => toast(err.message || 'Could not open Pod Studio', true));
     return;
   }
+  if (act === 'clear-ref-length') {
+    st.refTargetLength = 0;
+    renderPanel(inst, { restoreFocus: false });
+    patchNow(inst);
+    return;
+  }
+  if (act === 'perf-studio-open') {
+    import('./performance_studio.js').then(m => {
+      if (!m || typeof m.openPerformanceStudio !== 'function') { toast('Acting Studio is not available yet', true); return; }
+      m.openPerformanceStudio({
+        projectId: S.projectId,
+        sceneId: st.sceneId || S.activeSceneId || '',
+        canvasId: st.canvasId || '',
+        shotId: st.shotUnlinked ? '' : (st.shotId || ''),
+        sourceNodeId: st.anchorNodeId || inst.anchorNodeId || '',
+        genId: st.genId || '',
+        targetNodeId: st.genId ? (st.placeholderNodeId || inst.anchorNodeId || '') : '',
+        world: null,
+      });
+    }).catch(err => toast(err && err.message ? err.message : 'Could not open Acting Studio', true));
+    return;
+  }
   if (act === 'refine-prompt') {
     import('./prompt_refine_ui.js').then(m => {
       if (!m.refinePromptModal) { toast('Prompt refine modal unavailable', true); return; }
@@ -2395,6 +2440,11 @@ async function handlePanelChange(inst, e) {
   if (!el || !el.dataset) return;
   const st = inst.st;
   if (el.dataset.craftField) { st.craft[el.dataset.craftField] = el.value; return; }
+  if (el.dataset.vpVoiceMode !== undefined) {
+    st.voiceMode = el.value || 'original';
+    patchNow(inst);
+    return;
+  }
   const field = el.dataset.vpField;
   if (!field) return;
   const val = el.value;
@@ -2882,7 +2932,7 @@ function buildPatchBody(inst) {
   const [w, h] = m.id === 'studio_animatic' ? [1280, 536] : videoDimsFor(m.id, st.aspectRatio, st.resolution, quality);
   const isFrame = st.mode === 'frame';
   const promptText = st.prompt || '';
-  return {
+  const body = {
     prompt: promptText,
     motion_prompt: promptText,
     model: m.id,
@@ -2905,7 +2955,17 @@ function buildPatchBody(inst) {
     loras: m.provider === 'runpod_pod' && !m.id.startsWith('podwf_') ? (st.loras || []).map(l => ({ lora_id: l.lora_id, strength: Number(l.strength) })).filter(l => l.lora_id) : [],
     refs: buildStageRefs(st, m),
     seed: m.supports_seed === false ? -1 : (Number(st.seed) >= 0 ? Number(st.seed) : -1),
+    ref_target_length: Number(st.refTargetLength) || 0,
   };
+  if (st.perfPreset) {
+    body.perf_preset = st.perfPreset;
+    body.voice_mode = st.voiceMode || '';
+    body.original_audio_path = st.originalAudioPath || '';
+  } else {
+    if (st.voiceMode) body.voice_mode = st.voiceMode;
+    if (st.originalAudioPath) body.original_audio_path = st.originalAudioPath;
+  }
+  return body;
 }
 
 function schedulePatch(inst, delay = 700) {
@@ -3031,6 +3091,10 @@ function buildStageItemFromState(inst, m, countOverride) {
     variant_role: '',
     mention_map_json: JSON.stringify(buildMentionMap(st, inst ? inst.editorEl : null)),
     ref_image_size: st.refImageSize || 'match',
+    ref_target_length: Number(st.refTargetLength) || 0,
+    voice_mode: st.voiceMode || '',
+    original_audio_path: st.originalAudioPath || '',
+    perf_preset: st.perfPreset || '',
   };
 }
 
@@ -3069,6 +3133,10 @@ function buildRunPanelBody(inst, m) {
     param_overrides_json: item.param_overrides_json || '',
     ref_image_size: item.ref_image_size || st.refImageSize || 'match',
     shot_id: item.shot_id || '',
+    ref_target_length: item.ref_target_length,
+    voice_mode: item.voice_mode,
+    original_audio_path: item.original_audio_path,
+    perf_preset: item.perf_preset,
   };
 }
 
@@ -3112,6 +3180,10 @@ function placeholderBodyFromState(st, m, pos, editorEl) {
     param_overrides_json: JSON.stringify(st.paramOverrides || {}),
     ref_image_size: st.refImageSize || 'match',
     seed: m.supports_seed === false ? -1 : (Number(st.seed) >= 0 ? Number(st.seed) : -1),
+    ref_target_length: Number(st.refTargetLength) || 0,
+    voice_mode: st.voiceMode || '',
+    original_audio_path: st.originalAudioPath || '',
+    perf_preset: st.perfPreset || '',
   };
   void itemStub;
   if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
@@ -3435,6 +3507,7 @@ function floatingPanelElement() {
     parent.appendChild(el);
   }
   el.className = 'open';
+  el.style.display = '';
   el.dataset.stopDrag = '1';
   return el;
 }

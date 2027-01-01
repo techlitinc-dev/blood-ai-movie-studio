@@ -58,6 +58,21 @@ priv struct VmoJobParams {
     pub webm_path: str = "",
     pub ext_path: str = "",
     pub direction: str = "after",
+    pub in_ms: i64 = 0,
+    pub out_ms: i64 = 0,
+    pub media_kind: str = "video",
+    pub segment_id: str = "",
+    pub dialogue_text: str = "",
+    pub character_id: str = "",
+    pub shot_id: str = "",
+    pub save_face_ref: bool = false,
+    pub set_primary_face: bool = false,
+    pub make_silent_ref: bool = true,
+    pub snapshot_path: str = "",
+    pub slices_json: str = "[]",
+    pub segments_out: Vec<PerfSegmentOut> = [],
+    pub silent_ref_path: str = "",
+    pub voice_wav_path: str = "",
 }
 
 @derive(sql.Row)
@@ -970,6 +985,8 @@ priv fn run_one_media_job(row: MediaJobRow) -> () needs { sql.Db, std.sys.Clock,
         vmo_run_emotion_import(row, p)?
     } else if row.kind == "join_extend" {
         vmo_run_join_extend(row, p)?
+    } else if row.kind == "performance_import" {
+        vmo_run_performance_import(row, p)?
     } else {
         fail api_err(400, "unknown_media_job_kind", "Unknown media job kind ${row.kind}")
     }
@@ -1006,4 +1023,390 @@ pub fn advance_media_jobs() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std
             }
         },
     }
+}
+
+@derive(std.Json)
+priv struct VmoPerfTakeMeta {
+    pub perf_ref: bool = true,
+    pub segment_id: str = "",
+}
+
+@derive(std.Json)
+priv struct VmoPerfAssetsKv {
+    pub state: str = "queued",
+    pub segments: Vec<PerfSegmentOut> = [],
+}
+
+priv fn vmo_perf_write_job_kv(row_id: str, state: str, segments: Vec<PerfSegmentOut>) needs { sql.Db } fails { ApiError } {
+    put_kv("perf_job_assets_${row_id}", jenc(VmoPerfAssetsKv { state: state.clone(), segments: segments.clone() }))?
+}
+
+priv fn vmo_perf_effective_window(in_ms: i64, out_ms: i64, src_dur: i64) -> (i64, i64) fails { ApiError } {
+    let start_ms = if in_ms < 0 { 0 } else { in_ms }
+    let end_ms: i64 = if out_ms > start_ms {
+        if src_dur > 0 && out_ms > src_dur { src_dur } else { out_ms }
+    } else {
+        let cap_end = start_ms + 14000
+        if src_dur > 0 && src_dur < cap_end { src_dur } else { cap_end }
+    }
+    let span = end_ms - start_ms
+    if span < 500 {
+        fail api_err(400u16, "bad_trim_range", "Performance window is ${span} ms — must be at least 500 ms within source duration")
+    }
+    if span > 14000 {
+        fail api_err(400u16, "performance_segment_over_limit", "Performance window exceeds the 14,000 ms segment cap")
+    }
+    (start_ms, end_ms)
+}
+
+pub fn start_performance_import_job(a: PerfImportJobArgs) -> MediaJobStartOut needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
+    if a.project_id.trim().is_empty() {
+        fail api_err(400u16, "project_id_required", "project_id is required")
+    }
+    if a.data.len() == 0 && a.audio_asset_id.trim().is_empty() {
+        fail api_err(400u16, "performance_source_required", "Provide recording bytes or audio_asset_id")
+    }
+    if a.media_kind != "video" && a.media_kind != "audio" {
+        fail api_err(400u16, "bad_media_kind", "media_kind must be 'video' or 'audio'")
+    }
+    let sorted_slices: Vec<PerfSliceIn> = if a.slices.len() > 0 { perf_validate_and_sort_slices(a.slices.view_of())? } else { Vec.new() }
+    if sorted_slices.len() == 0 {
+        perf_validate_single_window(a.in_ms, a.out_ms)?
+    }
+    let eff_kind = if sorted_slices.len() > 0 || (a.data.len() == 0 && !a.audio_asset_id.trim().is_empty()) { "audio" } else { a.media_kind.clone() }
+    let (cid, sid) = vmo_resolve_canvas(a.project_id, a.scene_id, a.canvas_id)?
+    let up_dir = project_media_dir(a.project_id, "uploads")?
+    let jid = new_id("mj")
+    let src_disk = ""
+    if a.data.len() > 0 {
+        let detected = if a.ext == "webm" || a.ext == "mp4" || a.ext == "mp3" || a.ext == "wav" { a.ext.clone() } else { perf_detect_ext(a.data.view_of(), eff_kind)? }
+        let out_src = "${up_dir}/perf_src_${jid}.${detected}"
+        write_file_bytes(out_src, a.data.clone())?
+        src_disk = out_src
+    } else {
+        let arow = asset_select_by_id(a.audio_asset_id)?
+        if !arow.project_id.is_empty() && arow.project_id != a.project_id {
+            fail api_err(400u16, "audio_asset_project_mismatch", "audio_asset_id belongs to another project")
+        }
+        let cand = local_path_from_url(arow.asset_path)
+        if cand.contains("..") || !cand.starts_with("data/media/") {
+            fail api_err(400u16, "unsafe_audio_asset_path", "audio_asset_id must resolve to studio media under /media/")
+        }
+        let f_exists = std.sys.Fs.exists(cand) ?? false
+        if !f_exists {
+            fail api_err(400u16, "audio_asset_missing_file", "Stored audio asset file is missing on disk")
+        }
+        src_disk = cand
+    }
+
+    let snap_path = ""
+    if a.snapshot_bytes.len() > 0 {
+        let sp = "${up_dir}/perf_snap_${jid}.jpg"
+        write_file_bytes(sp, a.snapshot_bytes.clone())?
+        snap_path = sp
+    }
+
+    let base_trim = a.label.trim()
+    let label: str = if !base_trim.is_empty() {
+        base_trim.clone()
+    } else if sorted_slices.len() > 0 {
+        "MP3 slices"
+    } else if eff_kind == "video" {
+        "Webcam performance"
+    } else {
+        "Voice performance"
+    }
+
+    let mut_ph = ""
+    if sorted_slices.len() == 0 {
+        mut_ph = vmo_placeholder_for_kind(cid, sid, eff_kind, label, "Transcoding performance take (<15s)...", a.near_node_id)?
+    }
+
+    let p = VmoJobParams {
+        base_label: label.clone(),
+        in_ms: a.in_ms,
+        out_ms: a.out_ms,
+        media_kind: eff_kind.clone(),
+        segment_id: a.segment_id.clone(),
+        dialogue_text: a.dialogue_text.clone(),
+        character_id: a.character_id.clone(),
+        shot_id: a.shot_id.clone(),
+        save_face_ref: a.save_face_ref,
+        set_primary_face: a.set_primary_face,
+        make_silent_ref: a.make_silent_ref,
+        snapshot_path: snap_path,
+        slices_json: jenc(sorted_slices),
+        scene_id: sid.clone(),
+        near_node_id: a.near_node_id.clone(),
+    }
+    let now = now_ns()
+    let row = MediaJobRow {
+        id: jid.clone(), project_id: a.project_id.clone(), kind: "performance_import", src_path: src_disk,
+        src_take_id: "", asset_kind: eff_kind, params_json: jenc(p), status: "queued",
+        out_asset_path: "", out_thumb_path: "", out_take_id: "", node_id: mut_ph.clone(), canvas_id: cid,
+        error: "", created_ns: now, updated_ns: now,
+    }
+    vmo_insert_job(row)?
+    vmo_perf_write_job_kv(jid, "queued", Vec.new())?
+    MediaJobStartOut { job_id: jid, node_id: mut_ph, label: label, status: "queued" }
+}
+
+priv fn vmo_run_perf_audio_slices(row: MediaJobRow, p: VmoJobParams, slices: Vec<PerfSliceIn>, src_dur: i64) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let audio_dir = project_media_dir(row.project_id, "audio")?
+    let segments: Vec<PerfSegmentOut> = Vec.new()
+    let prev_node = p.near_node_id.clone()
+    let first_wav_url = ""
+    let first_wav_disk = ""
+    let first_take_id = ""
+    let idx_u: u64 = 0
+    for s in slices {
+        let (start_ms, end_ms) = vmo_perf_effective_window(s.in_ms, s.out_ms, src_dur)?
+        let span_ms = end_ms - start_ms
+        let wav_disk = "${audio_dir}/perf_voice_${row.id}_${idx_u}.wav"
+        let args: Vec<str> = Vec.new()
+        for a in ["-ss", ms_to_secs_str(start_ms), "-i", row.src_path.clone(), "-t", ms_to_secs_str(span_ms), "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", wav_disk.clone()] { args.push(a.clone()) }
+        vmo_run_ffmpeg(args, "performance voice slice")?
+        let wav_exists = std.sys.Fs.exists(wav_disk) ?? false
+        if !wav_exists {
+            fail api_err(500u16, "performance_voice_missing", "Voice slice WAV was not produced")
+        }
+        let w_info = probe_media_info(wav_disk)
+        let w_sp = pcv_probe_streams(wav_disk)
+        let dur_ms = if w_sp.dur_ms > 0 { w_sp.dur_ms } else { w_info.2 }
+        if dur_ms <= 0 || !w_sp.has_audio {
+            fail api_err(500u16, "performance_voice_unreadable", "Voice slice WAV has no readable audio duration")
+        }
+        if dur_ms >= 15000 {
+            fail api_err(400u16, "performance_audio_over_15s", "Voice slice is ${dur_ms} ms — audio references must be strictly under 15 s")
+        }
+
+        let asset_url = project_media_url_for(wav_disk)
+        let seg_id = if !s.segment_id.is_empty() { s.segment_id.clone() } else { "seg_${idx_u + 1}" }
+        let slice_label = if !s.label.is_empty() { s.label.clone() } else { "S${idx_u + 1}" }
+        let take_title = if !p.base_label.trim().is_empty() { "${p.base_label.trim()} · ${slice_label}" } else { slice_label.clone() }
+        let tid = new_id("tk")
+        let t = TakeRow {
+            id: tid.clone(), project_id: row.project_id.clone(), shot_id: "", kind: "audio",
+            status: "succeeded", label: take_title.clone(), asset_path: asset_url.clone(), thumb_path: "",
+            prompt: "", negative_prompt: "", seed: 0, model: "performance_dialogue_audio", provider: "local",
+            cost_cents: 0, duration_ms: dur_ms, in_use: 0, error: "", created_ns: now_ns(),
+        }
+        let meta = jenc(VmoPerfTakeMeta { perf_ref: true, segment_id: seg_id.clone() })
+        let audio_take_id = vmo_insert_take_full(t, meta, 0, 0)?
+        let size_bytes = vmo_file_size(wav_disk)
+        let _ = vmo_insert_asset("audio", take_title.clone(), asset_url.clone(), "", "audio/wav", 0, 0, dur_ms, size_bytes, row.project_id)?
+
+        let cur_node = ""
+        if idx_u == 0 && !row.node_id.is_empty() {
+            vmo_update_node_done(row.node_id, "audio_ref", audio_take_id, take_title, asset_url)?
+            cur_node = row.node_id.clone()
+            vmo_add_lineage_edge(row.canvas_id, prev_node, cur_node)?
+        } else if !row.canvas_id.is_empty() {
+            let near_for_make = if !prev_node.is_empty() { prev_node.clone() } else { p.near_node_id.clone() }
+            let n = vmo_make_node(row.canvas_id, p.scene_id, "audio_ref", audio_take_id, take_title, asset_url, near_for_make, 340.0, 150.0)?
+            cur_node = n.id.clone()
+            vmo_add_lineage_edge(row.canvas_id, near_for_make, cur_node)?
+        }
+        if idx_u == 0 {
+            first_wav_url = asset_url.clone()
+            first_wav_disk = wav_disk.clone()
+            first_take_id = audio_take_id.clone()
+        }
+        prev_node = cur_node
+        segments.push(PerfSegmentOut {
+            segment_id: seg_id,
+            label: slice_label,
+            take_id: audio_take_id,
+            video_url: "",
+            silent_video_url: "",
+            voice_wav_url: asset_url,
+            poster_url: "",
+            has_audio: true,
+            duration_ms: dur_ms,
+            in_ms: start_ms,
+            out_ms: end_ms,
+            face_ref_id: "",
+        })
+        idx_u += 1
+    }
+
+    let mut_p = p.clone()
+    mut_p.segments_out = segments.clone()
+    mut_p.voice_wav_path = first_wav_disk
+    let pj_str = jenc(mut_p)
+    let _ = q_exec(sql"UPDATE media_jobs SET params_json = ${pj_str} WHERE id = ${row.id}")?
+    vmo_perf_write_job_kv(row.id, "done", segments)?
+    vmo_job_done(row.id, first_wav_url, "", first_take_id)?
+}
+
+priv fn vmo_run_performance_import(row: MediaJobRow, p: VmoJobParams) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let src_exists = std.sys.Fs.exists(row.src_path) ?? false
+    if !src_exists {
+        fail api_err(400u16, "performance_source_missing", "Performance source recording file is missing")
+    }
+    let src_sp = pcv_probe_streams(row.src_path)
+    let src_info = probe_media_info(row.src_path)
+    let src_dur = if src_sp.dur_ms > 0 { src_sp.dur_ms } else { src_info.2 }
+
+    let decoded_slices: Vec<PerfSliceIn> = if !p.slices_json.trim().is_empty() && p.slices_json.trim() != "[]" { jdec<Vec<PerfSliceIn>>(p.slices_json)? } else { Vec.new() }
+    if decoded_slices.len() > 0 {
+        vmo_run_perf_audio_slices(row, p, decoded_slices, src_dur)?
+        return
+    }
+    if p.media_kind == "audio" {
+        let (w_in, w_out) = vmo_perf_effective_window(p.in_ms, p.out_ms, src_dur)?
+        let one: Vec<PerfSliceIn> = Vec.new()
+        one.push(PerfSliceIn { segment_id: p.segment_id.clone(), label: "S1", in_ms: w_in, out_ms: w_out, text: p.dialogue_text.clone() })
+        vmo_run_perf_audio_slices(row, p, one, src_dur)?
+        return
+    }
+
+    if !src_sp.has_video {
+        fail api_err(400u16, "performance_bad_container", "Recording must contain a video stream")
+    }
+    let (start_ms, end_ms) = vmo_perf_effective_window(p.in_ms, p.out_ms, src_dur)?
+    let span_ms = end_ms - start_ms
+    let up_dir = project_media_dir(row.project_id, "uploads")?
+    let audio_dir = project_media_dir(row.project_id, "audio")?
+    let out_mp4 = "${up_dir}/perf_take_${row.id}.mp4"
+    let silent_mp4 = "${up_dir}/perf_silent_${row.id}.mp4"
+    let poster_mp = "${up_dir}/perf_poster_${row.id}.jpg"
+    let wav_mp = "${audio_dir}/perf_voice_${row.id}.wav"
+
+    let src_has_a = src_sp.has_audio || vmo_has_audio(row.src_path)
+    let args: Vec<str> = Vec.new()
+    for a in ["-ss", ms_to_secs_str(start_ms), "-i", row.src_path.clone(), "-t", ms_to_secs_str(span_ms), "-map", "0:v:0", "-map", "0:a?", "-vf", "fps=24,scale='min(1280,iw)':-2", "-r", "24", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", out_mp4.clone()] { args.push(a.clone()) }
+    vmo_run_ffmpeg(args, "performance master MP4")?
+    let master_exists = std.sys.Fs.exists(out_mp4) ?? false
+    if !master_exists {
+        fail api_err(500u16, "performance_master_missing", "Master performance MP4 was not produced")
+    }
+    let dims = probe_media_info(out_mp4)
+    let out_sp = pcv_probe_streams(out_mp4)
+    let master_dur = if out_sp.dur_ms > 0 { out_sp.dur_ms } else { dims.2 }
+    let has_audio = out_sp.has_audio
+    if dims.0 <= 0 || master_dur <= 0 || !out_sp.has_video {
+        fail api_err(500u16, "performance_master_unreadable", "Master performance MP4 failed video probe")
+    }
+    if src_has_a && !has_audio {
+        fail api_err(500u16, "performance_no_audio_track", "Source recording had audio but master MP4 lost its audio track")
+    }
+    if master_dur >= 15000 {
+        fail api_err(400u16, "performance_segment_over_limit", "Master video is ${master_dur} ms — performance refs must stay under 15 s")
+    }
+
+    let silent_url = ""
+    if p.make_silent_ref {
+        let s_args: Vec<str> = Vec.new()
+        for a in ["-i", out_mp4.clone(), "-c:v", "copy", "-an", "-movflags", "+faststart", silent_mp4.clone()] { s_args.push(a.clone()) }
+        vmo_run_ffmpeg(s_args, "performance silent reference")?
+        let sil_sp = pcv_probe_streams(silent_mp4)
+        if !sil_sp.has_video || sil_sp.has_audio {
+            fail api_err(500u16, "performance_silent_ref_failed", "Silent reference MP4 stream check failed")
+        }
+        silent_url = project_media_url_for(silent_mp4)
+    }
+
+    let voice_url = ""
+    if has_audio {
+        let w_args: Vec<str> = Vec.new()
+        for a in ["-i", out_mp4.clone(), "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", wav_mp.clone()] { w_args.push(a.clone()) }
+        vmo_run_ffmpeg(w_args, "performance voice WAV")?
+        let w_sp = pcv_probe_streams(wav_mp)
+        if w_sp.dur_ms <= 0 || w_sp.dur_ms >= 15000 {
+            fail api_err(500u16, "performance_voice_failed", "Extracted voice WAV duration ${w_sp.dur_ms} ms is outside (0, 15000)")
+        }
+        voice_url = project_media_url_for(wav_mp)
+    }
+
+    if !extract_video_frame_jpg(out_mp4, poster_mp, "first", 0) {
+        fail api_err(500u16, "performance_poster_missing", "Could not extract performance poster JPEG")
+    }
+    let master_url = project_media_url_for(out_mp4)
+    let poster_url = project_media_url_for(poster_mp)
+    let label = if p.base_label.trim().is_empty() { "Performance take" } else { p.base_label.trim().clone() }
+
+    let face_ref_id = ""
+    if !p.character_id.is_empty() && (p.save_face_ref || !p.snapshot_path.is_empty()) {
+        let mut_face_src = poster_mp.clone()
+        if !p.snapshot_path.is_empty() {
+            let snap_exists = std.sys.Fs.exists(p.snapshot_path) ?? false
+            if snap_exists { mut_face_src = p.snapshot_path.clone() }
+        }
+        let fbytes = std.sys.Fs.read(mut_face_src) catch { _ => fail api_err(500u16, "io", "Could not read face snapshot image") }
+        let face_dir = project_media_dir(row.project_id, "characters", p.character_id)?
+        let face_disk = "${face_dir}/${row.id}_face.jpg"
+        write_file_bytes(face_disk, fbytes)?
+        let face_url = project_media_url_for(face_disk)
+        let cref = add_character_ref_full(p.character_id, CharRefCreateBody { kind: "face_closeup", asset_path: face_url, label: "${label} face" })?
+        if p.set_primary_face {
+            let _ = select_character_ref_full(p.character_id, CharRefSelectBody { ref_id: cref.id.clone(), target: "face" })?
+        }
+        face_ref_id = cref.id.clone()
+    }
+
+    let master_tid = new_id("tk")
+    let t = TakeRow {
+        id: master_tid.clone(), project_id: row.project_id.clone(), shot_id: p.shot_id.clone(), kind: "video",
+        status: "succeeded", label: label.clone(), asset_path: master_url.clone(), thumb_path: poster_url.clone(),
+        prompt: "", negative_prompt: "", seed: 0, model: "webcam_performance", provider: "local",
+        cost_cents: 0, duration_ms: master_dur, in_use: 0, error: "", created_ns: now_ns(),
+    }
+    let meta = jenc(VmoPerfTakeMeta { perf_ref: true, segment_id: p.segment_id.clone() })
+    let saved_master_tid = vmo_insert_take_full(t, meta, dims.0, dims.1)?
+
+    let master_node_id = row.node_id.clone()
+    if !row.node_id.is_empty() {
+        vmo_update_node_done(row.node_id, "gen_video", saved_master_tid, label, "")?
+    } else if !row.canvas_id.is_empty() {
+        let n = vmo_make_node(row.canvas_id, p.scene_id, "gen_video", saved_master_tid, label, "", p.near_node_id, 390.0, 275.0)?
+        master_node_id = n.id.clone()
+    }
+    vmo_add_lineage_edge(row.canvas_id, p.near_node_id, master_node_id)?
+
+    if !voice_url.is_empty() {
+        let voice_label = "${label} · voice"
+        let vtid = new_id("tk")
+        let vw_sp = pcv_probe_streams(wav_mp)
+        let vw_dur = if vw_sp.dur_ms > 0 { vw_sp.dur_ms } else { master_dur }
+        let vt = TakeRow {
+            id: vtid.clone(), project_id: row.project_id.clone(), shot_id: "", kind: "audio",
+            status: "succeeded", label: voice_label.clone(), asset_path: voice_url.clone(), thumb_path: "",
+            prompt: "", negative_prompt: "", seed: 0, model: "performance_dialogue_audio", provider: "local",
+            cost_cents: 0, duration_ms: vw_dur, in_use: 0, error: "", created_ns: now_ns(),
+        }
+        let saved_voice_tid = vmo_insert_take_full(vt, meta, 0, 0)?
+        let vsize = vmo_file_size(wav_mp)
+        let _ = vmo_insert_asset("audio", voice_label, voice_url, "", "audio/wav", 0, 0, vw_dur, vsize, row.project_id)?
+        if !row.canvas_id.is_empty() {
+            let near_v = if !master_node_id.is_empty() { master_node_id.clone() } else { p.near_node_id.clone() }
+            let vn = vmo_make_node(row.canvas_id, p.scene_id, "audio_ref", saved_voice_tid, voice_label, voice_url, near_v, 340.0, 150.0)?
+            vmo_add_lineage_edge(row.canvas_id, master_node_id, vn.id)?
+        }
+    }
+
+    let out_item = PerfSegmentOut {
+        segment_id: p.segment_id.clone(),
+        label: label.clone(),
+        take_id: saved_master_tid.clone(),
+        video_url: master_url.clone(),
+        silent_video_url: silent_url.clone(),
+        voice_wav_url: voice_url.clone(),
+        poster_url: poster_url.clone(),
+        has_audio: has_audio,
+        duration_ms: master_dur,
+        in_ms: start_ms,
+        out_ms: end_ms,
+        face_ref_id: face_ref_id,
+    }
+    let segs: Vec<PerfSegmentOut> = Vec.new()
+    segs.push(out_item.clone())
+    let mut_p = p.clone()
+    mut_p.segments_out = segs.clone()
+    mut_p.silent_ref_path = if silent_url.is_empty() { "" } else { silent_mp4.clone() }
+    mut_p.voice_wav_path = if voice_url.is_empty() { "" } else { wav_mp.clone() }
+    let pj_str = jenc(mut_p)
+    let _ = q_exec(sql"UPDATE media_jobs SET params_json = ${pj_str} WHERE id = ${row.id}")?
+    vmo_perf_write_job_kv(row.id, "done", segs)?
+    vmo_job_done(row.id, master_url, poster_url, saved_master_tid)?
 }

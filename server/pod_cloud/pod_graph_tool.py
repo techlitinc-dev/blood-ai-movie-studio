@@ -12,6 +12,10 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 MAX_GRAPH_BYTES = 8 * 1024 * 1024
@@ -85,12 +89,25 @@ PACK_CLASSES = {
 }
 
 SAMPLER_EXACT = {"KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced"}
-OUTPUT_SAVE_CLASSES = {"SaveImage", "VHS_VideoCombine", "SaveVideo", "SaveAnimatedWEBP", "SaveAnimatedPNG"}
+OUTPUT_SAVE_CLASSES = {"SaveImage", "SaveImageAdvanced", "PreviewImage", "VHS_VideoCombine", "SaveVideo", "SaveAnimatedWEBP", "SaveAnimatedPNG"}
 VIDEO_OUTPUT_CLASSES = {"VHS_VideoCombine", "SaveVideo", "VideoCombine"}
 PRIMITIVE_CLASSES = {
     "PrimitiveNode", "INTConstant", "FloatConstant", "Int", "Float",
     "easy int", "easy float", "easy seed", "PrimitiveInt", "PrimitiveFloat",
 }
+PRIMITIVE_STR_CLASSES = {
+    "PrimitiveNode", "PrimitiveString", "PrimitiveStr", "String", "StringLiteral",
+    "easy string", "Text", "StringNode", "CR Text",
+}
+BOUND_SIZE_CLASSES = {
+    "EmptyLatentImage", "EmptySD3LatentImage", "EmptyHunyuanLatentVideo",
+    "EmptyMochiLatentVideo", "EmptyLTXVLatentVideo", "EmptyCosmosLatentVideo",
+}
+GRAPH_METADATA_KEYS = {"extra", "version", "config", "_meta", "info", "metadata", "ds"}
+GRAPH_METADATA_LIST_KEYS = {"groups", "links"}
+CM_NODE_MAP_URL = "https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/extension-node-map.json"
+CM_MAP_MAX_AGE = 7 * 86400
+CM_MAP_MAX_BYTES = 32 * 1024 * 1024
 CONDITIONING_KEYS = {"conditioning", "cond", "positive"}
 CONDITIONING_WRAPPERS = {
     "ConditioningCombine", "ConditioningConcat", "ConditioningAverage", "ConditioningMultiply",
@@ -139,10 +156,10 @@ ALLOWED_MODEL_CATEGORIES = {
 MODEL_EXT_RE = re.compile(r"\.(safetensors|ckpt|pt|pth|gguf|bin)$", re.IGNORECASE)
 PICKLE_MODEL_EXT_RE = re.compile(r"\.(ckpt|pt|pth|bin)$", re.IGNORECASE)
 MEDIA_FILENAME_KEYS = {"image", "file", "video", "audio"}
-TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,38}$")
+TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,39}$")
 RESERVED_EXTRA_TOKENS = {"prompt", "negative", "seed", "width", "height", "length", "generate_audio"}
 SAVE_PREVIEW_CLASSES = {
-    "SaveImage", "PreviewImage", "SaveVideo", "VHS_VideoCombine", "SaveAnimatedWEBP",
+    "SaveImage", "SaveImageAdvanced", "PreviewImage", "SaveVideo", "VHS_VideoCombine", "SaveAnimatedWEBP",
     "SaveAnimatedPNG", "SaveAudio", "SaveAudioMP3", "PreviewAudio",
 }
 AUDIO_MUX_SAVE_CLASSES = {"VHS_VideoCombine", "SaveVideo", "SaveAudio", "SaveAudioMP3", "PreviewAudio", "CreateVideo"}
@@ -249,28 +266,39 @@ def is_model_key(ct, key, val):
     return isinstance(val, str) and bool(MODEL_EXT_RE.search(val.strip()))
 
 
+def _is_node_entry(v):
+    return (
+        isinstance(v, dict)
+        and isinstance(v.get("class_type"), str)
+        and isinstance(v.get("inputs", {}), dict)
+    )
+
+
 def validate_graph(graph):
     if not isinstance(graph, dict):
         raise ToolError("workflow_ui_format", UI_FORMAT_MESSAGE)
-    if isinstance(graph.get("nodes"), list) and isinstance(graph.get("links"), list):
+    if isinstance(graph.get("nodes"), list):
         raise ToolError("workflow_ui_format", UI_FORMAT_MESSAGE)
-    if not graph or any(
-        not isinstance(v, dict)
-        or not isinstance(v.get("class_type"), str)
-        or not isinstance(v.get("inputs", {}), dict)
-        for v in graph.values()
-    ):
+    clean = {}
+    for k, v in graph.items():
+        if _is_node_entry(v):
+            clean[k] = v
+        elif k in GRAPH_METADATA_KEYS or (k in GRAPH_METADATA_LIST_KEYS and isinstance(v, list)):
+            continue
+        else:
+            raise ToolError("workflow_ui_format", UI_FORMAT_MESSAGE)
+    if not clean:
         raise ToolError("workflow_ui_format", UI_FORMAT_MESSAGE)
     try:
-        approx_bytes = len(json.dumps(graph, ensure_ascii=False).encode("utf-8"))
+        approx_bytes = len(json.dumps(clean, ensure_ascii=False).encode("utf-8"))
     except (TypeError, ValueError) as e:
         raise ToolError("invalid_graph", f"Workflow graph is not JSON-serializable: {e}") from None
     if approx_bytes > MAX_GRAPH_BYTES:
         raise ToolError("workflow_too_large", "Workflow JSON exceeds the 8 MB limit.")
-    if len(graph) > MAX_NODES:
-        raise ToolError("workflow_too_large", f"Workflow has {len(graph)} nodes (maximum {MAX_NODES}).")
+    if len(clean) > MAX_NODES:
+        raise ToolError("workflow_too_large", f"Workflow has {len(clean)} nodes (maximum {MAX_NODES}).")
 
-    for nid, node in graph.items():
+    for nid, node in clean.items():
         ct = node.get("class_type", "")
         if is_iv_class(ct):
             raise ToolError(
@@ -283,7 +311,7 @@ def validate_graph(graph):
             strs = []
             if isinstance(val, str):
                 strs.append(val)
-            elif isinstance(val, list) and not is_link(val, graph):
+            elif isinstance(val, list) and not is_link(val, clean):
                 strs.extend(x for x in val if isinstance(x, str))
             for s in strs:
                 if "file://" in s.lower():
@@ -307,6 +335,7 @@ def validate_graph(graph):
                             "bad_model_path",
                             f"Node {nid} ({ct}) input '{key}' uses an absolute model path outside model categories: {s!r}",
                         )
+    return clean
 
 
 def parse_graph_from_payload(payload):
@@ -329,8 +358,7 @@ def parse_graph_from_payload(payload):
             graph = gj
     else:
         graph = payload
-    validate_graph(graph)
-    return graph
+    return validate_graph(graph)
 
 
 def is_primitive_node(graph, nid):
@@ -355,6 +383,14 @@ def trace_conditioning(graph, nid, depth, visited, skip_empty):
         v = ins.get(key)
         if isinstance(v, str) and (not skip_empty or v.strip() != ""):
             return [(nid, key)]
+        if is_link(v, graph):
+            src_nid = v[0]
+            src = graph.get(src_nid) or {}
+            src_ins = src.get("inputs") or {}
+            for sk in ("text", "value", "string", "prompt"):
+                sv = src_ins.get(sk)
+                if isinstance(sv, str) and (not skip_empty or sv.strip() != ""):
+                    return [(str(src_nid), sk)]
     out = []
     ordered_keys = sorted(
         ins.keys(),
@@ -378,6 +414,32 @@ def _is_sampler_node(ct, ins):
     if ct.startswith("KSampler") or ct.startswith("SamplerCustom") or "Guider" in ct:
         return True
     return "positive" in ins and "model" in ins
+
+
+def _sampler_has_ref_latent(graph, nid):
+    node = graph.get(nid) or {}
+    ins = node.get("inputs") or {}
+    stack = []
+    for k in ("positive", "conditioning", "guider"):
+        v = ins.get(k)
+        if is_link(v, graph):
+            stack.append(v[0])
+    seen = set()
+    steps = 0
+    while stack and steps < 120:
+        cur = stack.pop()
+        steps += 1
+        if cur in seen or cur not in graph:
+            continue
+        seen.add(cur)
+        cn = graph.get(cur) or {}
+        ct = str(cn.get("class_type") or "")
+        if ct == "ReferenceLatent" or (ct.startswith("Reference") and "Latent" in ct):
+            return True
+        for v in (cn.get("inputs") or {}).values():
+            if is_link(v, graph):
+                stack.append(v[0])
+    return False
 
 
 def _length_capable_class(ct):
@@ -430,10 +492,13 @@ def extract_models(graph, reg):
         ct = node.get("class_type", "")
         ins = node.get("inputs") or {}
         found = {}
-        for k, cat in (LOADER_MODEL_KEYS.get(ct) or {}).items():
+        loader_keys = LOADER_MODEL_KEYS.get(ct) or {}
+        for k, cat in loader_keys.items():
             if k in ins:
                 found[k] = cat
         for k, v in ins.items():
+            if k in loader_keys:
+                continue
             if isinstance(v, str) and k in GENERIC_MODEL_KEY_CATEGORY and v:
                 found.setdefault(k, GENERIC_MODEL_KEY_CATEGORY[k])
         for k, v in ins.items():
@@ -481,7 +546,7 @@ def extract_models(graph, reg):
                     "input_key": k,
                     "name": name,
                     "category": category,
-                    "folder": str(entry.get("folder") or category),
+                    "folder": category,
                     "registry_id": str(entry.get("id") or ""),
                     "url": url,
                     "size": int(entry.get("size") or 0),
@@ -504,6 +569,86 @@ def extract_models(graph, reg):
                     "gated": bool(ltx25_file),
                 })
     return models
+
+
+def load_cm_node_map():
+    """Load ComfyUI-Manager extension-node-map.json from cache or GitHub (never raises)."""
+    try:
+        cache_path = Path(os.environ.get("FLK_CM_NODE_MAP_PATH") or "data/tmp/cm_extension_node_map.json")
+    except Exception:
+        cache_path = Path("data/tmp/cm_extension_node_map.json")
+
+    def read_cache():
+        try:
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    try:
+        if cache_path.is_file():
+            age = time.time() - cache_path.stat().st_mtime
+            if age < CM_MAP_MAX_AGE:
+                return read_cache()
+    except Exception:
+        pass
+
+    if os.environ.get("FLK_CM_NO_NETWORK") != "1":
+        try:
+            req = urllib.request.Request(CM_NODE_MAP_URL, headers={"User-Agent": "FlickStudio/1.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                raw = resp.read(CM_MAP_MAX_BYTES + 1)
+            if len(raw) > CM_MAP_MAX_BYTES:
+                raise ValueError("extension-node-map.json exceeds 32 MiB")
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("extension-node-map.json is not a JSON object")
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = cache_path.with_name(cache_path.name + ".tmp")
+                tmp_path.write_bytes(raw)
+                os.replace(tmp_path, cache_path)
+            except Exception:
+                pass
+            return data
+        except Exception:
+            return read_cache()
+    return read_cache()
+
+
+def _cm_pack_dir(git_url):
+    if not isinstance(git_url, str) or not git_url.startswith("https://"):
+        return None
+    if "@" in git_url or re.search(r"\s", git_url) or any(seg == ".." for seg in git_url.split("/")):
+        return None
+    tail = git_url.rstrip("/").rsplit("/", 1)[-1]
+    if tail.endswith(".git"):
+        tail = tail[:-4]
+    d = re.sub(r"[^A-Za-z0-9_.-]", "_", tail)
+    if not d or len(d) > 120 or ".." in d or d.startswith(".") or d in (".", ".."):
+        return None
+    return d
+
+
+def _cm_classes_for_value(val):
+    if not isinstance(val, list):
+        return []
+    items = val
+    if val and isinstance(val[0], list):
+        items = val[0]
+    return [x for x in items if isinstance(x, str) and x]
+
+
+def _is_comfy_core_repo(git_url):
+    u = str(git_url or "").strip().lower().rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    return u in (
+        "https://github.com/comfyanonymous/comfyui",
+        "http://github.com/comfyanonymous/comfyui",
+        "https://github.com/comfy-org/comfyui",
+        "http://github.com/comfy-org/comfyui",
+    )
 
 
 def compute_packs_and_unknown(graph, reg):
@@ -541,35 +686,76 @@ def compute_packs_and_unknown(graph, reg):
         unknown.append(ct)
 
     missing_packs = []
+    packs_by_dir = {}
     pack_repos = reg.get("pack_repos") or {}
     for pid in sorted(pack_ids):
+        entry = None
         p = cloud_packs.get(pid)
         if p is not None:
-            missing_packs.append({
-                "id": p.get("id") or pid,
-                "dir": p.get("dir") or pid,
-                "git": p.get("git") or p.get("url") or "",
-                "commit": p.get("commit") or "",
-            })
+            git_url = str(p.get("git") or p.get("url") or "")
+            if git_url.startswith("https://"):
+                entry = {
+                    "id": p.get("id") or pid,
+                    "dir": p.get("dir") or pid,
+                    "git": git_url,
+                    "commit": p.get("commit") or "",
+                }
         elif pid in pack_repos:
             rp = pack_repos[pid]
             git_url = str(rp.get("git") or "")
             default_dir = git_url.rstrip("/").rsplit("/", 1)[-1]
             if default_dir.endswith(".git"):
                 default_dir = default_dir[:-4]
-            missing_packs.append({
-                "id": pid,
-                "dir": str(rp.get("dir") or default_dir or pid),
-                "git": git_url,
-                "commit": "",
-            })
-        else:
-            missing_packs.append({"id": pid, "dir": pid, "git": "", "commit": ""})
-    seen_mp = {p["id"] for p in missing_packs}
+            if git_url.startswith("https://"):
+                entry = {
+                    "id": pid,
+                    "dir": str(rp.get("dir") or default_dir or pid),
+                    "git": git_url,
+                    "commit": "",
+                }
+        if entry is not None and not _is_comfy_core_repo(entry.get("git")) and entry["dir"] not in packs_by_dir:
+            cls_for_pid = sorted({c for c, pk in class_to_pack.items() if pk == pid and c in node_classes})
+            if cls_for_pid:
+                entry["classes"] = cls_for_pid
+            packs_by_dir[entry["dir"]] = entry
+            missing_packs.append(entry)
+
+    cm_all = {}
+    cm_map = load_cm_node_map()
+    if isinstance(cm_map, dict):
+        for git_url, val in cm_map.items():
+            if _is_comfy_core_repo(git_url):
+                continue
+            d = _cm_pack_dir(git_url)
+            if not d:
+                continue
+            for cls_name in _cm_classes_for_value(val):
+                lst = cm_all.setdefault(cls_name, [])
+                if all(existing[0] != d for existing in lst):
+                    lst.append((d, git_url))
+
+    preferred_hosts = ("github.com/kijai/comfyui-kjnodes", "github.com/kosinkadink/comfyui-videohelpersuite", "github.com/rgthree/rgthree-comfy", "github.com/lightricks/comfyui-ltxvideo")
     for ct in unknown:
-        if ct not in seen_mp:
-            missing_packs.append({"id": ct, "dir": ct, "git": "", "commit": ""})
-            seen_mp.add(ct)
+        cands = cm_all.get(ct) or []
+        if not cands:
+            continue
+        chosen = cands[0]
+        if len(cands) > 1:
+            pref = [c for c in cands if any(h in c[1].lower().rstrip("/") for h in preferred_hosts)]
+            if len(pref) == 1:
+                chosen = pref[0]
+            else:
+                continue
+        d, git_url = chosen
+        if d in packs_by_dir:
+            existing = packs_by_dir[d]
+            cls_list = existing.setdefault("classes", [])
+            if ct not in cls_list:
+                cls_list.append(ct)
+        else:
+            entry = {"id": d, "dir": d, "git": git_url, "commit": "", "classes": [ct]}
+            packs_by_dir[d] = entry
+            missing_packs.append(entry)
     return node_classes, unknown, missing_packs
 
 
@@ -751,6 +937,7 @@ def compute_extra_candidates(graph, bindings):
             mark(s.get("node_id"), s.get("input_key"))
 
     out = []
+    used_tokens = set()
     for nid in sorted(graph.keys(), key=node_sort_key):
         node = graph[nid]
         ct = node.get("class_type", "")
@@ -762,8 +949,17 @@ def compute_extra_candidates(graph, bindings):
                 continue
             if isinstance(v, list) or v is None:
                 continue
+            token = None
             if isinstance(v, str):
-                if "file://" in v.lower() or MODEL_EXT_RE.search(v.strip()):
+                is_lora_extra = (
+                    k == "lora_name"
+                    and v.strip().lower().endswith(".safetensors")
+                    and "file://" not in v.lower()
+                    and ".." not in v
+                )
+                if is_lora_extra:
+                    token = "lora_name" if "lora_name" not in used_tokens else None
+                elif "file://" in v.lower() or MODEL_EXT_RE.search(v.strip()):
                     continue
             elif type(v) not in (bool, int, float):
                 continue
@@ -771,12 +967,14 @@ def compute_extra_candidates(graph, bindings):
             spec = _widget_spec_for(node, k)
             if spec and isinstance(spec[0], list):
                 opts = [str(x) for x in spec[0]]
-            out.append(_extra_param_entry(nid, k, v, node, kind=None, options=opts))
+            entry = _extra_param_entry(nid, k, v, node, kind=None, options=opts, token=token)
+            used_tokens.add(entry["token"])
+            out.append(entry)
     return out
 
 
 def analyze_graph(graph, ref_token_style=None):
-    validate_graph(graph)
+    graph = validate_graph(graph)
     reg = load_registry()
 
     neg_candidates = []
@@ -802,7 +1000,10 @@ def analyze_graph(graph, ref_token_style=None):
     neg_set = set(neg_candidates)
     negative_nodes = [{"node_id": nid, "input_key": k} for nid, k in neg_candidates]
 
-    for nid in samplers:
+    base_samplers = [s for s in samplers if not _sampler_has_ref_latent(graph, s)]
+    refine_samplers = [s for s in samplers if _sampler_has_ref_latent(graph, s)]
+    pos_samplers = base_samplers + refine_samplers
+    for nid in pos_samplers:
         node = graph[nid]
         ins = node.get("inputs") or {}
         ct = node.get("class_type", "")
@@ -851,7 +1052,7 @@ def analyze_graph(graph, ref_token_style=None):
                     break
 
     prompt_nodes = [
-        {"node_id": nid, "input_key": k, "is_primary": idx == 0}
+        {"node_id": nid, "input_key": k, "is_primary": idx == 0, "bound": idx == 0}
         for idx, (nid, k) in enumerate(pos_candidates)
     ]
 
@@ -879,11 +1080,12 @@ def analyze_graph(graph, ref_token_style=None):
                 if type(sv) is int or (is_link(sv, graph) and is_primitive_node(graph, sv[0])):
                     seed_nodes.append({"node_id": nid, "input_key": sk, "bound": True})
 
-        if ct not in MODEL_LOADER_CT:
+        if ct not in MODEL_LOADER_CT and "Scheduler" not in ct:
             wv, hv = ins.get("width"), ins.get("height")
             if (type(wv) is int or is_link(wv, graph)) and (type(hv) is int or is_link(hv, graph)) and (wv is not None and hv is not None):
                 if not (isinstance(wv, list) and not is_link(wv, graph)) and not (isinstance(hv, list) and not is_link(hv, graph)):
-                    size_nodes.append({"node_id": nid, "width_key": "width", "height_key": "height", "bound": True})
+                    is_bound_size = (not is_link(wv, graph) and not is_link(hv, graph)) and (ct in BOUND_SIZE_CLASSES or (ct.startswith("Empty") and "Latent" in ct))
+                    size_nodes.append({"node_id": nid, "width_key": "width", "height_key": "height", "bound": is_bound_size})
 
         if _length_capable_class(ct):
             for lk in ("length", "num_frames", "frames"):
@@ -897,7 +1099,7 @@ def analyze_graph(graph, ref_token_style=None):
                     })
                     break
 
-        if ct == "LoadImage":
+        if ct in ("LoadImage", "VHS_LoadImage"):
             dv = ins.get("image")
             image_slots.append({
                 "node_id": nid,
@@ -959,6 +1161,8 @@ def analyze_graph(graph, ref_token_style=None):
 
     models = extract_models(graph, reg)
     node_classes, unknown_classes, missing_packs = compute_packs_and_unknown(graph, reg)
+    covered_classes = {c for p in missing_packs for c in p.get("classes", [])}
+    unmapped_classes = [c for c in unknown_classes if c not in covered_classes]
     kind = "video" if any(n.get("class_type") in VIDEO_OUTPUT_CLASSES for n in graph.values()) else "frame"
     auto_count = sum(1 for m in models if m["auto_download"])
     models_summary = {
@@ -977,7 +1181,7 @@ def analyze_graph(graph, ref_token_style=None):
         "models": models,
         "node_classes": node_classes,
         "unknown_classes": unknown_classes,
-        "unmapped_classes": list(unknown_classes),
+        "unmapped_classes": unmapped_classes,
         "missing_packs": missing_packs,
         "models_summary": models_summary,
         "length_default": length_default,
@@ -1012,8 +1216,8 @@ def _is_model_input_key(ct, key, val):
 
 
 def render_template(graph_in, bindings_in, extra_params, ref_token_style=None, extra_param_options=None):
+    graph_in = validate_graph(graph_in)
     graph = copy.deepcopy(graph_in)
-    validate_graph(graph)
     reg = load_registry()
 
     if not isinstance(bindings_in, dict):
@@ -1066,6 +1270,16 @@ def render_template(graph_in, bindings_in, extra_params, ref_token_style=None, e
         val = inputs.get(key)
         if isinstance(val, str):
             inputs[key] = placeholder
+            return
+        if is_link(val, graph_in):
+            src = graph.get(val[0])
+            if isinstance(src, dict) and src.get("class_type") in PRIMITIVE_STR_CLASSES:
+                pins = src.get("inputs")
+                if isinstance(pins, dict):
+                    for pk in ("value", "text", "string"):
+                        if isinstance(pins.get(pk), str):
+                            pins[pk] = placeholder
+                            break
 
     for p in b.get("prompt_nodes") or []:
         if isinstance(p, dict) and p.get("bound", True):

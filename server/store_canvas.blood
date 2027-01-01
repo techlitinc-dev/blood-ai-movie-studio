@@ -529,7 +529,11 @@ pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchR
                 if !ok_edge {
                     skipped += 1
                 } else {
-                    if role == "prompt" {
+                    let dst_is_enh = match dst_node {
+                        .Some(dn) => dn.kind == "prompt_enh",
+                        .None => false,
+                    }
+                    if role == "prompt" && !dst_is_enh {
                         note_prompt_touched = true
                         let all_edges_now = current_edges_vec(edge_ids.view_of(), emap)
                         for e in all_edges_now {

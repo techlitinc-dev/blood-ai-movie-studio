@@ -13,6 +13,9 @@ import {
   openRefPicker, openExploreStylesModal,
 } from './cv_image_studio.js';
 import { openLoraStackPicker, openLoraStudio } from './lora_picker.js';
+import {
+  enhChainBarHtml, scheduleEnhPreview, flushEnhSaves, getGeneratorChainInfo, ensureLatestEnhPreview,
+} from './prompt_enh_ui.js';
 
 const DEFAULT_PROMPT_PH = 'Describe the image you want to generate... (or connect a text node) · @ to reference an asset';
 const EDIT_MERGE_PH = 'Describe what to change or how to merge the references...';
@@ -47,6 +50,7 @@ const P = {
   autoRefineTouched: false,
   lastNotice: '',
   inlineError: null,
+  inlineErrorAction: null,
   preflight: null,
   running: false,
   quality: 'medium',
@@ -92,6 +96,34 @@ export function validateWfParamOverrides(specs, overrides) {
 
 function isPodWfModel(id = P.model) {
   return String(id || '').startsWith('podwf_');
+}
+
+async function refreshPanelModels(doRender = true) {
+  try {
+    const res = await api('/api/v1/models');
+    if (Array.isArray(res)) S.models = res;
+    else if (res && Array.isArray(res.models)) S.models = res.models;
+  } catch {}
+  if (doRender && P.open) renderImagePanel({ keepFocus: false });
+  return S.models || [];
+}
+
+function panelBaseZ() {
+  const el = document.getElementById('cv-imgpanel');
+  return (el && Number(el.style.zIndex)) || 950;
+}
+
+async function openWorkflowLibraryForPanel() {
+  const m = await import('./pod_workflows_ui.js');
+  const wid = isPodWfModel() ? P.model.slice(6) : '';
+  m.openWorkflowLibraryModal({
+    projectId: S.projectId,
+    highlightId: wid,
+    openModelsFor: wid,
+    zIndex: panelBaseZ() + 200,
+    onSaved: async () => { await refreshPanelModels(false); if (P.open) renderImagePanel({ keepFocus: false }); },
+    onClose: () => { if (P.open) renderImagePanel({ keepFocus: true }); },
+  });
 }
 
 function podLoraFamilyFor(id = P.model) {
@@ -152,7 +184,7 @@ function bindPanelRefDrop(panel) {
     const all = Array.from(e.dataTransfer.files);
     const imgs = all.filter(f => (f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(f.name || ''));
     if (!imgs.length) { toast('Drop image files to attach them as reference images', true); return; }
-    ensureRefCapableModelForRefs();
+    if (!ensureRefCapableModelForRefs()) return;
     const objs = [];
     for (const f of imgs.slice(0, 16)) {
       try {
@@ -211,7 +243,11 @@ function ensureUsableModel(preferredId, isEdit) {
 }
 
 function linkedPromptInfo(anchorId) {
-  const edge = CV.edges.find(e => e.dst_id === anchorId && e.role === 'prompt') || null;
+  const edge = CV.edges.find(e => {
+    if (e.dst_id !== anchorId || e.role !== 'prompt') return false;
+    const s = CV.nodes.get(e.src_id);
+    return s && s.kind === 'text_note';
+  }) || null;
   const note = edge ? (CV.nodes.get(edge.src_id) || null) : null;
   return { edge: note ? edge : null, note: note || null };
 }
@@ -265,7 +301,7 @@ function maxModelRefs(m = modelInfo(P.model)) {
 }
 
 function maxSelectableRefs() {
-  const baseCount = (P.fixedBase && P.sourceNodeId) ? 1 : 0;
+  const baseCount = (!isPodWfModel() && P.fixedBase && P.sourceNodeId) ? 1 : 0;
   return Math.max(0, maxModelRefs() - baseCount);
 }
 
@@ -291,6 +327,7 @@ function edgeRoleToPanelRole(er) {
 }
 
 function refCapForPanel() {
+  if (isPodWfModel()) return Math.max(0, Number(modelInfo(P.model)?.max_identity_refs || 0) || 0);
   return maxModelRefs() > 0 ? Math.max(0, maxSelectableRefs()) : 16;
 }
 
@@ -345,6 +382,12 @@ export function syncImagePanelWiredRefs() {
 
 function ensureRefCapableModelForRefs() {
   const cur = modelInfo(P.model);
+  if (isPodWfModel()) {
+    const cap = Math.max(0, Number(cur && cur.max_identity_refs || 0) || 0);
+    if (cap > 0) return true;
+    toast('This custom workflow has no reference image slots — bind slots via Manage workflows…', true, 4200);
+    return false;
+  }
   if (maxModelRefs(cur) > 0) return true;
   let avail = [];
   try { avail = availableFrameModels() || []; } catch { avail = []; }
@@ -369,13 +412,14 @@ export async function addRefsToImagePanel(items, opts = {}) {
     return false;
   }
   if (!items || !items.length) return false;
-  ensureRefCapableModelForRefs();
+  if (!ensureRefCapableModelForRefs()) return false;
   const cap = refCapForPanel();
   const seen = new Set(P.refs.map(refKeyOf).filter(Boolean));
   let addedCount = 0;
+  let hitCap = false;
   const addedNodeIds = [];
   for (const it of items) {
-    if (P.refs.length >= cap) break;
+    if (P.refs.length >= cap) { hitCap = true; break; }
     let obj = null;
     if (typeof it === 'string') {
       const n = CV.nodes.get(it);
@@ -412,6 +456,7 @@ export async function addRefsToImagePanel(items, opts = {}) {
     }
     P.refs = mergedRefsWithWired(P.refs);
   }
+  if (hitCap && isPodWfModel()) toast(`This custom workflow takes up to ${cap} reference image(s)`, false, 3600);
   if (addedCount > 0) {
     renderImagePanel({ keepFocus: true });
     if (opts.toast !== false) toast(`Added ${addedCount} reference image(s) to generation node`);
@@ -557,7 +602,9 @@ function workflowParamsHtml(m) {
     const tok = String(p.token);
     const hasOv = Object.prototype.hasOwnProperty.call(P.paramOverrides || {}, tok);
     const val = hasOv ? P.paramOverrides[tok] : wfParamDefault(p);
-    const label = esc(p.label || tok);
+    const niceLabels = { steps: 'Steps', cfg: 'CFG', denoise: 'Denoise' };
+    const lblKey = String(p.label || tok);
+    const label = esc(niceLabels[lblKey] || lblKey);
     let ctrl = '';
     if (p.kind === 'num') {
       const mn = p.has_min ? ` min="${esc(p.min)}"` : '';
@@ -588,7 +635,9 @@ function workflowParamsHtml(m) {
 function computeRunState() {
   const m = modelInfo(P.model);
   const promptless = !!(m && m.wf_has_prompt === false);
-  const promptOk = promptless || !!effectivePromptText().trim();
+  const chainInfo = getGeneratorChainInfo(P.anchorNodeId);
+  const chainActive = !!(chainInfo && chainInfo.active);
+  const promptOk = promptless || chainActive || !!effectivePromptText().trim();
   const paramCheck = isPodWfModel() ? validateWfParamOverrides(parseWfExtraParams(m), P.paramOverrides) : { ok: true };
   const hasBase = !!(P.sourceNodeId || P.anchorNodeId);
   const baseRefCount = (P.fixedBase && P.sourceNodeId) ? 1 : 0;
@@ -602,6 +651,13 @@ function computeRunState() {
     else reason = m && m.provider === 'runpod' ? 'Save your RunPod API key in Settings to run this model' : 'Model unavailable — pick an available model';
   } else if (!paramCheck.ok) {
     disabled = true; reason = paramCheck.error;
+  } else if (isPodWfModel()) {
+    const minRefs = Number(m.wf_min_image_refs || 0);
+    const maxRefs = Number(m.max_identity_refs || 0);
+    const pwfRefs = P.refs.length;
+    if (pwfRefs < minRefs) { disabled = true; reason = 'Attach at least ' + minRefs + ' reference image(s) — workflow needs ' + minRefs; }
+    else if (maxRefs >= 0 && pwfRefs > maxRefs) { disabled = true; reason = 'This workflow takes at most ' + maxRefs + ' reference image(s)'; }
+    else if (!promptOk) { disabled = true; reason = 'Write a prompt first'; }
   } else if (P.editMode) {
     if (m.provider === 'local') {
       disabled = true; reason = 'Local preview cannot edit images — choose a RunPod Edit model (add RunPod key in Settings)';
@@ -688,8 +744,9 @@ function shotLinkBarHtml() {
     ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;font-size:11px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>${esc(P.preflight.message)}</span>${nanoBanana2Model() ? '<button type="button" class="cs-ig-pill-btn" data-ig-act="use-nano-banana" style="font-size:10.5px">Use Google Nano Banana 2</button>' : ''}</div>` : '';
   const noticeHtml = P.lastNotice
     ? `<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;font-size:11px;display:flex;align-items:flex-start;justify-content:space-between;gap:8px"><span>${esc(P.lastNotice)}</span><button type="button" data-ig-act="dismiss-notice" title="Dismiss notice" style="border:none;background:none;color:#1e40af;cursor:pointer;font-size:14px;line-height:1">×</button></div>` : '';
+  const errWfBtn = P.inlineError && (P.inlineErrorAction === 'manage-wf' || ['workflow_models_unresolved', 'workflow_input_missing', 'workflow_refs_too_many', 'workflow_refs_unfit'].includes(P.inlineError.code));
   const errHtml = P.inlineError
-    ? `<div style="margin-top:6px;padding:7px 9px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:11.5px"><div>${esc(P.inlineError.message || 'Generation failed')}</div>${P.inlineError.code === 'identity_refs_unfit' && nanoBanana2Model() ? '<button type="button" class="cs-ig-pill-btn" data-ig-act="use-nano-banana" style="margin-top:6px;font-size:11px">Use Google Nano Banana 2</button>' : ''}</div>` : '';
+    ? `<div style="margin-top:6px;padding:7px 9px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:11.5px"><div>${esc(P.inlineError.message || 'Generation failed')}</div>${P.inlineError.code === 'identity_refs_unfit' && nanoBanana2Model() ? '<button type="button" class="cs-ig-pill-btn" data-ig-act="use-nano-banana" style="margin-top:6px;font-size:11px">Use Google Nano Banana 2</button>' : ''}${errWfBtn ? '<button type="button" class="cs-ig-pill-btn" data-ig-act="manage-wf" style="margin-top:6px;margin-left:6px;font-size:11px">Open Workflow library</button>' : ''}</div>` : '';
   return `<div class="cs-ig-shot-link-bar" style="margin-bottom:8px;padding:7px 9px;border-radius:7px;background:#f8fafc;border:1px solid #e5e7eb">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
       ${sid ? `<div style="min-width:0"><div style="font-size:11.5px;font-weight:600;color:#1f2937">${r ? `Linked to Shot ${esc(String(r.shot_number))}` : esc(linkedTitle)}</div><div style="font-size:10px;color:#6b7280">Result &amp; selected take feed Storyboard</div></div>
@@ -747,8 +804,68 @@ function scheduleShotRefPreflight() {
 }
 
 function panelRunButtonLabel() {
-  if (!P.autoRefine) return 'Generate Image';
+  const chainInfo = getGeneratorChainInfo(P.anchorNodeId);
+  const chainActive = !!(chainInfo && chainInfo.active);
+  if (!P.autoRefine || chainActive) return 'Generate Image';
   return P.refineStage === 'refined' ? 'Generate Image (2 of 2)' : 'Refine prompt (1 of 2)';
+}
+
+function refineBtnLabel() {
+  return P.refineStage === 'refining' ? 'Refining…' : '✨ Refine';
+}
+
+function autoRefineStorageKey() { return `cv_auto_refine_${S.projectId || ''}`; }
+
+function autoRefineInitial(prefs) {
+  try {
+    const v = localStorage.getItem(autoRefineStorageKey());
+    if (v === '1') return true;
+    if (v === '0') return false;
+  } catch {}
+  return prefs ? prefs.auto_refine_before_generate === true : false;
+}
+
+function syncAutoRefineDom() {
+  const panel = document.getElementById('cv-imgpanel');
+  if (!panel) return;
+  panel.querySelectorAll('[data-ig-act="toggle-auto-refine"]').forEach(b => {
+    b.classList.toggle('on', !!P.autoRefine);
+    b.setAttribute('aria-checked', P.autoRefine ? 'true' : 'false');
+  });
+  panel.querySelectorAll('[data-ig-change="autoRefine"]').forEach(c => { c.checked = !!P.autoRefine; });
+  const st = panel.querySelector('.cs-ig-refine-sw-status');
+  if (st) {
+    st.textContent = P.autoRefine
+      ? (P.refineStage === 'refined' ? '· Refined ✓ — next click generates' : '· 1st click refines, 2nd generates')
+      : '· Generates directly';
+  }
+  const rb = panel.querySelector('[data-ig-act="refine"]');
+  if (rb) {
+    rb.disabled = !!P.running;
+    rb.style.opacity = P.running ? '.55' : '';
+    rb.textContent = refineBtnLabel();
+  }
+}
+
+function setAutoRefineSwitch(on) {
+  const val = !!on;
+  P.autoRefine = val;
+  P.autoRefineTouched = true;
+  if (!val && P.refineStage !== 'refining') P.refineStage = 'idle';
+  try { localStorage.setItem(autoRefineStorageKey(), val ? '1' : '0'); } catch {}
+  if (S.directorPrefs) S.directorPrefs = Object.assign({}, S.directorPrefs, { auto_refine_before_generate: val });
+  if (P.inlineBar && P.inlineBar.mode === 'refined') {
+    P.inlineBar = { mode: 'refined', text: P.inlineBar.text.replace(/then click Generate Image(?: \(2 of 2\))?\.?/, val ? 'then click Generate Image (2 of 2).' : 'then click Generate Image.') };
+    updateInlineBarOnly();
+  }
+  syncAutoRefineDom();
+  updateRunAndLintOnly();
+  if (S.projectId) {
+    const body = Object.assign({}, S.directorPrefs || {}, { auto_refine_before_generate: val });
+    api(`/api/v1/projects/${encodeURIComponent(S.projectId)}/director-prefs`, 'POST', body)
+      .then(saved => { if (saved && S.directorPrefs) S.directorPrefs = saved; })
+      .catch(() => { toast('Refine switch saved on this browser (preference sync failed)', false, 2600); });
+  }
 }
 
 export function renderImagePanel(opts = {}) {
@@ -780,6 +897,8 @@ export function renderImagePanel(opts = {}) {
   const isOpenAi = !!(m && (m.provider === 'openai' || m.pricing_mode === 'token_image'));
   const isPodModel = !!(m && m.provider === 'runpod_pod' && !isPodWfModel());
   const promptlessWf = !!(m && m.wf_has_prompt === false);
+  const sizeFixedWf = !!(isPodWfModel(m) && m.wf_size_bound === false);
+  const sizeFixedTitle = 'Width/height is fixed in this workflow (size not bound) — use Edit bindings in Workflow library to bind size';
   if (P.background === 'transparent') P.format = 'png';
   const fmtOpts = isOpenAi || String((m && m.formats) || '').includes('webp')
     ? [['png', 'PNG'], ['jpeg', 'JPEG'], ['webp', 'WebP']]
@@ -792,7 +911,7 @@ export function renderImagePanel(opts = {}) {
   if (maxRefs === 0 && !isPodWfModel()) {
     hints.push(`<div class="cs-ig-noref-note"><span>This text-to-image model doesn't use reference images</span> <button type="button" data-ig-act="use-edit-model">Use an Edit model</button></div>`);
   }
-  if (P.editMode && m && m.available && m.provider !== 'local' && m.supports_edit === false) {
+  if (P.editMode && !isPodWfModel(m) && m && m.available && m.provider !== 'local' && m.supports_edit === false) {
     hints.push(`<div class="cs-ig-inline-hint">Pick an Edit model to apply this edit.</div>`);
   } else if (P.editMode && m && (m.provider === 'local' || !m.available)) {
     hints.push(`<div class="cs-ig-inline-hint">Image editing runs on RunPod Public Endpoints — add your RunPod API key in Settings and choose a RunPod Edit model.</div>`);
@@ -802,17 +921,21 @@ export function renderImagePanel(opts = {}) {
     <div class="cs-ig-head" data-stop-drag="1">
       <div class="cs-ig-head-row">
         <select id="cs-ig-model" class="cs-ig-sel cs-ig-model" data-ig-change="model" title="Generation model">${modelOptionsHtmlRich(modelsForKind('frame').map(m => ({ ...m, label: String(m.label || m.id).replace(/\s*\(RunPod Public\)\s*/g, '') })), P.model, { kind: 'frame', allowLocal: true })}</select>
-        <select class="cs-ig-sel cs-ig-res" data-ig-change="resolution" title="Resolution" ${resOpts.length <= 1 ? '' : ''}>
+        ${isPodWfModel(m) && resOpts.length <= 1 ? '' : `<select class="cs-ig-sel cs-ig-res" data-ig-change="resolution" title="Resolution">
           ${resOpts.map(r => {
             const lbl = isOpenAi ? `${r.toUpperCase()} · ${openaiSizeDimsJs(P.ratio, r).join('×')}` : r.toUpperCase();
             return `<option value="${esc(r)}" ${P.resolution === r ? 'selected' : ''}>${esc(lbl)}</option>`;
           }).join('')}
-        </select>
+        </select>`}
         <select class="cs-ig-sel cs-ig-fmt" data-ig-change="format" title="Image format">
           ${fmtOpts.map(([v, l]) => `<option value="${v}" ${P.format === v ? 'selected' : ''} ${P.background === 'transparent' && v !== 'png' ? 'disabled' : ''}>${l}</option>`).join('')}
         </select>
         <button type="button" class="cs-ig-icon-btn ${P.showGear ? 'active' : ''}" data-ig-act="gear" title="Advanced: Seed, negative prompt & 2-step refine option">${icon('settings', 15)}</button>
         <button type="button" class="cs-ig-icon-btn" data-ig-act="close" title="Close panel">${icon('x', 16)}</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:14px;margin:4px 0 0;font-size:11px">
+        <button type="button" data-ig-act="import-wf" style="border:none;background:transparent;color:#2563eb;padding:0;cursor:pointer;font-size:11px;text-decoration:underline">Import ComfyUI workflow…</button>
+        <button type="button" data-ig-act="manage-wf" style="border:none;background:transparent;color:#2563eb;padding:0;cursor:pointer;font-size:11px;text-decoration:underline">Manage workflows…</button>
       </div>
       ${badge ? `<div class="cs-ig-subhead"><span class="cs-ig-mode-pill">${esc(badge)}</span><span class="cs-ig-subhead-model">${m ? esc(String(m.label).replace(/\s*\(RunPod Public\)\s*/g, '')) : ''}</span></div>` : ''}
       <div class="cs-ig-gear-row" style="display:${P.showGear ? 'flex' : 'none'}">
@@ -869,14 +992,23 @@ export function renderImagePanel(opts = {}) {
         <textarea id="cs-ig-prompt" class="cs-ig-prompt ${linkedEdge ? 'linked' : ''}" placeholder="${esc(placeholder)}" spellcheck="true">${esc(promptVal)}</textarea>
         <div class="cs-ig-mention" id="cs-ig-mention" style="display:none"></div>
       </div>
+      <div class="cs-ig-refine-sw-bar">
+        <div class="cs-ig-refine-sw-left">
+          <button type="button" class="cv-switch ${P.autoRefine ? 'on' : ''}" data-ig-act="toggle-auto-refine" role="switch" aria-checked="${P.autoRefine ? 'true' : 'false'}" title="Switch ON: 1st click on main button refines prompt with AI, 2nd click generates. Switch OFF: main button generates directly."></button>
+          <span>Refine prompt</span>
+          <span class="cs-ig-refine-sw-status">${P.autoRefine ? (P.refineStage === 'refined' ? '· Refined ✓ — next click generates' : '· 1st click refines, 2nd generates') : '· Generates directly'}</span>
+        </div>
+        <button type="button" class="cs-ig-pill-btn" data-ig-act="refine-local" title="Instant offline craft prompt expansion (free, no LLM key needed)" ${P.running ? 'disabled' : ''} style="font-size:10.5px;padding:3px 8px">Local refine</button>
+      </div>
+      <div id="cs-ig-enh-chain-host">${enhChainBarHtml(P.anchorNodeId)}</div>
       <div id="cs-ig-inline-bar-host">${inlineRefineBarHtml(P.inlineBar)}</div>
       <div class="cs-ig-lint-host">${lintTipsHtml(promptVal)}</div>
       <div class="cs-ig-foot">
         <span class="cs-ig-foot-left">${m ? esc(isOpenAi ? modelCostRangeLabel(m, { quality: P.quality || 'medium', width: rs.w, height: rs.h, promptLength: promptVal.length, refCount: P.refs.length }) : modelCostRangeLabel(m)) : ''}</span>
         <div class="cs-ig-foot-right">
-          <button type="button" class="cs-ig-pill-btn cs-ig-ratio" data-ig-act="ratio" title="Aspect ratio">▭ ${esc(P.ratio)}</button>
+          <button type="button" class="cs-ig-pill-btn cs-ig-ratio" data-ig-act="ratio" title="${esc(sizeFixedWf ? sizeFixedTitle : 'Aspect ratio')}" style="${sizeFixedWf ? 'opacity:.6;cursor:default' : ''}">▭ ${esc(P.ratio)}</button>
           <button type="button" class="cs-ig-pill-btn cs-ig-style" data-ig-act="style" title="Visual style — click to change">${styleChipInnerHtml()}</button>
-          <button type="button" class="cs-ig-pill-btn cs-ig-refine" data-ig-act="refine" title="Refine prompt with AI agent for selected model">✨ Refine</button>
+          <button type="button" class="cs-ig-pill-btn cs-ig-refine" data-ig-act="refine" title="Refine prompt with AI agent for selected model (puts refined text above — does not generate)" ${P.running ? 'disabled' : ''}>${esc(refineBtnLabel())}</button>
           <select class="cs-ig-sel cs-ig-count" data-ig-change="count" title="Number of images">
             ${[1, 2, 3, 4].map(n => `<option value="${n}" ${P.count === n ? 'selected' : ''}>${n}x</option>`).join('')}
           </select>
@@ -930,6 +1062,7 @@ function updateRunAndLintOnly() {
   }
   const lh = panel.querySelector('.cs-ig-lint-host');
   if (lh) lh.innerHTML = lintTipsHtml(effectivePromptText());
+  syncAutoRefineDom();
 }
 
 function updateInlineBarOnly() {
@@ -1158,10 +1291,11 @@ function switchToEditModel() {
   renderImagePanel();
 }
 
-async function runInlineRefineStep(rawPrompt, m) {
+async function runInlineRefineStep(rawPrompt, m, opts = {}) {
   const anchor = CV.nodes.get(P.anchorNodeId);
+  const useLocal = !!opts.useLocal;
   P.refineStage = 'refining';
-  P.inlineBar = { mode: 'refining', text: 'Refining prompt with AI…' };
+  P.inlineBar = { mode: 'refining', text: useLocal ? 'Expanding prompt with local craft rules…' : 'Refining prompt with AI… (can take 5–15s)' };
   updateInlineBarOnly();
   updateRunAndLintOnly();
   const ref = await autoRefineImagePrompt({
@@ -1174,10 +1308,11 @@ async function runInlineRefineStep(rawPrompt, m) {
     sourceNodeId: P.sourceNodeId || P.anchorNodeId || '',
     refs: P.refs,
     projectId: S.projectId || '',
+    useLocal,
     silent: true,
   });
-  P.refineStage = 'refined';
-  if (ref.mode === 'ai' && ref.prompt) {
+  if ((ref.mode === 'ai' || (useLocal && ref.mode === 'local')) && ref.prompt) {
+    P.refineStage = 'refined';
     P.prompt = ref.prompt;
     if (typeof ref.negativePrompt === 'string' && ref.negativePrompt && !(m && m.supports_negative === false)) {
       P.negativePrompt = ref.negativePrompt;
@@ -1185,15 +1320,18 @@ async function runInlineRefineStep(rawPrompt, m) {
       if (negInp) negInp.value = ref.negativePrompt;
     }
     const ta = document.querySelector('#cv-imgpanel #cs-ig-prompt');
-    if (ta) { ta.value = ref.prompt; ta.dispatchEvent(new Event('input', { bubbles: true })); }
+    if (ta) ta.value = ref.prompt;
     const { note } = linkedPromptInfo(P.anchorNodeId);
     if (note) {
       try { scheduleNoteSave(note.id, ref.prompt); } catch {}
       try { await runBatch(note.canvas_id, [{ op: 'update', id: note.id, body: ref.prompt }]); } catch {}
     }
-    P.inlineBar = { mode: 'refined', text: 'Prompt refined by AI — review or edit it above, then click Generate Image.' };
+    const nextHint = P.autoRefine ? 'then click Generate Image (2 of 2).' : 'then click Generate Image.';
+    P.inlineBar = { mode: 'refined', text: `${useLocal ? 'Prompt expanded locally' : 'Prompt refined by AI'} — review or edit it above, ${nextHint}` };
   } else {
-    P.inlineBar = { mode: 'warn', text: `AI refine unavailable${ref.errorMsg ? ` (${String(ref.errorMsg).slice(0, 80)})` : ''} — your prompt is above. Edit or click Generate Image.` };
+    P.refineStage = 'idle';
+    const why = (ref.errorMsg || 'no refined text returned').trim();
+    P.inlineBar = { mode: 'warn', text: `${useLocal ? 'Local refine failed' : 'AI refine failed'}: ${why} — your original prompt is kept above.` };
   }
   updateInlineBarOnly();
   updateRunAndLintOnly();
@@ -1201,12 +1339,15 @@ async function runInlineRefineStep(rawPrompt, m) {
 
 async function runPanelGenerate(opts = {}) {
   if (P.running) return;
+  await flushEnhSaves();
   const isWf = isPodWfModel();
   if (!isWf && P.refs.length > 0 && maxModelRefs() === 0) ensureRefCapableModelForRefs();
   const mPre = modelInfo(P.model);
   const promptless = !!(mPre && mPre.wf_has_prompt === false);
+  const chainPre = getGeneratorChainInfo(P.anchorNodeId);
+  const chainActivePre = !!(chainPre && chainPre.active);
 
-  if (!promptless && (opts.manualRefine || (P.autoRefine && P.refineStage !== 'refined'))) {
+  if (!promptless && !chainActivePre && (opts.manualRefine || opts.manualLocalRefine || (P.autoRefine && P.refineStage !== 'refined'))) {
     const ta0 = document.querySelector('#cv-imgpanel #cs-ig-prompt');
     const { note: n0 } = linkedPromptInfo(P.anchorNodeId);
     const raw = (ta0 && ta0.value.trim()) || (n0 ? noteText(n0).trim() : (P.prompt || '').trim());
@@ -1214,10 +1355,10 @@ async function runPanelGenerate(opts = {}) {
     P.running = true;
     P.inlineError = null;
     try {
-      await runInlineRefineStep(raw, mPre);
+      await runInlineRefineStep(raw, mPre, { useLocal: !!opts.manualLocalRefine });
     } catch (e) {
-      P.refineStage = 'refined';
-      P.inlineBar = { mode: 'warn', text: `AI refine failed (${(e && e.message) || 'error'}) — prompt kept. Edit or click Generate Image.` };
+      P.refineStage = 'idle';
+      P.inlineBar = { mode: 'warn', text: `Refine failed (${(e && e.message) || 'error'}) — prompt kept. Retry or click Local refine.` };
     } finally {
       P.running = false;
       updateRunAndLintOnly();
@@ -1248,18 +1389,24 @@ async function runPanelGenerate(opts = {}) {
     const chk = validateWfParamOverrides(parseWfExtraParams(m), P.paramOverrides);
     if (!chk.ok) { toast(chk.error, true, 4200); return; }
     if (Object.keys(chk.value).length) extraParams.param_overrides_json = JSON.stringify(chk.value);
+    const st = Number(P.paramOverrides && P.paramOverrides.steps);
+    if (Number.isFinite(st) && st > 0) extraParams.steps = st;
   }
   P.running = true;
   P.inlineError = null;
+  P.inlineErrorAction = null;
   P.inlineBar = { mode: 'generating', text: 'Generating image…' };
   updateRunAndLintOnly();
   updateInlineBarOnly();
   try {
+    await ensureLatestEnhPreview(P.anchorNodeId);
+    const chainInfo = getGeneratorChainInfo(P.anchorNodeId);
+    const chainActive = !!(chainInfo && chainInfo.active);
     const { note } = linkedPromptInfo(P.anchorNodeId);
     const anchor = CV.nodes.get(P.anchorNodeId);
     const ta = document.querySelector('#cv-imgpanel #cs-ig-prompt');
     const prompt = (ta && ta.value.trim()) || (note ? noteText(note).trim() : (P.prompt || '').trim());
-    if (!prompt && !(m && m.wf_has_prompt === false)) { P.running = false; toast('Write a prompt first', true); renderImagePanel({ keepFocus: true }); return; }
+    if (!prompt && !chainActive && !(m && m.wf_has_prompt === false)) { P.running = false; toast('Write a prompt first', true); renderImagePanel({ keepFocus: true }); return; }
     if (note) {
       try { await runBatch(note.canvas_id, [{ op: 'update', id: note.id, body: prompt }]); } catch {}
     }
@@ -1273,7 +1420,7 @@ async function runPanelGenerate(opts = {}) {
       });
 
     let res;
-    if (!P.editMode) {
+    if (!P.editMode || isWf) {
       let gid = P.genId;
       if (!gid) {
         const ph = await api('/api/v1/generations/placeholder', 'POST', {
@@ -1289,14 +1436,16 @@ async function runPanelGenerate(opts = {}) {
       const body = {
         prompt, model: P.model, provider: m.provider,
         width: rs.w, height: rs.h, aspect_ratio: P.ratio, resolution: P.resolution, format: fmtForRun,
-        count: P.count, negative_prompt: negForRun, refs: P.refs.map(r => {
+        count: P.count, negative_prompt: negForRun, refs: isWf ? P.refs.map(r => ({
+          role: r.role || 'reference', node_id: r.node_id || '', path: r.img || r.path || '',
+        })) : P.refs.map(r => {
           const o = { role: r.role || 'reference' };
           if (r.node_id) o.node_id = r.node_id;
           if (r.path) o.path = r.path;
           return o;
         }),
-        edit_mode: '', style_prompt_override: P.styleOverride || '',
-        source_node_id: P.sourceNodeId || '',
+        edit_mode: '', style_prompt_override: isWf ? '' : (P.styleOverride || ''),
+        source_node_id: isWf ? '' : (P.sourceNodeId || ''),
         shot_id: shotIdForRun,
         ...extraParams,
       };
@@ -1322,6 +1471,10 @@ async function runPanelGenerate(opts = {}) {
       P.lastNotice = String(res.model_switch_notice);
       toast(P.lastNotice, false, 5600);
     }
+    if (res && res.prompt_chain_notice) {
+      P.lastNotice = String(res.prompt_chain_notice);
+      toast(String(res.prompt_chain_notice), false, 5600);
+    }
     if (res && res.approval_id) {
       P.inlineBar = { mode: 'warn', text: 'Staged for approval — click Approvals (bell icon in top bar) to approve and start rendering.' };
       toast('Staged for approval — open Approvals from the top bar to review', false, 4200);
@@ -1338,7 +1491,28 @@ async function runPanelGenerate(opts = {}) {
     positionImagePanel();
   } catch (e) {
     const code = (e && e.code) || '';
-    if (code === 'identity_refs_unfit') {
+    const errText = String(`${code} ${(e && e.message) || ''}`.trim() || e || '');
+    if (errText.includes('h3_image_terms_required') || errText.includes('h3_terms_required')) {
+      P.inlineBar = null;
+      P.inlineError = null;
+      const accepted = await ensureH3ImageTermsAccepted();
+      if (accepted) {
+        toast('H3 image terms accepted — click Run again', false, 4200);
+        P.inlineBar = { mode: 'warn', text: 'H3 image terms accepted — click Generate Image to run again.' };
+      } else {
+        P.inlineError = { code: code || 'h3_image_terms_required', message: 'MiniMax H3 image terms must be accepted before running.' };
+      }
+    } else if (errText.includes('ltx_license_not_accepted') || errText.includes('hf_token_missing') || errText.includes('ltx_hf')) {
+      const msg = 'LTX/HF license or token needed — accept in Settings / Pod Studio and run again';
+      P.inlineError = { code: code || 'ltx_hf', message: `${msg} (${(e && e.message) || ''})`.trim() };
+      P.inlineBar = { mode: 'warn', text: msg };
+      toast(msg, true, 6500);
+    } else if (['workflow_models_unresolved', 'workflow_input_missing', 'workflow_refs_too_many', 'workflow_refs_unfit'].some(k => errText.includes(k))) {
+      P.inlineError = { code: code || '', message: (e && e.message) || 'Workflow input or model error' };
+      P.inlineErrorAction = 'manage-wf';
+      P.inlineBar = null;
+      toast((e && e.message) || 'Workflow run failed — open Workflow library to resolve', true, 5600);
+    } else if (code === 'identity_refs_unfit') {
       P.inlineError = { code, message: (e && e.message) || 'Locked character references do not fit this model.' };
       P.inlineBar = null;
     } else {
@@ -1376,6 +1550,7 @@ export function openImagePanel(opts = {}) {
   P.panelTitle = opts.panelTitle || '';
   P.promptPlaceholder = opts.promptPlaceholder || (editMode === 'edit' ? EDIT_MERGE_PH : DEFAULT_PROMPT_PH);
   P.model = ensureUsableModel(opts.model || g?.model || '', isEdit);
+  if (isPodWfModel()) { P.editMode = ''; P.fixedBase = false; }
   P.resolution = opts.resolution || params.resolution || '1k';
   normalizeResolution();
   P.quality = opts.quality || params.quality || 'medium';
@@ -1409,10 +1584,11 @@ export function openImagePanel(opts = {}) {
   P.shotId = opts.shotId !== undefined ? String(opts.shotId || '') : (shotIdForNode(n) || (g && g.shot_id) || params.shot_id || '');
   P.shotUnlinked = !!opts.unlinkShot;
   P.shotManual = false;
-  P.autoRefine = S.directorPrefs ? S.directorPrefs.auto_refine_before_generate === true : false;
+  P.autoRefine = autoRefineInitial(S.directorPrefs);
   P.autoRefineTouched = false;
   P.lastNotice = '';
   P.inlineError = null;
+  P.inlineErrorAction = null;
   P.preflight = null;
   mention = null;
 
@@ -1434,10 +1610,11 @@ export function openImagePanel(opts = {}) {
   const openedAnchorId = n.id;
   panelEl();
   renderImagePanel({ keepFocus: false });
+  scheduleEnhPreview({ immediate: true, generatorNodeId: P.anchorNodeId });
   startPosLoop();
   ensureDirectorPrefsLoaded().then(prefs => {
     if (P.open && P.anchorNodeId === openedAnchorId && !P.autoRefineTouched && prefs) {
-      P.autoRefine = prefs.auto_refine_before_generate === true;
+      P.autoRefine = autoRefineInitial(prefs);
       renderImagePanel({ keepFocus: true });
     }
   }).catch(() => {});
@@ -1469,6 +1646,13 @@ export function openEditMergeImagePanel(n) {
 export function initImageStudioPanel() {
   if (listenersInit) return;
   listenersInit = true;
+
+  window.addEventListener('flick:enh-preview-updated', () => {
+    if (!P.open || !P.anchorNodeId) return;
+    const host = document.getElementById('cs-ig-enh-chain-host');
+    if (host) host.innerHTML = enhChainBarHtml(P.anchorNodeId);
+    updateRunAndLintOnly();
+  });
 
   document.addEventListener('click', async e => {
     const panel = e.target && e.target.closest ? e.target.closest('#cv-imgpanel') : null;
@@ -1506,6 +1690,7 @@ export function initImageStudioPanel() {
       return;
     }
     if (e.target.closest('[data-inline-rerun-refine]')) { P.refineStage = 'idle'; await runPanelGenerate({ manualRefine: true }); return; }
+    if (e.target.closest('[data-inline-local-refine]')) { await runPanelGenerate({ manualLocalRefine: true }); return; }
     const b = e.target.closest('[data-ig-act]');
     if (!b) return;
     const act = b.dataset.igAct;
@@ -1544,7 +1729,38 @@ export function initImageStudioPanel() {
       else await addRefsToImagePanel(selImgs.map(n => n.id), { wire: true });
     }
     else if (act === 'use-edit-model') { switchToEditModel(); }
-    else if (act === 'ratio') { openRatioMenu(b); }
+    else if (act === 'import-wf') {
+      try {
+        const m = await import('./pod_workflows_ui.js');
+        m.openImportWorkflowModal({
+          projectId: S.projectId,
+          kind: 'frame',
+          zIndex: panelBaseZ() + 240,
+          onSaved: async (row) => {
+            await refreshPanelModels(false);
+            if (row && row.id) {
+              P.model = 'podwf_' + row.id;
+              P.paramOverrides = {};
+              P.editMode = '';
+              P.fixedBase = false;
+              P.loras = [];
+              P.inlineError = null;
+              P.inlineErrorAction = null;
+              normalizeResolution();
+            }
+            if (P.open) renderImagePanel({ keepFocus: false });
+          },
+        });
+      } catch (err) { toast(err.message || 'Could not open workflow import', true); }
+    }
+    else if (act === 'manage-wf') {
+      try { await openWorkflowLibraryForPanel(); } catch (err) { toast(err.message || 'Could not open Workflow library', true); }
+    }
+    else if (act === 'ratio') {
+      if (isPodWfModel() && modelInfo(P.model)?.wf_size_bound === false) {
+        toast('Width/height is fixed in this workflow (size not bound) — use Edit bindings in Workflow library to bind size', false, 4600);
+      } else openRatioMenu(b);
+    }
     else if (act === 'style') { openStyleExplorer(); }
     else if (act === 'run') { await runPanelGenerate(); }
     else if (act === 'add-lora') {
@@ -1556,8 +1772,16 @@ export function initImageStudioPanel() {
     }
     else if (act === 'open-lora-studio') { openLoraStudio({ zIndex: 1010 }); }
     else if (act === 'refine') {
+      if (P.running) return;
       P.refineStage = 'idle';
       await runPanelGenerate({ manualRefine: true });
+    }
+    else if (act === 'refine-local') {
+      if (P.running) return;
+      await runPanelGenerate({ manualLocalRefine: true });
+    }
+    else if (act === 'toggle-auto-refine') {
+      setAutoRefineSwitch(!P.autoRefine);
     }
     else if (act === 'disconnect') {
       const eid = b.dataset.eid;
@@ -1587,21 +1811,20 @@ export function initImageStudioPanel() {
     }
     const kind = t.dataset.igChange;
     if (kind === 'autoRefine') {
-      P.autoRefine = !!t.checked;
-      P.autoRefineTouched = true;
-      if (!P.autoRefine && P.refineStage !== 'refining') P.refineStage = 'idle';
-      renderImagePanel({ keepFocus: true });
+      setAutoRefineSwitch(!!t.checked);
     } else if (kind === 'model') {
       const prevWf = isPodWfModel();
       const m = modelInfo(t.value);
       if (m && m.available) P.model = m.id;
       P.paramOverrides = {};
-      if (isPodWfModel()) P.loras = [];
+      if (isPodWfModel()) { P.loras = []; P.editMode = ''; P.fixedBase = false; }
       else if (prevWf) P.loras = [];
       P.inlineError = null;
+      P.inlineErrorAction = null;
       P.preflight = null;
       normalizeResolution();
-      if (P.refs.length > maxSelectableRefs() && maxModelRefs() > 0) P.refs = P.refs.slice(0, maxSelectableRefs());
+      if (isPodWfModel()) P.refs = P.refs.slice(0, maxSelectableRefs());
+      else if (P.refs.length > maxSelectableRefs() && maxModelRefs() > 0) P.refs = P.refs.slice(0, maxSelectableRefs());
       if (m && m.provider === 'runpod_pod' && !isPodWfModel()) {
         const fam = podLoraFamilyFor(P.model);
         P.loras = P.loras.filter(l => !l.family || l.family === fam);
@@ -1653,11 +1876,17 @@ export function initImageStudioPanel() {
     }
     if (t.id === 'cs-ig-prompt') {
       P.prompt = t.value;
+      if (P.refineStage === 'refined') {
+        P.refineStage = 'idle';
+        P.inlineBar = null;
+        updateInlineBarOnly();
+      }
       const { note } = linkedPromptInfo(P.anchorNodeId);
       if (note) {
         scheduleNoteSave(note.id, t.value);
       }
       updateRunAndLintOnly();
+      scheduleEnhPreview({ generatorNodeId: P.anchorNodeId });
       checkMentionFromTextarea(t);
     }
   });

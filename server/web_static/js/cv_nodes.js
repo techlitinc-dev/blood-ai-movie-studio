@@ -10,6 +10,7 @@ import {
 } from './cv_util.js';
 import { formatMoneyMicros } from './cv_image_studio.js';
 import { podProgressInfo, podSigTag, findAbcVariantGroup } from './cv_video_panel.js';
+import { promptEnhCardHtml, enhNodePreviewSig, refreshEnhCardsDom } from './prompt_enh_ui.js';
 
 const COPY_IC = svgIconRaw('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>', 12);
 const HEART_IC = svgIconRaw('<path d="M12 20s-7-4.3-7-9.5A3.5 3.5 0 0 1 12 8a3.5 3.5 0 0 1 7 2.5C19 15.7 12 20 12 20z"/>', 14);
@@ -36,6 +37,10 @@ if (typeof document !== 'undefined' && !document.getElementById('cv-shot-unified
     .cv-take-shot-line { display:flex; align-items:center; gap:5px; margin-bottom:3px; }
     .cv-take-shot-badge { display:inline-flex; align-items:center; gap:4px; font-size:10px; font-weight:600; line-height:1.2; padding:2px 6px; border-radius:4px; background:#eff6ff; color:#1e40af; border:1px solid #bfdbfe; max-width:100%; }
     .cv-take-sel-star { color:#b45309; font-size:12px; line-height:1; }
+    button.cv-take-shot-badge, button.cv-mark-shot-btn { cursor:pointer; font-family:inherit; }
+    button.cv-take-shot-badge:hover { background:#dbeafe; border-color:#93c5fd; }
+    .cv-mark-shot-btn { display:inline-flex; align-items:center; gap:4px; font-size:10.5px; font-weight:600; line-height:1.2; padding:3px 8px; border-radius:5px; background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; }
+    .cv-mark-shot-btn:hover { background:#dbeafe; border-color:#93c5fd; }
   `;
   document.head.appendChild(st);
 }
@@ -190,14 +195,21 @@ function mediaCardHtml(n) {
   if (draft) boxInner += `<span class="cv-draft-badge">Draft</span>`;
   if (t && t.in_use) boxInner += `<span class="cv-inuse-badge">In cut</span>`;
   let shotBadgeHtml = '';
+  const canMarkVideoShot = n.kind === 'gen_video' && t && !t._synth && t.id && t.status === 'succeeded' && !!t.asset_path;
   if ((n.kind === 'gen_frame' || n.kind === 'gen_video') && t && t.shot_id) {
     const tShot = CV.shots.get(t.shot_id) || null;
     const tRow = tShot ? (tShot.row || tShot) : null;
     const shotNumLabel = tRow && tRow.shot_number !== undefined && tRow.shot_number !== '' ? `Shot ${tRow.shot_number}` : 'Shot';
     const ptr = selectedTakeIdForShotRow(tRow, t.kind || (isVid ? 'video' : 'frame'));
     const isSelInShot = tRow ? (!!ptr && ptr === t.id) : !!(t.in_use === 1 || t.in_use === true);
-    const tip = isSelInShot ? 'Selected take in shot' : 'Candidate take — right-click to Use in shot';
-    shotBadgeHtml = `<div class="cv-take-shot-line"><span class="cv-take-shot-badge" title="${escAttr(tip)}">${esc(shotNumLabel)}${isSelInShot ? '<span class="cv-take-sel-star" title="Selected take in shot">★</span>' : ''}</span></div>`;
+    const tip = isSelInShot ? 'Selected take in shot' : 'Candidate take — click to assign or move shot';
+    const inner = `${esc(shotNumLabel)}${isSelInShot ? '<span class="cv-take-sel-star" title="Selected take in shot">★</span>' : ''}`;
+    const badgeInner = canMarkVideoShot
+      ? `<button type="button" class="cv-take-shot-badge" data-act="mark-shot" data-stop-drag="1" title="${escAttr(tip)} — click to change shot">${inner}</button>`
+      : `<span class="cv-take-shot-badge" title="${escAttr(tip)}">${inner}</span>`;
+    shotBadgeHtml = `<div class="cv-take-shot-line" data-stop-drag="1">${badgeInner}</div>`;
+  } else if (canMarkVideoShot) {
+    shotBadgeHtml = `<div class="cv-take-shot-line" data-stop-drag="1"><button type="button" class="cv-mark-shot-btn" data-act="mark-shot" data-stop-drag="1" title="Mark as shot — choose a scene and add this video as a shot">${icon('board', 11)}<span>Mark as shot</span></button></div>`;
   }
 
   if (busy) {
@@ -283,7 +295,7 @@ function mediaCardHtml(n) {
     : `<div class="cv-meta-line">${metaLine(n)}</div>`;
   const foot = isVid && st.staged ? '' : `<div class="cv-media-footer">${shotBadgeHtml}${footMeta}${promptBlockHtml(n, promptText)}</div>`;
   const linkedBadge = n.kind === 'gen_frame' || n.kind === 'gen_video'
-    ? (CV.edges.some(e => e.dst_id === n.id && e.role === 'prompt') ? `<div class="cv-linked-pill" title="Prompt linked from text note">${icon('link', 11)} Linked</div>` : '') : '';
+    ? (CV.edges.some(e => e.dst_id === n.id && e.role === 'prompt' && CV.nodes.get(e.src_id) && CV.nodes.get(e.src_id).kind === 'text_note') ? `<div class="cv-linked-pill" title="Prompt linked from text note">${icon('link', 11)} Linked</div>` : '') : '';
 
   return `${nodeTopToolbarHtml(n, titleText)}
     <div class="cv-media-card">
@@ -510,6 +522,7 @@ function nodeSig(n) {
     ent ? [ent.title, ent.img, ent.sub] : '',
     sv ? [sv.row.status, sv.row.size, sv.row.description, sv.frame_asset, sv.sketch_asset, sv.row.lock_frame, sv.row.lock_video, succeededTakeCountForShot(n.ref_id)] : '',
     CV.expandedPrompts.has(n.id), CV.busyNodes.get(n.id) || '', pe ? pe.id : '',
+    n.kind === 'prompt_enh' ? enhNodePreviewSig(n.id) + '|' + CV.edges.filter(e => e.dst_id === n.id && e.role === 'prompt').map(e => e.src_id).join(',') : '',
     stg ? [stg.rev, stg.thumb_path, stg.camera_count, stg.name] : '',
   ]);
 }
@@ -525,6 +538,7 @@ function ensureCardClass(el, n) {
   if (n.kind === 'section') cls += ' cv-sec';
   else if (n.kind === 'text_note') cls += ' cv-note';
   else if (n.kind === 'text_label') cls += ' cv-label';
+  else if (n.kind === 'prompt_enh') cls += ' cv-card cv-prompt-enh';
   else if (isAudioNodeKind(n, takeForNode(n))) cls += ' cv-audio';
   else if (isMediaNodeKind(n) || n.kind === 'shot_card' || entityInfo(n) || n.kind === 'stage_scene') cls += ' cv-card';
   else cls += ' cv-fallback';
@@ -634,6 +648,7 @@ export function syncNodesDom() {
       else if (n.kind === 'shot_card') el.innerHTML = shotCardHtml(n);
       else if (entityInfo(n)) el.innerHTML = entityCardHtml(n);
       else if (n.kind === 'stage_scene') el.innerHTML = stageSceneCardHtml(n);
+      else if (n.kind === 'prompt_enh') el.innerHTML = promptEnhCardHtml(n);
       else el.innerHTML = fallbackCardHtml(n);
       el.dataset.sig = sig;
       if (focusInfo) {
@@ -667,6 +682,11 @@ export function syncNodesDom() {
   syncVideoPool(domVis);
   syncHandles();
   syncMediaPositions();
+  if (CV.nodes.size) {
+    let hasPe = false;
+    for (const n of CV.nodes.values()) if (n.kind === 'prompt_enh') { hasPe = true; break; }
+    if (hasPe) refreshEnhCardsDom();
+  }
 }
 
 function handlesHtmlFor(n) {
@@ -841,7 +861,11 @@ function buildVideoEntry(n, src) {
     } catch {}
   });
   video.addEventListener('volumechange', refreshChrome);
-  video.addEventListener('click', e => { e.stopPropagation(); togglePlay(); });
+  video.addEventListener('click', e => {
+    e.stopPropagation();
+    if (slotDownPos && Math.hypot(e.clientX - slotDownPos.x, e.clientY - slotDownPos.y) > 5) return;
+    togglePlay();
+  });
   scrub.addEventListener('input', () => {
     entry.scrubbing = true;
     if (video.duration && isFinite(video.duration)) video.currentTime = (Number(scrub.value) / 1000) * video.duration;
@@ -853,7 +877,18 @@ function buildVideoEntry(n, src) {
   video.addEventListener('loadedmetadata', () => { refreshChrome(); syncMediaPositions(); });
   video.addEventListener('error', () => { errEl.style.display = 'block'; });
 
-  slot.addEventListener('pointerdown', e => { e.stopPropagation(); });
+  let slotDownPos = null;
+  slot.addEventListener('pointerdown', e => {
+    const inCtl = e.target && e.target.closest && e.target.closest('button, input, select, .cv-vid-controls, .cv-vid-extra-bar');
+    if (inCtl) {
+      e.stopPropagation();
+      return;
+    }
+    slotDownPos = { x: e.clientX, y: e.clientY };
+    if (document.activeElement && slot.contains(document.activeElement) && document.activeElement.blur) {
+      try { document.activeElement.blur(); } catch {}
+    }
+  });
   slot.addEventListener('dblclick', e => { e.stopPropagation(); });
   slot.addEventListener('mouseenter', () => {
     if (getPrefs().playHover && video.paused && !entry.userPaused) {

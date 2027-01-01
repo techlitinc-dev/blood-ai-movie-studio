@@ -129,6 +129,16 @@ class LocalRangeServer:
 
 
 class GraphToolTests(unittest.TestCase):
+    def setUp(self):
+        self._cm_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._cm_tmp.cleanup)
+        patcher = mock.patch.dict(os.environ, {
+            "FLK_CM_NO_NETWORK": "1",
+            "FLK_CM_NODE_MAP_PATH": str(Path(self._cm_tmp.name) / "cm_map.json"),
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _run_cli(self, mode, payload, py_exe="python3"):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "in.json"
@@ -266,8 +276,8 @@ class GraphToolTests(unittest.TestCase):
         d = pod_graph_tool.analyze_graph(lg)
         self.assertIn("TotallyUnknownPackNode", d["unmapped_classes"])
         self.assertIn("TotallyUnknownPackNode", d["unknown_classes"])
-        um_packs = [p for p in d["missing_packs"] if p["git"] == ""]
-        self.assertTrue(um_packs)
+        self.assertTrue(all(p["git"].startswith("https://") for p in d["missing_packs"]))
+        self.assertNotIn("TotallyUnknownPackNode", [p["dir"] for p in d["missing_packs"]])
         gmodels = [m for m in d["models"] if m["name"].startswith("ltx-2.5-22b")]
         self.assertTrue(gmodels and gmodels[0]["gated"] is True)
         # Unmatched LTX 2.5 filename heuristic also marks gated
@@ -925,12 +935,14 @@ class GateHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_rn2.status, 200)
 
     def test_prepare_body_validation_direct(self):
-        packs, models, hf, cc = gate._validate_prepare_body({
+        packs, models, hf, civitai, cc = gate._validate_prepare_body({
             "packs": [{"id": "KJ", "dir": "ComfyUI-KJNodes", "git": "https://github.com/kijai/ComfyUI-KJNodes", "commit": "main"}],
             "models": [{"folder": "loras", "match": "w.safetensors", "url": "http://127.0.0.1:34567/w.safetensors"}],
             "hf_token": "hf_secret_val",
+            "civitai": "civ_secret_val",
             "check_classes": ["NodeA", "NodeB"],
         })
+        self.assertEqual(civitai, "civ_secret_val")
         self.assertEqual(packs[0]["commit"], "main")
         self.assertEqual(hf, "hf_secret_val")
         self.assertEqual(cc, ["NodeA", "NodeB"])
@@ -964,7 +976,7 @@ class GateHttpTests(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         run_bodies = []
 
-        async def fake_run(packs, models, hf_token, check_classes=None, fingerprint=""):
+        async def fake_run(packs, models, hf_token, check_classes=None, fingerprint="", civitai_token=""):
             run_bodies.append((list(check_classes or []), fingerprint))
             started.set()
             await release.wait()

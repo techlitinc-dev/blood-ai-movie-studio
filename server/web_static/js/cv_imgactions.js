@@ -847,6 +847,246 @@ export async function attachCanvasItemToShot(opts = {}) {
   });
 }
 
+export async function markVideoAsShot(opts = {}) {
+  const n = opts.node || (opts.nodeId && CV.nodes.get(opts.nodeId)) || null;
+  const nodeTake = n ? takeForNode(n) : null;
+  const t = opts.take || (opts.takeId && CV.takes.get(opts.takeId)) || nodeTake || null;
+  if (!t || t._synth || !t.id) {
+    toast('Render the video first — only finished videos can be marked as a shot', true, 4600);
+    return null;
+  }
+  if (t.status !== 'succeeded' || !t.asset_path) {
+    toast('This video render has not finished yet — mark it as a shot once it completes', true, 4600);
+    return null;
+  }
+  const takeId = t.id;
+  const durMs = Math.max(250, Math.round(Number(t.duration_ms || (n && genForNode(n) && genForNode(n).duration_ms) || 5000)));
+  const durSec = `${(durMs / 1000).toFixed(2).replace(/\.0+$|(\.\d)0$/, '$1')}s`;
+  const defaultScene = opts.defaultSceneId || (n && n.scene_id && !String(n.scene_id).startsWith('board:') ? n.scene_id : '') || S.activeSceneId || '';
+  const defaultDesc = (opts.defaultDesc || (t.prompt ? String(t.prompt) : '') || (n && n.title ? String(n.title) : '') || 'Shot from canvas video').replace(/\s+/g, ' ').trim().slice(0, 140) || 'Shot from canvas video';
+  const posterRaw = (t.thumb_path || (n && n.thumb_path) || '') || '';
+
+  const ov = openOverlay({
+    title: 'Mark as shot',
+    subtitle: 'Choose a scene from the list, then add this rendered video as a new shot or into an existing shot',
+    zIndex: 1240,
+    width: 'min(680px, 95vw)',
+    maxWidth: '680px',
+  });
+
+  ov.body.innerHTML = `
+    <div style="display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid #e5e7eb;border-radius:8px;background:#f8fafc;margin-bottom:14px">
+      <div style="width:96px;height:56px;flex:none;border-radius:6px;overflow:hidden;background:#0f172a;display:flex;align-items:center;justify-content:center;color:#94a3b8">
+        ${posterRaw ? `<img src="${esc(mediaUrl(posterRaw))}" alt="" style="width:100%;height:100%;object-fit:cover" />` : icon('film', 22)}
+      </div>
+      <div style="min-width:0;flex:1">
+        <div style="font-size:13px;font-weight:600;color:#111827;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(n && n.title ? n.title : 'Rendered video')}</div>
+        <div class="vp-muted" style="font-size:11.5px;margin-top:2px">Duration ${esc(durSec)} · links this video take directly (no file copy)</div>
+        ${t.shot_id ? `<div data-mvs-cur-link style="font-size:11px;color:#1d4ed8;margin-top:3px">Currently linked to a shot — picking another shot moves this take link</div>` : ''}
+      </div>
+    </div>
+    <label style="display:block;font-size:12px;font-weight:600;color:#1f2937;margin-bottom:5px">Scene</label>
+    <select class="sel" data-mvs-scene style="width:100%;background:#ffffff;color:#1f2937;border:1px solid #d1d5db;padding:7px 9px;border-radius:6px;margin-bottom:12px">
+      <option value="">Loading scenes…</option>
+    </select>
+    <div style="border:1px solid #bfdbfe;background:#eff6ff;border-radius:8px;padding:10px 12px;margin-bottom:14px">
+      <div style="font-size:12.5px;font-weight:600;color:#1e3a8a;margin-bottom:6px">Add as a new shot in selected scene</div>
+      <input type="text" class="txt" data-mvs-desc value="${esc(defaultDesc)}" placeholder="Shot description" style="width:100%;box-sizing:border-box;background:#ffffff;color:#1f2937;border:1px solid #d1d5db;padding:6px 9px;border-radius:6px;margin-bottom:8px" />
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <span class="vp-muted" style="font-size:11px">Shot duration: ${esc(durSec)} (from video) · places a Shot card on that scene canvas</span>
+        <button type="button" class="btn primary sm" data-mvs-create style="white-space:nowrap">+ Create shot &amp; add video</button>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px">
+      <span style="font-size:12px;font-weight:600;color:#1f2937">Or add to an existing shot in this scene</span>
+      <span class="vp-muted" data-mvs-count style="font-size:11px"></span>
+    </div>
+    <input type="text" class="vp-select" data-mvs-q placeholder="Filter shots in this scene…" style="width:100%;box-sizing:border-box;background:#ffffff;color:#1f2937;border:1px solid #e5e7eb;margin-bottom:8px" />
+    <div data-mvs-list style="max-height:36vh;overflow:auto;display:flex;flex-direction:column;gap:6px">
+      <div class="vp-muted" style="padding:14px;text-align:center">Loading scene shots…</div>
+    </div>`;
+
+  const sceneSel = ov.body.querySelector('[data-mvs-scene]');
+  const descInp = ov.body.querySelector('[data-mvs-desc]');
+  const createBtn = ov.body.querySelector('[data-mvs-create]');
+  const qInp = ov.body.querySelector('[data-mvs-q]');
+  const listEl = ov.body.querySelector('[data-mvs-list]');
+  const countEl = ov.body.querySelector('[data-mvs-count]');
+
+  let sceneRows = [];
+  let sceneShots = [];
+  let loadToken = 0;
+  let busy = false;
+
+  const sceneById = () => new Map(sceneRows.map(r => [r.id, r]));
+  const sceneSeqNum = (sc) => {
+    const idx = sc ? sceneRows.findIndex(r => r.id === sc.id) : -1;
+    return idx >= 0 ? idx + 1 : (sc && sc.scene_num ? sc.scene_num : '');
+  };
+  const sceneLabel = (sc) => {
+    if (!sc) return 'Scene';
+    return `Scene ${sceneSeqNum(sc)}` + (sc.heading ? ` · ${sc.heading}` : '');
+  };
+
+  const drawShots = () => {
+    const q = String(qInp.value || '').trim().toLowerCase();
+    const matches = sceneShots.filter(sv => {
+      const r = (sv && (sv.row || sv)) || {};
+      const hay = `${r.shot_number || ''} ${r.size || ''} ${r.description || ''} ${r.action || ''} ${r.subject || ''}`.toLowerCase();
+      return !q || hay.includes(q);
+    });
+    countEl.textContent = sceneShots.length ? `${sceneShots.length} shot${sceneShots.length === 1 ? '' : 's'} in scene` : '';
+    listEl.innerHTML = matches.map(sv => {
+      const r = sv.row || sv;
+      const isCur = r.video_take_id === takeId || (t.shot_id && t.shot_id === r.id && !r.video_take_id);
+      const hasOtherVideo = r.video_take_id && r.video_take_id !== takeId;
+      return `<button type="button" data-mvs-pick="${esc(r.id)}" ${busy ? 'disabled' : ''} style="display:flex;align-items:center;gap:10px;width:100%;text-align:left;padding:8px 10px;border:1px solid #e5e7eb;border-radius:7px;background:#ffffff;color:#1f2937;cursor:pointer">
+        <span style="min-width:0;flex:1">
+          <span style="display:block;font-size:12px;font-weight:600;color:#111827">Shot ${esc(r.shot_number ?? '')}${r.size ? ` · ${esc(sizeLabel(r.size))}` : ''}</span>
+          <span style="display:block;font-size:11px;color:#6b7280;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(String(r.description || r.action || r.subject || 'No description').slice(0, 100))}</span>
+        </span>
+        <span style="flex:none;font-size:11px;font-weight:600;color:${isCur ? '#15803d' : hasOtherVideo ? '#b45309' : '#1d4ed8'}">${isCur ? 'Selected here ✓' : hasOtherVideo ? 'Replace video' : 'Use shot'}</span>
+      </button>`;
+    }).join('') || `<div class="vp-muted" style="padding:16px;text-align:center;background:#f8fafc;border-radius:7px">${sceneShots.length ? 'No matching shots in this scene' : 'No shots in this scene yet — create one above'}</div>`;
+  };
+
+  const loadSceneShots = async (sceneId) => {
+    const tok = ++loadToken;
+    sceneShots = [];
+    if (!sceneId) { drawShots(); return; }
+    listEl.innerHTML = `<div class="vp-muted" style="padding:14px;text-align:center">Loading shots…</div>`;
+    try {
+      const r = await api(`/api/v1/scenes/${encodeURIComponent(sceneId)}/shots`);
+      if (tok !== loadToken || ov.closed) return;
+      const arr = Array.isArray(r) ? r : ((r && r.items) || []);
+      sceneShots = arr.filter(sv => { const row = sv && (sv.row || sv); return row && row.id; });
+      for (const sv of sceneShots) {
+        const row = sv.row || sv;
+        if (!CV.shots.has(row.id)) CV.shots.set(row.id, sv.row ? sv : { row: sv });
+      }
+      drawShots();
+    } catch (err) {
+      if (tok !== loadToken || ov.closed) return;
+      listEl.innerHTML = `<div style="padding:14px;color:#b91c1c;background:#fef2f2;border-radius:7px">${esc((err && err.message) || 'Could not load scene shots')}</div>`;
+    }
+  };
+
+  const linkTakeToShot = async (shotRow) => {
+    if (busy || !shotRow || !shotRow.id) return false;
+    const shotId = shotRow.id;
+    if (shotRow.video_take_id && shotRow.video_take_id !== takeId) {
+      if (!confirm(`Shot ${shotRow.shot_number} already has a selected video. Replace it with this render?`)) return false;
+    }
+    busy = true;
+    createBtn.disabled = true;
+    drawShots();
+    try {
+      const prevShotId = t.shot_id || '';
+      const reassign = !!(prevShotId && prevShotId !== shotId);
+      const body = { kind: 'video', take_id: takeId, lock: true, reassign };
+      let updated = null;
+      try {
+        updated = await api(`/api/v1/shots/${encodeURIComponent(shotId)}/select-take`, 'POST', body);
+      } catch (err) {
+        if (err && err.code === 'take_mismatch') {
+          updated = await api(`/api/v1/shots/${encodeURIComponent(shotId)}/select-take`, 'POST', Object.assign({}, body, { reassign: true }));
+        } else throw err;
+      }
+      updateShotViewInCache(updated, shotId);
+      for (const ct of CV.takes.values()) {
+        if (!ct) continue;
+        if (ct.id === takeId) { ct.shot_id = shotId; ct.in_use = 1; }
+        else if (ct.shot_id === shotId && ct.kind === 'video') ct.in_use = 0;
+      }
+      t.shot_id = shotId;
+      t.in_use = 1;
+      if (prevShotId && prevShotId !== shotId) {
+        const prevSv = CV.shots.get(prevShotId);
+        const prevR = prevSv && (prevSv.row || prevSv);
+        if (prevR && prevR.video_take_id === takeId) prevR.video_take_id = '';
+      }
+      S.sbLoadedOnce = false;
+      const sc = sceneById().get(shotRow.scene_id || sceneSel.value);
+      const scTxt = sc ? `Scene ${sceneSeqNum(sc)}` : 'scene';
+      ov.close('marked');
+      await reloadCanvas();
+      toast(`Marked as shot — Shot ${shotRow.shot_number ?? ''} in ${scTxt} (selected & locked)`.replace('  ', ' '));
+      if (typeof opts.onDone === 'function') await opts.onDone();
+      return true;
+    } catch (err) {
+      busy = false;
+      if (!ov.closed) { createBtn.disabled = false; drawShots(); }
+      toast((err && err.message) || 'Could not add video to shot', true, 5600);
+      return false;
+    }
+  };
+
+  sceneSel.addEventListener('change', () => {
+    qInp.value = '';
+    loadSceneShots(sceneSel.value);
+  });
+  qInp.addEventListener('input', () => drawShots());
+  listEl.addEventListener('click', async e => {
+    if (busy) return;
+    const b = e.target && e.target.closest ? e.target.closest('[data-mvs-pick]') : null;
+    if (!b) return;
+    const shotId = b.dataset.mvsPick;
+    const sv = sceneShots.find(x => ((x.row || x).id === shotId));
+    if (sv) await linkTakeToShot(sv.row || sv);
+  });
+
+  createBtn.addEventListener('click', async () => {
+    if (busy) return;
+    const sceneId = sceneSel.value || defaultScene || S.activeSceneId || '';
+    if (!sceneId) { toast('Choose a scene first', true, 4000); return; }
+    const desc = String(descInp.value || '').trim() || defaultDesc;
+    busy = true;
+    createBtn.disabled = true;
+    drawShots();
+    let createdRow = null;
+    try {
+      const created = await api(`/api/v1/scenes/${encodeURIComponent(sceneId)}/shots`, 'POST', {
+        description: desc, size: 'medium', duration_ms: durMs,
+      });
+      const cr = (created && created.row) || created;
+      if (!cr || !cr.id) throw new Error('Shot creation returned no shot');
+      createdRow = cr;
+      updateShotViewInCache(created.row ? created : { row: cr }, cr.id);
+    } catch (err) {
+      busy = false;
+      if (!ov.closed) { createBtn.disabled = false; drawShots(); }
+      toast((err && err.message) || 'Could not create shot in scene', true, 5600);
+      return;
+    }
+    busy = false;
+    const ok = await linkTakeToShot(createdRow);
+    if (!ok && !ov.closed) { busy = false; createBtn.disabled = false; loadSceneShots(sceneId); }
+  });
+
+  descInp.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); createBtn.click(); }
+  });
+
+  try {
+    const scMap = await fetchPickerSceneRows();
+    if (ov.closed) return ov;
+    sceneRows = Array.from(scMap.values()).sort((a, b) => ((a.ord || 0) - (b.ord || 0)) || String(a.scene_num || '').localeCompare(String(b.scene_num || '')));
+    const prevSel = sceneSel.value || defaultScene;
+    sceneSel.innerHTML = sceneRows.map(r => `<option value="${esc(r.id)}" ${r.id === prevSel ? 'selected' : ''}>${esc(sceneLabel(r).slice(0, 90))}</option>`).join('');
+    if (!sceneRows.some(r => r.id === prevSel) && sceneRows[0]) sceneSel.value = sceneRows[0].id;
+    if (!sceneRows.length) {
+      listEl.innerHTML = `<div style="padding:14px;color:#b91c1c;background:#fef2f2;border-radius:7px">No scenes found in this project — add a scene first.</div>`;
+      createBtn.disabled = true;
+      return ov;
+    }
+    if (!sceneSel.value) sceneSel.value = sceneRows[0].id;
+    await loadSceneShots(sceneSel.value);
+  } catch (err) {
+    if (!ov.closed) listEl.innerHTML = `<div style="padding:14px;color:#b91c1c;background:#fef2f2;border-radius:7px">${esc((err && err.message) || 'Could not load scenes')}</div>`;
+  }
+  return ov;
+}
+
 export async function openAddToStoryboardModal(n) {
   const take = n ? takeForNode(n) : null;
   if (n && take && !take._synth && take.id && ['gen_frame', 'gen_video', 'gen_image'].includes(n.kind)) {

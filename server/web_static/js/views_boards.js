@@ -1,7 +1,7 @@
 import { api, esc, icon, toast, openModal, closeModal, mediaUrl, readFileAsB64 } from './api.js';
 import { S } from './state.js';
 import { showExtMenu } from './ui_ext.js';
-import { CV, reindexAssets, takeForNode, genForNode } from './cv_util.js';
+import { CV, reindexAssets, takeForNode, genForNode, shouldIgnoreCanvasPaste } from './cv_util.js';
 import { openSendToSceneModal, buildReusePayloadsFromNodes } from './scene_reuse.js';
 import { openSketchStudio, importStoryboarderFiles } from './sketch_studio.js';
 
@@ -476,7 +476,7 @@ function renderChromeBars() {
     if (fb) fb.innerHTML = '';
     return;
   }
-  const km = KIND_META.find(k => k.kind === b.kind) || KIND_META[3];
+  const km = KIND_META.find(k => k.kind === b.kind) || (b.kind === 'inspiration' ? { label: 'References & Inspirations' } : KIND_META[3]);
   if (tb) {
     tb.innerHTML = `
       <div style="background:#fff;border-bottom:1px solid #e4e2dd;padding:8px 14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -1109,6 +1109,7 @@ function bindGlobalEvents() {
     if (document.querySelector('#modal-root .modal-backdrop')) return;
     const t = e.target;
     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    if (shouldIgnoreCanvasPaste()) { e.preventDefault(); e.stopPropagation(); return; }
     const cd = e.clipboardData;
     if (!cd) return;
     const files = [];
@@ -1674,7 +1675,7 @@ export async function openSendToBoardModalFromSceneNodes(nodes) {
     <div class="muted" style="font-size:12px;margin-bottom:10px">Adds ${payloads.length} card(s) to a board pointing to the same media — no copy of files, no regeneration.</div>
     <div style="max-height:40vh;overflow-y:auto;display:flex;flex-direction:column;gap:5px;margin-bottom:14px" id="sb-send-list">
       ${allBoards.length ? allBoards.map(b => {
-        const km = KIND_META.find(k => k.kind === b.kind) || KIND_META[3];
+        const km = KIND_META.find(k => k.kind === b.kind) || (b.kind === 'inspiration' ? { label: 'References & Inspirations' } : KIND_META[3]);
         return `<div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border:1px solid #eceae5;border-radius:7px">
           <span style="font-size:12px"><b>${esc(b.title)}</b> <span class="muted" style="font-size:11px">· ${esc(km.label)}${b.category ? ' · ' + esc(b.category) : ''}</span></span>
           <button type="button" class="btn sm primary" data-sb2-place="${esc(b.id)}">Add to board</button>

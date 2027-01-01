@@ -301,6 +301,9 @@ CREATE TABLE IF NOT EXISTS scene_wardrobe(scene_id TEXT NOT NULL, character_id T
 CREATE TABLE IF NOT EXISTS timeline_clip_meta(clip_id TEXT PRIMARY KEY, take_id TEXT NOT NULL DEFAULT '', auto_managed INTEGER NOT NULL DEFAULT 0, manually_edited INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS timeline_clip_meta_take_idx ON timeline_clip_meta(take_id);"
     out.push(sql.Migration { version: 14, name: "director_easy_canon_wardrobe_timeline_meta", up: v14 })
+    let v15 = "CREATE TABLE IF NOT EXISTS prompt_enh_cache(node_id TEXT PRIMARY KEY, canvas_id TEXT NOT NULL DEFAULT '', subtype TEXT NOT NULL DEFAULT '', cache_key TEXT NOT NULL DEFAULT '', out_text TEXT NOT NULL DEFAULT '', neg_text TEXT NOT NULL DEFAULT '', ai_used INTEGER NOT NULL DEFAULT 0, updated_ns INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS prompt_enh_cache_cv_idx ON prompt_enh_cache(canvas_id);"
+    out.push(sql.Migration { version: 15, name: "prompt_enh_cache", up: v15 })
     out
 }
 

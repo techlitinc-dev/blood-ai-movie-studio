@@ -19,19 +19,19 @@ window.__appCtxMenu = showCtxMenu;
 
 const TABS = [
   ['studio', 'Studio'], ['story', 'Story'], ['storyboard', 'Storyboard'], ['canvas', 'Scene Canvas'],
-  ['design', 'Design & Mood'], ['acts', 'Act Board'], ['bibles', 'World & Cast'], ['audio', 'Audio'], ['editor', 'Video Editor'],
+  ['design', 'Design & Mood'], ['inspirations', 'References & Inspirations'], ['acts', 'Act Board'], ['bibles', 'World & Cast'], ['audio', 'Audio'], ['editor', 'Video Editor'],
 ];
 
 const RAIL_ITEMS = [
   ['studio', 'studio', 'Studio Home'], ['story', 'story', 'Screenplay'], ['storyboard', 'board', 'Storyboard'],
-  ['canvas', 'canvas', 'Scene Canvas'], ['design', 'grid', 'Design & Mood Boards'], ['acts', 'acts', 'Act Board'], ['bibles', 'cast', 'Cast & World Bibles'],
+  ['canvas', 'canvas', 'Scene Canvas'], ['design', 'grid', 'Design & Mood Boards'], ['inspirations', 'image', 'References & Inspirations'], ['acts', 'acts', 'Act Board'], ['bibles', 'cast', 'Cast & World Bibles'],
   ['library', 'library', 'Reference Library'], ['audio', 'audio', 'Audio Studio'], ['editor', 'film', 'Video Editor'],
 ];
 
 function setBodyClasses() {
   document.body.classList.remove(...TABS.map(([t]) => 'tab-' + t));
   document.body.classList.add('tab-' + S.tab);
-  document.body.classList.toggle('design-node-canvas', S.tab === 'design' && !!S.designBoardCtx);
+  document.body.classList.toggle('design-node-canvas', (S.tab === 'design' || S.tab === 'inspirations') && !!S.designBoardCtx);
   document.body.classList.toggle('insp-open', !!(isCanvasSurfaceTab() && S.inspectorOpen));
   document.body.classList.toggle('flk-simple-shell', !!(S.directorPrefs && S.directorPrefs.view_mode === 'simple'));
 }
@@ -107,7 +107,7 @@ export async function switchProject(pid) {
 }
 
 export async function switchTab(tab) {
-  if (tab !== 'design' && S.designBoardCtx) {
+  if (S.designBoardCtx && tab !== S.tab) {
     S.designBoardCtx = null;
     CV.bundles = [];
     CV.shellEl = null;
@@ -145,6 +145,7 @@ export async function renderCurrentView(force = false) {
     else if (S.tab === 'storyboard') { if (force) { S.sbLoadedOnce = false; } await renderStoryboardView(); }
     else if (S.tab === 'canvas') await renderSceneCanvasView();
     else if (S.tab === 'design') await renderBoardsView();
+    else if (S.tab === 'inspirations') { const m = await import('./views_inspirations.js'); await m.renderInspirationsView(); }
     else if (S.tab === 'acts') await renderActBoard();
     else if (S.tab === 'bibles' || S.tab === 'library') await renderBiblesView();
     else if (S.tab === 'audio') await renderAudioView();
@@ -291,7 +292,7 @@ async function refreshStyleStateLocal() {
 
 function renderScopebar() {
   const sb = document.getElementById('scopebar');
-  if (S.tab === 'studio' || S.tab === 'library' || S.tab === 'canvas' || S.tab === 'design') { sb.style.display = 'none'; return; }
+  if (S.tab === 'studio' || S.tab === 'library' || S.tab === 'canvas' || S.tab === 'design' || S.tab === 'inspirations') { sb.style.display = 'none'; return; }
   sb.style.display = 'flex';
   const acts = (S.bundle && S.bundle.acts) || [];
   const locs = Array.from(new Set(S.sceneTiles.map(t => (t.row || t).location_name).filter(Boolean)));
@@ -858,6 +859,7 @@ window.__appActions = {
 
 // Global event wiring
 document.addEventListener('keydown', (e) => {
+  if (document.getElementById('flk-perf-studio-overlay')) return;
   if (e.code === 'Space' && !isInputFocused() && !document.querySelector('.modal-backdrop')) {
     window.__spaceDown = true;
     const c = document.getElementById('scene-canvas-el'); if (c) c.style.cursor = 'grab';
@@ -912,7 +914,7 @@ document.addEventListener('mouseup', () => { fsDrag = null; });
 let resizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { if (S.tab === 'canvas') window.dispatchEvent(new Event('flick-canvas-redraw')); }, 150);
+  resizeTimer = setTimeout(() => { if (isCanvasSurfaceTab()) window.dispatchEvent(new Event('flick-canvas-redraw')); }, 150);
 });
 
 async function boot() {

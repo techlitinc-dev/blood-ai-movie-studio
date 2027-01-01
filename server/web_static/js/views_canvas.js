@@ -13,13 +13,14 @@ import {
   runBatchesByCanvas, undoCanvasLocal, toastWithUndo, openColorRowAt, copyText, copyImageToClipboard,
   downloadNodeAsset, handleStageResult, stageItems, runGenById, retryNodeGen, extractFrameFromNode,
   openCharacterModalSafe, openShotTakesSafe, openShotDetailsSafe, openPlanModalSafe, svgIconRaw,
-  SVG_CURSOR, SVG_SECTION, SVG_LABEL, SVG_BUBBLE, resolveImageSrc, resolveVideoSrc, imageUrlForNode, isCanvasSurfaceTab, toLocalNodeXY,
+  SVG_CURSOR, SVG_SECTION, SVG_LABEL, SVG_BUBBLE, resolveImageSrc, resolveVideoSrc, imageUrlForNode, isCanvasSurfaceTab, toLocalNodeXY, shouldIgnoreCanvasPaste,
 } from './cv_util.js';
 import {
   initImageStudioPanel, openImagePanel, closeImagePanel, isImagePanelOpen, imagePanelAnchorId, positionImagePanel,
   addRefsToImagePanel, syncImagePanelWiredRefs,
 } from './cv_imgpanel.js';
 import { openVideoGuide } from './video_guide.js';
+import { openPerformanceStudio } from './performance_studio.js';
 import { openStageSceneEditor, createStageSceneOnCanvas as createStageSceneOnCanvasRaw } from './stage3d_overlay.js';
 import { openSendToSceneModal, buildReusePayloadsFromNodes, saveTakeIdToProjectAssets } from './scene_reuse.js';
 import { openVideoPanelForNode, openVideoGenSettings, openVideoPromptModal, isVideoPanelOpen, closeVideoPanel, retryVideoGenNoAudio, openCompareForVariants, findAbcVariantGroup, estimateVideoUnitMicros } from './cv_video_panel.js';
@@ -31,7 +32,7 @@ import {
   createImagePlaceholderAndOpenPanel, openSmartSettingsForNode, actionEditMerge, actionAdjustColor,
   actionInpaint, actionRemoveBg, actionChangeStyle, actionChangeAngle, actionCharacterRef, actionUpscale,
   actionSaveAsStyle, folderMenuItemsForNode, showFolderMenuForNode, openAddToStoryboardModal, addImageToTimeline, isCanvasImageRefNode,
-  openCompareForNodes, openCompareRelatedForNode, attachCanvasItemToShot, pickShotForProject,
+  openCompareForNodes, openCompareRelatedForNode, attachCanvasItemToShot, pickShotForProject, markVideoAsShot,
 } from './cv_imgactions.js';
 import {
   syncNodesDom, syncHandles, syncMediaPositions, cleanupMediaPools, flushAllNoteSaves,
@@ -42,6 +43,10 @@ import {
   openGenPanelFor, syncSelectionToolbar, syncWirePill, syncPickBanner, toggleSettingsPopover,
   bindSettingsPopover,
 } from './cv_panels.js';
+import {
+  scheduleEnhPreview, openEnhPickerModal, enhCategoryMenuItemsForWorld, enhInsertMenuItems,
+  openEnhNodeMenu, toggleEnhBypassForNodes, initPromptEnhHooks, refreshEnhCardsDom, openEnhSettingsModal,
+} from './prompt_enh_ui.js';
 
 let rafPending = false;
 let globalListenersBound = false;
@@ -308,6 +313,7 @@ async function loadDesignBoardCanvasData(opts, seq) {
     }
   }
   ensureLocationPlatesLoaded();
+  scheduleEnhPreview();
   return S.canvasData;
 }
 
@@ -321,7 +327,7 @@ export async function loadCanvasData(sceneIdOrOpts) {
   }
   const seq = ++loadSeq;
   if (!S.projectId) return S.canvasData;
-  if (S.tab === 'design' && S.designBoardCtx) return loadDesignBoardCanvasData(opts, seq);
+  if ((S.tab === 'design' || S.tab === 'inspirations') && S.designBoardCtx) return loadDesignBoardCanvasData(opts, seq);
 
   const allScenes = visibleSceneRows();
   const f = cvFilters();
@@ -407,6 +413,7 @@ export async function loadCanvasData(sceneIdOrOpts) {
 
   // Lazily fetch location plates for visible location cards
   ensureLocationPlatesLoaded();
+  scheduleEnhPreview();
   if (!opts.quiet) requestAnimationFrame(() => { consumePendingCanvasShotLink().catch(() => {}); });
   return S.canvasData;
 }
@@ -942,6 +949,7 @@ function railHtml() {
     <button type="button" class="cv-rail-tool" data-rail-act="add-label" title="Plain Text Label (Shift+T)">${SVG_LABEL}</button>
     <button type="button" class="cv-rail-tool" data-rail-act="wires-menu" title="Lines between nodes">${icon('link', 16)}</button>
     <div class="cv-rail-spacer"></div>
+    <button type="button" class="cv-rail-tool" id="cv-at-assets-btn" title="Quick import asset with preview (type @)"><span class="cv-at-rail-glyph">@</span></button>
     <button type="button" class="cv-rail-tool" id="cv-assets-btn" title="Assets library">${icon('folder', 17)}</button>
     <button type="button" class="cv-rail-tool" id="cv-rail-insp" title="Toggle Inspector">${icon('panel', 17)}</button>
     <button type="button" class="cv-rail-tool" id="cv-rail-settings-btn" title="Canvas settings">${icon('settings', 17)}</button>
@@ -963,11 +971,11 @@ function sceneJumpOptionLabel(s, idx) {
   return `Sc ${idx + 1} · ${short || 'Scene'}`;
 }
 
-const DESIGN_KIND_LABELS = { character: 'Character Design', props: 'Props Design', environment: 'Environment Design', moodboard: 'Mood Board' };
+const DESIGN_KIND_LABELS = { character: 'Character Design', props: 'Props Design', environment: 'Environment Design', moodboard: 'Mood Board', inspiration: 'References & Inspirations' };
 
 function designBoardOptionsHtml(selId) {
   const list = CV.designBoardsList || [];
-  const groups = [['character', 'Character Design'], ['props', 'Props Design'], ['environment', 'Environment Design'], ['moodboard', 'Mood Boards']];
+  const groups = S.tab === 'inspirations' ? [['inspiration', 'References & Inspirations']] : [['character', 'Character Design'], ['props', 'Props Design'], ['environment', 'Environment Design'], ['moodboard', 'Mood Boards']];
   let html = '';
   for (const [k, label] of groups) {
     const rows = list.filter(b => b.kind === k);
@@ -977,7 +985,38 @@ function designBoardOptionsHtml(selId) {
   return html || `<option value="${esc(selId)}">${esc((S.designBoardCtx && S.designBoardCtx.title) || 'Current board')}</option>`;
 }
 
+function inspirationFilterBarHtml(ctx) {
+  return `<div class="cv-filter-bar cv-top-filter-bar" id="cv-filter-bar" data-design-bar="1" data-insp-bar="1">
+    <span class="cv-tb-scene-lbl" id="cv-tb-scene-lbl" style="font-weight:700">References &amp; Inspirations · ${esc(ctx.title)}</span>
+    <span class="cv-tb-count" id="cv-tb-count">0</span>
+    <span class="cv-filter-sep"></span>
+    <select class="cv-filter-sel" id="cv-design-board-sel" title="Switch inspiration board" data-stop-drag="1">${designBoardOptionsHtml(ctx.boardId)}</select>
+    <button type="button" class="cv-top-btn" id="cv-insp-at-btn" title="Search MovieStills, Openverse and YouTube — shortcut @">${icon('search', 13)} Search &amp; @</button>
+    <button type="button" class="cv-top-btn" id="cv-insp-import-btn" title="Import an image from any public internet URL">${icon('link', 13)} Import URL</button>
+    <button type="button" class="cv-top-btn" id="cv-insp-upload-btn" title="Upload images, video or audio files from your device">${icon('image', 13)} Upload</button>
+    <button type="button" class="cv-top-btn" id="cv-design-sketch-btn" title="Draw a sketch or arrow map on this board">${icon('pen', 13)} Sketch</button>
+    <button type="button" class="cv-top-btn" id="cv-insp-new-board-btn" title="Create another inspiration board">${icon('plus', 13)} Board</button>
+    <button type="button" class="cv-top-btn ${S.inspBrowserOpen !== false ? 'cv-active' : ''}" id="cv-insp-browser-btn" title="Show or hide the Inspiration Browser side panel">${icon('panel', 13)} Browser</button>
+    <input class="cv-filter-input" id="cv-f-query" placeholder="Filter canvas cards" title="Filter cards on this board" value="${esc(cvFilters().query || '')}" />
+    <div class="cv-wires-split">
+      <button type="button" class="cv-top-btn" id="cv-wires-btn" title="Show / hide wires">${icon('link', 13)} <span id="cv-wires-label">All</span></button>
+      <button type="button" class="cv-top-btn cv-caret-btn" id="cv-wires-menu-btn" title="Lines mode">${icon('chevD', 11)}</button>
+    </div>
+    <div class="cv-wires-split">
+      <button type="button" class="cv-top-btn" id="cv-tidy-btn" title="Tidy layout">${icon('grid', 13)} Tidy</button>
+      <button type="button" class="cv-top-btn cv-caret-btn" id="cv-tidy-menu-btn" title="Tidy mode">${icon('chevD', 11)}</button>
+    </div>
+    <span class="cv-top-flex"></span>
+    <button type="button" class="cv-top-btn" id="cv-local-undo" title="Undo">${icon('undo', 13)}</button>
+    <button type="button" class="cv-top-btn" id="cv-fit-btn" title="Fit all nodes (0)">${icon('compass', 14)}</button>
+    <button type="button" class="cv-top-btn" id="cv-focus-btn" title="Focus mode">${icon('frame', 13)}</button>
+    <button type="button" class="cv-top-btn ${S.inspectorOpen ? 'cv-active' : ''}" id="cv-insp-toggle" title="Toggle Inspector">${icon('panel', 13)} <span>Inspector</span></button>
+    <button type="button" class="cv-top-btn cv-icon-only" id="cv-gear-btn" title="Canvas settings">${icon('settings', 14)}</button>
+  </div>`;
+}
+
 function designBoardFilterBarHtml(ctx) {
+  if (ctx.kind === 'inspiration') return inspirationFilterBarHtml(ctx);
   const km = DESIGN_KIND_LABELS[ctx.kind] || 'Design Board';
   return `<div class="cv-filter-bar cv-top-filter-bar" id="cv-filter-bar" data-design-bar="1">
     <span class="cv-tb-scene-lbl" id="cv-tb-scene-lbl" style="font-weight:700">${esc(km)} · ${esc(ctx.title)}</span>
@@ -1073,7 +1112,7 @@ function triggerDesignStoryboarderPicker() {
 }
 
 function filterBarHtml() {
-  if (S.tab === 'design' && S.designBoardCtx) return designBoardFilterBarHtml(S.designBoardCtx);
+  if ((S.tab === 'design' || S.tab === 'inspirations') && S.designBoardCtx) return designBoardFilterBarHtml(S.designBoardCtx);
   const acts = ((S.bundle && S.bundle.acts) || []).map(a => a.row || a);
   const f = cvFilters();
   const jumpRows = sceneJumpRowsOrdered();
@@ -1196,7 +1235,7 @@ function updateSelectionClassesFast() {
 }
 
 function updateTopBarMeta() {
-  if (S.tab === 'design' && S.designBoardCtx) {
+  if ((S.tab === 'design' || S.tab === 'inspirations') && S.designBoardCtx) {
     const ctx = S.designBoardCtx;
     const lbl = document.getElementById('cv-tb-scene-lbl');
     if (lbl) { lbl.textContent = `${DESIGN_KIND_LABELS[ctx.kind] || 'Design'} · ${ctx.title}`; lbl.title = ctx.title; }
@@ -1283,7 +1322,7 @@ export async function renderSceneCanvasView(targetHost = null) {
   const host = targetHost || document.getElementById('view');
   if (!host) return;
   bindGlobalListenersOnce();
-  const mountKey = (S.tab === 'design' && S.designBoardCtx) ? S.designBoardCtx.boardId : 'scene';
+  const mountKey = S.designBoardCtx ? S.designBoardCtx.boardId : 'scene';
 
   let shell = document.getElementById('canvas-shell');
   if (shell && !host.contains(shell)) shell = null;
@@ -1892,6 +1931,7 @@ async function deletePromptEdgeById(eid) {
   }
   CV.selectedEdgeId = '';
   syncAll();
+  scheduleEnhPreview();
 }
 
 async function refreshCanvasViewNow() {
@@ -2093,6 +2133,7 @@ async function handleNodeAction(act, n, btnEl, ev) {
     case 'folder': showFolderMenuForNode(n, btnEl); break;
     case 'open-img-panel': await openSmartSettingsForNode(n); break;
     case 'open-video-panel': openVideoPanelForNode(n.id).catch(err => toast(err.message || 'Could not open video settings', true)); break;
+    case 'mark-shot': openVideoMarkAsShot(n, takeForNode(n)); break;
     case 'cancel-gen': {
       const gid = btnEl.dataset.gid;
       if (!gid) break;
@@ -2357,11 +2398,19 @@ function takeShotContextMenuItems(n, t, isVid) {
       action: () => useTakeInShotDirect(sid, t, kind),
     });
   }
-  items.push({
-    label: sid ? 'Use in another shot…' : 'Attach to shot…', icon: 'link',
-    subtitle: 'Pick from every shot in the project — links this take in place',
-    action: () => attachCanvasItemToShot({ nodeId: n.id, takeId: t.id, isVideo: kind === 'video' }),
-  });
+  if (kind === 'video') {
+    items.push({
+      label: 'Mark as shot…', icon: 'board',
+      subtitle: 'Select a scene from the list and add this video as a new or existing shot',
+      action: () => openVideoMarkAsShot(n, t),
+    });
+  } else {
+    items.push({
+      label: sid ? 'Use in another shot…' : 'Attach to shot…', icon: 'link',
+      subtitle: 'Pick from every shot in the project — links this take in place',
+      action: () => attachCanvasItemToShot({ nodeId: n.id, takeId: t.id, isVideo: false }),
+    });
+  }
   if (sid) {
     const sv = CV.shots.get(sid) || null;
     const r = sv ? (sv.row || sv) : null;
@@ -2451,10 +2500,18 @@ async function restoreMissingShotCards() {
   toast(`Restored ${Number(res.applied || 0) || missing.length} missing shot card(s)`);
 }
 
+function openVideoMarkAsShot(n, t) {
+  const defScene = n && n.scene_id && !String(n.scene_id).startsWith('board:') ? n.scene_id : (S.activeSceneId || '');
+  return markVideoAsShot({ nodeId: n ? n.id : '', take: t || null, defaultSceneId: defScene }).catch(err => {
+    toast((err && err.message) || 'Could not open Mark as shot', true, 4800);
+    return null;
+  });
+}
+
 async function openVideoShotPickerModal(n, t) {
   const directTake = t || (n ? takeForNode(n) : null);
   if (n && directTake && !directTake._synth && directTake.id && (n.kind === 'gen_video' || directTake.kind === 'video')) {
-    return attachCanvasItemToShot({ nodeId: n.id, takeId: directTake.id, isVideo: true });
+    return openVideoMarkAsShot(n, directTake);
   }
   let shots = [];
   try {
@@ -2535,7 +2592,7 @@ function videoNodeMenuChildren(n, t) {
     { label: 'Strip sound (local ffmpeg · Free)', icon: 'audio', action: () => stripSoundOnNode(n, t) },
     { label: 'Convert to GIF (local ffmpeg)', icon: 'film', subtitle: '12 fps · 640px wide', action: () => toGifOnNode(n, t) },
     { label: 'Add to Timeline', icon: 'film', subtitle: 'Add real video clip to Main track', action: () => addVideoToTimelineAction(n, t) },
-    { label: 'Add to Storyboard', icon: 'board', subtitle: 'Assign to an existing shot or create a new one — no file copy', action: () => openVideoShotPickerModal(n, t) },
+    { label: 'Add to Storyboard', icon: 'board', subtitle: 'Mark as shot — pick a scene and create or choose a shot', action: () => openVideoShotPickerModal(n, t) },
     { label: 'Compare A/B/C takes', icon: 'grid', subtitle: '3-up comparison of variant takes', action: () => openCompareForVariants(n) },
     { divider: true },
     { label: 'Extract first frame', icon: 'film', action: () => extractFrameFromNode(n, 'first') },
@@ -2572,6 +2629,7 @@ function openImportWorkflowFromCanvas() {
   import('./pod_workflows_ui.js').then(async m => {
     const opts = {
       projectId: S.projectId,
+      kind: 'frame',
       onSaved: async () => {
         try { const models = await api('/api/v1/models'); if (Array.isArray(models)) S.models = models; } catch {}
         await refreshCanvasViewNow();
@@ -2594,20 +2652,122 @@ function openEmotionFromCanvas(worldPt) {
   }).catch(err => toast('Emotion card is unavailable: ' + (err && err.message ? err.message : ''), true, 4500));
 }
 
+function openPerfStudioFromCanvas(extra = {}) {
+  const sceneId = extra.sceneId || S.activeSceneId || '';
+  if (!sceneId) { toast('Open a scene canvas first to record performance refs', true); return null; }
+  const canvasId = extra.canvasId || defaultCanvasId();
+  const wpt = (extra.world && Number.isFinite(extra.world.x) && Number.isFinite(extra.world.y)) ? extra.world : viewportCenterWorld();
+  return openPerformanceStudio(Object.assign({
+    projectId: S.projectId,
+    sceneId,
+    canvasId,
+    onStaged: () => { try { window.dispatchEvent(new CustomEvent('flick:refresh-canvas')); } catch {} },
+  }, extra, { world: { x: wpt.x, y: wpt.y } }));
+}
+
+function cleanMenuGroup(label, iconName, kids, open = false) {
+  const arr = (kids || []).filter(it => it && (it.divider || it.label || it.rowHtml || it.group));
+  while (arr.length && arr[0].divider) arr.shift();
+  while (arr.length && arr[arr.length - 1].divider) arr.pop();
+  return arr.length ? [{ group: true, label, icon: iconName, children: arr, open }] : [];
+}
+
 function openNodeContextMenu(x, y, n) {
+  if (n && n.kind === 'prompt_enh') { openEnhNodeMenu(x, y, n); return; }
   const selNodes = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).filter(Boolean);
   const targets = selNodes.length > 1 && selNodes.some(s => s.id === n.id) ? selNodes : [n];
   CV._menuSrcNodeId = n.id;
-  const items = [];
+  const t = takeForNode(n);
+  const isVid = n.kind === 'gen_video' || n.kind === 'video_ref';
+  const isImgCard = n.kind === 'gen_frame' || n.kind === 'gen_image' || n.kind === 'image_ref';
+  const isMedia = ['image_ref', 'gen_frame', 'gen_image', 'video_ref', 'gen_video', 'audio_ref', 'gen_audio'].includes(n.kind);
+  const isPreviz = typeof n.title === 'string' && n.title.startsWith('3D Previz');
+
+  const quickItems = [];
+  const groups = [];
+  const bottomItems = [];
+
   if (n.kind === 'stage_scene') {
-    items.push({ label: 'Open in 3D Stage', icon: 'grid', action: () => openStageSceneEditor(n.ref_id) });
-    items.push({ divider: true });
+    quickItems.push({ label: 'Open in 3D Stage', icon: 'grid', action: () => openStageSceneEditor(n.ref_id) });
   }
-  if (['image_ref', 'gen_frame', 'gen_image', 'video_ref', 'gen_video', 'audio_ref', 'gen_audio'].includes(n.kind)) {
+
+  if (isImgCard) {
+    quickItems.push({
+      label: 'Convert to 3D Previz', icon: 'grid', subtitle: 'Mannequin blocking + graybox → image composition reference',
+      action: () => import('./previz_convert.js').then(m => m.openPrevizConvertModal(n.id)).catch(e => toast(e.message || 'Could not open 3D Previz converter', true)),
+    });
+  }
+  if (isVid && t && !t._synth && t.id) {
+    quickItems.push({
+      label: 'Mark as shot…', icon: 'board', subtitle: 'Pick a scene and add this video as a new or existing shot',
+      action: () => openVideoMarkAsShot(n, t),
+    });
+  }
+
+  // Shot & Storyboard group
+  const shotKids = takeShotContextMenuItems(n, t, isVid).filter(it => it && it.label !== 'Mark as shot…');
+  if (n.kind === 'shot_card') {
+    shotKids.push(
+      { label: 'Open Takes', icon: 'film', action: () => openTakesModal(n.ref_id) },
+      { label: 'Open Shot Details', icon: 'story', action: () => openShotDetailsModal(n.ref_id) },
+      { label: 'Plan scene shots', icon: 'layers', action: () => openPlanModal(n.scene_id) },
+      { label: 'Stage frame generation', icon: 'spark', action: () => stageItemsModal([{ kind: 'frame', shot_id: n.ref_id, scene_id: n.scene_id }]) },
+      { label: 'Stage motion clip', icon: 'video', action: () => stageItemsModal([{ kind: 'video', shot_id: n.ref_id, scene_id: n.scene_id }]) },
+      { label: 'Record acting for this shot…', icon: 'video', action: () => {
+        openPerfStudioFromCanvas({ shotId: n.ref_id, sceneId: n.scene_id || S.activeSceneId, canvasId: n.canvas_id, sourceNodeId: n.id, world: { x: n.x + (n.w || 320) + 40, y: n.y } });
+      } },
+    );
+  }
+  if (isImgCard) {
+    shotKids.push({ divider: true });
+    shotKids.push({ label: 'Add to storyboard', icon: 'board', action: () => openAddToStoryboardModal(n) });
+    shotKids.push({ label: 'Add to Timeline', icon: 'film', action: () => addImageToTimeline(n) });
+  }
+  groups.push(...cleanMenuGroup('Shot & Storyboard', 'board', shotKids));
+
+  // Generate & Edit group (keeps Image › and Video › submenus and order intact)
+  const genKids = [];
+  if (n.kind === 'text_note') {
+    genKids.push(
+      { label: 'Generate Image', icon: 'image', action: () => openGenPanelFor(n.id, 'frame') },
+      { label: 'Edit & Merge', icon: 'layers', action: () => openEditMergeModal(n) },
+      { label: 'Generate Video', icon: 'video', action: () => openVideoPanelForNode(n.id).catch(err => toast(err.message || 'Could not open video panel', true)) },
+      { label: 'Link to existing generation…', icon: 'link', action: () => handleNodeAction('link-note', n, CV.domNodes.get(n.id)) },
+    );
+  } else if (isVid) {
+    genKids.push(
+      { label: 'Regenerate / Re-run', icon: 'undo', action: () => retryNodeGen(n) },
+      { label: 'Image', icon: 'image', children: extractMenuItems(n) },
+      { label: 'Video', icon: 'video', children: videoNodeMenuChildren(n, t) },
+    );
+  } else if (isImgCard) {
+    genKids.push(
+      { label: 'Regenerate / Re-run', icon: 'undo', action: () => retryNodeGen(n) },
+      { label: 'Edit settings / new batch', icon: 'settings', action: () => openSmartSettingsForNode(n) },
+      {
+        label: 'Image', icon: 'image', children: [
+          { label: 'Edit & Merge', icon: 'edit', action: () => actionEditMerge(n) },
+          { label: 'Adjust Color & Light', icon: 'sun', action: () => actionAdjustColor(n) },
+          { label: 'Inpaint', icon: 'pen', action: () => actionInpaint(n) },
+          { label: 'Remove Background', icon: 'layers', action: () => actionRemoveBg(n) },
+          { label: 'Change Style', icon: 'spark', action: () => actionChangeStyle(n) },
+          { label: 'Change Angle', icon: 'compass', action: () => actionChangeAngle(n) },
+          { label: 'Character Reference', icon: 'users', action: () => actionCharacterRef(n) },
+          { label: 'Upscale Image', icon: 'frame', action: () => actionUpscale(n) },
+        ],
+      },
+      { label: 'Video', icon: 'video', children: imageNodeVideoMenuItems(n) },
+    );
+  }
+  groups.push(...cleanMenuGroup('Generate & Edit', 'spark', genKids));
+
+  // References & 3D group
+  const refKids = [];
+  if (isMedia) {
     const mediaTargets = (targets || [n]).filter(x => x && ['image_ref', 'gen_frame', 'gen_image', 'video_ref', 'gen_video', 'audio_ref', 'gen_audio'].includes(x.kind));
     const sheetImageTargets = mediaTargets.filter(x => ['image_ref', 'gen_frame', 'gen_image'].includes(x.kind)).slice().sort((a, b) => (a.x - b.x) || (a.y - b.y));
     if (sheetImageTargets.length) {
-      items.push({
+      refKids.push({
         label: sheetImageTargets.length > 1 ? '3-Panel character sheet from first 2 cards…' : '3-Panel character sheet…',
         icon: 'users',
         subtitle: sheetImageTargets.length > 1 ? 'Leftmost = Image 1 body, 2nd = Image 2 face · costume/props optional' : 'Body & face refs for any character · optional costume & props',
@@ -2620,158 +2780,108 @@ function openNodeContextMenu(x, y, n) {
         },
       });
     }
-    items.push({ label: mediaTargets.length > 1 ? `Send ${mediaTargets.length} items to board…` : 'Send to board (Character / Props / Mood)…', icon: 'layers',
+  }
+  if (isImgCard) {
+    refKids.push(
+      { label: 'Wire as identity reference', icon: 'link', action: () => armWireWithRole(n.id, 'identity') },
+      { label: 'Sketch / annotate over this…', icon: 'pen', action: () => {
+        const u = imageUrlForNode(n) || resolveImageSrc(n) || '';
+        import('./sketch_studio.js').then(m => m.openSketchStudio({
+          projectId: S.projectId, sceneId: n.scene_id || S.activeSceneId, referenceUrl: u, referenceTitle: n.title || 'Scene frame',
+          prompt: '',
+          onSaveToBoard: async (asset, pm) => {
+            const nid = nodeUid('sk');
+            const nx = Math.round(n.x + n.w + 40 + ((pm && pm.offsetX) || 0)), ny = Math.round(n.y + ((pm && pm.offsetY) || 0));
+            await runBatchAndSync(n.canvas_id, [
+              { op: 'add', id: nid, kind: 'image_ref', ref_id: asset.asset_path, title: (pm && pm.title) || 'Sketch', body: asset.asset_path, x: nx, y: ny, w: 420, h: 285 },
+              { op: 'edge_add', id: nodeUid('e'), src_id: n.id, dst_id: nid, role: 'lineage', label: '' },
+            ], { silentSkip: true });
+          },
+        })).catch(e => toast(e.message || 'Could not open Sketch Studio', true));
+      } },
+      { label: 'Add as reference to open image panel', icon: 'plus', action: () => addRefsToImagePanel([n.id], { wire: true }) },
+    );
+    if (isPreviz) {
+      refKids.push({
+        label: 'Generate Image with this Previz (composition ref)', icon: 'image',
+        subtitle: 'Uses camera framing, layout and poses as composition reference',
+        action: () => import('./previz_convert.js').then(m => m.generateFromPrevizPlaceholder(n)).catch(e => toast(e.message || 'Could not create generator', true)),
+      });
+    } else {
+      refKids.push({
+        label: S.canvasSel && S.canvasSel.size > 1 ? 'Generate Image with selected image refs' : 'Generate Image with this as reference',
+        icon: 'image',
+        action: () => {
+          const ids = (S.canvasSel && S.canvasSel.has(n.id))
+            ? Array.from(S.canvasSel).filter(id => isCanvasImageRefNode(CV.nodes.get(id)))
+            : [n.id];
+          createImagePlaceholderAndOpenPanel({ forceNew: true, ignoreSelectedNote: true, initialRefIds: ids, world: { x: n.x, y: n.y - 420 } });
+        },
+      });
+    }
+    refKids.push(
+      { label: 'Save as Style', icon: 'spark', action: () => actionSaveAsStyle(n) },
+      { label: 'GNM 3D expressions…', icon: 'users', subtitle: 'Google GNM parametric face expression sheet (local 3D)', action: () => {
+        import('./gnm_studio.js').then(m => m.openGnmStudio({ boardCanvasId: n.canvas_id || defaultCanvasId() })).catch(e => toast(e.message || 'Could not open GNM Studio', true));
+      } },
+    );
+    if (S.designBoardCtx) {
+      refKids.push({ label: 'Push to Canon Bible…', icon: 'users', subtitle: 'Character sheet / face, Location plate, Prop image', action: () => {
+        import('./views_boards.js').then(m => m.openPushToBibleModalForNode({
+          imageUrl: (takeForNode(n) && takeForNode(n).asset_path) ? mediaUrl(takeForNode(n).asset_path) : (imageUrlForNode(n) || resolveImageSrc(n) || ''), title: n.title || 'Design image', defaultKind: S.tab === 'inspirations' ? '' : (S.designBoardCtx && S.designBoardCtx.kind),
+        })).catch(e => toast(e.message || 'Could not open push dialog', true));
+      } });
+    }
+    refKids.push(
+      { divider: true },
+      { label: 'Convert to 3D scene', icon: 'grid', subtitle: 'Block and shoot in local 3D Stage', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: n.scene_id || S.activeSceneId, canvasId: n.canvas_id, sourceNodeId: n.id, name: `${n.title || 'Image'} 3D`, x: n.x + n.w + 100, y: n.y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) },
+      { label: 'Act over this reference with webcam…', icon: 'video', subtitle: 'Drive H3 facial expression from webcam take', action: () => {
+        const srcPath = mediaUrl(rawSourceAssetPath(n) || imageUrlForNode(n) || '');
+        openPerfStudioFromCanvas({ sourceNodeId: n.id, sceneId: n.scene_id || S.activeSceneId, canvasId: n.canvas_id, anchorImagePath: srcPath || '', anchorImageRole: n.kind === 'character_card' ? 'character' : 'scene', world: { x: n.x + (n.w || 320) + 40, y: n.y } });
+      } },
+    );
+  }
+  if (n.kind === 'character_card') {
+    refKids.push(
+      { label: 'Record acting for this character…', icon: 'video', subtitle: 'Drive H3 facial expression from webcam take', action: () => {
+        const srcPath = mediaUrl(rawSourceAssetPath(n) || imageUrlForNode(n) || '');
+        openPerfStudioFromCanvas({ characterId: n.ref_id, sourceNodeId: n.id, sceneId: n.scene_id || S.activeSceneId, canvasId: n.canvas_id, anchorImagePath: srcPath || '', anchorImageRole: 'character', world: { x: n.x + (n.w || 320) + 40, y: n.y } });
+      } },
+      { label: 'GNM 3D expressions for this character…', icon: 'spark', subtitle: 'Google GNM parametric facial expression sheet', action: () => {
+        import('./gnm_studio.js').then(m => m.openGnmStudio({ characterId: n.ref_id, characterName: n.title || '', boardCanvasId: n.canvas_id })).catch(e => toast(e.message || 'Could not open GNM Studio', true));
+      } },
+    );
+  }
+  groups.push(...cleanMenuGroup('References & 3D', 'image', refKids));
+
+  // Share, Assets & Export group
+  const shareKids = [];
+  if (isMedia) {
+    const mediaTargets = (targets || [n]).filter(x => x && ['image_ref', 'gen_frame', 'gen_image', 'video_ref', 'gen_video', 'audio_ref', 'gen_audio'].includes(x.kind));
+    shareKids.push({ label: mediaTargets.length > 1 ? `Send ${mediaTargets.length} items to board…` : 'Send to board (Character / Props / Mood)…', icon: 'layers',
       action: () => { const list = mediaTargets.length ? mediaTargets : [n]; import('./views_boards.js').then(m => m.openSendToBoardModalFromSceneNodes(list)).catch(e => toast(e.message || 'Could not open board picker', true)); } });
-    items.push({
+    shareKids.push({
       label: mediaTargets.length > 1 ? `Send / Copy ${mediaTargets.length} items to scene…` : 'Send / Copy to another scene…',
       icon: 'layers', subtitle: 'Reuse same media file on another scene canvas — $0',
       action: () => openSendToSceneModal(buildReusePayloadsFromNodes(mediaTargets)),
     });
     const nodeTake = takeForNode(n);
     if (nodeTake && nodeTake.asset_path) {
-      items.push({ label: 'Save to Project Assets', icon: 'folder', subtitle: 'Reuse from Assets library in any scene', action: () => saveTakeIdToProjectAssets(nodeTake.id).catch(e => toast(e.message || 'Could not save to Assets', true, 4800)) });
+      shareKids.push({ label: 'Save to Project Assets', icon: 'folder', subtitle: 'Reuse from Assets library in any scene', action: () => saveTakeIdToProjectAssets(nodeTake.id).catch(e => toast(e.message || 'Could not save to Assets', true, 4800)) });
     }
   }
-  const t = takeForNode(n), g = genForNode(n);
-  const isVid = n.kind === 'gen_video' || n.kind === 'video_ref';
-
-  items.push({
-    label: 'Center on canvas', icon: 'compass', action: () => focusNodeById(n.id, true),
-  });
-  if (n.scene_id && (cvFilters().sceneMode !== 'active' || n.scene_id !== S.activeSceneId)) {
-    items.push({
-      label: 'Open on its Scene Canvas', icon: 'canvas', subtitle: 'Switch to this node\'s scene',
-      action: async () => {
-        const f = cvFilters();
-        f.sceneMode = 'active'; f.query = '';
-        S.activeSceneId = n.scene_id;
-        await loadCanvasData({ quiet: true });
-        const fresh = CV.nodes.get(n.id) || n;
-        focusNodeById(fresh.id, true);
-        syncAll();
-      },
-    });
-  }
-  items.push({
-    label: 'Locate generation', icon: 'search', subtitle: 'Highlight on canvas',
-    action: () => {
-      window.dispatchEvent(new CustomEvent('flick:locate-node', { detail: { nodeId: n.id, sceneId: n.scene_id, canvasId: n.canvas_id } }));
-    },
-  });
-
   const promptTxt = nodePrompt(n);
-  if (promptTxt || n.kind === 'text_note') {
-    items.push({ label: 'Copy prompt', icon: 'type', action: () => copyText(promptTxt || n.body, 'Prompt copied') });
-  }
-  if (takeForNode(n) || n.kind === 'image_ref') {
-    items.push({ label: 'Copy image', icon: 'image', action: () => copyImageToClipboard(resolveImgForCopy(n)) });
-  }
-  if (n.kind !== 'text_note' && n.kind !== 'text_label' && n.kind !== 'section') {
-    items.push({ label: 'Download', icon: 'download', action: () => downloadNodeAsset(n) });
+  if (promptTxt || n.kind === 'text_note') shareKids.push({ label: 'Copy prompt', icon: 'type', action: () => copyText(promptTxt || n.body, 'Prompt copied') });
+  if (t || n.kind === 'image_ref') shareKids.push({ label: 'Copy image', icon: 'image', action: () => copyImageToClipboard(resolveImgForCopy(n)) });
+  if (n.kind !== 'text_note' && n.kind !== 'text_label' && n.kind !== 'section') shareKids.push({ label: 'Download', icon: 'download', action: () => downloadNodeAsset(n) });
+  if (n.kind === 'text_note') {
+    shareKids.push({ label: 'Download .txt', icon: 'download', action: () => {
+      import('./ui_ext.js').then(m => m.downloadTextFile(`${(n.title || 'note').replace(/\s+/g, '_')}.txt`, n.body || ''));
+    } });
   }
   const selImgTargets = targets.filter(tn => imageUrlForNode(tn));
-  if (selImgTargets.length >= 2) {
-    items.push({ label: `Compare selected (${selImgTargets.length})`, icon: 'grid', action: () => openCompareForNodes(selImgTargets) });
-  }
-  items.push({ divider: true });
+  if (selImgTargets.length >= 2) shareKids.push({ label: `Compare selected (${selImgTargets.length})`, icon: 'grid', action: () => openCompareForNodes(selImgTargets) });
 
-  const takeShotItems = takeShotContextMenuItems(n, t, isVid);
-  if (takeShotItems.length) items.push(...takeShotItems);
-
-  if (n.kind === 'shot_card') {
-    items.push({ label: 'Open Takes', icon: 'film', action: () => openTakesModal(n.ref_id) });
-    items.push({ label: 'Open Shot Details', icon: 'story', action: () => openShotDetailsModal(n.ref_id) });
-    items.push({ label: 'Plan scene shots', icon: 'layers', action: () => openPlanModal(n.scene_id) });
-    items.push({ label: 'Stage frame generation', icon: 'spark', action: () => stageItemsModal([{ kind: 'frame', shot_id: n.ref_id, scene_id: n.scene_id }]) });
-    items.push({ label: 'Stage motion clip', icon: 'video', action: () => stageItemsModal([{ kind: 'video', shot_id: n.ref_id, scene_id: n.scene_id }]) });
-    items.push({ divider: true });
-  }
-
-  if (isVid) {
-    items.push({ label: 'Regenerate / Re-run', icon: 'undo', action: () => retryNodeGen(n) });
-    items.push({
-      label: 'Image', icon: 'image', children: extractMenuItems(n),
-    });
-    items.push({
-      label: 'Video', icon: 'video', children: videoNodeMenuChildren(n, t),
-    });
-    items.push({ divider: true });
-  } else if (n.kind === 'gen_frame' || n.kind === 'gen_image' || n.kind === 'image_ref') {
-    items.push({ label: 'Regenerate / Re-run', icon: 'undo', action: () => retryNodeGen(n) });
-    items.push({ label: 'Edit settings / new batch', icon: 'settings', action: () => openSmartSettingsForNode(n) });
-    items.push({
-      label: 'Image', icon: 'image', children: [
-        { label: 'Edit & Merge', icon: 'edit', action: () => actionEditMerge(n) },
-        { label: 'Adjust Color & Light', icon: 'sun', action: () => actionAdjustColor(n) },
-        { label: 'Inpaint', icon: 'pen', action: () => actionInpaint(n) },
-        { label: 'Remove Background', icon: 'layers', action: () => actionRemoveBg(n) },
-        { label: 'Change Style', icon: 'spark', action: () => actionChangeStyle(n) },
-        { label: 'Change Angle', icon: 'compass', action: () => actionChangeAngle(n) },
-        { label: 'Character Reference', icon: 'users', action: () => actionCharacterRef(n) },
-        { label: 'Upscale Image', icon: 'frame', action: () => actionUpscale(n) },
-      ],
-    });
-    items.push({
-      label: 'Video', icon: 'video', children: imageNodeVideoMenuItems(n),
-    });
-    items.push({ label: 'Wire as identity reference', icon: 'link', action: () => armWireWithRole(n.id, 'identity') });
-    items.push({ label: 'Sketch / annotate over this…', icon: 'pen', action: () => {
-      const u = imageUrlForNode(n) || resolveImageSrc(n) || '';
-      import('./sketch_studio.js').then(m => m.openSketchStudio({
-        projectId: S.projectId, sceneId: n.scene_id || S.activeSceneId, referenceUrl: u, referenceTitle: n.title || 'Scene frame',
-        prompt: '',
-        onSaveToBoard: async (asset, pm) => {
-          const nid = nodeUid('sk');
-          const nx = Math.round(n.x + n.w + 40 + ((pm && pm.offsetX) || 0)), ny = Math.round(n.y + ((pm && pm.offsetY) || 0));
-          await runBatchAndSync(n.canvas_id, [
-            { op: 'add', id: nid, kind: 'image_ref', ref_id: asset.asset_path, title: (pm && pm.title) || 'Sketch', body: asset.asset_path, x: nx, y: ny, w: 420, h: 285 },
-            { op: 'edge_add', id: nodeUid('e'), src_id: n.id, dst_id: nid, role: 'lineage', label: '' },
-          ], { silentSkip: true });
-        },
-      })).catch(e => toast(e.message || 'Could not open Sketch Studio', true));
-    } });
-    items.push({ label: 'Add as reference to open image panel', icon: 'plus', action: () => addRefsToImagePanel([n.id], { wire: true }) });
-    items.push({
-      label: S.canvasSel && S.canvasSel.size > 1 ? 'Generate Image with selected image refs' : 'Generate Image with this as reference',
-      icon: 'image',
-      action: () => {
-        const ids = (S.canvasSel && S.canvasSel.has(n.id))
-          ? Array.from(S.canvasSel).filter(id => isCanvasImageRefNode(CV.nodes.get(id)))
-          : [n.id];
-        createImagePlaceholderAndOpenPanel({ forceNew: true, ignoreSelectedNote: true, initialRefIds: ids, world: { x: n.x, y: n.y - 420 } });
-      },
-    });
-    items.push({ label: 'Save as Style', icon: 'spark', action: () => actionSaveAsStyle(n) });
-    items.push({ label: 'GNM 3D expressions…', icon: 'users', subtitle: 'Google GNM parametric face expression sheet (local 3D)', action: () => {
-      import('./gnm_studio.js').then(m => m.openGnmStudio({ boardCanvasId: n.canvas_id || defaultCanvasId() })).catch(e => toast(e.message || 'Could not open GNM Studio', true));
-    } });
-    if (S.tab === 'design' && S.designBoardCtx) {
-      items.push({ label: 'Push to Canon Bible…', icon: 'users', subtitle: 'Character sheet / face, Location plate, Prop image', action: () => {
-        import('./views_boards.js').then(m => m.openPushToBibleModalForNode({
-          imageUrl: (takeForNode(n) && takeForNode(n).asset_path) ? mediaUrl(takeForNode(n).asset_path) : (imageUrlForNode(n) || resolveImageSrc(n) || ''), title: n.title || 'Design image', defaultKind: S.designBoardCtx && S.designBoardCtx.kind,
-        })).catch(e => toast(e.message || 'Could not open push dialog', true));
-      } });
-    }
-    items.push({ divider: true });
-    items.push({ label: 'Add to storyboard', icon: 'board', action: () => openAddToStoryboardModal(n) });
-    items.push({ label: 'Add to Timeline', icon: 'film', action: () => addImageToTimeline(n) });
-    items.push({ label: 'Convert to 3D scene', icon: 'grid', subtitle: 'Block and shoot in local 3D Stage', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: n.scene_id || S.activeSceneId, canvasId: n.canvas_id, sourceNodeId: n.id, name: `${n.title || 'Image'} 3D`, x: n.x + n.w + 100, y: n.y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) });
-    items.push({ divider: true });
-  }
-
-  if (n.kind === 'text_note') {
-    items.push({ label: 'Generate Image', icon: 'image', action: () => openGenPanelFor(n.id, 'frame') });
-    items.push({ label: 'Edit & Merge', icon: 'layers', action: () => openEditMergeModal(n) });
-    items.push({ label: 'Generate Video', icon: 'video', action: () => openVideoPanelForNode(n.id).catch(err => toast(err.message || 'Could not open video panel', true)) });
-    items.push({ label: 'Link to existing generation…', icon: 'link', action: () => handleNodeAction('link-note', n, CV.domNodes.get(n.id)) });
-    items.push({
-      label: 'Download .txt', icon: 'download', action: () => {
-        import('./ui_ext.js').then(m => m.downloadTextFile(`${(n.title || 'note').replace(/\s+/g, '_')}.txt`, n.body || ''));
-      },
-    });
-  }
-
-  // Add to prompt of a selected note
   const otherNote = (() => {
     for (const id of S.canvasSel) {
       const sn = CV.nodes.get(id);
@@ -2780,7 +2890,7 @@ function openNodeContextMenu(x, y, n) {
     return null;
   })();
   if (otherNote && n.kind !== 'text_note' && n.kind !== 'section') {
-    items.push({ label: 'Add to prompt of selected note', icon: 'plus', subtitle: nodeDisplayTitle(otherNote).slice(0, 30), action: () => wireNoteToExistingPrompt(otherNote, n) });
+    shareKids.push({ label: 'Add to prompt of selected note', icon: 'plus', subtitle: nodeDisplayTitle(otherNote).slice(0, 30), action: () => wireNoteToExistingPrompt(otherNote, n) });
   }
   if (n.kind !== 'section') {
     const secChoices = Array.from(CV.nodes.values()).filter(s => s.kind === 'section' && s.canvas_id === n.canvas_id && s.id !== n.parent_id && !s.locked);
@@ -2788,10 +2898,8 @@ function openNodeContextMenu(x, y, n) {
       ...secChoices.map(s => ({ label: s.title || 'Section', icon: 'layers', action: () => runBatchAndSync(n.canvas_id, [{ op: 'reparent', id: n.id, node_ids: [n.id], parent_id: s.id }], { silentSkip: true }).then(() => toast(`Moved into "${s.title || 'Section'}"`)) })),
       ...(n.parent_id ? [{ label: 'Remove from section (move to root)', icon: 'x', action: () => runBatchAndSync(n.canvas_id, [{ op: 'reparent', id: n.id, node_ids: [n.id], parent_id: '' }], { silentSkip: true }) }] : []),
     ];
-    if (secKids.length) items.push({ label: 'Add to section', icon: 'layers', children: secKids });
+    if (secKids.length) shareKids.push({ label: 'Add to section', icon: 'layers', children: secKids });
   }
-
-  // Add to folder for image nodes and reference assets (backed by asset folders API)
   const isCoreImageNode = n.kind === 'gen_frame' || n.kind === 'gen_image' || n.kind === 'image_ref' || imageUrlForNode(n);
   const assetRow = (function () {
     if (CV.assetsById.has(n.ref_id)) return CV.assetsById.get(n.ref_id);
@@ -2799,7 +2907,7 @@ function openNodeContextMenu(x, y, n) {
     return null;
   })();
   if (isCoreImageNode) {
-    items.push({ label: 'Add to folder', icon: 'folder', children: folderMenuItemsForNode(n) });
+    shareKids.push({ label: 'Add to folder', icon: 'folder', children: folderMenuItemsForNode(n) });
   } else if (assetRow) {
     const folderKids = [
       ...CV.folders.map(fd => ({
@@ -2812,52 +2920,80 @@ function openNodeContextMenu(x, y, n) {
         try { await api(`/api/v1/assets/${encodeURIComponent(assetRow.id)}`, 'PATCH', { folder_id: '' }); toast('Removed from folder'); } catch (e) { toast(e.message, true); }
       } },
     ];
-    items.push({ label: 'Add to folder', icon: 'folder', children: folderKids });
+    shareKids.push({ label: 'Add to folder', icon: 'folder', children: folderKids });
   }
+  groups.push(...cleanMenuGroup('Share, Assets & Export', 'layers', shareKids));
 
+  // Card & Layout group
+  const cardKids = [
+    { label: 'Center on canvas', icon: 'compass', action: () => focusNodeById(n.id, true) },
+  ];
+  if (n.scene_id && (cvFilters().sceneMode !== 'active' || n.scene_id !== S.activeSceneId)) {
+    cardKids.push({
+      label: 'Open on its Scene Canvas', icon: 'canvas', subtitle: 'Switch to this node\'s scene',
+      action: async () => {
+        const f = cvFilters();
+        f.sceneMode = 'active'; f.query = '';
+        S.activeSceneId = n.scene_id;
+        await loadCanvasData({ quiet: true });
+        const fresh = CV.nodes.get(n.id) || n;
+        focusNodeById(fresh.id, true);
+        syncAll();
+      },
+    });
+  }
+  cardKids.push({
+    label: 'Locate generation', icon: 'search', subtitle: 'Highlight on canvas',
+    action: () => window.dispatchEvent(new CustomEvent('flick:locate-node', { detail: { nodeId: n.id, sceneId: n.scene_id, canvasId: n.canvas_id } })),
+  });
   if (n.kind === 'character_card') {
-    items.push({ label: 'Open character details', icon: 'users', action: () => openCharacterDetailModal(n.ref_id) });
-    items.push({ label: 'GNM 3D expressions for this character…', icon: 'spark', subtitle: 'Google GNM parametric facial expression sheet', action: () => {
-      import('./gnm_studio.js').then(m => m.openGnmStudio({ characterId: n.ref_id, characterName: n.title || '', boardCanvasId: n.canvas_id })).catch(e => toast(e.message || 'Could not open GNM Studio', true));
-    } });
+    cardKids.push({ label: 'Open character details', icon: 'users', action: () => openCharacterDetailModal(n.ref_id) });
   } else if (n.kind === 'location_card' || n.kind === 'prop_card') {
-    items.push({ label: n.kind === 'location_card' ? 'Open location in World & Cast' : 'Open prop in World & Cast', icon: 'users', action: () => openEntityForNode(n) });
+    cardKids.push({ label: n.kind === 'location_card' ? 'Open location in World & Cast' : 'Open prop in World & Cast', icon: 'users', action: () => openEntityForNode(n) });
   }
-
   if (n.kind === 'section') {
-    items.push({ label: 'Rename section', icon: 'edit', action: () => {
-      const el = CV.domNodes.get(n.id);
-      const ti = el && el.querySelector('[data-sec-title]');
-      if (ti) { ti.focus({ preventScroll: true }); ti.select(); }
-    } });
-    items.push({ label: isSectionCollapsed(n.id) ? 'Expand section' : 'Collapse section', icon: 'chevD', action: () => runBatchAndSync(n.canvas_id, [{ op: 'section_props', id: n.id, collapsed: isSectionCollapsed(n.id) ? 0 : 1 }], { silentSkip: true }) });
-    items.push({ label: 'Select contents', icon: 'layers', action: () => {
-      const s = new Set([n.id]);
-      for (const ch of CV.nodes.values()) if (ch.parent_id === n.id) s.add(ch.id);
-      S.canvasSel = s; syncAll();
-    } });
-    items.push({ label: 'Add nested section', icon: 'layers', action: async () => {
-      await createNodeOfKind('section', { x: n.x + 80, y: n.y + 90 }, { parentId: n.id, w: 420, h: 280, center: false });
-    } });
+    cardKids.push(
+      { label: 'Rename section', icon: 'edit', action: () => {
+        const el = CV.domNodes.get(n.id);
+        const ti = el && el.querySelector('[data-sec-title]');
+        if (ti) { ti.focus({ preventScroll: true }); ti.select(); }
+      } },
+      { label: isSectionCollapsed(n.id) ? 'Expand section' : 'Collapse section', icon: 'chevD', action: () => runBatchAndSync(n.canvas_id, [{ op: 'section_props', id: n.id, collapsed: isSectionCollapsed(n.id) ? 0 : 1 }], { silentSkip: true }) },
+      { label: 'Select contents', icon: 'layers', action: () => {
+        const s = new Set([n.id]);
+        for (const ch of CV.nodes.values()) if (ch.parent_id === n.id) s.add(ch.id);
+        S.canvasSel = s; syncAll();
+      } },
+      { label: 'Add nested section', icon: 'layers', action: async () => {
+        await createNodeOfKind('section', { x: n.x + 80, y: n.y + 90 }, { parentId: n.id, w: 420, h: 280, center: false });
+      } },
+    );
   }
-
-  items.push({ label: 'Color', icon: 'sun', children: colorSubmenuItems(targets) });
-  items.push({
-    label: n.locked ? 'Unlock' : 'Lock', icon: n.locked ? 'unlock' : 'lock', action: () => {
+  cardKids.push(
+    { divider: true },
+    { label: 'Color', icon: 'sun', children: colorSubmenuItems(targets) },
+    { label: n.locked ? 'Unlock' : 'Lock', icon: n.locked ? 'unlock' : 'lock', action: () => {
       const newL = targets.every(tn => tn.locked) ? 0 : 1;
       setLockForNodes(targets, newL);
-    },
-  });
-  items.push({ label: 'Duplicate', icon: 'plus', hint: 'Ctrl+D', action: () => duplicateNodes(targets.map(tn => tn.id)) });
-  items.push({ divider: true });
+    } },
+    { label: 'Duplicate', icon: 'plus', hint: 'Ctrl+D', action: () => duplicateNodes(targets.map(tn => tn.id)) },
+  );
+  groups.push(...cleanMenuGroup('Card & Layout', 'compass', cardKids));
 
   if (n.kind === 'section') {
-    items.push({ label: 'Delete section only (keep nodes)', icon: 'layers', danger: true, action: () => deleteSectionFrame(n.id, false) });
-    items.push({ label: 'Delete section and contents', icon: 'x', danger: true, action: () => deleteSectionFrame(n.id, true) });
+    bottomItems.push(
+      { label: 'Delete section only (keep nodes)', icon: 'layers', danger: true, action: () => deleteSectionFrame(n.id, false) },
+      { label: 'Delete section and contents', icon: 'x', danger: true, action: () => deleteSectionFrame(n.id, true) },
+    );
   } else {
-    items.push({ label: 'Remove from canvas', icon: 'x', danger: true, hint: 'Del', action: () => deleteNodes(idsOfTargets(targets)) });
+    bottomItems.push({ label: 'Remove from canvas', icon: 'x', danger: true, hint: 'Del', action: () => deleteNodes(idsOfTargets(targets)) });
   }
 
+  const items = [...quickItems];
+  if (quickItems.length && groups.length) items.push({ divider: true });
+  items.push(...groups);
+  if (groups.length) items.push({ divider: true });
+  items.push(...bottomItems);
   showExtMenu(x, y, items);
 }
 
@@ -2928,41 +3064,61 @@ function openWireContextMenu(x, y, edgeId) {
     label: ROLE_LABELS[r] || r, active: e.role === r,
     action: () => runBatchAndSync(e.canvas_id, [{ op: 'edge_del', id: e.id }, { op: 'edge_add', src_id: e.src_id, dst_id: e.dst_id, role: r, label: e.label || '' }], { silentSkip: true }).then(() => { CV.selectedEdgeId = ''; syncAll(); }),
   }));
+  const isEnhWire = (CV.nodes.get(e.src_id) && CV.nodes.get(e.src_id).kind === 'prompt_enh') || (CV.nodes.get(e.dst_id) && CV.nodes.get(e.dst_id).kind === 'prompt_enh');
   showExtMenu(x, y, [
-    { label: `Wire: ${ROLE_LABELS[e.role] || e.role}`, disabled: true },
+    { label: `Wire: ${isEnhWire ? 'Prompt chain' : (ROLE_LABELS[e.role] || e.role)}`, disabled: true },
     { label: 'Disconnect wire', icon: 'x', danger: true, action: () => deletePromptEdgeById(e.id) },
-    { label: 'Change role', icon: 'link', children: roleItems },
+    { label: 'Insert Enhancement', icon: 'spark', subtitle: isEnhWire || e.role === 'prompt' ? 'Drop a prompt enhancement node into this wire' : 'Insert prompt chain (wire becomes prompt role)', children: enhInsertMenuItems(e.id) },
+    ...(isEnhWire ? [] : [{ label: 'Change role', icon: 'link', children: roleItems }]),
     { label: 'Connector style', icon: 'link', children: wireStyleMenuItems() },
   ]);
 }
 
 function openCanvasContextMenu(x, y, wpt) {
-  const items = [
+  const addKids = [
     { label: 'Text Note', icon: 'type', hint: 'T', action: () => createNodeOfKind('text_note', { x: wpt.x + 150, y: wpt.y + 105 }, { center: true }) },
     { label: 'Text Label', icon: 'type', hint: 'Plain T', action: () => createNodeOfKind('text_label', wpt, { center: true }) },
     { label: 'Section', icon: 'layers', hint: 'S', action: () => createNodeOfKind('section', wpt) },
-    { label: 'Shot card…', icon: 'film', subtitle: 'Place a shot from any scene as a card', action: () => openShotCardPickerAt(wpt) },
-    ...(!S.designBoardCtx ? [{ label: 'Restore missing shot cards', icon: 'layers', subtitle: 'Add shot cards for scene shots missing from this canvas', action: () => restoreMissingShotCards() }] : []),
-    { divider: true },
-    { label: 'Upload files…', icon: 'image', subtitle: 'Image, video or audio', action: () => triggerUploadPicker() },
-    { label: 'Generate Image', icon: 'spark', action: () => createImagePlaceholderAndOpenPanel(S.designBoardCtx ? { world: { x: wpt.x, y: wpt.y - 120 }, canvasId: defaultCanvasId() } : { world: { x: wpt.x, y: wpt.y - 120 } }) },
+  ];
+  addKids.push(
+    { label: 'Enhancement Nodes (90)…', icon: 'spark', subtitle: 'Search all 90 prompt enhancement nodes', action: () => openEnhPickerModal({ mode: 'create', world: { x: wpt.x, y: wpt.y }, canvasId: defaultCanvasId() }) },
+    { label: 'Enhancement categories', icon: 'grid', subtitle: 'Browse 90 prompt nodes by group', children: enhCategoryMenuItemsForWorld({ x: wpt.x, y: wpt.y }, defaultCanvasId()) },
+  );
+  if (S.designBoardCtx) addKids.push({ label: 'Entity card (Bible node)', icon: 'users', action: () => openDesignEntityCardModal(S.designBoardCtx.kind) });
+
+  const genKids = [
     { label: '3-Panel Character Sheet…', icon: 'users', subtitle: 'Body & face refs · optional costume & props', action: () => {
       const sceneId = S.designBoardCtx && S.designBoardCtx.boardId ? `board:${S.designBoardCtx.boardId}` : (S.activeSceneId || '');
       import('./character_sheet_workflow.js').then(m => m.openThreePanelSheetModal({ sceneId, canvasId: defaultCanvasId() })).catch(e => toast(e.message || 'Could not open 3-panel sheet workflow', true));
     } },
     { label: 'Generate Video', icon: 'video', action: () => openVideoPromptModal(S.designBoardCtx ? { canvasId: defaultCanvasId(), sceneId: S.designBoardCtx.sceneKey || '', world: { x: wpt.x, y: wpt.y } } : { world: { x: wpt.x, y: wpt.y } }) },
     { label: 'New 3D Stage scene', icon: 'grid', subtitle: '3D blocking, cameras & motion takes', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: S.activeSceneId, canvasId: defaultCanvasId(), name: '3D Scene', x: wpt.x, y: wpt.y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) },
+    { label: 'Webcam performance capture…', icon: 'video', subtitle: 'Record or upload <15s dialogue segments for H3 ref2va', action: () => { const w = { x: wpt.x, y: wpt.y }; openPerfStudioFromCanvas({ world: w }); } },
   ];
-  if (S.designBoardCtx) items.splice(4, 0, { label: 'Entity card (Bible node)', icon: 'users', action: () => openDesignEntityCardModal(S.designBoardCtx.kind) });
-  if (CV.clipboard && CV.clipboard.nodes.length) items.push({ label: 'Paste copied nodes', icon: 'plus', action: () => pasteClipboardNodes(wpt) });
-  items.push({ divider: true });
-  items.push({ label: 'Tidy layout', icon: 'grid', action: () => runTidy(getPrefs().tidyMode, [], { fit: true }) });
-  items.push({ label: 'Select all', icon: 'layers', action: selectAllVisible });
-  items.push({ label: 'Canvas settings', icon: 'settings', action: () => toggleSettingsPopover(true, document.getElementById('cv-gear-btn')) });
+  const importKids = [
+    { label: 'Upload files…', icon: 'image', subtitle: 'Image, video or audio', action: () => triggerUploadPicker() },
+    { label: 'Insert asset by @…', icon: 'folder', hint: '@', subtitle: 'All library & generated assets with previews', action: () => import('./cv_at_picker.js').then(m => { m.initCanvasAtPicker(); m.openCanvasAtAssetPicker({ world: wpt, screenX: x, screenY: y }); }) },
+    { label: 'Shot card…', icon: 'film', subtitle: 'Place a shot from any scene as a card', action: () => openShotCardPickerAt(wpt) },
+    ...(!S.designBoardCtx ? [{ label: 'Restore missing shot cards', icon: 'layers', subtitle: 'Add shot cards for scene shots missing from this canvas', action: () => restoreMissingShotCards() }] : []),
+  ];
+  if (CV.clipboard && CV.clipboard.nodes.length) importKids.push({ label: 'Paste copied nodes', icon: 'plus', action: () => pasteClipboardNodes(wpt) });
+
+  const items = [
+    { label: 'Generate Image', icon: 'spark', action: () => createImagePlaceholderAndOpenPanel(S.designBoardCtx ? { world: { x: wpt.x, y: wpt.y - 120 }, canvasId: defaultCanvasId() } : { world: { x: wpt.x, y: wpt.y - 120 } }) },
+    { divider: true },
+    ...cleanMenuGroup('Add to canvas', 'plus', addKids, true),
+    ...cleanMenuGroup('Generate & 3D', 'spark', genKids, false),
+    ...cleanMenuGroup('Import & Shots', 'folder', importKids, false),
+    { divider: true },
+    { label: 'Tidy layout', icon: 'grid', action: () => runTidy(getPrefs().tidyMode, [], { fit: true }) },
+    { label: 'Select all', icon: 'layers', action: selectAllVisible },
+    { label: 'Canvas settings', icon: 'settings', action: () => toggleSettingsPopover(true, document.getElementById('cv-gear-btn')) },
+  ];
   showExtMenu(x, y, items);
 }
 
 function openRolePickerMenu(clientX, clientY, src, dst) {
+  if (src.kind === 'prompt_enh' || dst.kind === 'prompt_enh') { createWireBetween(src, dst, 'prompt'); return; }
   const roles = [];
   const pushR = (r, sub) => { if (!roles.some(x => x.r === r)) roles.push({ r, sub }); };
   if (src.kind === 'text_note') {
@@ -2997,13 +3153,15 @@ function openRolePickerMenu(clientX, clientY, src, dst) {
 async function createWireBetween(src, dst, role) {
   if (!src || !dst) return;
   if (src.id === dst.id) return;
+  const isEnhWire = src.kind === 'prompt_enh' || dst.kind === 'prompt_enh';
+  if (isEnhWire) role = 'prompt';
   if (src.canvas_id !== dst.canvas_id) {
     toast('Wires connect nodes on the same scene canvas — switch to Current scene to wire cross-scene cards', true, 4600);
     return;
   }
   try {
     await api(`/api/v1/canvases/${encodeURIComponent(src.canvas_id)}/edges`, 'POST', { src_id: src.id, dst_id: dst.id, role, label: '' });
-    toast(`Connected: ${ROLE_LABELS[role] || role}`);
+    toast(`Connected: ${isEnhWire ? 'Prompt chain' : (ROLE_LABELS[role] || role)}`);
     await loadCanvasData({ quiet: true });
     syncAll();
     if (isImagePanelOpen() && imagePanelAnchorId() === dst.id) syncImagePanelWiredRefs();
@@ -3289,15 +3447,16 @@ function openStagePromptModal(kind, sourceNode) {
   document.getElementById('cv-gen-go').onclick = async () => {
     const ta = document.getElementById('cv-gen-prompt');
     let prompt = (ta ? ta.value : '').trim();
-    if (!prompt) { toast('Write a prompt first', true); return; }
     const mSel = document.getElementById('cv-gen-model');
     const chosen = pickModel(kind, mSel.value);
-    const mi = modelInfo(chosen.model);
+    const mi = modelInfo(chosen.model) || (S.models || []).find(x => x && x.id === mSel.value) || null;
+    const promptlessWf = !!(mi && mi.wf_has_prompt === false);
+    if (!prompt && !promptlessWf) { toast('Write a prompt first', true); return; }
     if (mi && !mi.available) { toast('Model unavailable — pick a model with key configured', true); return; }
     const ratio = document.getElementById('cv-gen-ratio').value;
     const dims = ASPECT_DIMS[ratio] || [1280, 720];
 
-    if (kind !== 'video' && !modalRefined) {
+    if (kind !== 'video' && !modalRefined && !promptlessWf) {
       const goBtn = document.getElementById('cv-gen-go');
       if (goBtn) { goBtn.disabled = true; goBtn.textContent = 'Refining…'; }
       renderModalBar({ mode: 'refining', text: 'Refining prompt with AI…' });
@@ -3323,7 +3482,7 @@ function openStagePromptModal(kind, sourceNode) {
     if (!(await ensurePodTermsForModel(chosen.model))) return;
     closeModal();
     const t = sourceNode ? takeForNode(sourceNode) : null;
-    const isNote = sourceNode && sourceNode.kind === 'text_note';
+    const isNote = sourceNode && sourceNode.kind === 'text_note' && !promptlessWf;
     if (isNote) {
       try {
         const res = await api('/api/v1/text-nodes/generate', 'POST', {
@@ -3396,7 +3555,11 @@ function openCustomScenesModal() {
 // ---------------- Shell event delegation ----------------
 
 function nodeFromEvent(e) {
-  const el = e.target && e.target.closest ? e.target.closest('.cv-node') : null;
+  const t = e.target;
+  if (!t || !t.closest) return null;
+  const slot = t.closest('.cv-video-slot');
+  if (slot && slot.dataset.vidNode) return CV.nodes.get(slot.dataset.vidNode) || null;
+  const el = t.closest('.cv-node');
   return el ? (CV.nodes.get(el.dataset.nid) || null) : null;
 }
 
@@ -3432,14 +3595,18 @@ function openPlusMenu(btn) {
     { label: 'Text Note', icon: 'type', hint: 'T', action: () => createNodeOfKind('text_note', viewportCenterWorld()) },
     { label: 'Text Label', icon: 'type', hint: 'T plain', action: () => createNodeOfKind('text_label', viewportCenterWorld()) },
     { label: 'Generate Image', icon: 'image', hint: 'I', action: () => createImagePlaceholderAndOpenPanel() },
+    { label: 'Enhancement Node…', icon: 'spark', subtitle: '90 Nuke-style prompt chain nodes — search or browse', action: () => openEnhPickerModal({ mode: 'create', world: viewportCenterWorld(), canvasId: defaultCanvasId() }) },
+    { label: 'Enhancement categories', icon: 'grid', subtitle: 'Browse prompt enhancement nodes by group', children: enhCategoryMenuItemsForWorld(viewportCenterWorld(), defaultCanvasId()) },
     ...(S.designBoardCtx ? [{ label: 'Entity card (Bible node)', icon: 'users', subtitle: 'Character, Prop or Location card wired to canon', action: () => openDesignEntityCardModal(S.designBoardCtx.kind) }] : []),
     { label: 'Generate Video', icon: 'video', subtitle: 'Frame to Video & Omni Reference panel', action: () => openVideoPromptModal(S.designBoardCtx ? { canvasId: defaultCanvasId(), sceneId: S.designBoardCtx.sceneKey || '', world: viewportCenterWorld() } : {}) },
     { label: '3D Stage Scene', icon: 'grid', subtitle: 'Local 3D blocking, cameras & takes', action: () => createStageSceneOnCanvas({ projectId: S.projectId, sceneId: S.activeSceneId, canvasId: defaultCanvasId(), name: '3D Scene', x: viewportCenterWorld().x, y: viewportCenterWorld().y }).catch(e => toast(e.message || 'Could not create 3D scene', true)) },
-    { label: 'Import ComfyUI workflow…', icon: 'layers', subtitle: 'Custom Pod video workflow from ComfyUI JSON', action: () => openImportWorkflowFromCanvas() },
+    { label: 'Import ComfyUI workflow…', icon: 'layers', subtitle: 'Custom ComfyUI image or video workflow on RunPod pod', action: () => openImportWorkflowFromCanvas() },
     { label: 'Generate Emotion', icon: 'spark', subtitle: 'Performance / emotion reference video', action: () => openEmotionFromCanvas(viewportCenterWorld()) },
+    { label: 'Webcam performance…', icon: 'video', subtitle: 'Record acting or dialogue (<15s segments) → H3 ref2va', action: () => openPerfStudioFromCanvas({ world: viewportCenterWorld() }) },
     { label: 'Section', icon: SVG_SECTION, hint: 'S', action: () => createNodeOfKind('section', viewportCenterWorld()) },
     { label: 'Shot card…', icon: 'film', subtitle: 'Pick a shot from any scene', action: () => openShotCardPickerAt(viewportCenterWorld()) },
     { divider: true },
+    { label: 'Quick import asset (@)', icon: 'folder', hint: '@', subtitle: 'Search all library & generated assets with previews — click to place', action: () => import('./cv_at_picker.js').then(m => { m.initCanvasAtPicker(); m.openCanvasAtAssetPicker({}); }) },
     { label: 'Assets', icon: 'folder', action: () => { const b = document.getElementById('cv-assets-btn'); if (b) b.click(); } },
     { label: 'Tidy layout', icon: 'grid', action: () => runTidy(getPrefs().tidyMode, [], { fit: true }) },
     { label: 'Canvas settings', icon: 'settings', action: () => toggleSettingsPopover(true, document.getElementById('cv-gear-btn')) },
@@ -3541,6 +3708,11 @@ function bindFilterBarEvents(shell) {
     } else if (t.id === 'cv-design-add-entity') { openDesignEntityCardModal(S.designBoardCtx && S.designBoardCtx.kind); }
     else if (t.id === 'cv-design-sketch-btn') { openDesignSketchModal(); }
     else if (t.id === 'cv-design-sb-import-btn') { triggerDesignStoryboarderPicker(); }
+    else if (t.id === 'cv-insp-at-btn') { import('./views_inspirations.js').then(m => m.openInspirationPicker({})).catch(e => toast(e.message || 'Could not open search', true)); }
+    else if (t.id === 'cv-insp-import-btn') { import('./views_inspirations.js').then(m => m.openInspirationUrlImportModal()).catch(e => toast(e.message || 'Could not open URL import', true)); }
+    else if (t.id === 'cv-insp-upload-btn') { import('./views_inspirations.js').then(m => m.triggerInspirationUpload()).catch(e => toast(e.message || 'Could not open upload', true)); }
+    else if (t.id === 'cv-insp-new-board-btn') { import('./views_inspirations.js').then(m => m.openNewInspirationBoardModal()).catch(e => toast(e.message || 'Could not create board', true)); }
+    else if (t.id === 'cv-insp-browser-btn') { import('./views_inspirations.js').then(m => m.toggleInspirationBrowser()).catch(e => toast(e.message || 'Could not toggle browser', true)); }
     else if (t.id === 'cv-sc-prev') { await stepCanvasScene(-1); }
     else if (t.id === 'cv-sc-next') { await stepCanvasScene(1); }
     else if (t.id === 'cv-jump-story') {
@@ -3566,7 +3738,9 @@ function bindFilterBarEvents(shell) {
     if (!t || !t.id) return;
     const f = cvFilters();
     if (t.id === 'cv-design-board-sel') {
-      if (t.value) import('./views_boards.js').then(m => m.openBoardById(t.value)).catch(() => {});
+      if (!t.value) return;
+      if (S.tab === 'inspirations') import('./views_inspirations.js').then(m => m.switchInspirationBoard(t.value)).catch(() => {});
+      else import('./views_boards.js').then(m => m.openBoardById(t.value)).catch(() => {});
     } else if (t.id === 'cv-scene-jump-sel') {
       if (t.value) await jumpCanvasToScene(t.value);
     } else if (t.id === 'cv-f-act') {
@@ -3799,6 +3973,7 @@ function bindShellEvents(shell) {
     if (t.closest('button, input, select, textarea, [data-stop-drag], .cv-flick-rail, .cv-filter-bar, #cv-inspector')) return;
     const n = nodeFromEvent(e);
     if (n) {
+      if (n.kind === 'prompt_enh') { openEnhSettingsModal(n.id); return; }
       if (n.kind === 'shot_card') { openTakesModal(n.ref_id); return; }
       if (n.kind === 'stage_scene') { openStageSceneEditor(n.ref_id); return; }
       if (n.kind === 'character_card') { openCharacterDetailModal(n.ref_id); return; }
@@ -3841,6 +4016,7 @@ function bindShellEvents(shell) {
     if (t.closest('#cv-inspector, #cv-settings-pop')) return;
     if (t.closest('#cv-genpanel, #cv-imgpanel') && !(e.ctrlKey || e.metaKey)) return;
     if (t.closest('.exm-pop')) return;
+    if (t.closest('.pe-scroll, .pe-modal-scroll')) return;
     e.preventDefault();
     const r = shell.getBoundingClientRect();
     const mx = e.clientX - r.left, my = e.clientY - r.top;
@@ -4387,6 +4563,7 @@ function isTypingTarget(t) {
 function onGlobalKeyDown(e) {
   if (!isCanvasSurfaceTab()) return;
   if (document.getElementById('flk-stage3d-overlay')) return;
+  if (document.getElementById('flk-perf-studio-overlay')) return;
   const shell = document.getElementById('canvas-shell');
   if (!shell) return;
   if (document.querySelector('.modal-backdrop')) return;
@@ -4407,7 +4584,9 @@ function onGlobalKeyDown(e) {
   }
 
   if (e.repeat) return;
-  const inInput = isTypingTarget(e.target) || isInputFocused();
+  const activeEl = document.activeElement;
+  const inVideoCtl = el => !!(el && el.closest && el.closest('.cv-video-slot') && !(el.tagName === 'INPUT' && !['range', 'button', 'checkbox', 'radio'].includes(String(el.type || '').toLowerCase())));
+  const inInput = (isTypingTarget(e.target) || isInputFocused()) && !inVideoCtl(e.target) && !inVideoCtl(activeEl);
   const mod = e.ctrlKey || e.metaKey;
 
   if (mod) {
@@ -4429,6 +4608,10 @@ function onGlobalKeyDown(e) {
   const k = e.key;
   const lk = k.toLowerCase();
 
+  if (lk === 'd') {
+    const selEnh = Array.from(S.canvasSel).map(id => CV.nodes.get(id)).filter(n => n && n.kind === 'prompt_enh');
+    if (selEnh.length) { e.preventDefault(); toggleEnhBypassForNodes(selEnh.map(n => n.id)); return; }
+  }
   if (lk === 'v') { setTool('select'); }
   else if (lk === 'h') { setTool('hand'); }
   else if (lk === 'n' || lk === 't') { e.preventDefault(); createNodeOfKind('text_note', viewportCenterWorld()); }
@@ -4544,7 +4727,9 @@ function pasteClipboardNodes(dropWorld) {
 function onGlobalPaste(e) {
   if (!isCanvasSurfaceTab()) return;
   if (document.getElementById('flk-stage3d-overlay')) return;
+  if (document.getElementById('flk-perf-studio-overlay')) return;
   if (isInputFocused() || document.querySelector('.modal-backdrop')) return;
+  if (shouldIgnoreCanvasPaste()) { e.preventDefault(); e.stopImmediatePropagation(); return; }
   const shell = document.getElementById('canvas-shell');
   if (!shell) return;
   const cd = e.clipboardData;
@@ -4679,6 +4864,13 @@ function bindGlobalListenersOnce() {
   CV.hooks.onNoteTyped = () => { if (CV.genPanel.open) syncGenPanel(); };
   CV.hooks.syncInspector = () => renderInspector({ force: false });
 
+  initPromptEnhHooks({
+    deleteNodes: ids => deleteNodes(ids),
+    loadCanvasData: opts => loadCanvasData(opts || { quiet: true }),
+    syncAll: () => syncAll(),
+    findSectionAtPoint: (wx, wy, ex, unl, cid) => findSectionAtPoint(wx, wy, ex, unl, cid),
+  });
+
   CV.actions = {
     createNoteAtCenter: () => createNodeOfKind('text_note', viewportCenterWorld()),
     selectAll: selectAllVisible,
@@ -4724,6 +4916,14 @@ function bindGlobalListenersOnce() {
     await loadCanvasData({ quiet: true }).catch(() => {});
     syncAll();
   });
+  window.addEventListener('flick:enh-changed', () => {
+    if (!isCanvasSurfaceTab() || !document.getElementById('cv-world')) return;
+    syncNodesDom(); requestCanvasDraw();
+  });
+  window.addEventListener('flick:enh-preview-updated', () => {
+    if (!isCanvasSurfaceTab() || !document.getElementById('cv-world')) return;
+    refreshEnhCardsDom(); requestCanvasDraw();
+  });
   window.addEventListener('flick-canvas-redraw', () => {
     if (!isCanvasSurfaceTab()) return;
     if (!document.getElementById('canvas-shell')) return;
@@ -4763,3 +4963,4 @@ function bindGlobalListenersOnce() {
 
 // Ensure hooks are installed even before first render (e.g. early custom events)
 bindGlobalListenersOnce();
+import('./cv_at_picker.js').then(m => m.initCanvasAtPicker()).catch(() => {});

@@ -664,11 +664,17 @@ test "PodWorkflow extra_params token validation and template token validation" {
     assert tok_caught
 }
 
-test "PodWorkflow input validation enforces bound image refs and 32 cap" {
+test "PodWorkflow input validation enforces required image refs and 32 cap" {
     let opt_img = pwft_row("w_opt_img", "{}", r#"{"image_slots":[{"token":"img_0","bound":true,"required":false,"default_value":"a.png"}]}"#, "[]", "{}")
     validate_pod_workflow_inputs(opt_img, 1, 0, 0)?
+    validate_pod_workflow_inputs(opt_img, 0, 0, 0)?
+    assert pod_workflow_min_images(opt_img) == 0
+
+    let req_opt_mix = pwft_row("w_req_mix", "{}", r#"{"image_slots":[{"token":"img_0","bound":true,"required":true,"default_value":"a.png"},{"token":"img_1","bound":true,"required":false,"default_value":"b.png"}]}"#, "[]", "{}")
+    assert pod_workflow_min_images(req_opt_mix) == 1
+    validate_pod_workflow_inputs(req_opt_mix, 1, 0, 0)?
     let miss = try {
-        validate_pod_workflow_inputs(opt_img, 0, 0, 0)?
+        validate_pod_workflow_inputs(req_opt_mix, 0, 0, 0)?
         false
     } catch {
         e => e.status == 400u16 && e.code == "workflow_input_missing"
@@ -685,4 +691,114 @@ test "PodWorkflow input validation enforces bound image refs and 32 cap" {
     }
     assert cap_caught
     validate_pod_workflow_inputs(w_wide, 32, 0, 0)?
+}
+
+test "PodWorkflow blank fallback fills only unfilled slots in array order" {
+    let tpl = r#"{
+        "10":{"class_type":"LoadImage","inputs":{"image":"__FLK_STR_face_tok__"}},
+        "11":{"class_type":"LoadImage","inputs":{"image":"__FLK_STR_style_tok__"}},
+        "12":{"class_type":"LoadImage","inputs":{"image":"__FLK_STR_pose_tok__"}}
+    }"#
+    let bindings = r#"{
+        "image_slots":[
+            {"node_id":"10","input_key":"image","token":"face_tok","bound":true,"required":true,"default_value":"orig_face.png"},
+            {"node_id":"11","input_key":"image","token":"style_tok","bound":true,"required":false,"default_value":"orig_style.png"},
+            {"node_id":"12","input_key":"image","token":"pose_tok","bound":true,"required":false,"default_value":"orig_pose.png"}
+        ]
+    }"#
+    let w = pwft_row("w_blank", tpl, bindings, "[]", "{}")
+    let one_img: Vec<str> = ["uploaded_face.jpg"].to_vec()
+    let es: Vec<str> = Vec.new()
+    let g = build_pod_workflow_graph_blank(w, "p", "", 5, 512, 512, 1, one_img.view_of(), es.view_of(), es.view_of(), "{}", false, "", "flicklong/blank_64.jpg")?
+    assert g.contains(r#""image":"uploaded_face.jpg""#)
+    assert g.contains(r#""image":"flicklong/blank_64.jpg""#)
+    assert !g.contains("orig_style.png") && !g.contains("orig_pose.png")
+
+    let legacy = build_pod_workflow_graph(w, "p", "", 5, 512, 512, 1, one_img.view_of(), es.view_of(), es.view_of(), "{}", false, "")?
+    assert legacy.contains("orig_style.png")
+
+    let w_re = w.clone()
+    w_re.graph_template = r#"{
+        "11":{"class_type":"LoadImage","inputs":{"image":"__FLK_STR_style_tok__"}},
+        "10":{"class_type":"LoadImage","inputs":{"image":"__FLK_STR_face_tok__"}}
+    }"#
+    w_re.bindings_json = r#"{"image_slots":[
+        {"node_id":"11","input_key":"image","token":"style_tok","bound":true,"required":false,"default_value":"orig_style.png"},
+        {"node_id":"10","input_key":"image","token":"face_tok","bound":true,"required":true,"default_value":"orig_face.png"}
+    ]}"#
+    validate_pod_workflow_inputs(w_re, 1, 0, 0)?
+    assert pod_workflow_min_images(w_re) == 1
+    let first_img: Vec<str> = ["first_ref.jpg"].to_vec()
+    let g_re = build_pod_workflow_graph_blank(w_re, "p", "", 5, 512, 512, 1, first_img.view_of(), es.view_of(), es.view_of(), "{}", false, "", "flicklong/blank.jpg")?
+    assert g_re.contains(r#""11":{"class_type":"LoadImage","inputs":{"image":"first_ref.jpg"}}"#)
+    assert g_re.contains(r#""10":{"class_type":"LoadImage","inputs":{"image":"flicklong/blank.jpg"}}"#)
+}
+
+test "PodWorkflow plan skips gitless packs allows branch refs and carries civitai token" {
+    let graph = r#"{"1":{"class_type":"CustomNodeA","inputs":{}}}"#
+    let packs = r#"[
+        {"id":"NoGit","dir":"NoGit","git":"","classes":["CustomNodeA"]},
+        {"id":"MainPack","dir":"MainPack","git":"https://github.com/acme/MainPack.git","commit":"main"},
+        {"id":"TagPack","dir":"TagPack","git":"https://github.com/acme/TagPack.git","commit":"v1.2.0"},
+        {"id":"BadCommit","dir":"BadCommit","git":"https://github.com/acme/BadCommit.git","commit":"bad commit space"}
+    ]"#
+    let w = pwft_row("w_pk", graph, "{}", "[]", "{}")
+    w.node_packs_json = packs
+    let plan = pcv_wf_plan(w, "{}", "hf_x")
+    assert plan.unresolved.len() == 1
+    assert plan.unresolved[0].contains("BadCommit")
+    assert !plan.body.contains("NoGit")
+    assert plan.body.contains("MainPack") && plan.body.contains("\"commit\":\"main\"")
+    assert plan.body.contains("\"commit\":\"v1.2.0\"")
+    assert plan.body.contains("\"check_classes\":[\"CustomNodeA\"]")
+
+    let plan_c = pcv_wf_plan_with_civitai(w, "{}", "hf_x", "cv_secret")
+    assert plan_c.body.contains("\"civitai\":\"cv_secret\"")
+    assert pcv_valid_commit("main") && pcv_valid_commit("v1.2.0") && pcv_valid_commit("e889a1b2c3")
+    assert !pcv_valid_commit("has space") && !pcv_valid_commit("../escape") && !pcv_valid_commit("-dash")
+}
+
+test "PodWorkflow catalog flags min refs avg runtime and subfolder model url" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let tpl1 = r#"{"1":{"class_type":"LoadImage","inputs":{"image":"__FLK_STR_img_0__"}},"2":{"class_type":"KSampler","inputs":{"seed":"__FLK_NUM_seed__","width":"__FLK_NUM_width__"}}}"#
+        let b1 = r#"{"image_slots":[{"node_id":"1","input_key":"image","token":"img_0","bound":true,"required":false}],"prompt_nodes":[]}"#
+        let r1 = pwft_row("pw_a", tpl1, b1, "[]", "{}")
+        r1.models_json = r#"[{"name":"sub_dir/flux_test.safetensors","folder":"checkpoints","category":"checkpoints","url":"https://huggingface.co/org/repo/resolve/main/flux_test.safetensors","auto_download":true}]"#
+        insert_pod_workflow_row(r1)?
+
+        let tpl2 = r#"{"1":{"class_type":"SaveImage","inputs":{"images":["9",0]}}}"#
+        let r2 = pwft_row("pw_b", tpl2, r#"{"prompt_nodes":[],"image_slots":[]}"#, "[]", "{}")
+        insert_pod_workflow_row(r2)?
+
+        put_kv("wf_avg_gpu_podwf_pw_b", "120000")?
+        let cat = models_catalog()?
+        let ma = ModelInfoView { id: "missing_a", label: "", provider: "", kind: "", est_cost_cents: 0, max_identity_refs: -1, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: false, available: false, note: "" }
+        let mb = ModelInfoView { id: "missing_b", label: "", provider: "", kind: "", est_cost_cents: 0, max_identity_refs: -1, supports_start_frame: false, supports_end_frame: false, supports_negative: false, supports_seed: true, available: false, note: "" }
+        for m in cat {
+            if m.id == "podwf_pw_a" { ma = m.clone() }
+            if m.id == "podwf_pw_b" { mb = m.clone() }
+        }
+        assert ma.max_identity_refs == 1 && ma.wf_min_image_refs == 0
+        assert ma.supports_seed && ma.wf_size_bound
+
+        assert !mb.supports_seed && !mb.wf_size_bound
+        assert mb.est_job_gpu_seconds == 120
+
+        let plan = pcv_wf_plan(r1, "{}", "")
+        assert plan.unresolved.is_empty() && plan.models_count == 1
+        assert plan.body.contains(r#""folder":"checkpoints/sub_dir""#) && plan.body.contains(r#""match":"flux_test.safetensors""#)
+
+        let r1_db = pwf_get_row_or_404("pw_a")?
+        let r_url = pwf_resolve_model(r1_db, PwfResolveBody { mode: "url", filename: "sub/new_model.safetensors", url: "https://huggingface.co/org/repo/resolve/main/new_model.safetensors", folder: "checkpoints", sha256: "", size: 123 })?
+        assert r_url.models_json.contains(r#""folder":"checkpoints/sub""#) && r_url.models_json.contains(r#""match":"new_model.safetensors""#)
+
+        let bad_rel = try {
+            let _ = pwf_resolve_model(r1_db, PwfResolveBody { mode: "url", filename: "../evil.safetensors", url: "https://huggingface.co/x/y.safetensors", folder: "checkpoints", sha256: "", size: 1 })?
+            false
+        } catch {
+            e => e.status == 400u16 && e.code == "bad_model_path"
+        }
+        assert bad_rel
+    }
 }

@@ -749,6 +749,10 @@ pub fn pod_workflow_caps(w: PodWorkflowRow) -> PodWfCaps {
     }
 }
 
+pub fn pod_workflow_min_images(w: PodWorkflowRow) -> i64 {
+    pwf_required_count(w.bindings_json, "image_slots", "needs_image", "img_")
+}
+
 pub fn validate_pod_workflow_inputs(w: PodWorkflowRow, img_count: i64, vid_count: i64, aud_count: i64) -> () fails { ApiError } {
     let caps = pod_workflow_caps(w)
     let bound_img = pwf_bound_count(w.bindings_json, "image_slots", "img_")
@@ -760,9 +764,7 @@ pub fn validate_pod_workflow_inputs(w: PodWorkflowRow, img_count: i64, vid_count
     if img_count < 0 || vid_count < 0 || aud_count < 0 {
         fail api_err(400, "workflow_input_missing", "Reference counts for workflow '${w.name}' cannot be negative")
     }
-    let req_img = pwf_required_count(w.bindings_json, "image_slots", "needs_image", "img_")
-    let min_img_base = if bound_img > 0 || caps.needs_image { 1 } else { 0 }
-    let min_img = if req_img > min_img_base { req_img } else { min_img_base }
+    let min_img = pod_workflow_min_images(w)
     let req_vid = pwf_required_count(w.bindings_json, "video_slots", "needs_video", "vid_")
     let req_aud = pwf_required_count(w.bindings_json, "audio_slots", "needs_audio", "aud_")
     if img_count < min_img {
@@ -913,7 +915,11 @@ pub fn render_pod_workflow_template(template: str, str_keys: [str], str_vals: [s
     out
 }
 
-pub fn build_pod_workflow_graph(w: PodWorkflowRow, prompt: str, negative: str, seed: i64, width: i64, height: i64, length: i64, img_names: [str], vid_names: [str], aud_names: [str], param_overrides_json: str, generate_audio: bool, mention_map_json: str) -> str fails { ApiError } {
+priv fn build_pod_workflow_graph(w: PodWorkflowRow, prompt: str, negative: str, seed: i64, width: i64, height: i64, length: i64, img_names: [str], vid_names: [str], aud_names: [str], param_overrides_json: str, generate_audio: bool, mention_map_json: str) -> str fails { ApiError } {
+    build_pod_workflow_graph_blank(w, prompt, negative, seed, width, height, length, img_names, vid_names, aud_names, param_overrides_json, generate_audio, mention_map_json, "")?
+}
+
+priv fn build_pod_workflow_graph_blank(w: PodWorkflowRow, prompt: str, negative: str, seed: i64, width: i64, height: i64, length: i64, img_names: [str], vid_names: [str], aud_names: [str], param_overrides_json: str, generate_audio: bool, mention_map_json: str, blank_img_name: str) -> str fails { ApiError } {
     let caps = pod_workflow_caps(w)
     let aliases = pwf_aliases_map(w.filename_aliases_json)
     let tpl = w.graph_template.clone()
@@ -943,7 +949,7 @@ pub fn build_pod_workflow_graph(w: PodWorkflowRow, prompt: str, negative: str, s
     let img_slots = pwf_bound_slots(w.bindings_json, "image_slots", "img_")
     for i in 0..img_slots.len() {
         let s = img_slots[i]
-        let raw_name = if i < img_names.len() { img_names[i].clone() } else { s.default_value.clone() }
+        let raw_name = if i < img_names.len() { img_names[i].clone() } else if !blank_img_name.is_empty() { blank_img_name.clone() } else { s.default_value.clone() }
         str_keys.push(s.token.clone())
         str_vals.push(pwf_alias_for(aliases, raw_name))
     }
@@ -1218,11 +1224,17 @@ priv fn pwf_get_row_or_404(id: str) -> PodWorkflowRow needs { sql.Db } fails { A
 }
 
 priv fn pwf_safe_filename(filename: str, allow_subdirs: bool) -> () fails { ApiError } {
-    if filename.trim().is_empty() || filename.contains("..") || filename.contains("\\") || filename.starts_with("/") {
-        fail api_err(400, "bad_model_path", "Model filename must be non-empty and must not contain '..' or leading slashes")
+    let f = filename.trim()
+    if f.is_empty() || f.contains("..") || f.contains("\\") || f.starts_with("/") || f.ends_with("/") {
+        fail api_err(400, "bad_model_path", "Model filename must be non-empty and must not contain '..' or leading/trailing slashes")
     }
-    if !allow_subdirs && filename.contains("/") {
+    if !allow_subdirs && f.contains("/") {
         fail api_err(400, "bad_model_path", "Model filename must not contain '/'")
+    }
+    for seg in f.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail api_err(400, "bad_model_path", "Model path contains an empty or '.' segment")
+        }
     }
 }
 
@@ -1231,7 +1243,8 @@ priv fn pwf_checksum(s: str) -> str {
 }
 
 priv fn pwf_resolve_model(w: PodWorkflowRow, b: PwfResolveBody) -> PodWorkflowRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
-    pwf_safe_filename(b.filename, b.mode != "url")?
+    pwf_safe_filename(b.filename, true)?
+    let fn_clean = b.filename.trim()
     let row = w.clone()
     if b.mode == "alias" {
         let target_clean = b.target.trim()
@@ -1243,7 +1256,7 @@ priv fn pwf_resolve_model(w: PodWorkflowRow, b: PwfResolveBody) -> PodWorkflowRo
             fail api_err(400, "bad_model_path", "Alias target must be a .safetensors or .gguf model file (pickle formats rejected)")
         }
         let m = pwf_aliases_map(row.filename_aliases_json)
-        m.insert(b.filename.clone(), target_clean.clone())
+        m.insert(fn_clean, target_clean.clone())
         row.filename_aliases_json = jenc(m)
     } else if b.mode == "url" {
         let u = b.url.trim()
@@ -1252,25 +1265,29 @@ priv fn pwf_resolve_model(w: PodWorkflowRow, b: PwfResolveBody) -> PodWorkflowRo
             fail api_err(400, "bad_model_url", "Model URL must use https:// (http://127.0.0.1 or localhost allowed for tests)")
         }
         let models = pwf_models_list(row.models_json)
-        let folder = if !b.folder.trim().is_empty() {
+        let folder_raw = if !b.folder.trim().is_empty() {
             b.folder.trim()
         } else {
             let inferred = ""
             for m in models {
-                if (m.match_name == b.filename || m.name == b.filename) && !m.folder.is_empty() {
+                if (m.match_name == fn_clean || m.name == fn_clean) && !m.folder.is_empty() {
                     inferred = m.folder.clone()
                     break
                 }
             }
             if inferred.is_empty() { "diffusion_models" } else { inferred }
         }
-        if folder.contains("..") || folder.starts_with("/") || folder.contains("\\") {
+        if folder_raw.contains("..") || folder_raw.starts_with("/") || folder_raw.contains("\\") {
             fail api_err(400, "bad_model_path", "Model folder must be a relative folder under models/")
         }
+        let (dl_folder, bare_name) = pcv_model_dl_target(folder_raw, pcv_rel_model_path(fn_clean))
+        if !bare_name.ends_with(".safetensors") && !bare_name.ends_with(".gguf") {
+            fail api_err(400, "bad_model_path", "Model download file must end with .safetensors or .gguf")
+        }
         let entry = PwfModelEntry {
-            match_name: b.filename.clone(),
-            name: b.filename.clone(),
-            folder: folder.clone(),
+            match_name: bare_name.clone(),
+            name: bare_name.clone(),
+            folder: dl_folder.clone(),
             category: "",
             url: u.clone(),
             size: .Some(b.size),
@@ -1283,7 +1300,7 @@ priv fn pwf_resolve_model(w: PodWorkflowRow, b: PwfResolveBody) -> PodWorkflowRo
         let next_models: Vec<PwfModelEntry> = Vec.new()
         let replaced = false
         for m in models {
-            if m.match_name == b.filename || m.name == b.filename {
+            if m.match_name == fn_clean || m.name == fn_clean {
                 if !replaced {
                     next_models.push(entry.clone())
                     replaced = true

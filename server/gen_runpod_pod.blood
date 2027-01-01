@@ -62,6 +62,8 @@ pub fn get_pod_cloud_row() -> PodCloudRow needs { sql.Db } fails { ApiError } {
 pub fn pod_est_cost_micros(model: str, width: i64, height: i64, duration_ms: i64) -> i64 {
     let base_seconds: i64 = if model == "h3-pod-image" || model == "h3-pod-still" {
         60
+    } else if model.starts_with("podwf_") {
+        60
     } else if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "h3-pod-ref-video" {
         let dur_s = core.clamp_i64(if duration_ms > 0 { duration_ms / 1000 } else { 5 }, 4, 15)
         let b0 = core.clamp_i64(dur_s * 18, 45, 300)
@@ -2171,7 +2173,7 @@ priv fn pcv_prep_video_input(gate_url: str, token: str, src_disk: str, tag: str,
     let safe = pcv_safe_tag(tag)
     let out_disk = "data/media/ref_media/${safe}.mp4"
     let vf = if h3_trim { "fps=24,scale='min(1280,iw)':-2" } else { "fps=24,scale='min(1920,iw)':-2" }
-    let t_cap = ms_to_secs_str(cap_ms + 500)
+    let t_cap = if h3_trim { ms_to_secs_str((n_frames * 1000) / 24) } else { ms_to_secs_str(cap_ms + 500) }
     let args: Vec<str> = Vec.new()
     for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", src_disk.clone(), "-t", t_cap.clone(), "-map", "0:v:0"] { args.push(a.clone()) }
     if sp.has_audio {
@@ -2487,6 +2489,7 @@ priv struct PcvWfPrepareBody {
     pub models: Vec<PcvWfPrepModel>,
     pub hf: str,
     pub check_classes: Vec<str>,
+    pub civitai: str = "",
 }
 
 @derive(std.Json)
@@ -2588,10 +2591,10 @@ priv fn pcv_pack_dir_from_url(url: str) -> str {
 
 priv fn pcv_valid_commit(c: str) -> bool {
     if c.is_empty() { return true }
-    if c.len() < 7 || c.len() > 64 { return false }
+    if c.len() > 100 || c.contains("..") || c.starts_with("-") || c.contains("//") { return false }
     for i in 0..c.len() {
         let b = c.byte(i)
-        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (i > 0 && (b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8))
         if !ok { return false }
     }
     true
@@ -2617,6 +2620,10 @@ priv fn pcv_model_dl_target(folder_eff: str, raw_clean: str) -> (str, str) {
 }
 
 priv fn pcv_wf_plan(w: PodWorkflowRow, files_json: str, hf_token: str) -> PcvWfPlan {
+    pcv_wf_plan_with_civitai(w, files_json, hf_token, "")
+}
+
+priv fn pcv_wf_plan_with_civitai(w: PodWorkflowRow, files_json: str, hf_token: str, civitai_token: str) -> PcvWfPlan {
     let entries: Vec<PcvWfModelEntry> = if w.models_json.trim().is_empty() { Vec.new() } else { std.json.decode<Vec<PcvWfModelEntry>>(w.models_json) catch { _ => Vec.new() } }
     let files_map: Map<str, i64> = std.json.decode<Map<str, i64>>(files_json) catch { _ => Map.new<str, i64>() }
     let unresolved: Vec<str> = Vec.new()
@@ -2682,28 +2689,14 @@ priv fn pcv_wf_plan(w: PodWorkflowRow, files_json: str, hf_token: str) -> PcvWfP
                     unresolved.push("Invalid node pack dir '${pc_snip(dir, 120)}' — expected a safe folder name without slashes")
                     continue
                 }
+                if git.is_empty() { continue }
                 let commit = ec.str_or("commit", "") catch { _ => "" }
                 if !pcv_valid_commit(commit.trim()) {
-                    unresolved.push("Invalid pack commit for ${dir} — expected a 7-64 hex SHA or empty")
+                    unresolved.push("Invalid pack commit for ${dir} — expected a hex SHA, branch/tag ref or empty")
                     continue
                 }
-                if git.is_empty() || !git.starts_with("https://") {
-                    let classes_cur = ec.get_field("classes") catch { _ => .None }
-                    let cls_list: Vec<str> = Vec.new()
-                    match classes_cur {
-                        .Some(cc) => {
-                            let ccc = cc
-                            while true {
-                                let ce = ccc.next_elem() catch { _ => .None }
-                                let .Some(one) = ce else { break }
-                                let cs = one.as_str() catch { _ => "" }
-                                if !cs.is_empty() && !cls_list.contains(cs.clone()) { cls_list.push(cs) }
-                            }
-                        },
-                        .None => (),
-                    }
-                    let label = if cls_list.is_empty() { dir.clone() } else { "${dir} (unknown node classes ${std.text.join(cls_list, ", ")})" }
-                    unresolved.push("Missing git URL for pack ${label} — set a custom git pack URL or install on pod")
+                if !git.starts_with("https://") {
+                    unresolved.push("Invalid pack git URL for ${dir} — use an https:// repository URL")
                     continue
                 }
                 if !seen_dirs.contains(dir) {
@@ -2723,6 +2716,7 @@ priv fn pcv_wf_plan(w: PodWorkflowRow, files_json: str, hf_token: str) -> PcvWfP
         packs: pack_objs,
         models: models_body,
         hf: hf_token.clone(),
+        civitai: civitai_token.clone(),
         check_classes: check_classes,
     })
     PcvWfPlan { unresolved, body, packs_present: packs_present_v, models_count: models_count_v, pending_models: pending_models }
@@ -2797,8 +2791,8 @@ priv fn pcv_podwf_prepare_ready(g: GenRow, w: PodWorkflowRow, plan: PcvWfPlan, g
             return false
         }
         if !fresh_files.is_empty() {
-            let hf_t = load_gen_keys()?.hf_token
-            let pf = pcv_wf_plan(w, fresh_files, hf_t)
+            let gk_r = load_gen_keys()?
+            let pf = pcv_wf_plan_with_civitai(w, fresh_files, gk_r.hf_token, gk_r.civitai_key)
             if pf.models_count == 0 && pf.unresolved.is_empty() {
                 match pcv_podwf_missing_classes(w, w.graph_template, gate, token, pod_id)? {
                     .Some(miss) => {
@@ -2807,7 +2801,7 @@ priv fn pcv_podwf_prepare_ready(g: GenRow, w: PodWorkflowRow, plan: PcvWfPlan, g
                             return pcv_podwf_health_ready(g, gate, token)?
                         }
                         if !prep_needed {
-                            fail api_err(400, "workflow_graph_rejected", "Missing ComfyUI node classes on pod: ${std.text.join(miss, ", ")} — install the custom node pack on the pod and run Preflight")
+                            fail api_err(400, "workflow_graph_rejected", "Missing ComfyUI node classes on pod: ${std.text.join(miss, ", ")} — install the custom node pack providing these classes on the pod (or add its git URL in Workflow library)")
                         }
                     },
                     .None => {
@@ -2837,15 +2831,19 @@ priv fn pcv_podwf_prepare_ready(g: GenRow, w: PodWorkflowRow, plan: PcvWfPlan, g
             let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${std.time.wall_ns()} WHERE id = 'default'")?
             return false
         }
+        if st_name == "manual_restart_required" && cur_mark == run_mark {
+            pc_del_kv(mark_key)?
+            fail api_err(400, "pod_manual_restart_required", "Custom node packs were installed on your pod, but ComfyUI needs a manual restart to load them — restart ComfyUI on your pod, then Run again")
+        }
         if st_name == "error" && cur_mark == run_mark {
             let detail = if !ps.error.is_empty() { ps.error.clone() } else { ps.detail.clone() }
             pc_del_kv(mark_key)?
-            fail api_err(400, "pod_model_download_failed", "Custom workflow prepare failed on pod: ${pc_snip(detail, 350)}")
+            fail api_err(400, "pod_model_download_failed", "Custom workflow prepare failed on pod: ${pc_snip(if !ps.detail.is_empty() { ps.detail.clone() } else { detail }, 350)}")
         }
         if st_name == "done" && cur_mark == run_mark {
             let fresh_files = try { pc_gate_files_json(gate, token, 0)? } catch { _ => "" }
-            let hf_t = load_gen_keys()?.hf_token
-            let pf = pcv_wf_plan(w, fresh_files.clone(), hf_t)
+            let gk_d = load_gen_keys()?
+            let pf = pcv_wf_plan_with_civitai(w, fresh_files.clone(), gk_d.hf_token, gk_d.civitai_key)
             if fresh_files.is_empty() || pf.models_count > 0 || !pf.unresolved.is_empty() {
                 fail api_err(400, "pod_model_download_failed", "Gate /flk/prepare finished but custom workflow weights are still missing on volume — check volume space or download URL")
             }
@@ -2913,8 +2911,10 @@ priv fn pwf_shared_preflight_step(w: PodWorkflowRow) -> WfPreflightOut needs { s
         }
     }
     let files_obj = pc_files_object_json(ftxt)
-    let hf_t = load_gen_keys()?.hf_token
-    let plan = pcv_wf_plan(w, files_obj.clone(), hf_t.clone())
+    let gk_pf = load_gen_keys()?
+    let hf_t = gk_pf.hf_token.clone()
+    let civ_t = gk_pf.civitai_key.clone()
+    let plan = pcv_wf_plan_with_civitai(w, files_obj.clone(), hf_t.clone(), civ_t.clone())
     if !plan.unresolved.is_empty() {
         let detail = "Unresolved workflow items: ${std.text.join(plan.unresolved, ", ")} — set pack git URLs or resolve model aliases/URLs in Workflow library"
         return WfPreflightOut { state: "error", percent: 0, detail, unresolved_models: plan.unresolved, ready: false }
@@ -2973,13 +2973,17 @@ priv fn pwf_shared_preflight_step(w: PodWorkflowRow) -> WfPreflightOut needs { s
             let detail = if !ps.detail.is_empty() { ps.detail.clone() } else if !ps.stage.is_empty() { "Preparing workflow: ${ps.stage}" } else { "Preparing workflow node packs and model weights" }
             return WfPreflightOut { state: "preparing", percent: gpct, detail, unresolved_models: [], ready: false }
         }
-        if st_name == "error" && cur_mark == run_mark {
-            let why = if !ps.error.is_empty() { ps.error.clone() } else if !ps.detail.is_empty() { ps.detail.clone() } else { "prepare task failed on pod" }
+        if st_name == "manual_restart_required" && cur_mark == run_mark {
             pc_del_kv(mark_key)?
-            return WfPreflightOut { state: "error", percent: core.clamp_i64(ps.percent, 0, 100), detail: "Pod workflow prepare failed: ${pc_snip(why, 400)} — check pack git URLs, HF token and volume space", unresolved_models: [], ready: false }
+            return WfPreflightOut { state: "error", percent: 100, detail: "Packs installed — restart ComfyUI on your pod to load them, then click Preflight again to verify", unresolved_models: [], ready: false }
+        }
+        if st_name == "error" && cur_mark == run_mark {
+            let why = if !ps.detail.is_empty() { ps.detail.clone() } else if !ps.error.is_empty() { ps.error.clone() } else { "prepare task failed on pod" }
+            pc_del_kv(mark_key)?
+            return WfPreflightOut { state: "error", percent: core.clamp_i64(ps.percent, 0, 100), detail: "Pod workflow prepare failed: ${pc_snip(why, 400)} — check pack git URLs, HF/Civitai tokens and volume space", unresolved_models: [], ready: false }
         }
         if st_name == "done" && cur_mark == run_mark {
-            let pf = pcv_wf_plan(w, files_obj, hf_t)
+            let pf = pcv_wf_plan_with_civitai(w, files_obj, hf_t, civ_t)
             if pf.models_count > 0 || !pf.unresolved.is_empty() {
                 let ulist = if !pf.pending_models.is_empty() { pf.pending_models } else { pf.unresolved }
                 return WfPreflightOut { state: "error", percent: 100, detail: "Prepare finished but weights are still missing on volume: ${std.text.join(ulist, ", ")} — check download URL and volume free space", unresolved_models: ulist, ready: false }
@@ -3032,10 +3036,26 @@ priv fn pcv_check_podwf_no_loras(p: StageItemIn) -> () fails { ApiError } {
 priv fn pcv_podwf_collect_and_validate_inputs(g: GenRow, p: StageItemIn, w: PodWorkflowRow) -> (Vec<str>, Vec<str>, Vec<str>) needs { sql.Db, std.sys.Fs, std.sys.Process } fails { ApiError } {
     pcv_check_podwf_no_loras(p)?
     let caps = pod_workflow_caps(w)
-    let img_disks = pcv_image_ref_disks(g, p, 4096)?
-    if img_disks.is_empty() && (caps.max_images > 0 || caps.needs_image) {
-        let sf = resolve_video_start_frame_disk(g, p)?
-        if !sf.is_empty() { img_disks.push(sf) }
+    let img_disks: Vec<str> = Vec.new()
+    if w.kind != "video" {
+        for sr in p.refs {
+            let info = stage_ref_info_sql(sr)?
+            if info.0 == "video" || info.0 == "audio" { continue }
+            let d = resolve_still_image_disk(sr.node_id.clone(), sr.path.clone(), "")?
+            if d.is_empty() {
+                fail api_err(400, "workflow_input_missing", "A reference image for custom workflow '${w.name}' could not be resolved to a local image file — re-attach it on canvas before running")
+            }
+            img_disks.push(d)
+        }
+        if caps.max_images == 0 && !img_disks.is_empty() {
+            fail api_err(400, "workflow_refs_too_many", "Workflow '${w.name}' has no bound reference image slots (attach 0 reference images)")
+        }
+    } else {
+        for d0 in pcv_image_ref_disks(g, p, 4096)? { img_disks.push(d0.clone()) }
+        if img_disks.is_empty() && (caps.max_images > 0 || caps.needs_image) {
+            let sf = resolve_video_start_frame_disk(g, p)?
+            if !sf.is_empty() { img_disks.push(sf) }
+        }
     }
     let vid_disks = resolve_video_media_refs(g, p, "video")?
     if !p.source_take_id.is_empty() {
@@ -3079,10 +3099,11 @@ priv fn pcv_podwf_submit(g: GenRow, p: StageItemIn, m: str, gate: str, token: st
     let (img_disks, vid_disks, aud_disks) = pcv_podwf_collect_and_validate_inputs(g, p, w)?
 
     let files_now = pc_gate_files_json(gate, token, 15 * PC_SEC_NS) catch { _ => "" }
-    let plan = pcv_wf_plan(w, files_now, load_gen_keys()?.hf_token)
+    let gk_plan = load_gen_keys()?
+    let plan = pcv_wf_plan_with_civitai(w, files_now, gk_plan.hf_token, gk_plan.civitai_key)
     if !plan.unresolved.is_empty() {
         let list = std.text.join(plan.unresolved, ", ")
-        fail api_err(400, "workflow_models_unresolved", "Custom workflow models/packs not resolved: ${list} — open Pod Studio → Workflow library → Resolve models (alias, upload or URL)")
+        fail api_err(400, "workflow_models_unresolved", "Custom workflow models/packs not resolved: ${list} — open Workflow library (Settings or Image panel) → Resolve models (alias, upload or URL)")
     }
     if !pcv_podwf_prepare_ready(g, w, plan, gate, token)? { return }
 
@@ -3093,6 +3114,22 @@ priv fn pcv_podwf_submit(g: GenRow, p: StageItemIn, m: str, gate: str, token: st
         let up = pc_upload_gate_image(gate, token, d, tag)?
         manifest.push(PcvRefManItem { kind: "image", name: up.clone() })
         img_names.push(up)
+    }
+    let blank_img_name: str = ""
+    if w.kind != "video" {
+        let bound_imgs = pwf_bound_count(w.bindings_json, "image_slots", "img_")
+        if img_names.len().to_i64() < bound_imgs {
+            ensure_dir("data/tmp")?
+            let blank_disk = "data/tmp/flk_blank_ref_64.png"
+            if !(std.sys.Fs.exists(blank_disk) ?? false) {
+                let ok_b = run_ffmpeg_try(["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=1", "-frames:v", "1", blank_disk.clone()].to_vec())
+                if !ok_b {
+                    fail api_err(500, "blank_ref_failed", "Could not generate local blank placeholder image for unfilled optional workflow slots")
+                }
+            }
+            blank_img_name = pc_upload_gate_image(gate, token, blank_disk, "flk_blank_ref_64")?
+            manifest.push(PcvRefManItem { kind: "image_blank", name: blank_img_name.clone() })
+        }
     }
     let vid_names: Vec<str> = Vec.new()
     for d in vid_disks {
@@ -3128,7 +3165,7 @@ priv fn pcv_podwf_submit(g: GenRow, p: StageItemIn, m: str, gate: str, token: st
     let gh_in = if p.height >= 64 { p.height } else { g.height }
     let gw = pcv_snap32_3840(gw_in, 864)
     let gh = pcv_snap32_3840(gh_in, 480)
-    let graph = build_pod_workflow_graph(w, g.prompt.clone(), neg, seed, gw, gh, length, img_names.view_of(), vid_names.view_of(), aud_names.view_of(), param_over, p.generate_audio, p.mention_map_json)?
+    let graph = build_pod_workflow_graph_blank(w, g.prompt.clone(), neg, seed, gw, gh, length, img_names.view_of(), vid_names.view_of(), aud_names.view_of(), param_over, p.generate_audio, p.mention_map_json, blank_img_name)?
     if graph.contains("__FLK_") {
         fail api_err(400, "workflow_graph_unresolved", "Custom workflow graph still contains unsubstituted __FLK_ tokens — check slot bindings in Workflow library")
     }
@@ -3228,6 +3265,136 @@ priv fn pcv_h3_image_dims(g: GenRow, p: StageItemIn) -> (i64, i64) needs { sql.D
     h3_image_dims_4mp(aspect)
 }
 
+priv fn perf_ref_slot_kind(sr: StageRefIn) -> str {
+    if sr.kind == "image" { return "image" }
+    if sr.kind == "video" { return "video" }
+    if sr.kind == "audio" { return "audio" }
+    if ",character,face,identity,scene,environment,style,pose,outfit,costume,lighting,".contains(",${sr.role},") { return "image" }
+    if sr.role == "motion_ref" || sr.role == "video_ref" { return "video" }
+    if sr.role == "audio_ref" { return "audio" }
+    ""
+}
+
+priv fn perf_ref_local_disk(sr: StageRefIn) -> str needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    if !sr.path.is_empty() {
+        let lp = local_path_from_url(sr.path)
+        if std.sys.Fs.exists(lp) ?? false { return lp }
+    }
+    ref_disk_existing(sr.path, sr.node_id)?
+}
+
+priv fn pcv_build_acting_ref2va_graph(g: GenRow, p: StageItemIn, gate: str, token: str, pod_id: str, base_prompt: str, plor: [PodGraphLora], aspect: str, dur_s_raw: i64, seed: i64) -> Option<PcvBuiltGraph> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    perf_validate_stage_rules(p)?
+    let img_disks: Vec<str> = Vec.new()
+    let img_labels: Vec<str> = Vec.new()
+    let vid_disks: Vec<str> = Vec.new()
+    let aud_disks: Vec<str> = Vec.new()
+    let max_ms: i64 = 0
+    for sr in p.refs {
+        let sk = perf_ref_slot_kind(sr)
+        if sk == "image" {
+            let d = perf_ref_local_disk(sr)?
+            if !d.is_empty() {
+                img_disks.push(d)
+                img_labels.push(pcv_ref_legend_label(sr.label, sr.role))
+            }
+            if img_disks.len() > 9 {
+                fail api_err(400, "video_refs_too_many", "Acting ref2va accepts at most 9 reference images (got ${img_disks.len()})")
+            }
+        } else if sk == "video" {
+            let d = perf_ref_local_disk(sr)?
+            if d.is_empty() || !(std.sys.Fs.exists(d) ?? false) {
+                fail api_err(400, "video_ref_unreadable", "Acting reference video file is missing or unreadable — re-attach the performance clip")
+            }
+            let vp = pcv_probe_streams(d)
+            if !vp.has_video {
+                fail api_err(400, "video_ref_unreadable", "Acting reference video has no readable video stream")
+            }
+            if vp.dur_ms >= 15_000 {
+                fail api_err(400, "performance_ref_video_over_15s", "Reference video for acting must be under 15s — split the segment on the Acting Studio timeline")
+            }
+            if vp.dur_ms > max_ms { max_ms = vp.dur_ms }
+            vid_disks.push(d)
+            if vid_disks.len() > 3 {
+                fail api_err(400, "video_refs_too_many", "Acting ref2va accepts at most 3 reference videos (got ${vid_disks.len()})")
+            }
+        } else if sk == "audio" {
+            let d = perf_ref_local_disk(sr)?
+            if d.is_empty() || !(std.sys.Fs.exists(d) ?? false) {
+                fail api_err(400, "audio_ref_unreadable", "Acting reference audio file is missing or unreadable — re-import the voice slice")
+            }
+            let ap = pcv_probe_streams(d)
+            if !ap.has_audio {
+                fail api_err(400, "audio_ref_unreadable", "Acting reference audio has no readable audio stream")
+            }
+            if ap.dur_ms >= 15_000 {
+                fail api_err(400, "performance_audio_over_15s", "Reference audio for acting must be under 15s — split the segment on the Acting Studio timeline")
+            }
+            if ap.dur_ms > max_ms { max_ms = ap.dur_ms }
+            aud_disks.push(d)
+            if aud_disks.len() > 3 {
+                fail api_err(400, "video_refs_too_many", "Acting ref2va accepts at most 3 reference audio files (got ${aud_disks.len()})")
+            }
+        }
+    }
+    if img_disks.is_empty() && vid_disks.is_empty() && aud_disks.is_empty() {
+        fail api_err(400, "video_refs_required", "MiniMax H3 Omni Reference needs at least one reference image, video or audio — attach a reference or switch to h3-pod-video")
+    }
+
+    let rs = pcv_ref2va_node_state(gate, token, pod_id)?
+    if rs < 0 {
+        pc_set_progress_if_changed(g.id, g.progress, 44)?
+        return .None
+    }
+    if rs == 0 {
+        fail api_err(400, "pod_node_missing", "MiniMaxH3ReferenceToVideo is not installed on this pod's ComfyUI (requires ComfyUI v0.50.0+) — update ComfyUI on the pod and Retry")
+    }
+
+    let img_names: Vec<str> = Vec.new()
+    let manifest: Vec<PcvRefManItem> = Vec.new()
+    for d in img_disks {
+        let tag = "podrefi_${g.id}_${img_names.len()}"
+        let up = pc_upload_gate_image_px(gate, token, d, tag, 2048)?
+        manifest.push(PcvRefManItem { kind: "image", name: up.clone() })
+        img_names.push(up)
+    }
+    let vid_names: Vec<str> = Vec.new()
+    let vid_audio_flags: Vec<bool> = Vec.new()
+    let n_vs: i64 = 0
+    for d in vid_disks {
+        let k = vid_names.len()
+        let vm = pcv_prep_video_input(gate, token, d, "podrefv_${g.id}_${k}", true)?
+        if vm.has_audio { n_vs += 1 }
+        manifest.push(PcvRefManItem { kind: "video", name: vm.name.clone() })
+        vid_audio_flags.push(vm.has_audio)
+        vid_names.push(vm.name)
+    }
+    let aud_names: Vec<str> = Vec.new()
+    for d in aud_disks {
+        let j = aud_names.len()
+        let nm = pcv_prep_audio_input(gate, token, d, "podrefa_${g.id}_${j}", 15)?
+        manifest.push(PcvRefManItem { kind: "audio", name: nm.clone() })
+        aud_names.push(nm)
+    }
+
+    let eff_max_ms = if max_ms > 0 { max_ms } else { dur_s_raw * 1000 }
+    let length = if p.ref_target_length > 0 { p.ref_target_length } else { perf_target_length_for_ms(eff_max_ms) }
+    let mp: f64 = if p.resolution == "standard" || p.quality == "high" || p.resolution == "high" { 0.6 } else { 0.4 }
+    let (w, h) = h3_dims_mp32(aspect, mp)
+    let steps = if p.steps > 0 { core.clamp_i64(p.steps, 1, 32) } else { 8 }
+    let ris = if p.ref_image_size == "max" { "max" } else { "match" }
+    let mapped = map_mentions_to_h3_refs(base_prompt, p.mention_map_json, n_vs)
+    let aligned_labels: Vec<str> = Vec.new()
+    for i in 0..img_names.len() {
+        aligned_labels.push(if i < img_labels.len() { img_labels[i].clone() } else { "" })
+    }
+    let prompt_final = h3_ref_prompt_legend_labeled(mapped, aligned_labels.view_of(), vid_audio_flags.view_of(), aud_names.len().to_i64())
+    let graph = build_h3_ref_video_graph(prompt_final, w, h, length, seed, img_names.view_of(), vid_names.view_of(), vid_audio_flags.view_of(), aud_names.view_of(), plor, steps, ris)
+    let tier = if mp >= 0.5 { "standard" } else { "preview" }
+    let action = if !p.video_action.is_empty() { p.video_action.clone() } else { "omni" }
+    return .Some(PcvBuiltGraph { graph, prompt_final, length, steps, tier, action, manifest })
+}
+
 priv fn pcv_build_video_job_graph(g: GenRow, p: StageItemIn, m: str, gate: str, token: str, pod_id: str, base_prompt: str, plor: [PodGraphLora]) -> Option<PcvBuiltGraph> needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     if m != "h3-pod-ref-video" {
         for sr in p.refs {
@@ -3276,6 +3443,9 @@ priv fn pcv_build_video_job_graph(g: GenRow, p: StageItemIn, m: str, gate: str, 
     }
 
     if m == "h3-pod-ref-video" {
+        if p.perf_preset == "acting" {
+            return pcv_build_acting_ref2va_graph(g, p, gate, token, pod_id, base_prompt, plor, aspect, dur_s_raw, seed)?
+        }
         let rs = pcv_ref2va_node_state(gate, token, pod_id)?
         if rs < 0 {
             pc_set_progress_if_changed(g.id, g.progress, 44)?
@@ -3714,6 +3884,9 @@ priv struct PcCostMeta {
     pub h3_terms_version: str = "",
     pub reference_manifest: Vec<PcvRefManItem> = [],
     pub variant_role: str = "",
+    pub voice_mode: str = "",
+    pub native_audio_video_url: str = "",
+    pub voice_mux_warning: str = "",
 }
 
 priv fn pc_del_kv(k: str) -> () needs { sql.Db } fails { ApiError } {
@@ -3948,6 +4121,7 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
     let max_view_bytes: u64 = 2_147_483_648u64
     for i in 0..info.files.len() {
         let f = info.files[i].clone()
+        if wf_filter_nodes && !wf_out_nodes.contains(f.node_id) { continue }
         let vpath = pc_gate_view_path(f)
         let (vst, bytes) = pc_gate_bytes(pc.gate_url, vpath, pc.pod_token, 300_000, max_view_bytes) catch { _ => (0u16, Vec.new<u8>()) }
         if vst < 200 || vst >= 300 || bytes.is_empty() {
@@ -4053,6 +4227,13 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
     let hr_micros = if pc.gpu_per_hour_micros > 0 { pc.gpu_per_hour_micros } else { 1090000 }
     let est_micros = hr_micros * core.clamp_i64(gen_ms, 1000, 86_400_000) / 3_600_000
     let cost_cents = cost_cents_ceil_micros(est_micros)
+    if is_custom_wf {
+        let avg_k = "wf_avg_gpu_${g.model}"
+        let prev_avg = std.num.parse_i64(get_kv(avg_k)?) ?? 0
+        let gm_c = core.clamp_i64(gen_ms, 1000, 86_400_000)
+        let avg_v = if prev_avg > 0 { (prev_avg * 3 + gm_c) / 4 } else { gm_c }
+        put_kv(avg_k, "${avg_v}")?
+    }
 
     let main_u = all_urls[chosen_main].clone()
     let main_th = all_thumbs[chosen_main].clone()
@@ -4062,6 +4243,9 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
     let out_url = if !main_u.is_empty() { main_u.clone() } else { all_urls[0].clone() }
     let out_th = if !main_th.is_empty() { main_th.clone() } else { all_thumbs[0].clone() }
     let dur_out = dur_override
+    let voice_mux_warn = ""
+    let native_audio_video_url = ""
+    let voice_mode_meta: str = if p.voice_mode.is_empty() { "h3_native" } else { p.voice_mode.clone() }
 
     if !main_is_audio {
         let mp4_main_disk = local_path_from_url(out_url)
@@ -4113,6 +4297,45 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
                 let _ = remove_quiet(merged)
             }
         }
+
+        if p.voice_mode == "original" && !p.original_audio_path.is_empty() && mp4_main_disk.ends_with(".mp4") {
+            let orig_disk = local_path_from_url(p.original_audio_path)
+            if !(orig_disk.starts_with("data/media/") && !orig_disk.contains("..") && (std.sys.Fs.exists(orig_disk) ?? false)) {
+                voice_mux_warn = "Original voice mux failed — source voice audio not found in studio media"
+            } else {
+                let vdur_now = probe_media_info(mp4_main_disk).2
+                let target_dur_ms = if vdur_now > 0 { vdur_now } else if dur_out > 0 { dur_out } else { 5000 }
+                let stem_main = mp4_main_disk[0..(mp4_main_disk.len() - 4)].clone()
+                let voiced_path = "${stem_main}_voiced.mp4"
+                let ok_v = try {
+                    run_cmd_args(perf_mux_args(mp4_main_disk, orig_disk, target_dur_ms, voiced_path))?
+                    true
+                } catch {
+                    _ => false
+                }
+                let v_ok = if ok_v && (std.sys.Fs.exists(voiced_path) ?? false) {
+                    let vb = std.sys.Fs.read(voiced_path) ?? Vec.new()
+                    if vb.is_empty() { false } else {
+                        let vsi = pcv_probe_streams(voiced_path)
+                        vsi.has_audio && vsi.has_video
+                    }
+                } else { false }
+                if v_ok {
+                    native_audio_video_url = out_url.clone()
+                    let v_url = if voiced_path.starts_with("data/media/") {
+                        let sub_v = voiced_path[11..].clone()
+                        "/media/${sub_v}"
+                    } else { voiced_path.clone() }
+                    out_url = v_url.clone()
+                    let p_vd = probe_media_info(voiced_path).2
+                    if p_vd > 0 { dur_out = p_vd }
+                    if !out_th.is_empty() { let _ = extract_video_frame_jpg(voiced_path, local_path_from_url(out_th), "first", 0) }
+                } else {
+                    voice_mux_warn = "Original voice mux failed — kept H3 native audio"
+                    let _ = remove_quiet(voiced_path)
+                }
+            }
+        }
     }
 
     let cp_kv = get_kv("pod_compiled_prompt_${g.id}")?
@@ -4155,6 +4378,9 @@ priv fn pc_poll_pod_prompt(g: GenRow, prompt_id: str) -> () needs { sql.Db, std.
         h3_terms_version: terms_ver,
         reference_manifest: man_list,
         variant_role: p.variant_role.clone(),
+        voice_mode: voice_mode_meta,
+        native_audio_video_url: native_audio_video_url,
+        voice_mux_warning: voice_mux_warn,
     })
 
     if main_is_audio {

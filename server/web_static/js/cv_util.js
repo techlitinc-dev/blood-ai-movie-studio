@@ -167,7 +167,7 @@ export function cvFilters() {
 }
 
 export function isCanvasSurfaceTab() {
-  return S.tab === 'canvas' || (S.tab === 'design' && !!S.designBoardCtx);
+  return S.tab === 'canvas' || ((S.tab === 'design' || S.tab === 'inspirations') && !!S.designBoardCtx);
 }
 
 export function allSceneRows() {
@@ -613,6 +613,7 @@ export function isDraftTake(n, t, gen) {
 }
 
 export function nodePrompt(n) {
+  if (n && n.kind === 'prompt_enh') return '';
   const t = takeForNode(n);
   const g = genForNode(n);
   if (t && t.prompt) return t.prompt;
@@ -1185,4 +1186,30 @@ export async function loadAssetImageItems() {
         img: mediaUrl(a.thumb_path || a.asset_path),
       }));
   } catch { return []; }
+}
+
+let _midBtnDown = false;
+let _lastMidAt = 0;
+if (typeof window !== 'undefined' && !window.__flkMidPasteGuardInit) {
+  window.__flkMidPasteGuardInit = true;
+  window.addEventListener('pointerdown', e => {
+    if (e.button === 1) { _midBtnDown = true; _lastMidAt = performance.now(); }
+  }, true);
+  window.addEventListener('pointerup', e => {
+    if (e.button === 1) { _midBtnDown = false; _lastMidAt = performance.now(); }
+  }, true);
+  window.addEventListener('auxclick', e => {
+    if (e.button === 1) {
+      _lastMidAt = performance.now();
+      if (isCanvasSurfaceTab() && !(e.target && e.target.closest && e.target.closest('input, textarea, [contenteditable="true"]'))) {
+        e.preventDefault();
+      }
+    }
+  }, true);
+  window.addEventListener('blur', () => { _midBtnDown = false; });
+}
+
+export function shouldIgnoreCanvasPaste() {
+  if (_midBtnDown) return true;
+  return _lastMidAt > 0 && performance.now() - _lastMidAt < 700;
 }

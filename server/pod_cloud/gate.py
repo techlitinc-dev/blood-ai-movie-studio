@@ -1147,7 +1147,13 @@ def _validate_prepare_body(body):
 
     hf_token = body.get("hf") or body.get("hf_token") or os.environ.get("HF_TOKEN") or ""
     hf_token = str(hf_token) if hf_token else ""
-    return packs, models, hf_token, check_classes
+    civitai_raw = body.get("civitai")
+    if civitai_raw is None or (isinstance(civitai_raw, str) and not civitai_raw.strip()):
+        civitai_raw = os.environ.get("CIVITAI_API_KEY") or os.environ.get("CIVITAI_TOKEN") or ""
+    civitai_token = str(civitai_raw).strip() if civitai_raw else ""
+    if len(civitai_token) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in civitai_token):
+        raise _PrepareBadRequest("bad_civitai_token", "civitai token must be <= 200 chars and contain no control characters")
+    return packs, models, hf_token, civitai_token, check_classes
 
 
 def _prepare_fingerprint(packs, models, check_classes):
@@ -1168,7 +1174,10 @@ def _find_uv_bin():
     return None
 
 
-def _prepare_models_sync(models, hf_token):
+_CIVITAI_TOKEN_HOSTS = {"civitai.com", "www.civitai.com", "civitai.red", "www.civitai.red"}
+
+
+def _prepare_models_sync(models, hf_token, civitai_token=""):
     if not models:
         return
     models_root = Path(STATE.volume_mount) / "models"
@@ -1188,7 +1197,13 @@ def _prepare_models_sync(models, hf_token):
             raise RuntimeError(f"symlink model folder refused: {m['folder']}")
 
         url = m["url"]
-        tok = hf_token if (urllib.parse.urlsplit(url).hostname or "").lower() == "huggingface.co" else None
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host == "huggingface.co":
+            tok = hf_token
+        elif host in _CIVITAI_TOKEN_HOSTS:
+            tok = civitai_token or None
+        else:
+            tok = None
         esize = int(m.get("size") or 0)
         base_completed = completed_size
 
@@ -1518,13 +1533,13 @@ def _sidecar_restart_after_packs(packs_changed, check_classes, install_dir=None)
     raise _PrepareStageError("manual_restart_required", detail, state_name="manual_restart_required")
 
 
-async def _run_prepare_async(packs, models, hf_token, check_classes=None, fingerprint=""):
+async def _run_prepare_async(packs, models, hf_token, check_classes=None, fingerprint="", civitai_token=""):
     check_classes = list(check_classes or [])
     try:
         STATE.touch_last_seen()
         if models:
             _set_prepare(stage="models", percent=0, detail="Downloading model weights…", error="")
-            await asyncio.to_thread(_prepare_models_sync, models, hf_token)
+            await asyncio.to_thread(_prepare_models_sync, models, hf_token, civitai_token)
             if is_sidecar_mode():
                 await asyncio.to_thread(_maybe_sync_sidecar_models, True)
         packs_changed = False
@@ -1564,7 +1579,7 @@ async def _run_prepare_async(packs, models, hf_token, check_classes=None, finger
             })
         STATE.touch_progress()
     except _PrepareStageError as e:
-        msg = model_downloader.redact_token(e.detail, hf_token)[:600]
+        msg = model_downloader.redact_token(model_downloader.redact_token(e.detail, hf_token), civitai_token)[:600]
         with STATE.lock:
             STATE.prepare.update({
                 "state": e.state_name, "stage": e.state_name, "detail": msg,
@@ -1574,7 +1589,7 @@ async def _run_prepare_async(packs, models, hf_token, check_classes=None, finger
             })
         STATE.touch_progress()
     except Exception as e:
-        msg = model_downloader.redact_token(str(e) or type(e).__name__, hf_token)[:600]
+        msg = model_downloader.redact_token(model_downloader.redact_token(str(e) or type(e).__name__, hf_token), civitai_token)[:600]
         with STATE.lock:
             STATE.prepare.update({
                 "state": "error", "stage": "error", "detail": msg, "error": msg, "code": "prepare_failed",
@@ -2448,7 +2463,7 @@ def create_app(state=None):
         if body is None:
             return _json_error("json body required", 400)
         try:
-            packs, models, hf_token, check_classes = _validate_prepare_body(body)
+            packs, models, hf_token, civitai_token, check_classes = _validate_prepare_body(body)
         except _PrepareBadRequest as e:
             return _json_error(e.code, 400, detail=e.detail)
         fp = _prepare_fingerprint(packs, models, check_classes)
@@ -2465,7 +2480,7 @@ def create_app(state=None):
                 "fingerprint": fp,
             })
         STATE.touch_last_seen()
-        task = asyncio.create_task(_run_prepare_async(packs, models, hf_token, check_classes, fp))
+        task = asyncio.create_task(_run_prepare_async(packs, models, hf_token, check_classes, fp, civitai_token=civitai_token))
         STATE.prepare_task = task
         return web.json_response(_prepare_snapshot(), status=202)
 

@@ -260,7 +260,7 @@ function promptTabHtml(n) {
   const st = (g && g.status) || (t && t.status) || '';
   const neg = (g && g.negative_prompt) || (t && t.negative_prompt) || '';
   const seed = (g && g.seed !== undefined && g.seed !== null) ? g.seed : (t ? t.seed : '');
-  const linkedIn = CV.edges.find(e => e.dst_id === n.id && e.role === 'prompt');
+  const linkedIn = CV.edges.find(e => e.dst_id === n.id && e.role === 'prompt' && CV.nodes.get(e.src_id) && CV.nodes.get(e.src_id).kind === 'text_note');
   const linkedNote = linkedIn ? CV.nodes.get(linkedIn.src_id) : null;
 
   if (n.kind === 'text_note') {
@@ -293,6 +293,16 @@ function promptTabHtml(n) {
         <button type="button" class="btn sm" data-insp-act="stage-shot-frame">Stage Frame</button>
         <button type="button" class="btn sm" data-insp-act="stage-shot-video">Stage Motion</button>
       </div>`;
+  }
+
+  if (n.kind === 'prompt_enh') {
+    const info = (CV.promptEnhPreview && CV.promptEnhPreview.get(n.id)) || null;
+    return `
+      <div class="cv-insp-row-btns" style="margin-bottom:8px"><button type="button" class="btn sm primary" data-pe-act="settings" data-nid="${esc(n.id)}">Enhancement Settings</button></div>
+      <div class="cv-insp-kv"><span>Enhanced output</span><b>${esc(info && info.out ? `${info.out.length} chars` : 'Pending preview')}</b></div>
+      <label class="cv-insp-label">Chain OUT</label><div class="cv-prompt-box cv-light-pbox">${esc((info && info.out) || 'Preview not computed yet — click Enhancement Settings')}</div>
+      ${info && info.neg ? `<label class="cv-insp-label">Chain NEG</label><div class="cv-prompt-box cv-light-pbox">${esc(info.neg)}</div>` : ''}
+    `;
   }
 
   if (isGen || t) {
@@ -658,7 +668,7 @@ function gpContext() {
     if (linkedEdge) targetNode = CV.nodes.get(linkedEdge.dst_id) || null;
   } else {
     targetNode = anchor;
-    linkedEdge = CV.edges.find(e => e.dst_id === anchor.id && e.role === 'prompt') || null;
+    linkedEdge = CV.edges.find(e => e.dst_id === anchor.id && e.role === 'prompt' && CV.nodes.get(e.src_id) && CV.nodes.get(e.src_id).kind === 'text_note') || null;
     if (linkedEdge) note = CV.nodes.get(linkedEdge.src_id) || null;
   }
   if (targetNode) targetGen = genForNode(targetNode);

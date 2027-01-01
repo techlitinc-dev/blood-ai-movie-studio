@@ -909,7 +909,7 @@ async function resolveTargetCanvas() {
   } catch (e) { toast(e.message, true); return null; }
 }
 
-async function placeAssetsOnCanvas(assetList, originOverride = null, forceCanvasId = '') {
+export async function placeAssetsOnCanvas(assetList, originOverride = null, forceCanvasId = '') {
   if (!assetList.length || !S.projectId) return;
   let target = await resolveTargetCanvas();
   if (!target) return;
@@ -1001,6 +1001,7 @@ async function placeAssetsOnCanvas(assetList, originOverride = null, forceCanvas
   } else if (failures && !placed.length) {
     toast('No assets could be placed on canvas', true);
   }
+  return placed;
 }
 
 document.addEventListener('dragover', (e) => {

@@ -1,0 +1,269 @@
+namespace server
+
+fn inspTestCleanupUrlFile(urlPath: str) needs { std.sys.Fs } {
+    if urlPath.starts_with("/media/") {
+        let disk = "data/media/${urlPath["/media/".len()..]}"
+        std.sys.Fs.remove(disk) catch { _ => {} }
+    }
+}
+
+test "insp_unit inspiration board kind is accepted on boards routes while invalid kinds still fail" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Inspiration Film", act_mode: "preset3" })?
+        let r = http.call(.Post, "/api/v1/projects/${p.id}/boards", "Content-Type: application/json", "{\"kind\":\"inspiration\",\"title\":\"References & Inspirations\",\"template\":\"blank\"}")
+        assert r.status == 201u16
+        let bp = jdec<BoardPayload>(t_body_str(r))?
+        assert bp.board.kind == "inspiration"
+        assert bp.canvas.scene_id == "board:${bp.board.id}"
+        assert bp.nodes.len() == 0
+
+        let bad = http.call(.Post, "/api/v1/projects/${p.id}/boards", "Content-Type: application/json", "{\"kind\":\"bogus_kind\",\"title\":\"Nope\"}")
+        assert bad.status == 400u16
+
+        let list = http.call(.Get, "/api/v1/projects/${p.id}/boards", "", "")
+        let allB = jdec<BoardListOut>(t_body_str(list))?
+        assert allB.items.len() == 1 && allB.items[0].kind == "inspiration"
+    }
+}
+
+test "insp_unit inspiration URL safety blocks SSRF hosts and magic sniffer accepts real image bytes" {
+    assert inspIsSafePublicImageUrl("https://live.staticflickr.com/123/abc_b.jpg").0
+    assert inspIsSafePublicImageUrl("https://datasets-server.huggingface.co/cached-assets/a/b.jpg?Expires=123").0
+    assert !inspIsSafePublicImageUrl("http://127.0.0.1/admin").0
+    assert !inspIsSafePublicImageUrl("http://localhost:8080/img.jpg").0
+    assert !inspIsSafePublicImageUrl("http://192.168.1.10/x.jpg").0
+    assert !inspIsSafePublicImageUrl("http://10.0.0.5/a.jpg").0
+    assert !inspIsSafePublicImageUrl("http://[::1]/a.jpg").0
+    assert !inspIsSafePublicImageUrl("https://example.com:9000/a.jpg").0
+    assert !inspIsSafePublicImageUrl("file:///etc/passwd").0
+    assert !inspIsSafePublicImageUrl("http://router-local/a.jpg").0
+
+    let png = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")?
+    assert inspImageExtFromMagic(png.view_of()) == "png"
+    let html = std.bytes.of_str("<html><body>nope</body></html>")
+    assert inspImageExtFromMagic(html.view_of()) == ""
+}
+
+test "insp_unit MovieStills native HF search maps rows via stubbed datasets-server" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let u = inspHfSearchUrl("noir rain", 0, 8)
+        let body = "{\"rows\":[{\"row_idx\":42,\"row\":{\"image\":{\"src\":\"https://datasets-server.huggingface.co/cached-assets/still42.jpg\",\"width\":512,\"height\":512},\"caption\":\"A detective stands in noir rain under a streetlamp.\"},\"truncated_cells\":[]}]}"
+        http.ClientStubCtrl.on(.Get, .Url { url: u }, 200, body)
+        let cachePath = "data/tmp/test_insp_cache_${new_id("tc")}.json"
+        let out = inspHfMovieSearch("noir rain", 0, 8, cachePath)
+        assert out.mode == "hf_search" && out.items.len() == 1
+        assert out.items[0].image_url == "https://datasets-server.huggingface.co/cached-assets/still42.jpg"
+        assert out.items[0].caption.contains("noir rain") && out.items[0].row_idx == 42
+        assert out.items[0].thumb_url.starts_with("https://datasets-server.huggingface.co/")
+        std.sys.Fs.remove(cachePath) catch { _ => {} }
+    }
+}
+
+test "insp_unit MovieStills rows fallback searches captions and caches pages when HF index is loading" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let uSearch = inspHfSearchUrl("neon rain", 0, 6)
+        http.ClientStubCtrl.on(.Get, .Url { url: uSearch }, 503, "{\"error\":\"the dataset index is loading, this may take longer than usual\"}")
+
+        let ql = core.low("neon rain")
+        let totalPages: i64 = 749
+        let startPage = ((inspHashStr(ql) % totalPages.to_u64()).to_i64()) % totalPages
+        let pOff0 = startPage * 100
+        let pOff1 = ((startPage + 53) % totalPages) * 100
+
+        let body0 = "{\"rows\":[{\"row_idx\":${pOff0},\"row\":{\"image\":{\"src\":\"https://datasets-server.huggingface.co/imgA.jpg\",\"width\":512,\"height\":512},\"caption\":\"A neon rain soaked street at night with wet reflections.\"},\"truncated_cells\":[]},{\"row_idx\":${pOff0 + 1},\"row\":{\"image\":{\"src\":\"https://datasets-server.huggingface.co/imgB.jpg\",\"width\":512,\"height\":512},\"caption\":\"A quiet sunny wheat field under clouds.\"},\"truncated_cells\":[]}]}"
+        http.ClientStubCtrl.on(.Get, .Url { url: inspHfRowsUrl(pOff0) }, 200, body0)
+        let body1 = "{\"rows\":[{\"row_idx\":${pOff1},\"row\":{\"image\":{\"src\":\"https://datasets-server.huggingface.co/imgC.jpg\",\"width\":512,\"height\":512},\"caption\":\"Neon lights reflect on rain puddles in an alley.\"},\"truncated_cells\":[]}]}"
+        http.ClientStubCtrl.on(.Get, .Url { url: inspHfRowsUrl(pOff1) }, 200, body1)
+
+        let cachePath = "data/tmp/test_insp_fb_${new_id("tc")}.json"
+        std.sys.Fs.remove(cachePath) catch { _ => {} }
+        let out = inspHfMovieSearch("neon rain", 0, 6, cachePath)
+        assert out.mode == "hf_rows"
+        assert out.items.len() >= 2
+        assert out.items[0].caption.contains("rain") || out.items[0].caption.contains("Neon")
+        assert out.note.contains("Hugging Face")
+        assert std.sys.Fs.exists(cachePath) ?? false
+
+        let cache = inspReadCapCache(cachePath)
+        assert cache.pages.len() >= 2
+
+        std.sys.Fs.remove(cachePath) catch { _ => {} }
+    }
+}
+
+test "insp_unit Openverse search maps CC attribution, thumbnail proxy and full image URL" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let u = inspOpenverseUrl("rainy alley", 0, 12, "by,cc0")
+        assert u.contains("license=by%2Ccc0")
+        let body = "{\"results\":[{\"id\":\"ov1\",\"title\":\"Noir Rain Alley\",\"url\":\"https://live.staticflickr.com/123/ov1_b.jpg\",\"thumbnail\":\"https://api.openverse.org/v1/images/ov1/thumb/\",\"creator\":\"Ada Photographer\",\"license\":\"by\",\"license_version\":\"4.0\",\"foreign_landing_url\":\"https://www.flickr.com/photos/ada/ov1\"}]}"
+        http.ClientStubCtrl.on(.Get, .Url { url: u }, 200, body)
+        let out = inspOpenverseSearch("rainy alley", 0, 12, "by,cc0")?
+        assert out.items.len() == 1
+        assert out.items[0].image_url == "https://live.staticflickr.com/123/ov1_b.jpg"
+        assert out.items[0].thumb_url == "https://api.openverse.org/v1/images/ov1/thumb/"
+        assert out.items[0].license.contains("BY 4.0")
+        assert out.items[0].author == "Ada Photographer"
+    }
+}
+
+test "insp_unit YouTube ytInitialData parser extracts videos, durations, channels and dedupes ids" {
+    let html = "<!doctype html><html><script>var ytInitialData = {\"contents\":{\"section\":[{\"videoRenderer\":{\"videoId\":\"WoUHnivDZLw\",\"title\":{\"runs\":[{\"text\":\"How Roger Deakins shot \"},{\"text\":\"Blade Runner\"}]},\"lengthText\":{\"simpleText\":\"11:52\"},\"ownerText\":{\"runs\":[{\"text\":\"Cinema Channel\"}]}}},{\"videoRenderer\":{\"videoId\":\"WoUHnivDZLw\",\"title\":{\"simpleText\":\"Duplicate\"}}}]}};</script></html>"
+    let items = inspParseYtInitialData(html, 12)
+    assert items.len() == 1
+    assert items[0].video_id == "WoUHnivDZLw"
+    assert items[0].kind == "video" && items[0].source == "youtube"
+    assert items[0].title.contains("Deakins") && items[0].title.contains("Blade Runner")
+    assert items[0].duration == "11:52" && items[0].caption == "Cinema Channel"
+    assert items[0].thumb_url.contains("WoUHnivDZLw")
+
+    assert inspValidYtVideoId("WoUHnivDZLw")
+    assert !inspValidYtVideoId("bad;id")
+    assert !inspValidYtVideoId("short")
+}
+
+test "insp_unit inspiration import-url imports real PNG bytes to assets and board canvas, rejects SSRF and HTML" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let p = create_project_with_structure(CreateProjectBody { name: "Import Film", act_mode: "preset3" })?
+        let bpR = http.call(.Post, "/api/v1/projects/${p.id}/boards", "Content-Type: application/json", "{\"kind\":\"inspiration\",\"title\":\"Insp Canvas\",\"template\":\"blank\"}")
+        let bp = jdec<BoardPayload>(t_body_str(bpR))?
+        let cid = bp.canvas.id.clone()
+
+        let ssrf = http.call(.Post, "/api/v1/inspirations/import-url", "Content-Type: application/json", "{\"project_id\":\"${p.id}\",\"url\":\"http://127.0.0.1:8080/a.jpg\"}")
+        assert ssrf.status == 400u16
+
+        let imgUrl = "https://images.example-insp.test/noir-frame.png"
+        let pngBytes = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAYklEQVR4nO3PQREAIBADMcC/Z1Bx5LMR0M7uu2btNftwRtc/KEArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0B7MlcCf2/t1vwAAAAASUVORK5CYII=")?
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: imgUrl.clone() }, 200, move pngBytes)
+
+        let body = "{\"project_id\":\"${p.id}\",\"url\":\"${imgUrl}\",\"title\":\"Noir street light\",\"source\":\"openverse\",\"license\":\"CC BY\",\"place\":true,\"canvas_id\":\"${cid}\",\"x\":120.0,\"y\":180.0}"
+        let ir = http.call(.Post, "/api/v1/inspirations/import-url", "Content-Type: application/json", body)
+        assert ir.status == 200u16
+        let out = jdec<InspImportOut>(t_body_str(ir))?
+        assert out.asset.kind == "image" && out.asset.project_id == p.id
+        assert out.asset.asset_path.starts_with("/media/")
+        assert out.asset.thumb_path.starts_with("/media/")
+        assert !out.node_id.is_empty()
+        assert out.asset.name.contains("Noir-street-light")
+
+        let cpR = http.call(.Get, "/api/v1/canvases/${cid}", "", "")
+        assert cpR.status == 200u16
+        let cpTxt = t_body_str(cpR)
+        assert cpTxt.contains(out.node_id)
+
+        let htmlUrl = "https://images.example-insp.test/not-an-image.png"
+        let htmlBytes = std.bytes.of_str("<html><body>blocked hotlink</body></html>")
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: htmlUrl.clone() }, 200, move htmlBytes)
+        let hr = http.call(.Post, "/api/v1/inspirations/import-url", "Content-Type: application/json", "{\"project_id\":\"${p.id}\",\"url\":\"${htmlUrl}\"}")
+        assert hr.status == 400u16
+
+        inspTestCleanupUrlFile(out.asset.asset_path)
+        inspTestCleanupUrlFile(out.asset.thumb_path)
+    }
+}
+
+test "insp_unit youtube-shot validates inputs before invoking external processes" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "YT Check", act_mode: "preset3" })?
+        let r1 = http.call(.Post, "/api/v1/inspirations/youtube-shot", "Content-Type: application/json", "{\"project_id\":\"${p.id}\",\"video_id\":\"bad;rm -rf\",\"time_s\":10.0}")
+        assert r1.status == 400u16
+        let r2 = http.call(.Post, "/api/v1/inspirations/youtube-shot", "Content-Type: application/json", "{\"project_id\":\"${p.id}\",\"video_id\":\"WoUHnivDZLw\",\"time_s\":-5.0}")
+        assert r2.status == 400u16
+        let st = http.call(.Get, "/api/v1/inspirations/status", "", "")
+        assert st.status == 200u16
+        assert t_body_str(st).contains("MovieStills_Captioned_SmolVLM")
+    }
+}
+
+test "insp_unit commons search parses pages sorted by index with clean artist and license" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let u = inspCommonsUrl("neon street", 0, 10)
+        let body = "{\"query\":{\"pages\":{\"22\":{\"pageid\":22,\"title\":\"File:Second.jpg\",\"index\":2,\"imageinfo\":[{\"url\":\"https://upload.wikimedia.org/2.jpg\",\"thumburl\":\"https://thumb.wikimedia.org/2_thumb.jpg\",\"descriptionurl\":\"https://commons.wikimedia.org/wiki/File:Second.jpg\",\"mime\":\"image/jpeg\",\"extmetadata\":{\"Artist\":{\"value\":\"<a href=\\\"x\\\">Jane Doe</a>\"},\"LicenseShortName\":{\"value\":\"CC BY-SA 4.0\"}}}]},\"11\":{\"pageid\":11,\"title\":\"File:First.jpg\",\"index\":1,\"imageinfo\":[{\"url\":\"https://upload.wikimedia.org/1.jpg\",\"thumburl\":\"https://thumb.wikimedia.org/1_thumb.jpg\",\"descriptionurl\":\"https://commons.wikimedia.org/wiki/File:First.jpg\",\"mime\":\"image/jpeg\",\"extmetadata\":{\"Artist\":{\"value\":\"John\"},\"LicenseShortName\":{\"value\":\"CC0\"}}}]}}}}"
+        http.ClientStubCtrl.on(.Get, .Url { url: u }, 200, body)
+        let out = inspCommonsSearch("neon street", 0, 10)?
+        assert out.items.len() == 2
+        assert out.items[0].title == "First.jpg" && out.items[0].license == "CC0"
+        assert out.items[1].title == "Second.jpg" && out.items[1].author == "Jane Doe"
+        assert out.items[1].thumb_url.starts_with("https://thumb.wikimedia.org/")
+    }
+}
+
+test "insp_unit openverse 401 quota falls back automatically to Wikimedia Commons" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let ovUrl = inspOpenverseUrl("dusk neon", 0, 10, "")
+        let wcUrl = inspCommonsUrl("dusk neon", 0, 10)
+        http.ClientStubCtrl.on(.Get, .Url { url: ovUrl }, 401, "{\"detail\":\"throttled\"}")
+        let body = "{\"query\":{\"pages\":{\"5\":{\"pageid\":5,\"title\":\"File:NeonDusk.jpg\",\"index\":1,\"imageinfo\":[{\"url\":\"https://upload.wikimedia.org/neon.jpg\",\"thumburl\":\"https://thumb.wikimedia.org/neon640.jpg\",\"descriptionurl\":\"https://commons.wikimedia.org/wiki/File:NeonDusk.jpg\",\"mime\":\"image/jpeg\",\"extmetadata\":{\"LicenseShortName\":{\"value\":\"CC0\"}}}]}}}}"
+        http.ClientStubCtrl.on(.Get, .Url { url: wcUrl }, 200, body)
+        let out = inspOpenverseSearch("dusk neon", 0, 10, "")?
+        assert out.mode == "commons_fallback"
+        assert out.items.len() == 1 && out.items[0].source == "commons"
+        assert out.note.contains("Wikimedia Commons")
+    }
+}
+
+test "insp_unit hf url row idx and redirect resolution helpers" {
+    assert inspHfRowIdxFromUrl("https://datasets-server.huggingface.co/cached-assets/x/train/4242/image/image.jpg?Expires=1") == 4242
+    assert inspHfRowIdxFromUrl("https://datasets-server.huggingface.co/cached-assets/x/image.jpg?Expires=1") == -1
+    assert inspHfRowIdxFromUrl("https://example.com/train/4242/x.jpg") == -1
+    assert inspResolveRedirectUrl("https://a.test/x/y.jpg?z=1", "/cdn/z.png") == "https://a.test/cdn/z.png"
+    assert inspResolveRedirectUrl("https://a.test/x/y.jpg", "https://b.test/q.jpg") == "https://b.test/q.jpg"
+    assert inspResolveRedirectUrl("https://a.test/x/y.jpg", "rel.png") == "https://a.test/x/rel.png"
+}
+
+test "insp_unit movie stills import refreshes expired HF signed URL and surfaces real HTTP error detail" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let p = create_project_with_structure(CreateProjectBody { name: "HF Refresh Film", act_mode: "preset3" })?
+        let pngBytes = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAYklEQVR4nO3PQREAIBADMcC/Z1Bx5LMR0M7uu2btNftwRtc/KEArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0B7MlcCf2/t1vwAAAAASUVORK5CYII=")?
+
+        let oldUrl = "https://datasets-server.huggingface.co/cached-assets/takara-ai/MovieStills_Captioned_SmolVLM/--/abc/--/default/train/4242/image/image.jpg?Expires=1000&Signature=old"
+        let freshUrl = "https://datasets-server.huggingface.co/cached-assets/takara-ai/MovieStills_Captioned_SmolVLM/--/def/--/default/train/4242/image/image.jpg?Expires=9999999999&Signature=fresh"
+        let rowsUrl = "https://datasets-server.huggingface.co/rows?dataset=takara-ai%2FMovieStills_Captioned_SmolVLM&config=default&split=train&offset=4242&length=1"
+        http.ClientStubCtrl.on(.Get, .Url { url: oldUrl.clone() }, 403, "<html>AccessDenied</html>")
+        http.ClientStubCtrl.on(.Get, .Url { url: rowsUrl }, 200, "{\"rows\":[{\"row_idx\":4242,\"row\":{\"caption\":\"expired noir still\",\"image\":{\"src\":\"${freshUrl}\",\"height\":64,\"width\":64}}}]}")
+
+        let p2 = p.id.clone()
+        let body = "{\"project_id\":\"${p2}\",\"url\":\"${oldUrl}\",\"title\":\"Expired still refresh\",\"source\":\"movie\",\"place\":false}"
+
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: freshUrl.clone() }, 200, pngBytes.clone())
+        let r1 = http.call(.Post, "/api/v1/inspirations/import-url", "Content-Type: application/json", body)
+        assert r1.status == 200u16
+        let out = jdec<InspImportOut>(t_body_str(r1))?
+        assert out.asset.kind == "image" && out.asset.project_id == p2
+        assert out.asset.asset_path.starts_with("/media/")
+        inspTestCleanupUrlFile(out.asset.asset_path)
+        inspTestCleanupUrlFile(out.asset.thumb_path)
+
+        http.ClientStubCtrl.clear_routes()
+        let noRowsUrl = "https://datasets-server.huggingface.co/rows?dataset=takara-ai%2FMovieStills_Captioned_SmolVLM&config=default&split=train&offset=7777&length=1"
+        let old2 = "https://datasets-server.huggingface.co/cached-assets/x/--/a/--/default/train/7777/image/image.jpg?Expires=1000&Signature=bad"
+        http.ClientStubCtrl.on(.Get, .Url { url: old2.clone() }, 403, "denied")
+        http.ClientStubCtrl.on(.Get, .Url { url: noRowsUrl }, 503, "rows unavailable")
+        let r2 = http.call(.Post, "/api/v1/inspirations/import-url", "Content-Type: application/json", "{\"project_id\":\"${p2}\",\"url\":\"${old2}\",\"source\":\"movie\"}")
+        assert r2.status == 502u16
+        assert t_body_str(r2).contains("HTTP 403")
+
+        let other403 = "https://stills.example-insp.test/blocked.jpg"
+        http.ClientStubCtrl.on(.Get, .Url { url: other403.clone() }, 403, "denied")
+        let r3 = http.call(.Post, "/api/v1/inspirations/import-url", "Content-Type: application/json", "{\"project_id\":\"${p2}\",\"url\":\"${other403}\"}")
+        assert r3.status == 502u16
+        assert t_body_str(r3).contains("HTTP 403")
+    }
+}

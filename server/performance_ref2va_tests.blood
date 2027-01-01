@@ -1,0 +1,449 @@
+namespace server
+
+priv struct PrfDbFixture {
+    pub pid: str,
+    pub scene_id: str,
+    pub canvas_id: str,
+}
+
+priv fn prf_ff(args: [str]) -> () needs { std.sys.Process } fails { ApiError } {
+    let v: Vec<str> = Vec.new()
+    for a in args { v.push(a.clone()) }
+    run_cmd_args(v)?
+}
+
+priv fn prf_setup_db() -> PrfDbFixture needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    run_migrations()?
+    let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rp_perf_test_dummy", runpod_pod_enabled: .Some(true) })?
+    let _ = put_kv("h3_video_terms_version", "2026-11-10")?
+    let p = create_project_with_structure(CreateProjectBody { name: "Perf Ref2VA B Test", act_mode: "count", act_count: 1 })?
+    let acts = list_acts(p.id)?
+    let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. PERF TEST - NIGHT" }, Vec.new())?
+    let cv = ensure_canvas_for_scene(sc.id, p.id)?
+    PrfDbFixture { pid: p.id.clone(), scene_id: sc.id.clone(), canvas_id: cv.id.clone() }
+}
+
+priv fn prf_acting_refs() -> Vec<StageRefIn> {
+    [
+        StageRefIn { path: "/media/projects/test/char.jpg", role: "character", kind: "image", label: "Ada" },
+        StageRefIn { path: "/media/projects/test/silent.mp4", role: "motion_ref", kind: "video", label: "Perf" },
+        StageRefIn { path: "/media/projects/test/voice.wav", role: "audio_ref", kind: "audio", label: "Voice" },
+    ].to_vec()
+}
+
+priv fn prf_expect_patch_code(gid: str, b: PatchGenBody, want: str) -> bool needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    try {
+        let _ = patch_staged_generation_full(gid, b)?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == want
+    }
+}
+
+priv fn prf_expect_graph_code(g: GenRow, p: StageItemIn, want: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    let prompt_in = p.prompt.clone()
+    try {
+        let empty_loras: Vec<PodGraphLora> = Vec.new()
+        let _ = pcv_build_video_job_graph(g, p, "h3-pod-ref-video", "http://127.0.0.1:19199", "tok_test", "pod_perf_test", prompt_in, empty_loras.view_of())?
+        false
+    } catch {
+        e => e.status == 400u16 && e.code == want
+    }
+}
+
+priv fn prf_clean_files(paths: [str]) needs { std.sys.Fs } {
+    for p in paths {
+        std.sys.Fs.remove(p) catch { _ => () }
+    }
+}
+
+test "perf B StageItemIn and PatchGenBody field defaults and roundtrip" {
+    let s0 = StageItemIn {}
+    assert s0.perf_preset == "" && s0.ref_target_length == 0 && s0.voice_mode == "" && s0.original_audio_path == ""
+    let s1 = StageItemIn { perf_preset: "acting", ref_target_length: 209, voice_mode: "original", original_audio_path: "/media/projects/x/v.wav" }
+    let s2 = jdec<StageItemIn>(jenc(s1))?
+    assert s2.perf_preset == "acting" && s2.ref_target_length == 209 && s2.voice_mode == "original" && s2.original_audio_path == "/media/projects/x/v.wav"
+    let p0 = PatchGenBody {}
+    assert p0.perf_preset.is_none() && p0.ref_target_length.is_none() && p0.voice_mode.is_none() && p0.original_audio_path.is_none()
+    let p1 = PatchGenBody { perf_preset: .Some("acting"), ref_target_length: .Some(0), voice_mode: .Some("h3_native"), original_audio_path: .Some("") }
+    let p2 = jdec<PatchGenBody>(jenc(p1))?
+    assert p2.ref_target_length.is_some() && (p2.ref_target_length ?? 99) == 0
+    assert (p2.perf_preset ?? "") == "acting" && (p2.voice_mode ?? "") == "h3_native" && (p2.original_audio_path ?? "x") == ""
+
+    for code in ["perf_preset_unsupported_model", "performance_target_length_invalid", "performance_audio_over_15s", "performance_ref_video_over_15s", "invalid_original_audio_path"] {
+        assert !is_transient_gen_err(api_err(400u16, code, "bad")) && !is_transient_gen_err(api_err(500u16, code, "bad"))
+    }
+    assert perf_ref_slot_kind(StageRefIn { kind: "image", role: "audio_ref" }) == "image"
+    assert perf_ref_slot_kind(StageRefIn { kind: "video", role: "character" }) == "video"
+    assert perf_ref_slot_kind(StageRefIn { kind: "audio", role: "character" }) == "audio"
+    assert perf_ref_slot_kind(StageRefIn { kind: "", role: "face" }) == "image"
+    assert perf_ref_slot_kind(StageRefIn { kind: "", role: "motion_ref" }) == "video"
+    assert perf_ref_slot_kind(StageRefIn { kind: "", role: "audio_ref" }) == "audio"
+    assert perf_ref_slot_kind(StageRefIn { kind: "", role: "reference" }) == ""
+}
+
+test "perf B placeholder persists acting fields and patch Option semantics" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+            let fx = prf_setup_db()?
+            let refs = prf_acting_refs()
+            let out = create_placeholder_full(PlaceholderBody {
+                project_id: fx.pid.clone(), scene_id: fx.scene_id.clone(), kind: "video",
+                model: "h3-pod-ref-video", provider: "runpod_pod", prompt: "<Picture 1> speaks to <Audio 1>",
+                perf_preset: "acting", ref_target_length: 209, voice_mode: "original",
+                original_audio_path: "/media/projects/test/voice.wav", refs: refs.clone(),
+            })?
+            let p0 = jdec<StageItemIn>(out.gen.params_json)?
+            assert p0.perf_preset == "acting" && p0.ref_target_length == 209 && p0.voice_mode == "original"
+            assert p0.original_audio_path == "/media/projects/test/voice.wav" && p0.refs.len() == 3
+            assert p0.refs[1].path == "/media/projects/test/silent.mp4" && p0.refs[2].path == "/media/projects/test/voice.wav"
+
+            let gid = out.gen_id.clone()
+            let p_cleared = patch_staged_generation_full(gid, PatchGenBody { ref_target_length: .Some(0) })?
+            assert (jdec<StageItemIn>(p_cleared.params_json)?.ref_target_length) == 0
+
+            let p_set = patch_staged_generation_full(gid, PatchGenBody { ref_target_length: .Some(209) })?
+            assert (jdec<StageItemIn>(p_set.params_json)?.ref_target_length) == 209
+
+            let p_noop = patch_staged_generation_full(gid, PatchGenBody { voice_mode: .Some("h3_native") })?
+            let it_noop = jdec<StageItemIn>(p_noop.params_json)?
+            assert it_noop.ref_target_length == 209 && it_noop.voice_mode == "h3_native"
+
+            let p_neg = patch_staged_generation_full(gid, PatchGenBody { ref_target_length: .Some(-4) })?
+            assert (jdec<StageItemIn>(p_neg.params_json)?.ref_target_length) == 0
+
+            assert prf_expect_patch_code(gid, PatchGenBody { ref_target_length: .Some(123) }, "performance_target_length_invalid")?
+            assert prf_expect_patch_code(gid, PatchGenBody { ref_target_length: .Some(362) }, "performance_target_length_invalid")?
+            let after_bad = jdec<StageItemIn>(get_gen(gid)?.params_json)?
+            assert after_bad.ref_target_length == 0 && after_bad.voice_mode == "h3_native"
+
+            assert prf_expect_patch_code(gid, PatchGenBody { original_audio_path: .Some("/etc/passwd") }, "invalid_original_audio_path")?
+            assert prf_expect_patch_code(gid, PatchGenBody { original_audio_path: .Some("data/media/../secret.wav") }, "invalid_original_audio_path")?
+
+            let p_vm = patch_staged_generation_full(gid, PatchGenBody { voice_mode: .Some("original"), original_audio_path: .Some("data/media/test/voice.wav") })?
+            let it_vm = jdec<StageItemIn>(p_vm.params_json)?
+            assert it_vm.voice_mode == "original" && it_vm.original_audio_path == "data/media/test/voice.wav"
+
+            let p_clear_preset = patch_staged_generation_full(gid, PatchGenBody { perf_preset: .Some("") })?
+            assert (jdec<StageItemIn>(p_clear_preset.params_json)?.perf_preset) == ""
+        }
+    }
+}
+
+test "perf B stage and placeholder acting validation reject bad model and bad length" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+            let fx = prf_setup_db()?
+            let bad_model = create_placeholder_err_code(PlaceholderBody {
+                project_id: fx.pid.clone(), scene_id: fx.scene_id.clone(), kind: "video",
+                model: "h3-pod-video", provider: "runpod_pod", perf_preset: "acting",
+                refs: prf_acting_refs(),
+            })?
+            assert bad_model == "perf_preset_unsupported_model"
+
+            let bad_len = create_placeholder_err_code(PlaceholderBody {
+                project_id: fx.pid.clone(), scene_id: fx.scene_id.clone(), kind: "video",
+                model: "h3-pod-ref-video", provider: "runpod_pod", perf_preset: "acting",
+                ref_target_length: 123, refs: prf_acting_refs(),
+            })?
+            assert bad_len == "performance_target_length_invalid"
+
+            let bad_stage_it = StageItemIn {
+                kind: "video", model: "h3-pod-ref-video", provider: "runpod_pod",
+                perf_preset: "acting", ref_target_length: 100, refs: prf_acting_refs(),
+            }
+            let stage_err: str = try {
+                let _ = stage_items_full(fx.pid.clone(), [bad_stage_it], "")?
+                ""
+            } catch { e => e.code.clone() }
+            assert stage_err == "performance_target_length_invalid"
+
+            let ok_it = StageItemIn {
+                kind: "video", model: "h3-pod-ref-video", provider: "runpod_pod", prompt: "<Picture 1> acting",
+                perf_preset: "acting", ref_target_length: 209, voice_mode: "original",
+                original_audio_path: "/media/projects/test/voice.wav", refs: prf_acting_refs(),
+            }
+            let sres = stage_items_full(fx.pid.clone(), [ok_it], "")?
+            assert sres.staged == 1 && sres.gen_ids.len() == 1
+            let sg = get_gen(sres.gen_ids[0])?
+            let sp = jdec<StageItemIn>(sg.params_json)?
+            assert sp.perf_preset == "acting" && sp.ref_target_length == 209 && sp.voice_mode == "original" && sp.refs.len() == 3
+
+            let bad_patch_model = prf_expect_patch_code(sg.id.clone(), PatchGenBody { model: .Some("h3-pod-video") }, "perf_preset_unsupported_model")?
+            assert bad_patch_model
+        }
+    }
+}
+
+priv fn create_placeholder_err_code(b: PlaceholderBody) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    try {
+        let _ = create_placeholder_full(b)?
+        ""
+    } catch { e => e.code.clone() }
+}
+
+test "perf B run_video_panel_full forwards acting fields and exact refs order without wired extras" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+            let fx = prf_setup_db()?
+            let p0_refs = prf_acting_refs()
+            let out = create_placeholder_full(PlaceholderBody {
+                project_id: fx.pid.clone(), scene_id: fx.scene_id.clone(), kind: "video",
+                model: "h3-pod-ref-video", provider: "runpod_pod", prompt: "<Picture 1> <Video 1> <Audio 1>",
+                perf_preset: "acting", ref_target_length: 209, voice_mode: "original",
+                original_audio_path: "/media/projects/test/voice.wav", refs: p0_refs,
+            })?
+            let g0 = get_gen(out.gen_id.clone())?
+            let p0 = jdec<StageItemIn>(g0.params_json)?
+
+            let wid = new_id("nd")
+            let _ = q_exec(sql"INSERT INTO canvas_nodes(id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev) VALUES(${wid}, ${fx.canvas_id}, ${fx.scene_id}, 'image_ref', '', '', 10.0, 10.0, 300.0, 200.0, 0, 'Wired', '/media/wired_extra.jpg', 1)")?
+            let eid = new_id("ed")
+            let _ = q_exec(sql"INSERT INTO canvas_edges(id, canvas_id, src_id, dst_id, role, label) VALUES(${eid}, ${fx.canvas_id}, ${wid}, ${g0.node_id}, 'identity', '')")?
+            assert wired_image_refs_for_node(g0.node_id)?.len() == 1
+
+            let body_refs = [
+                StageRefIn { path: "/media/b/second_img.jpg", role: "character", kind: "image", label: "B" },
+                StageRefIn { path: "/media/b/first_img.jpg", role: "face", kind: "image", label: "A" },
+                StageRefIn { path: "/media/b/voice2.wav", role: "audio_ref", kind: "audio", label: "Voice" },
+            ].to_vec()
+            let res = run_video_panel_full(g0, p0, PanelRunBody {
+                model: "h3-pod-ref-video", provider: "runpod_pod", prompt: "<Picture 1> <Picture 2> <Audio 1>",
+                refs: body_refs.clone(), count: 1,
+                perf_preset: "acting", ref_target_length: 209, voice_mode: "original",
+                original_audio_path: "/media/projects/test/voice.wav",
+            })?
+            assert res.gen_ids.len() == 1
+            let child_g = get_gen(res.gen_ids[0])?
+            let cp = jdec<StageItemIn>(child_g.params_json)?
+            assert cp.perf_preset == "acting" && cp.ref_target_length == 209 && cp.voice_mode == "original"
+            assert cp.original_audio_path == "/media/projects/test/voice.wav"
+            assert cp.refs.len() == 3
+            assert cp.refs[0].path == "/media/b/second_img.jpg"
+            assert cp.refs[1].path == "/media/b/first_img.jpg"
+            assert cp.refs[2].path == "/media/b/voice2.wav"
+
+            let tmpl_p = jdec<StageItemIn>(get_gen(g0.id)?.params_json)?
+            assert tmpl_p.perf_preset == "acting" && tmpl_p.ref_target_length == 209 && tmpl_p.refs.len() == 3
+        }
+    }
+}
+
+priv fn prf_stub_gate_uploads(gate: str, up_name: str) -> () needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/object_info/MiniMaxH3ReferenceToVideo" }, 200, "{\"MiniMaxH3ReferenceToVideo\":{}}")
+    http.ClientStubCtrl.on(.Post, .Exact { path: "/upload/image" }, 200, "{\"name\":\"char_0.jpg\",\"subfolder\":\"flicklong\"}")
+    http.ClientStubCtrl.on(.Put, .Exact { path: "/flk/input-upload" }, 200, "{\"received_offset\":-1}")
+    http.ClientStubCtrl.on(.Post, .Exact { path: "/flk/input-upload/commit" }, 200, "{\"name\":\"${up_name}\",\"size_bytes\":1234,\"sha256\":\"\"}")
+}
+
+test "perf B acting ref2va graph exact order length 209 and separate audio legend" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+            let fx = prf_setup_db()?
+            let tmp_dir = "data/tmp/perf_ref2va_${new_id("t")}"
+            ensure_dir(tmp_dir)?
+            let img = "${tmp_dir}/char.jpg"
+            let vid = "${tmp_dir}/silent.mp4"
+            let wav = "${tmp_dir}/voice.wav"
+            prf_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24:duration=1", "-frames:v", "1", img.clone()])?
+            prf_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24", "-t", "2", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", vid.clone()])?
+            prf_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=300:duration=2.5", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", wav.clone()])?
+
+            let ph = create_placeholder_full(PlaceholderBody {
+                project_id: fx.pid.clone(), scene_id: fx.scene_id.clone(), kind: "video",
+                model: "h3-pod-ref-video", provider: "runpod_pod",
+            })?
+            let g = get_gen(ph.gen_id.clone())?
+
+            let gate = "http://127.0.0.1:19199"
+            prf_stub_gate_uploads(gate, "perf_vid_up.mp4")
+            let p = StageItemIn {
+                kind: "video", model: "h3-pod-ref-video", provider: "runpod_pod",
+                prompt: "<Picture 1> speaks to <Audio 1> with motion from <Video 1>.",
+                perf_preset: "acting", ref_target_length: 209, mention_map_json: "",
+                refs: [
+                    StageRefIn { path: wav.clone(), kind: "audio", role: "audio_ref", label: "Voice" },
+                    StageRefIn { path: img.clone(), kind: "image", role: "character", label: "Ada" },
+                    StageRefIn { path: vid.clone(), kind: "video", role: "motion_ref", label: "Perf" },
+                ].to_vec(),
+            }
+            let b_opt = try {
+                pcv_build_video_job_graph(g, p.clone(), "h3-pod-ref-video", gate, "tok_test", "pod_perf_test", p.prompt.clone(), Vec.new<PodGraphLora>())?
+            } catch { e => {
+                let got_msg: str = "${e.code}|${e.detail}"
+                let exp_empty: str = ""
+                assert got_msg == exp_empty
+                fail e
+            } }
+            let .Some(built) = b_opt else { fail api_err(500u16, "perf_test_no_graph", "Expected acting graph") }
+
+            assert built.length == 209
+            assert built.graph.contains("\"length\":209")
+            assert built.graph.contains("\"ref_images.ref_image_0\"")
+            assert built.graph.contains("\"ref_videos.ref_video_0\"")
+            assert built.graph.contains("\"ref_audios.ref_audio_0\"")
+            assert !built.graph.contains("ref_video_audio_0") && !built.graph.contains("ref_video_audios")
+            assert built.manifest.len() == 3
+            assert built.manifest[0].kind == "image" && built.manifest[1].kind == "video" && built.manifest[2].kind == "audio"
+            assert built.graph.contains("flicklong/char_0.jpg")
+            assert built.prompt_final.contains("<Picture 1>") && built.prompt_final.contains("<Video 1>") && built.prompt_final.contains("<Audio 1>")
+            assert built.prompt_final.contains("<Audio 1> = audio ref 1")
+            assert !built.prompt_final.contains("<Audio 2>")
+            assert built.prompt_final.contains("Ada")
+
+            let p_auto = StageItemIn { ref_target_length: 0, ..p }
+            let p_auto_prompt = p_auto.prompt.clone()
+            let b_auto_opt = pcv_build_video_job_graph(g, p_auto.clone(), "h3-pod-ref-video", gate, "tok_test", "pod_perf_test", p_auto_prompt, Vec.new<PodGraphLora>())?
+            let .Some(b_auto) = b_auto_opt else { fail api_err(500u16, "perf_test_no_graph", "Expected auto acting graph") }
+            assert b_auto.length == perf_target_length_for_ms(2500) && b_auto.length % 17 == 5 && b_auto.length >= 124 && b_auto.length <= 345
+
+            prf_clean_files([img.clone(), vid.clone(), wav.clone(), tmp_dir.clone()])
+        }
+    }
+}
+
+test "perf B acting ref2va paired soundtrack mode links ref_video_audio and legend" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+            let fx = prf_setup_db()?
+            let tmp_dir = "data/tmp/perf_ref2va_${new_id("t")}"
+            ensure_dir(tmp_dir)?
+            let img = "${tmp_dir}/char.jpg"
+            let vid = "${tmp_dir}/paired.mp4"
+            prf_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24:duration=1", "-frames:v", "1", img.clone()])?
+            prf_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=500:duration=2", "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", vid.clone()])?
+
+            let ph = create_placeholder_full(PlaceholderBody {
+                project_id: fx.pid.clone(), scene_id: fx.scene_id.clone(), kind: "video",
+                model: "h3-pod-ref-video", provider: "runpod_pod",
+            })?
+            let g = get_gen(ph.gen_id.clone())?
+            let gate = "http://127.0.0.1:19199"
+            prf_stub_gate_uploads(gate, "paired_vid.mp4")
+
+            let p = StageItemIn {
+                kind: "video", model: "h3-pod-ref-video", provider: "runpod_pod",
+                prompt: "<Picture 1> speaks with voice of <Audio 1> and motion of <Video 1>.",
+                perf_preset: "acting", ref_target_length: 158, voice_mode: "h3_native", mention_map_json: "",
+                refs: [
+                    StageRefIn { path: img.clone(), kind: "image", role: "character", label: "Ada" },
+                    StageRefIn { path: vid.clone(), kind: "video", role: "motion_ref", label: "Perf" },
+                ].to_vec(),
+            }
+            let bp_in = p.prompt.clone()
+            let b_opt = try {
+                pcv_build_video_job_graph(g, p, "h3-pod-ref-video", gate, "tok_test", "pod_perf_test", bp_in, Vec.new<PodGraphLora>())?
+            } catch { e => {
+                let got_msg: str = "${e.code}|${e.detail}"
+                let exp_empty: str = ""
+                assert got_msg == exp_empty
+                fail e
+            } }
+            let .Some(built) = b_opt else { fail api_err(500u16, "perf_test_no_graph", "Expected paired graph") }
+            assert built.length == 158 && built.graph.contains("\"length\":158")
+            assert built.graph.contains("\"ref_video_audios.ref_video_audio_0\"")
+            assert built.graph.contains("\"ref_videos.ref_video_0\"")
+            assert !built.graph.contains("ref_audio_0")
+            assert built.prompt_final.contains("<Audio 1> = soundtrack of <Video 1>")
+            assert !built.prompt_final.contains("<Audio 2>")
+
+            prf_clean_files([img.clone(), vid.clone(), tmp_dir.clone()])
+        }
+    }
+}
+
+test "perf B acting ref2va over 15s refs rejected before any upload or node network" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+            let fx = prf_setup_db()?
+            let tmp_dir = "data/tmp/perf_ref2va_${new_id("t")}"
+            ensure_dir(tmp_dir)?
+            let wav_long = "${tmp_dir}/long.wav"
+            let mp4_long = "${tmp_dir}/long.mp4"
+            prf_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=300:duration=15.2", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav_long.clone()])?
+            prf_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=24", "-t", "15.2", "-an", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", mp4_long.clone()])?
+
+            let ph = create_placeholder_full(PlaceholderBody {
+                project_id: fx.pid.clone(), scene_id: fx.scene_id.clone(), kind: "video",
+                model: "h3-pod-ref-video", provider: "runpod_pod",
+            })?
+            let g = get_gen(ph.gen_id.clone())?
+            http.ClientStubCtrl.clear_routes()
+
+            let p_a = StageItemIn {
+                kind: "video", model: "h3-pod-ref-video", provider: "runpod_pod", perf_preset: "acting", ref_target_length: 209,
+                refs: [StageRefIn { path: wav_long.clone(), kind: "audio", role: "audio_ref" }].to_vec(),
+            }
+            assert prf_expect_graph_code(g, p_a, "performance_audio_over_15s")?
+
+            let p_v = StageItemIn {
+                kind: "video", model: "h3-pod-ref-video", provider: "runpod_pod", perf_preset: "acting", ref_target_length: 209,
+                refs: [StageRefIn { path: mp4_long.clone(), kind: "video", role: "motion_ref" }].to_vec(),
+            }
+            assert prf_expect_graph_code(g, p_v, "performance_ref_video_over_15s")?
+
+            let p_bad_model = StageItemIn {
+                kind: "video", model: "h3-pod-video", provider: "runpod_pod", perf_preset: "acting", ref_target_length: 209,
+                refs: [StageRefIn { path: wav_long.clone(), kind: "audio", role: "audio_ref" }].to_vec(),
+            }
+            let model_code = try {
+                perf_validate_stage_rules(p_bad_model)?
+                ""
+            } catch { e => e.code.clone() }
+            assert model_code == "perf_preset_unsupported_model"
+
+            prf_clean_files([wav_long.clone(), mp4_long.clone(), tmp_dir.clone()])
+        }
+    }
+}
+
+test "perf B perf_mux_args real ffmpeg mux keeps video packets and original untouched" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+            run_migrations()?
+            let tmp_dir = "data/tmp/perf_mux_${new_id("t")}"
+            ensure_dir(tmp_dir)?
+            let rendered = "${tmp_dir}/rendered.mp4"
+            let voice = "${tmp_dir}/voice.wav"
+            let out = "${tmp_dir}/muxed.mp4"
+            prf_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=24", "-f", "lavfi", "-i", "sine=frequency=900:duration=3", "-t", "3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", rendered.clone()])?
+            prf_ff(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=300:duration=4", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", voice.clone()])?
+
+            let before_bytes = std.sys.Fs.read(rendered)?.len()
+            let r_sp = pcv_probe_streams(rendered)
+            assert r_sp.has_video && r_sp.has_audio && r_sp.dur_ms > 0
+
+            let args = perf_mux_args(rendered, voice, r_sp.dur_ms, out)
+            assert !args.contains("-shortest")
+            run_cmd_args(args)?
+            assert std.sys.Fs.exists(out)?
+
+            let m_sp = pcv_probe_streams(out)
+            assert m_sp.has_audio && m_sp.has_video && m_sp.dur_ms > 0
+            let dd = if m_sp.dur_ms >= r_sp.dur_ms { m_sp.dur_ms - r_sp.dur_ms } else { r_sp.dur_ms - m_sp.dur_ms }
+            assert dd <= 150
+            let after_bytes = std.sys.Fs.read(rendered)?.len()
+            assert before_bytes == after_bytes
+
+            let md5_r = prf_video_md5(rendered)?
+            let md5_m = prf_video_md5(out)?
+            assert !md5_r.is_empty() && md5_r == md5_m
+
+            let meta_enc = jenc(PcCostMeta { voice_mode: "original", native_audio_video_url: "/media/native.mp4", voice_mux_warning: "" })
+            let meta_dec = jdec<PcCostMeta>(meta_enc)?
+            assert meta_dec.voice_mode == "original" && meta_dec.native_audio_video_url == "/media/native.mp4" && meta_dec.voice_mux_warning == ""
+
+            prf_clean_files([rendered.clone(), voice.clone(), out.clone(), tmp_dir.clone()])
+        }
+    }
+}
+
+priv fn prf_video_md5(path: str) -> str needs { std.sys.Process } fails { ApiError } {
+    let cmd = std.sys.command("ffmpeg")
+    for a in ["-v", "error", "-i", path.clone(), "-map", "0:v:0", "-c", "copy", "-f", "md5", "-"] {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let res = try { std.sys.Process.run(cmd)? } catch { _ => fail api_err(500u16, "md5_fail", "ffmpeg video md5 failed") }
+    res.stdout.trim().clone()
+}

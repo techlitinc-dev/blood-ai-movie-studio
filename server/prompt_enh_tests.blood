@@ -1,0 +1,597 @@
+namespace server
+
+priv fn pe_t_resp_body(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+
+priv fn pe_t_stub_count(url: str) -> i64 needs { http.ClientStubCtrl } {
+    let c: i64 = 0
+    for rq in http.ClientStubCtrl.requests() { if rq.url == url { c += 1 } }
+    c
+}
+
+priv fn pe_t_count_sub(hay: str, needle: str) -> i64 {
+    if needle.is_empty() { return 0 }
+    let n: i64 = 0
+    let pos: u64 = 0
+    while pos < hay.len() {
+        let f = hay.find_from(needle, pos) ?? std.u64.MAX
+        if f == std.u64.MAX { break }
+        n += 1
+        pos = f + needle.len()
+    }
+    n
+}
+
+priv fn pe_t_find_preview_node(r: PePreviewResp, nid: str) -> PePreviewNodeInfo {
+    for n in r.nodes {
+        if n.node_id == nid { return n.clone() }
+    }
+    PePreviewNodeInfo {}
+}
+
+priv fn pe_t_add_node(id_s: str, kind: str, title: str, body: str) -> CanvasOpItem {
+    CanvasOpItem { op: "add", id: id_s.clone(), kind: kind.clone(), title: .Some(title.clone()), body: .Some(body.clone()), x: .Some(0.0), y: .Some(0.0) }
+}
+
+priv fn pe_t_edge(src: str, dst: str, role: str) -> CanvasOpItem {
+    CanvasOpItem { op: "edge_add", src_id: src.clone(), dst_id: dst.clone(), role: role.clone() }
+}
+
+priv fn pe_t_batch_http(cv_id: str, ops: Vec<CanvasOpItem>) -> CanvasBatchResult needs { http.App } fails { ApiError } {
+    let hr = http.call(.Post, "/api/v1/canvases/${cv_id}/batch", "Content-Type: application/json", jenc(CanvasBatchBody { base_rev: -1, ops: ops.clone() }))
+    assert hr.status == 200u16
+    jdec<CanvasBatchResult>(pe_t_resp_body(hr))?
+}
+
+priv fn pe_t_preview_http(body: PePreviewReq) -> PePreviewResp needs { http.App } fails { ApiError } {
+    let hr = http.call(.Post, "/api/v1/prompt-enh/preview", "Content-Type: application/json", jenc(body))
+    assert hr.status == 200u16
+    jdec<PePreviewResp>(pe_t_resp_body(hr))?
+}
+
+test "prompt_enh_01 catalog has 90 distinct ordered entries and HTTP route serves all 90" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let cat = PeCatalogResp { items: pe_build_catalog() }
+        assert cat.items.len() == 90
+        let subs = pe_all_subtypes()
+        let seen: Vec<str> = Vec.new()
+        let groups: Vec<str> = Vec.new()
+        for i in 0..cat.items.len() {
+            let it = cat.items[i]
+            assert it.num == (i + 1).to_i64()
+            assert it.id == subs[i]
+            assert pe_subtype_num(it.id) == it.num
+            assert it.name.len() > 2
+            assert it.group.len() > 3
+            assert it.ai == pe_is_ai_capable_subtype(it.id)
+            assert !seen.contains(it.id.clone())
+            seen.push(it.id.clone())
+            if !groups.contains(it.group.clone()) { groups.push(it.group.clone()) }
+        }
+        assert seen.len() == 90
+        assert groups.len() == 10
+        assert pe_subtype_num("nonexistent_subtype") == 0
+
+        let hr = http.call(.Get, "/api/v1/prompt-enh/catalog", "", "")
+        assert hr.status == 200u16
+        let decoded = jdec<PeCatalogResp>(pe_t_resp_body(hr))?
+        assert decoded.items.len() == 90
+        assert decoded.items[0].id == "prompt_builder" && decoded.items[89].id == "branch_stamp"
+        assert decoded.items[72].id == "ai_writer" && decoded.items[72].ai
+        assert !decoded.items[10].ai
+    }
+}
+
+test "prompt_enh_02 all 90 local transforms preserve Picture tokens and have specific behaviors" {
+    let sample_in = "<Picture 1> Mara, a weathered ferry engineer, walking briskly along the pier, dark rainy harbor alley at night, 85mm lens shallow depth of field, Rembrandt lighting from warm sodium lamp, Kodak film stock color grade, moody noir style"
+    let s1: Vec<PeSourceInput> = [
+        PeSourceInput { node_id: "src_a", kind: "text_note", text: "<Picture 1> alpha branch Mara" },
+        PeSourceInput { node_id: "src_b", kind: "text_note", text: "<Picture 1> beta branch Mara" },
+        PeSourceInput { node_id: "src_c", kind: "text_note", text: "<Picture 1> gamma branch Mara" },
+    ].to_vec()
+    let base_ctx = PeEvalContext {
+        in_neg: "low quality, text",
+        sources: s1,
+        scene_id: "sc_t",
+        scene_int_ext: "INT",
+        scene_tod: "night",
+        scene_weather: "rain",
+        scene_mood: "tense",
+        project_style_prompt: "PROJECT_STYLE_TOKEN",
+        project_style_negative: "proj_neg_token",
+        character_names: ["Mara", "Jon", "Eli"].to_vec(),
+        character_canons: ["Mara has short dark hair and a blue coat", "Jon wears a grey suit"].to_vec(),
+        costume_texts: ["waxed cotton jacket"].to_vec(),
+        location_name: "Ferry Terminal",
+        location_canon: "Brutalist concrete ferry terminal hall",
+        prop_name: "Brass Compass",
+        prop_desc: "scratched brass compass with cracked glass",
+        target_model: "black-forest-labs-flux-1-dev",
+        kind: "image",
+    }
+
+    let all_subs = pe_all_subtypes()
+    for sub in all_subs {
+        let p_def = PeParams { subtype: sub.clone() }
+        let r_def = pe_apply_local_transform(sub.clone(), p_def, sample_in, base_ctx)
+        assert r_def.out.trim().len() > 0
+        assert r_def.out.contains("<Picture 1>")
+        if sub == "probe_viewer" || sub == "branch_stamp" {
+            assert r_def.out == sample_in
+        }
+
+        let p_alt = PeParams {
+            subtype: sub.clone(),
+            base_text: "extra base note",
+            base_position: "prepend",
+            base_negative: "extra_neg",
+            b_subject: "Mara",
+            b_action: "running",
+            b_env: "dock",
+            b_camera: "35mm",
+            b_lighting: "rim light",
+            b_mood: "urgent",
+            b_style: "noir",
+            source_text: "source override Mara",
+            shot_size: "close_up",
+            size_preset: "close_up",
+            angle_preset: "low_angle",
+            cam_angle: "low_angle",
+            lens_mm: 85,
+            focal_mm: 85,
+            lens_optics: "anamorphic",
+            comp_rule: "golden_ratio",
+            composition: "golden_ratio",
+            extract_slot: "camera",
+            active_branch: 2,
+            active_src: "src_b",
+            prefix_text: "PFX",
+            suffix_text: "SFX",
+            target_words: 40,
+            key_pat: "split",
+            key_pattern: "split",
+            contrast_ratio: "8_1",
+            light_ratio: "8_1",
+            tod_kind: "blue_hour",
+            tod_preset: "blue_hour",
+            practical_kind: "neon_tube_sign",
+            practical_src: "neon_tube_sign",
+            weather_kind: "heavy_downpour",
+            volumetric_kind: "fog_beams",
+            gobo_kind: "window_mullions",
+            palette_preset: "earthy_ochre",
+            stock_kind: "portra_400",
+            mono_kind: "warm_sepia",
+            expr_beat: "wary_suspicion",
+            pose_energy: "coiled_tension",
+            hand_action: "clench_fist",
+            fabric_kind: "raw_denim",
+            hair_motion: "wind_swept_strands",
+            block_layout: "deep_staggered_layers",
+            action_style: "martial_flow",
+            shutter_mode: "motion_blur_180",
+            mass_feel: "light_agile",
+            fx_kind: "fire_sparks",
+            cloth_item: "scarf_ribbon",
+            stunt_kind: "wall_run_push",
+            micro_set: "steam_curl",
+            phase_beat: "follow_through",
+            time_mode: "slow_motion_120",
+            arch_kind: "art_deco_geometric",
+            terrain_kind: "desert_dunes",
+            urban_set: "shibuya_crossing",
+            scale_kind: "monumental_architecture",
+            clean_level: "remove_people_props",
+            style_strength: "strong",
+            voice_kind: "fincher_precision",
+            genre_kind: "folk_horror",
+            decade_kind: "1970s_new_hollywood",
+            mood_emotion: "dread",
+            anchor_source: "canon_blocks",
+            anchor_position: "start",
+            ai_mode: "detailed",
+            variant_count: 4,
+            variant_index: 3,
+            edit_use_ai: true,
+            change_focus: "turn coat into raincoat",
+            h3_use_ai: true,
+            h3_kind: "video",
+            h3_sound_cue: "ferry horn",
+            h3_motion_line: "slow dolly",
+            flux_drop_tag_weights: true,
+            tag_use_weights: true,
+            vid_cam_priority: "camera_first",
+            scw_length: 80,
+            norm_mode: "ai",
+            neg_mode: "replace",
+            token_budget_n: 60,
+            branch_label: "Alt Branch",
+            local_richness: "rich",
+            local_category_hint: "portrait",
+            frozen_text: "<Picture 1> frozen alt Mara",
+            frozen_neg: "frozen neg",
+            cg_autofix: true,
+            cg_inject_missing_canon: true,
+            include_costume: true,
+            include_material_detail: true,
+        }
+        let r_alt = pe_apply_local_transform(sub.clone(), p_alt, sample_in, base_ctx)
+        assert r_alt.out.trim().len() > 0
+        assert r_alt.out.contains("<Picture 1>")
+    }
+
+    // Specific contract checks
+    let r_sz = pe_apply_local_transform("shot_size", PeParams { subtype: "shot_size", shot_size: "close_up" }, "Mara standing", base_ctx)
+    assert r_sz.out.contains("close-up")
+    assert pe_apply_local_transform("shot_size", PeParams { subtype: "shot_size", shot_size: "medium" }, "Mara", base_ctx).out.contains("medium shot")
+
+    let r_lens = pe_apply_local_transform("focal_lens", PeParams { subtype: "focal_lens", lens_mm: 85 }, "Mara", base_ctx)
+    assert r_lens.out.contains("85mm")
+    assert pe_apply_local_transform("focal_lens", PeParams { subtype: "focal_lens", lens_mm: 14 }, "Mara", base_ctx).out.contains("14mm")
+
+    let r_nb = pe_apply_local_transform("negative_builder", PeParams { subtype: "negative_builder" }, "Mara portrait", base_ctx)
+    assert r_nb.neg.contains("anatomy") && r_nb.neg.contains("hands")
+    assert r_nb.out == "Mara portrait"
+    let r_nb_rep = pe_apply_local_transform("negative_builder", PeParams { subtype: "negative_builder", neg_mode: "replace", neg_custom: "only_custom_bad" }, "Mara", PeEvalContext { in_neg: "old_neg_term" })
+    assert r_nb_rep.neg.contains("only_custom_bad") && !r_nb_rep.neg.contains("old_neg_term")
+
+    let r_nm = pe_apply_local_transform("negative_merger", PeParams { subtype: "negative_merger" }, "Mara in motion blur with bright high key light", PeEvalContext { in_neg: "motion blur, overexposed, watermark, text" })
+    assert !r_nm.neg.contains("motion blur")
+    assert !r_nm.neg.contains("overexposed")
+    assert r_nm.neg.contains("watermark")
+
+    let sw_p = PeParams { subtype: "prompt_switch", active_branch: 2, active_src: "src_b" }
+    let sw_sources: Vec<PeSourceInput> = [PeSourceInput { node_id: "a1", text: "first_branch_only" }, PeSourceInput { node_id: "src_b", text: "second_branch_only" }].to_vec()
+    let r_sw = pe_apply_local_transform("prompt_switch", sw_p, "first_branch_only, second_branch_only", PeEvalContext { sources: sw_sources.clone() })
+    assert r_sw.out == "second_branch_only"
+    let r_sw_ab = pe_apply_local_transform("prompt_switch", PeParams { subtype: "prompt_switch", active_branch: 1, active_src: "" }, "x", PeEvalContext { sources: sw_sources })
+    assert r_sw_ab.out == "first_branch_only"
+
+    let mg_sources: Vec<PeSourceInput> = [PeSourceInput { node_id: "m1", text: "x, y" }, PeSourceInput { node_id: "m2", text: "y, z" }].to_vec()
+    let r_mg = pe_apply_local_transform("prompt_merge", PeParams { subtype: "prompt_merge" }, "x, y, y, z", PeEvalContext { sources: mg_sources })
+    assert r_mg.out == "x, y, z"
+
+    let r_frz = pe_apply_local_transform("freeze_bake", PeParams { subtype: "freeze_bake", frozen: true, frozen_text: "BAKED EXACT", frozen_neg: "BAKED NEG" }, "live input", base_ctx)
+    assert r_frz.out == "BAKED EXACT" && r_frz.neg == "BAKED NEG"
+
+    let r_bs = pe_apply_local_transform("branch_stamp", PeParams { subtype: "branch_stamp", branch_label: "Branch C" }, "exact chain input", base_ctx)
+    assert r_bs.out == "exact chain input" && r_bs.labels.len() == 1 && r_bs.labels[0] == "Branch C"
+
+    let cg_ctx = PeEvalContext { scene_tod: "day", in_neg: "neg", character_canons: ["Mara has short dark hair and a blue coat"].to_vec() }
+    let r_cg = pe_apply_local_transform("continuity_guard", PeParams { subtype: "continuity_guard" }, "<Picture 1> Mara at night in a red jacket", cg_ctx)
+    assert r_cg.warnings.len() >= 2
+    assert r_cg.out.contains("<Picture 1>")
+    let r_cg_fix = pe_apply_local_transform("continuity_guard", PeParams { subtype: "continuity_guard", cg_autofix: true, cg_inject_missing_canon: true }, "<Picture 1> Mara at night in a red jacket", cg_ctx)
+    assert r_cg_fix.warnings.len() >= 2
+    assert core.low(r_cg_fix.out).contains("blue jacket") || !core.low(r_cg_fix.out).contains("red jacket")
+
+    let long_input = "<Picture 1> Mara stands at the ferry winch in heavy rain wearing a dark oilskin jacket with brass buttons and leather gloves. Wind tears at her coat tails while harbor lanterns reflect across black water and wet wooden planks stretch into deep fog. Overhead rigging lines cut diagonal shadows across stacked cargo crates and ropes creak in the storm"
+    let r_tb = pe_apply_local_transform("token_budget", PeParams { subtype: "token_budget", token_budget_n: 40 }, long_input, base_ctx)
+    assert r_tb.out.trim().len() > 0 && pe_tokens_est(r_tb.out) <= 40
+    assert r_tb.out.contains("<Picture 1>")
+
+    let r_ed = pe_apply_local_transform("edit_adapter", PeParams { subtype: "edit_adapter", change_focus: "make the coat red", edit_strength_word: "subtle" }, "Mara by window", base_ctx)
+    assert r_ed.out.contains("Change: make the coat red") && r_ed.out.contains("Keep unchanged:") && r_ed.out.contains("subtle touch-up")
+
+    let r_h3 = pe_apply_local_transform("h3_adapter", PeParams { subtype: "h3_adapter", h3_sound_cue: "distant horn", h3_motion_line: "slow push in" }, "<Picture 1> <Picture 2> Mara at dock", base_ctx)
+    assert r_h3.out.contains("<Picture 1>") && r_h3.out.contains("<Picture 2>")
+    assert (r_h3.out.find("<Picture 1>") ?? 0) < (r_h3.out.find("<Picture 2>") ?? 0)
+    assert r_h3.out.contains("Sound: distant horn")
+
+    let r_fx = pe_apply_local_transform("flux_adapter", PeParams { subtype: "flux_adapter", flux_drop_tag_weights: true }, "(cinematic:1.3), Mara, rain, neon light, Mara", base_ctx)
+    assert !r_fx.out.contains(":1.3)") && r_fx.out.contains("Mara")
+
+    let r_st = pe_apply_local_transform("style_director", PeParams { subtype: "style_director" }, "Mara on deck", base_ctx)
+    assert r_st.out.contains("anamorphic") && r_st.out.contains("Mara on deck")
+
+    let r_sc = pe_apply_local_transform("style_canon_anchor", PeParams { subtype: "style_canon_anchor", anchor_source: "project_style", anchor_position: "start" }, "Mara walking", base_ctx)
+    assert r_sc.out.starts_with("PROJECT_STYLE_TOKEN")
+    let r_sc_dup = pe_apply_local_transform("style_canon_anchor", PeParams { subtype: "style_canon_anchor", anchor_source: "project_style", anchor_position: "end", suppress_dup: true }, "PROJECT_STYLE_TOKEN Mara walking", base_ctx)
+    assert pe_t_count_sub(r_sc_dup.out, "PROJECT_STYLE_TOKEN") == 1
+
+    let r_cb = pe_apply_local_transform("character_bridge", PeParams { subtype: "character_bridge", char_id: "unused_pure_test" }, "Mara on pier", base_ctx)
+    assert r_cb.out.contains("blue coat") && r_cb.out.contains("waxed cotton jacket") && r_cb.out.contains("Mara on pier")
+
+    let r_mb = pe_apply_local_transform("multi_blocking", PeParams { subtype: "multi_blocking" }, "three people", base_ctx)
+    assert r_mb.out.contains("Mara") && r_mb.out.contains("Jon") && r_mb.out.contains("screen-left")
+
+    let r_lb = pe_apply_local_transform("location_bridge", PeParams { subtype: "location_bridge", loc_lighting_mood: "misty dawn" }, "wide interior", base_ctx)
+    assert r_lb.out.contains("Brutalist concrete ferry terminal hall") && r_lb.out.contains("misty dawn") && r_lb.out.contains("preserve exact location architecture")
+
+    let r_aw = pe_apply_local_transform("ai_writer", PeParams { subtype: "ai_writer" }, "Mara at winch <Picture 1>", base_ctx)
+    assert r_aw.out != "Mara at winch <Picture 1>" && r_aw.ai_needed
+
+    let r_v1 = pe_apply_local_transform("ai_variations", PeParams { subtype: "ai_variations", variant_index: 1 }, "Mara at winch <Picture 1>", base_ctx)
+    let r_v3 = pe_apply_local_transform("ai_variations", PeParams { subtype: "ai_variations", variant_index: 3 }, "Mara at winch <Picture 1>", base_ctx)
+    assert r_v1.out != r_v3.out && r_v1.out.contains("<Picture 1>") && r_v3.out.contains("<Picture 1>")
+
+    let r_nm_en = pe_apply_local_transform("english_normalizer", PeParams { subtype: "english_normalizer", norm_fix_articles: true }, "a apple and an banana", base_ctx)
+    assert core.low(r_nm_en.out).contains("an apple") && core.low(r_nm_en.out).contains("a banana")
+
+    let r_se = pe_apply_local_transform("section_extract", PeParams { subtype: "section_extract", extract_slot: "camera" }, sample_in, base_ctx)
+    assert r_se.out.contains("85mm") && !r_se.out.contains("Rembrandt")
+
+    let r_scw = pe_apply_local_transform("scene_context_writer", PeParams { subtype: "scene_context_writer" }, "Mara pulls the lever", PeEvalContext { location_name: "Ferry Engine Room", scene_tod: "night", shot_subject: "Mara", shot_action: "pulls lever", shot_size: "medium", scene_mood: "tense" })
+    assert r_scw.out.contains("Ferry Engine Room") && r_scw.out.contains("Mara")
+}
+
+test "prompt_enh_03 canvas prompt DAG cardinality preview run-panel bypass and cycle guard" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "PE Chain Film", act_mode: "preset3" })?
+        let ch = create_character_full(p.id, CharacterBody { name: "Mara", appearance: "short dark bob, blue coat", canonical_block: "short dark hair, blue wool coat" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. FERRY PIER - DAY", time_of_day: "day", weather: "rain", mood: "tense" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let p_merge = PeParams { subtype: "prompt_merge" }
+        let p_sz = PeParams { subtype: "shot_size", shot_size: "close_up" }
+        let p_light = PeParams { subtype: "light_pattern", key_pat: "rembrandt" }
+        let p_cb = PeParams { subtype: "character_bridge", char_id: ch.id.clone() }
+
+        let add_ops: Vec<CanvasOpItem> = [
+            pe_t_add_node("pe_note_a", "text_note", "Note A", "Mara stands at the ferry rail"),
+            pe_t_add_node("pe_note_b", "text_note", "Note B", "foggy dockside with lanterns"),
+            pe_t_add_node("pe_merge", "prompt_enh", "Merge Node", jenc(p_merge)),
+            pe_t_add_node("pe_sz", "prompt_enh", "CloseUp Node", jenc(p_sz)),
+            pe_t_add_node("pe_light", "prompt_enh", "Light Node", jenc(p_light)),
+            pe_t_add_node("pe_cb", "prompt_enh", "Char Bridge Node", jenc(p_cb)),
+        ]
+        let b_add = pe_t_batch_http(cv.id, add_ops)?
+        assert b_add.applied == 6
+
+        let b_edges1 = pe_t_batch_http(cv.id, [pe_t_edge("pe_note_a", "pe_merge", "prompt"), pe_t_edge("pe_note_b", "pe_merge", "prompt"), pe_t_edge("pe_merge", "pe_sz", "prompt"), pe_t_edge("pe_sz", "pe_light", "prompt")].to_vec())?
+        assert b_edges1.skipped == 0
+        let prompt_edges_into_merge: i64 = 0
+        for e in b_edges1.edges {
+            if e.dst_id == "pe_merge" && e.role == "prompt" { prompt_edges_into_merge += 1 }
+        }
+        assert prompt_edges_into_merge == 2
+
+        let ph_body = PlaceholderBody { project_id: p.id.clone(), scene_id: sc.id.clone(), model: "studio_concept", title: "Chain Anchor", x: .Some(1200.0), y: .Some(100.0) }
+        let ph_r = http.call(.Post, "/api/v1/generations/placeholder", "Content-Type: application/json", jenc(ph_body))
+        assert ph_r.status == 201u16
+        let ph = jdec<PlaceholderOut>(pe_t_resp_body(ph_r))?
+        let anchor_id = ph.node_id.clone()
+
+        // Generator keeps cardinality 1 on role prompt (second note replaces first; enh replaces note)
+        let b_c1 = pe_t_batch_http(cv.id, [pe_t_edge("pe_note_a", anchor_id, "prompt")].to_vec())?
+        assert b_c1.skipped == 0
+        let b_c2 = pe_t_batch_http(cv.id, [pe_t_edge("pe_note_b", anchor_id, "prompt")].to_vec())?
+        assert b_c2.skipped == 0
+        let p_edges_gen: i64 = 0
+        let src_last = ""
+        for e in b_c2.edges {
+            if e.dst_id == anchor_id && e.role == "prompt" {
+                p_edges_gen += 1
+                src_last = e.src_id.clone()
+            }
+        }
+        assert p_edges_gen == 1 && src_last == "pe_note_b"
+        let b_dup = pe_t_batch_http(cv.id, [pe_t_edge("pe_note_b", anchor_id, "prompt")].to_vec())?
+        assert b_dup.skipped >= 1
+
+        let b_last = pe_t_batch_http(cv.id, [pe_t_edge("pe_light", anchor_id, "prompt")].to_vec())?
+        assert b_last.applied >= 1
+        let prompt_e_into_anchor: Vec<EdgeRow> = Vec.new()
+        for e in b_last.edges {
+            if e.dst_id == anchor_id && e.role == "prompt" { prompt_e_into_anchor.push(e.clone()) }
+        }
+        assert prompt_e_into_anchor.len() == 1 && prompt_e_into_anchor[0].src_id == "pe_light"
+
+        // Cycle wire enh2/light -> enh1/merge must be rejected without hanging
+        let b_cyc = pe_t_batch_http(cv.id, [pe_t_edge("pe_light", "pe_merge", "prompt")].to_vec())?
+        assert b_cyc.skipped >= 1
+        let cyc_found = false
+        for e in b_cyc.edges { if e.src_id == "pe_light" && e.dst_id == "pe_merge" { cyc_found = true } }
+        assert !cyc_found
+
+        let pr = pe_t_preview_http(PePreviewReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), generator_node_id: anchor_id.clone(), all: true, base_prompt: "panel base Mara", base_negative: "panel_neg" })?
+        assert pr.gen.active
+        assert pr.gen.enh_count == 3
+        assert pr.gen.enh_node_ids.len() == 3 && pr.gen.enh_names.len() == 3
+        assert pr.gen.enh_node_ids[0] == "pe_merge" && pr.gen.enh_node_ids[2] == "pe_light"
+        assert core.low(pr.gen.prompt).contains("foggy dockside")
+        assert core.low(pr.gen.prompt).contains("close-up")
+        assert core.low(pr.gen.prompt).contains("rembrandt")
+        assert pr.gen.prompt.contains("Mara stands at the ferry rail")
+
+        let info_merge = pe_t_find_preview_node(pr, "pe_merge")
+        assert info_merge.node_id == "pe_merge" && info_merge.cache_state == "local"
+        assert info_merge.out.contains("Mara stands at the ferry rail") && info_merge.out.contains("foggy dockside with lanterns")
+        assert info_merge.tokens_est > 0
+
+        let info_sz = pe_t_find_preview_node(pr, "pe_sz")
+        assert info_sz.in_text.contains("close-up") || info_sz.out.contains("close-up")
+        assert info_sz.upstream_chain_count >= 1
+
+        let info_cb = pe_t_find_preview_node(pr, "pe_cb")
+        assert info_cb.out.contains("Mara") && info_cb.out.contains("blue")
+
+        // Prompt enhancer wires never become image refs on generator
+        let img_refs = wired_image_refs_for_node(anchor_id)?
+        for ir in img_refs {
+            assert ir.node_id != "pe_merge" && ir.node_id != "pe_sz" && ir.node_id != "pe_light"
+        }
+
+        // run-panel offline with local model applies chain prompt and notice
+        let run_body = PanelRunBody { prompt: "panel typed base", model: "studio_concept", edit_mode: "generate", negative_prompt: "panel neg" }
+        let rr = http.call(.Post, "/api/v1/generations/${ph.gen_id}/run-panel", "Content-Type: application/json", jenc(run_body))
+        assert rr.status == 200u16
+        let st_res = jdec<StageBatchResult>(pe_t_resp_body(rr))?
+        assert st_res.prompt_chain_notice.len() > 0
+        assert st_res.gen_ids.len() > 0
+        let child_g = get_gen(st_res.gen_ids[0])?
+        assert core.low(child_g.prompt).contains("close-up") && core.low(child_g.prompt).contains("rembrandt")
+        assert get_gen(ph.gen_id)?.prompt.contains("close-up")
+
+        // Bypass shot_size enhancer passes in_text through unchanged
+        let p_byp = PeParams { subtype: "shot_size", shot_size: "close_up", bypassed: true }
+        let b_byp = pe_t_batch_http(cv.id, [CanvasOpItem { op: "update", id: "pe_sz", body: .Some(jenc(p_byp)) }].to_vec())?
+        assert b_byp.applied == 1
+        let pr2 = pe_t_preview_http(PePreviewReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), generator_node_id: anchor_id.clone(), all: true })?
+        let info_byp = pe_t_find_preview_node(pr2, "pe_sz")
+        assert info_byp.bypassed && info_byp.cache_state == "local"
+        assert info_byp.out == info_byp.in_text
+        assert !info_byp.out.contains("tight close-up shot")
+        assert core.low(pr2.gen.prompt).contains("rembrandt") && !core.low(pr2.gen.prompt).contains("tight close-up")
+
+        // Enh node never mutates note_prompt_touched sync or generator body from enh params
+        let note_a_after = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = 'pe_note_a'")?
+        assert note_a_after.body == "Mara stands at the ferry rail"
+    }
+}
+
+test "prompt_enh_04 run-ai LLM cache lifecycle stale local fallback variations and token protection" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        save_gen_keys(GenKeys { llm_key: "sk-pe-test", llm_base: "http://stub-pe.local/v1/", llm_model: "pe-llm-test", llm_mode: "auto" })?
+        let p = create_project_with_structure(CreateProjectBody { name: "PE AI Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. FERRY CABIN - NIGHT", weather: "rain" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let p_ai = PeParams { subtype: "ai_writer", ai_mode: "cinematic" }
+        let _b_ai1 = pe_t_batch_http(cv.id, [pe_t_add_node("pe_ai_note", "text_note", "AI Note", "Mara at the ferry winch <Picture 1>"), pe_t_add_node("pe_ai1", "prompt_enh", "AI Writer Card", jenc(p_ai))].to_vec())?
+        let ph_body = PlaceholderBody { project_id: p.id.clone(), scene_id: sc.id.clone(), model: "studio_concept", title: "AI Chain Anchor", x: .Some(900.0), y: .Some(100.0) }
+        let ph = jdec<PlaceholderOut>(pe_t_resp_body(http.call(.Post, "/api/v1/generations/placeholder", "Content-Type: application/json", jenc(ph_body))))?
+        let _b_ai2 = pe_t_batch_http(cv.id, [pe_t_edge("pe_ai_note", "pe_ai1", "prompt"), pe_t_edge("pe_ai1", ph.node_id, "prompt")].to_vec())?
+
+        let stub_url = "http://stub-pe.local/v1/chat/completions"
+        let reply = r#"{"choices":[{"message":{"content":"{\"prompt\":\"LLM_PE_CACHED_RESULT of Mara at the winch with silver light\"}"}}]}"#
+        http.ClientStubCtrl.on(.Post, .Url { url: stub_url.clone() }, 200, reply)
+
+        let pr0 = pe_t_preview_http(PePreviewReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), generator_node_id: ph.node_id.clone(), all: true, model: "studio_concept" })?
+        let info0 = pe_t_find_preview_node(pr0, "pe_ai1")
+        assert info0.cache_state == "ai_needed" && info0.ai_node && info0.out.len() > 0
+        assert pr0.gen.active && pr0.gen.ai_needed_ids.len() == 1 && pr0.gen.ai_needed_ids[0] == "pe_ai1"
+
+        let rai = PeRunAiReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), generator_node_id: ph.node_id.clone(), model: "studio_concept" }
+        let hr_ai = http.call(.Post, "/api/v1/prompt-enh/run-ai", "Content-Type: application/json", jenc(rai))
+        assert hr_ai.status == 200u16
+        let ai_res = jdec<PeRunAiResp>(pe_t_resp_body(hr_ai))?
+        assert ai_res.ran == 1 && ai_res.failed == 0
+        assert ai_res.results.len() == 1 && ai_res.results[0].ok && ai_res.results[0].mode == "ai"
+        assert ai_res.results[0].out.contains("LLM_PE_CACHED_RESULT") && ai_res.results[0].out.contains("<Picture 1>")
+        assert pe_t_find_preview_node(ai_res.preview, "pe_ai1").cache_state == "ai_cached"
+        assert ai_res.preview.gen.ai_needed_ids.len() == 0
+
+        assert pe_t_stub_count(stub_url) == 1
+        assert pe_t_stub_count(stub_url) == 1
+
+        let pr_cached = pe_t_preview_http(PePreviewReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), generator_node_id: ph.node_id.clone(), all: true, model: "studio_concept" })?
+        assert pr_cached.gen.prompt.contains("LLM_PE_CACHED_RESULT") && pr_cached.gen.ai_cached_count == 1
+        let pr_cached_other_model = pe_t_preview_http(PePreviewReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), generator_node_id: ph.node_id.clone(), all: true, model: "" })?
+        assert pr_cached_other_model.gen.prompt.contains("LLM_PE_CACHED_RESULT") && pr_cached_other_model.gen.ai_cached_count == 1
+        assert pe_t_find_preview_node(pr_cached_other_model, "pe_ai1").cache_state == "ai_cached"
+
+        // run-panel consumes cached LLM chain output with zero additional LLM HTTP calls
+        let run_b = PanelRunBody { prompt: "panel typed words", model: "studio_concept", edit_mode: "generate" }
+        let rr = http.call(.Post, "/api/v1/generations/${ph.gen_id}/run-panel", "Content-Type: application/json", jenc(run_b))
+        assert rr.status == 200u16
+        let st_res = jdec<StageBatchResult>(pe_t_resp_body(rr))?
+        assert st_res.gen_ids.len() > 0
+        assert get_gen(st_res.gen_ids[0])?.prompt.contains("LLM_PE_CACHED_RESULT")
+        assert pe_t_stub_count(stub_url) == 1
+
+        // Param change invalidates cache -> ai_stale + local preview fallback
+        let p_ai2 = PeParams { subtype: "ai_writer", ai_mode: "detailed" }
+        let _b_ai3 = pe_t_batch_http(cv.id, [CanvasOpItem { op: "update", id: "pe_ai1", body: .Some(jenc(p_ai2)) }].to_vec())?
+        let pr_stale = pe_t_preview_http(PePreviewReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), generator_node_id: ph.node_id.clone(), all: true, model: "studio_concept" })?
+        assert pe_t_find_preview_node(pr_stale, "pe_ai1").cache_state == "ai_stale"
+        assert pr_stale.gen.ai_needed_ids.len() == 1 && pr_stale.gen.ai_needed_ids[0] == "pe_ai1"
+        assert pe_t_find_preview_node(pr_stale, "pe_ai1").out.len() > 0
+
+        // Local fallback succeeds offline and writes ai_used=0 cache row
+        let rai_local = PeRunAiReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), target_node_id: "pe_ai1", model: "studio_concept", use_local: true }
+        let hr_local = http.call(.Post, "/api/v1/prompt-enh/run-ai", "Content-Type: application/json", jenc(rai_local))
+        assert hr_local.status == 200u16
+        let loc_res = jdec<PeRunAiResp>(pe_t_resp_body(hr_local))?
+        assert loc_res.ran == 1 && loc_res.failed == 0 && loc_res.results[0].mode == "local"
+        assert loc_res.results[0].out.contains("<Picture 1>")
+        let crow = q_one<PeCacheRow>(sql"SELECT node_id, canvas_id, subtype, cache_key, out_text, neg_text, ai_used, updated_ns FROM prompt_enh_cache WHERE node_id = 'pe_ai1'")?
+        assert crow.ai_used == 0
+        assert pe_t_find_preview_node(loc_res.preview, "pe_ai1").cache_state == "local_fallback"
+        assert loc_res.preview.gen.ai_needed_ids.len() == 0
+        assert pe_t_stub_count(stub_url) == 1
+
+        // Local-only LLM mode returns item error without calling LLM and preserves prior cache
+        save_gen_keys(GenKeys { llm_key: "sk-pe-test", llm_base: "http://stub-pe.local/v1", llm_model: "pe-llm-test", llm_mode: "local_only" })?
+        let rai_fail = PeRunAiReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), target_node_id: "pe_ai1", model: "studio_concept" }
+        let hr_fail = http.call(.Post, "/api/v1/prompt-enh/run-ai", "Content-Type: application/json", jenc(rai_fail))
+        assert hr_fail.status == 200u16
+        let fail_res = jdec<PeRunAiResp>(pe_t_resp_body(hr_fail))?
+        assert fail_res.ran == 0 && fail_res.failed == 1
+        assert !fail_res.results[0].ok && fail_res.results[0].error.contains("Run Local fallback")
+        assert pe_t_find_preview_node(fail_res.preview, "pe_ai1").cache_state == "local_fallback"
+        assert pe_t_stub_count(stub_url) == 1
+
+        // ai_variations LLM path: ===VARIANT=== split, index pick, numbering strip and Picture tag restore
+        let var_url = "http://stub-pe-var.local/v1/chat/completions"
+        save_gen_keys(GenKeys { llm_key: "sk-pe-test", llm_base: "http://stub-pe-var.local/v1", llm_model: "pe-llm-test", llm_mode: "auto" })?
+        let var_reply = r#"{"choices":[{"message":{"content":"1. First variation of Mara at sea\n===VARIANT===\n2. Second variation chosen for Mara at sea\n===VARIANT===\n3. Third variation of Mara at sea"}}]}"#
+        http.ClientStubCtrl.on(.Post, .Url { url: var_url.clone() }, 200, var_reply)
+        let p_var = PeParams { subtype: "ai_variations", base_text: "Mara on stormy deck <Picture 1>", variant_count: 3, variant_index: 2 }
+        let _b_ai4 = pe_t_batch_http(cv.id, [pe_t_add_node("pe_var", "prompt_enh", "Variations", jenc(p_var))].to_vec())?
+        let hr_var = http.call(.Post, "/api/v1/prompt-enh/run-ai", "Content-Type: application/json", jenc(PeRunAiReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), target_node_id: "pe_var", model: "studio_concept" }))
+        let var_res = jdec<PeRunAiResp>(pe_t_resp_body(hr_var))?
+        assert var_res.ran == 1 && var_res.results[0].ok
+        assert var_res.results[0].out.contains("Second variation chosen for Mara") && !var_res.results[0].out.contains("First variation")
+        assert var_res.results[0].out.contains("<Picture 1>")
+        let var_calls: i64 = 0
+        for rq in http.ClientStubCtrl.requests() { if rq.url == var_url { var_calls += 1 } }
+        assert var_calls == 1
+    }
+}
+
+test "prompt_enh_05 root base_prompt fallback branch labels base_negative and isolated LLM 502 failure" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "PE Root Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. CLIFF - NIGHT", weather: "wind" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let p_root = PeParams { subtype: "shot_size", shot_size: "wide" }
+        let p_stamp = PeParams { subtype: "branch_stamp", branch_label: "Branch Night A" }
+        let p_pre = PeParams { subtype: "shot_size", shot_size: "medium", base_text: "PREPENDED_BASE", base_position: "prepend", base_negative: "custom_node_neg" }
+        let _bt0 = pe_t_batch_http(cv.id, [pe_t_add_node("pe_root", "prompt_enh", "Root Size", jenc(p_root)), pe_t_add_node("pe_stamp", "prompt_enh", "Stamp", jenc(p_stamp)), pe_t_add_node("pe_note_pre", "text_note", "Pre Note", "NOTE_BODY_TEXT"), pe_t_add_node("pe_pre", "prompt_enh", "Prepend Node", jenc(p_pre))].to_vec())?
+        let _bt1 = pe_t_batch_http(cv.id, [pe_t_edge("pe_root", "pe_stamp", "prompt"), pe_t_edge("pe_note_pre", "pe_pre", "prompt")].to_vec())?
+
+        let ph = jdec<PlaceholderOut>(pe_t_resp_body(http.call(.Post, "/api/v1/generations/placeholder", "Content-Type: application/json", jenc(PlaceholderBody { project_id: p.id.clone(), scene_id: sc.id.clone(), model: "studio_concept", title: "Root Anchor" }))))?
+        let _bt2 = pe_t_batch_http(cv.id, [pe_t_edge("pe_stamp", ph.node_id, "prompt")].to_vec())?
+
+        let chain = compile_prompt_chain_for_target(p.id.clone(), ph.node_id.clone(), "ROOT_PANEL_FALLBACK_PROMPT", "panel_neg", "studio_concept", "image")?
+        assert chain.active && chain.enh_count == 2
+        assert chain.prompt.contains("ROOT_PANEL_FALLBACK_PROMPT") && chain.prompt.contains("wide shot")
+        assert chain.branch_labels.len() == 1 && chain.branch_labels[0] == "Branch Night A"
+
+        let pr = pe_t_preview_http(PePreviewReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), target_node_id: "pe_pre", all: true })?
+        let info_pre = pe_t_find_preview_node(pr, "pe_pre")
+        assert info_pre.in_text.starts_with("PREPENDED_BASE") && info_pre.in_text.contains("NOTE_BODY_TEXT")
+        assert info_pre.neg.contains("custom_node_neg")
+        assert !pr.gen.active || pr.gen.enh_count == 2
+
+        // Empty canvas resolution fields returns default empty preview
+        let pr_empty = pe_t_preview_http(PePreviewReq { project_id: p.id.clone() })?
+        assert pr_empty.nodes.len() == 0 && !pr_empty.gen.active
+
+        // LLM HTTP 502 isolated per item: run-ai HTTP 200 with failed=1, error detail, no cache write
+        save_gen_keys(GenKeys { llm_key: "sk-fail", llm_base: "http://stub-pe-fail.local/v1", llm_model: "pe-llm-test", llm_mode: "ai_only" })?
+        http.ClientStubCtrl.on(.Post, .Url { url: "http://stub-pe-fail.local/v1/chat/completions" }, 502, r#"{"error":{"message":"upstream exploded"}}"#)
+        let p_fail_ai = PeParams { subtype: "ai_writer", base_text: "Failure node root input" }
+        let _bt3 = pe_t_batch_http(cv.id, [pe_t_add_node("pe_fail_ai", "prompt_enh", "Failing AI", jenc(p_fail_ai))].to_vec())?
+        let hr_f = http.call(.Post, "/api/v1/prompt-enh/run-ai", "Content-Type: application/json", jenc(PeRunAiReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), target_node_id: "pe_fail_ai", model: "studio_concept" }))
+        assert hr_f.status == 200u16
+        let f_res = jdec<PeRunAiResp>(pe_t_resp_body(hr_f))?
+        assert f_res.ran == 0 && f_res.failed == 1
+        assert !f_res.results[0].ok && f_res.results[0].error.contains("upstream exploded")
+        assert f_res.results[0].out.len() > 0
+        assert pe_t_find_preview_node(f_res.preview, "pe_fail_ai").cache_state == "ai_needed"
+        let crow_none = q_opt<PeCacheRow>(sql"SELECT node_id, canvas_id, subtype, cache_key, out_text, neg_text, ai_used, updated_ns FROM prompt_enh_cache WHERE node_id = 'pe_fail_ai'")?
+        assert crow_none.is_none()
+    }
+}

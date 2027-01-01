@@ -1,0 +1,632 @@
+namespace server
+
+@derive(std.Json)
+pub struct PerfSliceIn {
+    pub segment_id: str = "",
+    pub label: str = "",
+    pub in_ms: i64 = 0,
+    pub out_ms: i64 = 0,
+    pub text: str = "",
+}
+
+@derive(std.Json)
+pub struct PerfSegmentOut {
+    pub segment_id: str = "",
+    pub label: str = "",
+    pub take_id: str = "",
+    pub video_url: str = "",
+    pub silent_video_url: str = "",
+    pub voice_wav_url: str = "",
+    pub poster_url: str = "",
+    pub has_audio: bool = false,
+    pub duration_ms: i64 = 0,
+    pub in_ms: i64 = 0,
+    pub out_ms: i64 = 0,
+    pub face_ref_id: str = "",
+}
+
+@derive(std.Json)
+pub struct PerfSegmentPlan {
+    pub segment_id: str = "",
+    pub order: i64 = 0,
+    pub label: str = "",
+    pub text: str = "",
+    pub speaker: str = "",
+    pub target_ms: i64 = 0,
+    pub scene_start_ms: i64 = 0,
+    pub planned_in_ms: i64 = 0,
+    pub planned_out_ms: i64 = 0,
+    pub target_length: i64 = 124,
+}
+
+pub struct PerfImportJobArgs {
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub canvas_id: str = "",
+    pub segment_id: str = "",
+    pub label: str = "",
+    pub media_kind: str = "video",
+    pub data: Vec<u8> = [],
+    pub ext: str = "",
+    pub audio_asset_id: str = "",
+    pub in_ms: i64 = 0,
+    pub out_ms: i64 = 0,
+    pub dialogue_text: str = "",
+    pub character_id: str = "",
+    pub shot_id: str = "",
+    pub near_node_id: str = "",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub save_face_ref: bool = false,
+    pub set_primary_face: bool = false,
+    pub make_silent_ref: bool = true,
+    pub snapshot_bytes: Vec<u8> = [],
+    pub slices: Vec<PerfSliceIn> = [],
+    pub mode: str = "",
+}
+
+@derive(std.Json)
+priv struct PerfPlanIn {
+    pub text: str = "",
+    pub max_target_ms: i64 = 12000,
+    pub mode: str = "text",
+    pub total_audio_ms: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct PerfPlanOut {
+    pub segments: Vec<PerfSegmentPlan> = [],
+}
+
+@derive(std.Json)
+pub struct PerfImportIn {
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub canvas_id: str = "",
+    pub segment_id: str = "",
+    pub label: str = "",
+    pub media_kind: str = "video",
+    pub data_b64: str = "",
+    pub audio_asset_id: str = "",
+    pub in_ms: i64 = 0,
+    pub out_ms: i64 = 0,
+    pub client_duration_ms: i64 = 0,
+    pub dialogue_text: str = "",
+    pub character_id: str = "",
+    pub shot_id: str = "",
+    pub near_node_id: str = "",
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub save_face_ref: bool = false,
+    pub set_primary_face: bool = false,
+    pub make_silent_ref: bool = true,
+    pub snapshot_b64: str = "",
+    pub slices: Vec<PerfSliceIn> = [],
+    pub mode: str = "",
+}
+
+@derive(std.Json)
+priv struct PerfSessionOut {
+    pub found: bool = false,
+    pub session_json: str = "null",
+}
+
+@derive(std.Json)
+priv struct PerfSessionIn {
+    pub project_id: str = "",
+    pub scene_id: str = "",
+    pub session_json: str = "",
+    pub action: str = "",
+    pub reset: bool = false,
+}
+
+@derive(std.Json)
+priv struct PerfOkOut {
+    pub ok: bool = true,
+}
+
+priv fn perf_target_length_for_ms(ms: i64) -> i64 {
+    let n_raw = if ms <= 0 { 0 } else { (ms * 24 + 999) / 1000 }
+    let k: i64 = if n_raw <= 5 { 0 } else { (n_raw - 5 + 16) / 17 }
+    let l0 = 17 * k + 5
+    if l0 < 124 { 124 } else if l0 > 345 { 345 } else { l0 }
+}
+
+priv fn perf_count_occurrences(s: str, sub: str) -> i64 {
+    let n = s.split(sub).len()
+    if n == 0 { 0 } else { n.to_i64() - 1 }
+}
+
+priv fn perf_estimate_speech_ms(text: str) -> i64 {
+    let norm = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let words: i64 = 0
+    for p in norm.split(" ") {
+        if !p.trim().is_empty() { words += 1 }
+    }
+    let commas = perf_count_occurrences(text, ",") + perf_count_occurrences(text, ";")
+    let stops = perf_count_occurrences(text, ".") + perf_count_occurrences(text, "?") + perf_count_occurrences(text, "!")
+    let newlines = perf_count_occurrences(text, "\n")
+    let est = words * 330 + commas * 180 + stops * 320 + newlines * 250
+    if est < 800 { 800 } else { est }
+}
+
+priv fn perf_words(text: str) -> Vec<str> {
+    let norm = text.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let out: Vec<str> = Vec.new()
+    for p in norm.split(" ") {
+        let t = p.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn perf_tokenize_lines(text: str) -> (Vec<str>, Vec<bool>) {
+    let words: Vec<str> = Vec.new()
+    let line_end: Vec<bool> = Vec.new()
+    for line in text.split("\n") {
+        let norm = line.replace("\r", " ").replace("\t", " ")
+        let before = words.len()
+        for part in norm.split(" ") {
+            let t = part.trim()
+            if !t.is_empty() {
+                words.push(t.clone())
+                line_end.push(false)
+            }
+        }
+        if words.len() > before {
+            line_end[words.len() - 1] = true
+        }
+    }
+    (words, line_end)
+}
+
+priv fn perf_join_word_range(words: [str], a: u64, b: u64) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in a..b { parts.push(words[i].clone()) }
+    std.text.join(parts, " ")
+}
+
+priv fn perf_is_strong_boundary(tok: str, nl_after: bool) -> bool {
+    nl_after || tok.ends_with(".") || tok.ends_with("!") || tok.ends_with("?")
+}
+
+priv fn perf_is_soft_boundary(tok: str) -> bool {
+    tok.ends_with(",") || tok.ends_with(";") || tok.ends_with("—")
+}
+
+priv fn perf_plan_text_segments(text: str, max_target_ms_in: i64) -> Vec<PerfSegmentPlan> {
+    let out: Vec<PerfSegmentPlan> = Vec.new()
+    let (words, line_end) = perf_tokenize_lines(text)
+    let total = words.len()
+    if total == 0 { return out }
+    let target_ms: i64 = if max_target_ms_in < 6000 { 6000 } else if max_target_ms_in > 13000 { 13000 } else { max_target_ms_in }
+    let hard_cap_ms: i64 = 14000
+    let groups: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos < total {
+        let end: u64 = pos
+        while end < total {
+            let cand = perf_join_word_range(words, pos, end + 1)
+            let est = perf_estimate_speech_ms(cand)
+            if end > pos && (est > target_ms || est > hard_cap_ms) { break }
+            end += 1
+            if est > hard_cap_ms { break }
+        }
+        let cut = end
+        if end < total {
+            let span = end - pos
+            let win_raw = (span * 2) / 5
+            let win: u64 = if win_raw < 1 { 1 } else { win_raw }
+            let lower_k: u64 = if pos + win + 1 > end { pos + 1 } else { end - win }
+            let found_strong = false
+            let k1: u64 = end
+            while k1 > lower_k {
+                let ti = k1 - 1
+                if perf_is_strong_boundary(words[ti], line_end[ti]) {
+                    cut = k1
+                    found_strong = true
+                    break
+                }
+                k1 -= 1
+            }
+            if !found_strong {
+                let k2: u64 = end
+                while k2 > lower_k {
+                    let ti = k2 - 1
+                    if perf_is_soft_boundary(words[ti]) {
+                        cut = k2
+                        break
+                    }
+                    k2 -= 1
+                }
+            }
+        }
+        if cut <= pos { cut = pos + 1 }
+        groups.push(perf_join_word_range(words, pos, cut))
+        pos = cut
+    }
+
+    while groups.len() >= 2 {
+        let last_txt = groups[groups.len() - 1].clone()
+        if perf_estimate_speech_ms(last_txt) >= 500 { break }
+        let prev_txt = groups[groups.len() - 2].clone()
+        let merged = "${prev_txt} ${last_txt}"
+        let n = groups.len()
+        if perf_estimate_speech_ms(merged) <= hard_cap_ms {
+            groups[n - 2] = merged
+            let ng: Vec<str> = Vec.new()
+            for i in 0..(n - 1) { ng.push(groups[i].clone()) }
+            groups = ng
+        } else {
+            let all_w = perf_words(merged)
+            let aw = all_w.len()
+            let best_k: u64 = 0
+            let best_diff: i64 = 1000000000
+            let kk: u64 = 1
+            while kk < aw {
+                let t1 = perf_join_word_range(all_w, 0, kk)
+                let t2 = perf_join_word_range(all_w, kk, aw)
+                let e1 = perf_estimate_speech_ms(t1)
+                let e2 = perf_estimate_speech_ms(t2)
+                if e1 >= 500 && e2 >= 500 && e1 <= hard_cap_ms && e2 <= hard_cap_ms {
+                    let d = if e1 > e2 { e1 - e2 } else { e2 - e1 }
+                    if d < best_diff {
+                        best_diff = d
+                        best_k = kk
+                    }
+                }
+                kk += 1
+            }
+            if best_k == 0 { break }
+            let ng2: Vec<str> = Vec.new()
+            for i in 0..(n - 2) { ng2.push(groups[i].clone()) }
+            ng2.push(perf_join_word_range(all_w, 0, best_k))
+            ng2.push(perf_join_word_range(all_w, best_k, aw))
+            groups = ng2
+            break
+        }
+    }
+
+    let cursor_ms: i64 = 0
+    let idx: u64 = 0
+    for seg_text in groups {
+        let ord = idx.to_i64()
+        let target = perf_estimate_speech_ms(seg_text)
+        out.push(PerfSegmentPlan {
+            segment_id: "seg_${ord + 1}",
+            order: ord,
+            label: "S${ord + 1}",
+            text: seg_text.clone(),
+            speaker: "",
+            target_ms: target,
+            scene_start_ms: cursor_ms,
+            planned_in_ms: 0,
+            planned_out_ms: target,
+            target_length: perf_target_length_for_ms(target),
+        })
+        cursor_ms += target
+        idx += 1
+    }
+    out
+}
+
+priv fn plan_audio_slices_for_ms(total_ms: i64, target_ms_in: i64) -> Vec<PerfSliceIn> {
+    let out: Vec<PerfSliceIn> = Vec.new()
+    if total_ms <= 0 { return out }
+    let target: i64 = if target_ms_in < 5000 { 5000 } else if target_ms_in > 13000 { 13000 } else { target_ms_in }
+    let hard: i64 = 14000
+    let n_init = if total_ms <= target { 1 } else { (total_ms + target - 1) / target }
+    let n = if n_init < 1 { 1 } else { n_init }
+    while ((total_ms + n - 1) / n > hard) || (n > 1 && total_ms / n < 500) {
+        if (total_ms + n - 1) / n > hard {
+            n += 1
+        } else {
+            n -= 1
+        }
+    }
+    let half = n / 2
+    for i in 0..n {
+        let a = (total_ms * i + half) / n
+        let b = (total_ms * (i + 1) + half) / n
+        let out_a = if i == 0 { 0 } else { a }
+        let out_b = if i + 1 == n { total_ms } else { b }
+        out.push(PerfSliceIn {
+            segment_id: "seg_${i + 1}",
+            label: "S${i + 1}",
+            in_ms: out_a,
+            out_ms: out_b,
+            text: "",
+        })
+    }
+    out
+}
+
+priv fn perf_validate_stage_rules(it: StageItemIn) -> () fails { ApiError } {
+    if it.model != "h3-pod-ref-video" {
+        fail api_err(400u16, "perf_preset_unsupported_model", "Acting performance preset runs on MiniMax H3 Omni Reference (h3-pod-ref-video) only")
+    }
+    if it.ref_target_length > 0 && (it.ref_target_length < 124 || it.ref_target_length > 345 || it.ref_target_length % 17 != 5) {
+        fail api_err(400u16, "performance_target_length_invalid", "ref_target_length must be on the 17n+5 grid between 124 (5.17s) and 345 (14.375s) frames")
+    }
+    let img_refs: i64 = 0
+    let vid_refs: i64 = 0
+    let aud_refs: i64 = 0
+    for sr in it.refs {
+        if sr.kind == "image" {
+            img_refs += 1
+        } else if sr.kind == "video" {
+            vid_refs += 1
+        } else if sr.kind == "audio" {
+            aud_refs += 1
+        } else if ",character,face,identity,scene,environment,style,pose,outfit,costume,lighting,".contains(",${sr.role},") {
+            img_refs += 1
+        } else if sr.role == "motion_ref" || sr.role == "video_ref" {
+            vid_refs += 1
+        } else if sr.role == "audio_ref" {
+            aud_refs += 1
+        }
+    }
+    if img_refs > 9 {
+        fail api_err(400u16, "video_refs_too_many", "Acting preset supports at most 9 image references (got ${img_refs})")
+    }
+    if vid_refs > 3 {
+        fail api_err(400u16, "video_refs_too_many", "Acting preset supports at most 3 video references (got ${vid_refs})")
+    }
+    if aud_refs > 3 {
+        fail api_err(400u16, "video_refs_too_many", "Acting preset supports at most 3 audio references (got ${aud_refs})")
+    }
+    if !it.original_audio_path.is_empty() {
+        let ok_prefix = it.original_audio_path.starts_with("/media/") || it.original_audio_path.starts_with("data/media/")
+        if !ok_prefix || it.original_audio_path.contains("..") {
+            fail api_err(400u16, "invalid_original_audio_path", "original_audio_path must point to studio media under /media/")
+        }
+    }
+}
+
+priv fn perf_mux_args(rendered: str, orig_audio: str, render_ms: i64, out: str) -> Vec<str> {
+    let eff_ms = if render_ms <= 0 { 5000 } else { render_ms }
+    let args: Vec<str> = Vec.new()
+    args.push("ffmpeg")
+    args.push("-y")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-i")
+    args.push(rendered.clone())
+    args.push("-i")
+    args.push(orig_audio.clone())
+    args.push("-map")
+    args.push("0:v:0")
+    args.push("-map")
+    args.push("1:a:0")
+    args.push("-c:v")
+    args.push("copy")
+    args.push("-c:a")
+    args.push("aac")
+    args.push("-b:a")
+    args.push("192k")
+    args.push("-ar")
+    args.push("48000")
+    args.push("-t")
+    args.push(ms_to_secs_str(eff_ms))
+    args.push("-movflags")
+    args.push("+faststart")
+    args.push(out.clone())
+    args
+}
+
+priv fn perf_validate_b64_len(n: u64) fails { ApiError } {
+    if n > 96000000u64 {
+        fail api_err(400u16, "performance_payload_too_large", "Recording payload exceeds the 64 MB limit")
+    }
+}
+
+priv fn perf_detect_ext(bytes: [u8], media_kind: str) -> str fails { ApiError } {
+    let is_ebml = bytes.len() >= 4 && bytes[0] == 26u8 && bytes[1] == 69u8 && bytes[2] == 223u8 && bytes[3] == 163u8
+    let is_ftyp = bytes.len() >= 8 && bytes[4] == 102u8 && bytes[5] == 116u8 && bytes[6] == 121u8 && bytes[7] == 112u8
+    if media_kind == "video" {
+        if is_ebml { return "webm" }
+        if is_ftyp { return "mp4" }
+        fail api_err(400u16, "performance_bad_container", "Recording must be a WebM or MP4 video")
+    }
+    if is_ebml { return "webm" }
+    if is_ftyp { return "mp4" }
+    if bytes.len() >= 12 && bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8 && bytes[8] == 87u8 && bytes[9] == 65u8 && bytes[10] == 86u8 && bytes[11] == 69u8 {
+        return "wav"
+    }
+    if bytes.len() >= 3 && bytes[0] == 73u8 && bytes[1] == 68u8 && bytes[2] == 51u8 {
+        return "mp3"
+    }
+    if bytes.len() >= 2 && bytes[0] == 255u8 && (bytes[1].to_i64() & 224) == 224 {
+        return "mp3"
+    }
+    fail api_err(400u16, "performance_bad_audio_container", "Audio recording must be WebM, MP4/M4A, WAV, or MP3 audio")
+}
+
+priv fn perf_validate_single_window(in_ms: i64, out_ms: i64) fails { ApiError } {
+    if in_ms < 0 {
+        fail api_err(400u16, "bad_trim_range", "in_ms must be >= 0")
+    }
+    if out_ms > 0 {
+        if out_ms <= in_ms {
+            fail api_err(400u16, "bad_trim_range", "out_ms must be greater than in_ms")
+        }
+        let span = out_ms - in_ms
+        if span < 500 {
+            fail api_err(400u16, "bad_trim_range", "Performance segment must be at least 500 ms")
+        }
+        if span > 14000 {
+            fail api_err(400u16, "performance_segment_over_limit", "Performance segment must be at most 14,000 ms (under 15 s)")
+        }
+    }
+}
+
+priv fn perf_validate_and_sort_slices(slices: [PerfSliceIn]) -> Vec<PerfSliceIn> fails { ApiError } {
+    let sorted: Vec<PerfSliceIn> = Vec.new()
+    for s in slices {
+        if s.in_ms < 0 {
+            fail api_err(400u16, "performance_segment_over_limit", "Slice in_ms must be >= 0")
+        }
+        let span = s.out_ms - s.in_ms
+        if span < 500 || span > 14000 || s.out_ms <= s.in_ms {
+            fail api_err(400u16, "performance_segment_over_limit", "Each slice duration must be between 500 and 14,000 ms")
+        }
+        sorted.push(s.clone())
+    }
+    let n = sorted.len()
+    let i: u64 = 1
+    while i < n {
+        let j: u64 = i
+        while j > 0 && sorted[j].in_ms < sorted[j - 1].in_ms {
+            let tmp = sorted[j].clone()
+            sorted[j] = sorted[j - 1].clone()
+            sorted[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    let k: u64 = 1
+    while k < sorted.len() {
+        if sorted[k].in_ms < sorted[k - 1].out_ms {
+            fail api_err(400u16, "bad_slice_overlap", "Performance audio slices must not overlap")
+        }
+        k += 1
+    }
+    sorted
+}
+
+priv fn perf_session_key(project_id: str, scene_id: str) -> str {
+    if scene_id.is_empty() { "perf_session_${project_id}_global" } else { "perf_session_${project_id}_${scene_id}" }
+}
+
+priv fn perf_import_job_from_request(b: PerfImportIn, media_kind: str, slices: Vec<PerfSliceIn>) -> PerfImportJobArgs fails { ApiError } {
+    let has_b64 = !b.data_b64.trim().is_empty()
+    let mut_bytes: Vec<u8> = Vec.new()
+    let mut_ext = ""
+    if has_b64 {
+        let stripped = strip_b64_prefix(b.data_b64.trim())
+        let clean = stripped.trim()
+        perf_validate_b64_len(clean.len())?
+        mut_bytes = b64_decode(clean)?
+        let blen = mut_bytes.len().to_i64()
+        if blen < 1 || blen > 64 * 1024 * 1024 {
+            fail api_err(400u16, "performance_payload_too_large", "Decoded recording must be between 1 byte and 64 MB")
+        }
+        mut_ext = perf_detect_ext(mut_bytes.view_of(), media_kind)?
+    }
+    let mut_snap: Vec<u8> = Vec.new()
+    if !b.snapshot_b64.trim().is_empty() {
+        let s_strip = strip_b64_prefix(b.snapshot_b64.trim())
+        if s_strip.len() > 8388608u64 {
+            fail api_err(400u16, "performance_snapshot_too_large", "Snapshot JPEG exceeds the 8 MB base64 limit")
+        }
+        mut_snap = b64_decode(s_strip.trim())?
+        if mut_snap.len() < 3 || mut_snap[0] != 255u8 || mut_snap[1] != 216u8 || mut_snap[2] != 255u8 {
+            fail api_err(400u16, "bad_snapshot_jpeg", "snapshot_b64 must be a valid JPEG image")
+        }
+    }
+    PerfImportJobArgs {
+        project_id: b.project_id.clone(),
+        scene_id: b.scene_id.clone(),
+        canvas_id: b.canvas_id.clone(),
+        segment_id: b.segment_id.clone(),
+        label: b.label.clone(),
+        media_kind: media_kind.clone(),
+        data: mut_bytes,
+        ext: mut_ext,
+        audio_asset_id: b.audio_asset_id.clone(),
+        in_ms: b.in_ms,
+        out_ms: b.out_ms,
+        dialogue_text: b.dialogue_text.clone(),
+        character_id: b.character_id.clone(),
+        shot_id: b.shot_id.clone(),
+        near_node_id: b.near_node_id.clone(),
+        x: b.x,
+        y: b.y,
+        save_face_ref: b.save_face_ref,
+        set_primary_face: b.set_primary_face,
+        make_silent_ref: b.make_silent_ref,
+        snapshot_bytes: mut_snap,
+        slices: slices.clone(),
+        mode: b.mode.clone(),
+    }
+}
+
+pub fn dispatch_performance_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 581 {
+        let b = req_json<PerfPlanIn>(req)?
+        if b.mode == "audio" {
+            let slices = plan_audio_slices_for_ms(b.total_audio_ms, b.max_target_ms)
+            let segs: Vec<PerfSegmentPlan> = Vec.new()
+            let cursor: i64 = 0
+            let idx: u64 = 0
+            for s in slices {
+                let dur = s.out_ms - s.in_ms
+                segs.push(PerfSegmentPlan {
+                    segment_id: s.segment_id.clone(),
+                    order: idx.to_i64(),
+                    label: s.label.clone(),
+                    text: s.text.clone(),
+                    speaker: "",
+                    target_ms: dur,
+                    scene_start_ms: cursor,
+                    planned_in_ms: s.in_ms,
+                    planned_out_ms: s.out_ms,
+                    target_length: perf_target_length_for_ms(dur),
+                })
+                cursor += dur
+                idx += 1
+            }
+            return ok_json(PerfPlanOut { segments: segs })
+        }
+        return ok_json(PerfPlanOut { segments: perf_plan_text_segments(b.text, b.max_target_ms) })
+    }
+    if rid == 582 {
+        let b = req_json<PerfImportIn>(req)?
+        if b.project_id.trim().is_empty() {
+            fail api_err(400u16, "project_id_required", "project_id is required")
+        }
+        if b.data_b64.trim().is_empty() && b.audio_asset_id.trim().is_empty() {
+            fail api_err(400u16, "performance_source_required", "Provide data_b64 or audio_asset_id")
+        }
+        if b.media_kind != "video" && b.media_kind != "audio" {
+            fail api_err(400u16, "bad_media_kind", "media_kind must be 'video' or 'audio'")
+        }
+        let sorted_slices: Vec<PerfSliceIn> = if b.slices.len() > 0 { perf_validate_and_sort_slices(b.slices.view_of())? } else { Vec.new() }
+        if sorted_slices.len() == 0 {
+            perf_validate_single_window(b.in_ms, b.out_ms)?
+        }
+        let eff_kind = if sorted_slices.len() > 0 { "audio" } else { b.media_kind.clone() }
+        let args = perf_import_job_from_request(b, eff_kind, sorted_slices)?
+        return created_json(start_performance_import_job(args)?)
+    }
+    if rid == 583 {
+        let pid = query_param(req, "project_id")
+        let sid = query_param(req, "scene_id")
+        let key = perf_session_key(pid, sid)
+        let raw = get_kv(key)?
+        let sj: str = if raw.is_empty() { "null" } else { raw.clone() }
+        return ok_json(PerfSessionOut { found: !raw.is_empty(), session_json: sj })
+    }
+    if rid == 584 {
+        let b = req_json<PerfSessionIn>(req)?
+        if b.project_id.trim().is_empty() {
+            fail api_err(400u16, "project_id_required", "project_id is required")
+        }
+        let key = perf_session_key(b.project_id, b.scene_id)
+        if b.action == "clear" || b.reset {
+            put_kv(key, "")?
+            return ok_json(PerfOkOut { ok: true })
+        }
+        if b.session_json.is_empty() || b.session_json.len() > 524288u64 {
+            fail api_err(400u16, "bad_session_json", "session_json must be non-empty and at most 512 KB")
+        }
+        let trimmed = b.session_json.trim()
+        if !trimmed.starts_with("{") {
+            fail api_err(400u16, "bad_session_json", "session_json must be a JSON object")
+        }
+        let _ = std.json.format_pretty(b.session_json) catch { _ => fail api_err(400u16, "bad_session_json", "session_json must be valid JSON") }
+        put_kv(key, b.session_json)?
+        return ok_json(PerfOkOut { ok: true })
+    }
+    fail api_err(404u16, "not_found", "Unknown performance route")
+}

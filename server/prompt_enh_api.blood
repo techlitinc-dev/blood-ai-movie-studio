@@ -1,0 +1,753 @@
+namespace server
+
+priv struct PeNodeVal {
+    pub node_id: str = "",
+    pub title: str = "",
+    pub subtype: str = "",
+    pub p: PeParams = PeParams {},
+    pub ctx: PeEvalContext = PeEvalContext {},
+    pub in_text: str = "",
+    pub in_neg: str = "",
+    pub out: str = "",
+    pub neg: str = "",
+    pub cache_state: str = "local",
+    pub ai_node: bool = false,
+    pub bypassed: bool = false,
+    pub warnings: Vec<str> = [],
+    pub labels: Vec<str> = [],
+    pub upstream_enh_ids: Vec<str> = [],
+}
+
+priv struct PeEvalEnv {
+    pub canvas_id: str = "",
+    pub project_id: str = "",
+    pub canvas_scene_id: str = "",
+    pub canvas_rev: i64 = 0,
+    pub model: str = "auto",
+    pub kind: str = "image",
+    pub base_prompt: str = "",
+    pub base_negative: str = "",
+    pub nodes: Vec<NodeRow> = [],
+    pub edges: Vec<EdgeRow> = [],
+    pub nmap: Map<str, NodeRow> = Map.new(),
+    pub cache_map: Map<str, PeCacheRow> = Map.new(),
+    pub overrides: Map<str, PeNodeVal> = Map.new(),
+    pub memo: Map<str, PeNodeVal> = Map.new(),
+    pub proj: Option<ProjectRow> = .None,
+}
+
+priv fn pe_norm_model(m: str) -> str {
+    if m.trim().is_empty() { return "auto" }
+    m.trim().clone()
+}
+
+priv fn pe_node_by_id(id: str) -> Option<NodeRow> needs { sql.Db } {
+    q_opt<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = ${id}") catch { _ => .None }
+}
+
+priv fn pe_project_opt(id: str) -> Option<ProjectRow> needs { sql.Db } {
+    if id.is_empty() { return .None }
+    q_opt<ProjectRow>(sql"SELECT id, name, logline, genre, aspect_ratio, fps, style_name, style_prompt, style_negative, lens_kit, world_summary, palette, memory_text, approval_mode, daily_cap_cents, spent_cents, active_act_id, active_scene_id, provider, image_model, video_model, rev, created_ns FROM projects WHERE id = ${id}") catch { _ => .None }
+}
+
+priv fn pe_shot_opt(id: str) -> Option<ShotRow> needs { sql.Db } {
+    if id.is_empty() { return .None }
+    q_opt<ShotRow>(sql"SELECT id, project_id, act_id, scene_id, film_ord, shot_number, description, purpose, status, size, angle, focal_mm, aperture_tenths, move_kind, move_speed, duration_ms, key_dir, kelvin, light_mood, light_quality, composition, mood, dialogue, line_ids_json, sound, prompt_override, frame_take_id, video_take_id, sketch_take_id, lock_sketch, lock_frame, lock_video, subject, action, axis_side, rev FROM shots WHERE id = ${id}") catch { _ => .None }
+}
+
+priv fn pe_char_opt(id: str, pid: str) -> Option<CharacterRow> needs { sql.Db } {
+    if id.is_empty() { return .None }
+    let c = q_opt<CharacterRow>(sql"SELECT id, project_id, name, role_tier, age, color_hex, appearance, canonical_block, personality, voice_name, sheet_path, face_path, lora_note, rev FROM characters WHERE id = ${id}") catch { _ => .None }
+    match c {
+        .Some(row) => {
+            if !pid.is_empty() && row.project_id != pid { return .None }
+            .Some(row)
+        },
+        .None => .None,
+    }
+}
+
+priv fn pe_loc_opt(id: str) -> Option<LocationRow> needs { sql.Db } {
+    if id.is_empty() { return .None }
+    q_opt<LocationRow>(sql"SELECT id, project_id, name, kind, canonical_block, palette, rev FROM locations WHERE id = ${id}") catch { _ => .None }
+}
+
+priv fn pe_prop_opt(id: str) -> Option<PropRow> needs { sql.Db } {
+    if id.is_empty() { return .None }
+    q_opt<PropRow>(sql"SELECT id, project_id, name, description, asset_path FROM props WHERE id = ${id}") catch { _ => .None }
+}
+
+priv fn pe_costume_for(scene_id: str, act_id: str, char_id: str) -> Option<CostumeRow> needs { sql.Db } fails { ApiError } {
+    if char_id.is_empty() { return .None }
+    if !scene_id.is_empty() {
+        let sw = q_opt<CostumeRow>(sql"SELECT c.id, c.character_id, c.name, c.prompt, c.sheet_path, c.rev FROM costumes c INNER JOIN scene_wardrobe sw ON sw.costume_id = c.id WHERE sw.scene_id = ${scene_id} AND sw.character_id = ${char_id} LIMIT 1")?
+        if sw.is_some() { return sw }
+    }
+    if !act_id.is_empty() {
+        let aw = q_opt<CostumeRow>(sql"SELECT c.id, c.character_id, c.name, c.prompt, c.sheet_path, c.rev FROM costumes c INNER JOIN wardrobe w ON w.costume_id = c.id WHERE w.act_id = ${act_id} AND w.character_id = ${char_id} LIMIT 1")?
+        if aw.is_some() { return aw }
+    }
+    q_opt<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE character_id = ${char_id} ORDER BY id ASC LIMIT 1")?
+}
+
+priv fn pe_env_load(canvas_id: str, project_id: str, model: str, kind: str, base_prompt: str, base_negative: str) -> PeEvalEnv needs { sql.Db } fails { ApiError } {
+    let cv_rev: i64 = 0
+    let scene_id: str = ""
+    let pid = project_id.trim().clone()
+    match q_opt<CanvasRow>(sql"SELECT id, scene_id, project_id, rev, cam_x, cam_y, cam_zoom FROM canvases WHERE id = ${canvas_id}")? {
+        .Some(cv) => {
+            pid = cv.project_id.clone()
+            scene_id = cv.scene_id.clone()
+            cv_rev = cv.rev
+        },
+        .None => (),
+    }
+    let nodes = list_canvas_nodes(canvas_id)?
+    let edges = list_canvas_edges(canvas_id)?
+    let nmap: Map<str, NodeRow> = Map.new()
+    for n in nodes { nmap.insert(n.id.clone(), n.clone()) }
+    let cache_map: Map<str, PeCacheRow> = Map.new()
+    let rows = q_all<PeCacheRow>(sql"SELECT node_id, canvas_id, subtype, cache_key, out_text, neg_text, ai_used, updated_ns FROM prompt_enh_cache WHERE canvas_id = ${canvas_id}")?
+    for r in rows { cache_map.insert(r.node_id.clone(), r.clone()) }
+    let proj_opt = pe_project_opt(pid.clone())
+    PeEvalEnv {
+        canvas_id: canvas_id.clone(),
+        project_id: pid,
+        canvas_scene_id: scene_id,
+        canvas_rev: cv_rev,
+        model: pe_norm_model(model),
+        kind: if kind.is_empty() { "image" } else { kind.clone() },
+        base_prompt: base_prompt.trim().clone(),
+        base_negative: base_negative.trim().clone(),
+        nodes,
+        edges,
+        nmap,
+        cache_map,
+        overrides: Map.new(),
+        memo: Map.new(),
+        proj: proj_opt,
+    }
+}
+
+priv fn pe_incoming_src_ids(edges: [EdgeRow], dst_id: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for e in edges {
+        if e.dst_id != dst_id || e.role != "prompt" { continue }
+        if !out.contains(e.src_id.clone()) { out.push(e.src_id.clone()) }
+    }
+    out
+}
+
+priv fn pe_prompt_src_ids_for_node(edges: [EdgeRow], dst_id: str, input_order_csv: str) -> Vec<str> {
+    let raw = pe_incoming_src_ids(edges, dst_id)
+    let out: Vec<str> = Vec.new()
+    for want in pe_csv(input_order_csv) {
+        if raw.contains(want.clone()) && !out.contains(want.clone()) { out.push(want.clone()) }
+    }
+    for id_s in raw {
+        if !out.contains(id_s.clone()) { out.push(id_s.clone()) }
+    }
+    out
+}
+
+priv fn pe_ctx_cache_text(ctx: PeEvalContext) -> str {
+    pe_join_nonempty([
+        ctx.scene_id.clone(),
+        ctx.scene_int_ext.clone(),
+        ctx.scene_tod.clone(),
+        ctx.scene_weather.clone(),
+        ctx.scene_mood.clone(),
+        ctx.location_name.clone(),
+        ctx.location_canon.clone(),
+        std.text.join(ctx.character_canons.clone(), "~"),
+        std.text.join(ctx.costume_texts.clone(), "~"),
+        ctx.shot_size.clone(),
+        ctx.shot_angle.clone(),
+        "${ctx.shot_focal_mm}",
+        ctx.shot_subject.clone(),
+        ctx.shot_action.clone(),
+        ctx.prop_name.clone(),
+        ctx.prop_desc.clone(),
+    ].to_vec(), "|")
+}
+
+priv fn pe_cache_key(p: PeParams, in_text: str, in_neg: str, model: str, ctx: PeEvalContext) -> str {
+    let _ = model
+    "${p.subtype}|${jenc(p)}|${in_text}|${in_neg}|${pe_ctx_cache_text(ctx)}"
+}
+
+priv fn pe_script_text_for_scene(sid: str) -> str needs { sql.Db } fails { ApiError } {
+    if sid.is_empty() { return "" }
+    let rows = q_all<ScriptLineRow>(sql"SELECT id, project_id, scene_id, act_id, line_ord, scene_line_ord, kind, speaker, text, delivery, audio_path, audio_duration_ms, rev FROM script_lines WHERE scene_id = ${sid} ORDER BY line_ord ASC LIMIT 120")?
+    let lines: Vec<str> = Vec.new()
+    for r in rows {
+        if r.kind == "scene" || r.text.trim().is_empty() { continue }
+        if r.kind == "dialogue" && !r.speaker.trim().is_empty() { lines.push("${r.speaker}: ${r.text.trim()}") } else { lines.push(r.text.trim().clone()) }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn pe_apply_char_to_ctx(c: CharacterRow, scene_id: str, act_id: str, mut ctx: PeEvalContext) -> () needs { sql.Db } fails { ApiError } {
+    if !ctx.character_names.contains(c.name.clone()) { ctx.character_names.push(c.name.clone()) }
+    let canon = if !c.canonical_block.trim().is_empty() { c.canonical_block.trim() } else { c.appearance.trim() }
+    if !canon.is_empty() && !ctx.character_canons.contains(canon.clone()) { ctx.character_canons.push(canon.clone()) }
+    match pe_costume_for(scene_id, act_id, c.id.clone())? {
+        .Some(cs) => {
+            if !cs.prompt.trim().is_empty() && !ctx.costume_texts.contains(cs.prompt.trim().clone()) { ctx.costume_texts.push(cs.prompt.trim().clone()) }
+        },
+        .None => (),
+    }
+}
+
+priv fn pe_eval_enh(mut env: PeEvalEnv, node_id: str, depth: i64, path: Vec<str>) -> PeNodeVal needs { sql.Db } fails { ApiError } {
+    match env.overrides.lookup(node_id.clone()) {
+        .Some(ov) => return ov,
+        .None => (),
+    }
+    match env.memo.lookup(node_id.clone()) {
+        .Some(mv) => return mv,
+        .None => (),
+    }
+    if depth > 64 || path.contains(node_id.clone()) {
+        return PeNodeVal { node_id: node_id.clone(), out: env.base_prompt.clone(), neg: "", cache_state: "local", warnings: ["Prompt chain cycle or depth limit encountered"].to_vec() }
+    }
+    let n_opt = env.nmap.lookup(node_id.clone())
+    let n = match n_opt {
+        .Some(nn) => nn,
+        .None => {
+            return PeNodeVal { node_id: node_id.clone(), out: env.base_prompt.clone(), neg: "", cache_state: "local" }
+        },
+    }
+    let p = parse_pe_params(n.body)
+    let next_path = path.clone()
+    next_path.push(node_id.clone())
+    let src_ids = pe_prompt_src_ids_for_node(env.edges, node_id, p.input_order)
+
+    let scene_id = if !n.scene_id.is_empty() && !n.scene_id.starts_with("board:") { n.scene_id.clone() } else { env.canvas_scene_id.clone() }
+    let act_id: str = ""
+    let ctx = PeEvalContext { scene_id: scene_id.clone(), kind: env.kind.clone(), target_model: env.model.clone() }
+    match get_scene_opt(scene_id.clone()) {
+        .Some(sc) => {
+            act_id = sc.act_id.clone()
+            ctx.scene_heading = sc.heading.clone()
+            let ie_raw = if !sc.int_ext.trim().is_empty() { sc.int_ext.trim().clone() } else if core.up(sc.heading).starts_with("INT") { "INT" } else if core.up(sc.heading).starts_with("EXT") { "EXT" } else { "" }
+            ctx.scene_int_ext = ie_raw
+            ctx.scene_tod = sc.time_of_day.clone()
+            ctx.scene_weather = sc.weather.clone()
+            ctx.scene_mood = sc.mood.clone()
+            ctx.scene_synopsis = sc.synopsis.clone()
+            if !sc.location_name.trim().is_empty() { ctx.location_name = sc.location_name.trim().clone() }
+            if ctx.location_canon.is_empty() && !sc.location_id.is_empty() {
+                match pe_loc_opt(sc.location_id) {
+                    .Some(loc0) => { ctx.location_canon = if !loc0.canonical_block.is_empty() { loc0.canonical_block } else { loc0.name } },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    match env.proj {
+        .Some(pr) => {
+            ctx.project_style_prompt = pr.style_prompt.clone()
+            ctx.project_style_negative = pr.style_negative.clone()
+            ctx.project_palette = pr.palette.clone()
+            ctx.project_lens_kit = pr.lens_kit.clone()
+        },
+        .None => (),
+    }
+    if p.subtype == "scene_context_writer" {
+        ctx.scene_script_text = pe_script_text_for_scene(scene_id)?
+    }
+
+    let shot_seen = false
+    let loc_from_wire = false
+    let prop_from_wire = false
+    let sources: Vec<PeSourceInput> = Vec.new()
+    let up_negs: Vec<str> = Vec.new()
+    let anc_enh: Vec<str> = Vec.new()
+
+    for sid in src_ids {
+        match env.nmap.lookup(sid.clone()) {
+            .Some(sn) => {
+                if sn.kind == "prompt_enh" {
+                    let up = pe_eval_enh(mut env, sid.clone(), depth + 1, next_path)?
+                    sources.push(PeSourceInput { node_id: sid.clone(), kind: "prompt_enh", text: up.out.clone(), neg: up.neg.clone(), ref_id: "" })
+                    if !up.neg.trim().is_empty() { up_negs.push(up.neg.clone()) }
+                    for aid in up.upstream_enh_ids { if !anc_enh.contains(aid.clone()) { anc_enh.push(aid.clone()) } }
+                    if !anc_enh.contains(sid.clone()) { anc_enh.push(sid.clone()) }
+                } else if sn.kind == "text_note" || sn.kind == "note" {
+                    sources.push(PeSourceInput { node_id: sid.clone(), kind: sn.kind.clone(), text: sn.body.clone(), neg: "", ref_id: sn.ref_id.clone() })
+                } else if sn.kind == "shot_card" {
+                    match pe_shot_opt(sn.ref_id) {
+                        .Some(sh) => {
+                            let b_t = if !sh.prompt_override.trim().is_empty() { sh.prompt_override.trim().clone() } else { sh.description.trim().clone() }
+                            let t1 = pe_append_phrase(b_t, sh.subject, ", ")
+                            let t2 = pe_append_phrase(t1, sh.action, ", ")
+                            sources.push(PeSourceInput { node_id: sid.clone(), kind: "shot_card", text: t2, neg: "", ref_id: sh.id.clone() })
+                            if !shot_seen {
+                                ctx.shot_size = sh.size.clone()
+                                ctx.shot_angle = sh.angle.clone()
+                                ctx.shot_focal_mm = sh.focal_mm
+                                ctx.shot_key_dir = sh.key_dir.clone()
+                                ctx.shot_kelvin = sh.kelvin
+                                ctx.shot_light_mood = sh.light_mood.clone()
+                                ctx.shot_light_quality = sh.light_quality.clone()
+                                ctx.shot_composition = sh.composition.clone()
+                                ctx.shot_move_kind = sh.move_kind.clone()
+                                ctx.shot_mood = sh.mood.clone()
+                                ctx.shot_subject = if sh.subject.is_empty() { sh.description.clone() } else { sh.subject.clone() }
+                                ctx.shot_action = sh.action.clone()
+                                shot_seen = true
+                            }
+                        },
+                        .None => (),
+                    }
+                } else if sn.kind == "character_card" {
+                    match pe_char_opt(sn.ref_id, env.project_id.clone()) {
+                        .Some(c) => {
+                            let canon = if !c.canonical_block.trim().is_empty() { c.canonical_block.trim() } else { c.appearance.trim() }
+                            let ctxt = if !canon.is_empty() { "${c.name}: ${canon}" } else { c.name.clone() }
+                            sources.push(PeSourceInput { node_id: sid.clone(), kind: "character_card", text: ctxt, neg: "", ref_id: c.id.clone() })
+                            pe_apply_char_to_ctx(c, scene_id.clone(), act_id.clone(), mut ctx)?
+                        },
+                        .None => (),
+                    }
+                } else if sn.kind == "location_card" {
+                    match pe_loc_opt(sn.ref_id) {
+                        .Some(loc) => {
+                            let cl = if !loc.canonical_block.trim().is_empty() { loc.canonical_block.trim().clone() } else { loc.name.clone() }
+                            ctx.location_name = loc.name.clone()
+                            ctx.location_canon = cl.clone()
+                            loc_from_wire = true
+                            sources.push(PeSourceInput { node_id: sid.clone(), kind: "location_card", text: cl, neg: "", ref_id: loc.id.clone() })
+                        },
+                        .None => (),
+                    }
+                } else if sn.kind == "prop_card" {
+                    match pe_prop_opt(sn.ref_id) {
+                        .Some(pr) => {
+                            ctx.prop_name = pr.name.clone()
+                            ctx.prop_desc = pr.description.clone()
+                            prop_from_wire = true
+                            let pt = pe_join_nonempty([pr.name.clone(), pr.description.clone()].to_vec(), ": ")
+                            sources.push(PeSourceInput { node_id: sid.clone(), kind: "prop_card", text: pt, neg: "", ref_id: pr.id.clone() })
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+
+    if !p.char_id.is_empty() {
+        match pe_char_opt(p.char_id, env.project_id.clone()) {
+            .Some(c2) => pe_apply_char_to_ctx(c2, scene_id.clone(), act_id.clone(), mut ctx)?,
+            .None => (),
+        }
+    }
+    if !loc_from_wire && !p.loc_id.is_empty() {
+        match pe_loc_opt(p.loc_id) {
+            .Some(loc2) => {
+                ctx.location_name = loc2.name.clone()
+                ctx.location_canon = if !loc2.canonical_block.trim().is_empty() { loc2.canonical_block.clone() } else { loc2.name.clone() }
+            },
+            .None => (),
+        }
+    }
+    if !prop_from_wire && !p.prop_id.is_empty() {
+        match pe_prop_opt(p.prop_id) {
+            .Some(pr2) => {
+                ctx.prop_name = pr2.name.clone()
+                ctx.prop_desc = pr2.description.clone()
+            },
+            .None => (),
+        }
+    }
+
+    let in_neg = pe_dedupe_neg_phrases(std.text.join(up_negs, ", "))
+    let up_texts: Vec<str> = Vec.new()
+    for s in sources { if !s.text.trim().is_empty() { up_texts.push(s.text.trim().clone()) } }
+    let sep_up = if p.subtype == "prompt_merge" && !p.merge_sep.is_empty() { p.merge_sep.clone() } else { ", " }
+    let merged_up = std.text.join(up_texts, sep_up)
+    let in_text = if p.base_position == "prepend" {
+        pe_join_nonempty([p.base_text.trim().clone(), merged_up].to_vec(), ", ")
+    } else if p.base_position == "append" {
+        pe_join_nonempty([merged_up, p.base_text.trim().clone()].to_vec(), ", ")
+    } else if !merged_up.is_empty() {
+        merged_up
+    } else {
+        p.base_text.trim().clone()
+    }
+    if in_text.trim().is_empty() && !env.base_prompt.trim().is_empty() { in_text = env.base_prompt.trim().clone() }
+    ctx.sources = sources
+    ctx.in_neg = in_neg.clone()
+
+    let ai_node = pe_is_ai_capable_subtype(p.subtype)
+    let requires_ai = pe_node_requires_ai(p.subtype, p)
+    let cache_state: str = "local"
+    let out_text: str = in_text.clone()
+    let neg_text: str = in_neg.clone()
+    let warns: Vec<str> = Vec.new()
+    let labels: Vec<str> = Vec.new()
+
+    if p.bypassed {
+        out_text = in_text.clone()
+        neg_text = in_neg.clone()
+        cache_state = "local"
+    } else {
+        let t_out = pe_apply_local_transform(p.subtype, p, in_text, ctx)
+        for w in t_out.warnings { warns.push(w.clone()) }
+        for l in t_out.labels { labels.push(l.clone()) }
+        let local_out = if t_out.out.trim().is_empty() { in_text.clone() } else { t_out.out.clone() }
+        let local_neg = pe_dedupe_neg_phrases(pe_join_nonempty([t_out.neg.clone(), p.base_negative.clone()].to_vec(), ", "))
+        if requires_ai {
+            let ckey = pe_cache_key(p, in_text, in_neg, env.model.clone(), ctx)
+            match env.cache_map.lookup(node_id.clone()) {
+                .Some(row) => {
+                    if row.cache_key == ckey {
+                        cache_state = if row.ai_used == 1 { "ai_cached" } else { "local_fallback" }
+                        out_text = if row.out_text.trim().is_empty() { local_out } else { row.out_text }
+                        neg_text = row.neg_text
+                    } else {
+                        cache_state = "ai_stale"
+                        out_text = local_out
+                        neg_text = local_neg
+                    }
+                },
+                .None => {
+                    cache_state = "ai_needed"
+                    out_text = local_out
+                    neg_text = local_neg
+                },
+            }
+        } else {
+            cache_state = "local"
+            out_text = local_out
+            neg_text = local_neg
+        }
+    }
+
+    let title_s = if !n.title.trim().is_empty() { n.title.trim().clone() } else { pe_catalog_name(p.subtype) }
+    let bypassed_b = p.bypassed
+    let val = PeNodeVal {
+        node_id: node_id.clone(),
+        title: title_s,
+        subtype: p.subtype.clone(),
+        in_text,
+        in_neg,
+        out: out_text,
+        neg: neg_text,
+        cache_state,
+        ai_node,
+        bypassed: bypassed_b,
+        warnings: warns,
+        labels,
+        upstream_enh_ids: anc_enh,
+        p,
+        ctx,
+    }
+    env.memo.insert(node_id.clone(), val.clone())
+    val
+}
+
+priv fn pe_post_visit(env: PeEvalEnv, id: str, mut visited: Vec<str>, mut post: Vec<str>) -> () {
+    if visited.contains(id.clone()) { return }
+    visited.push(id.clone())
+    let srcs = pe_incoming_src_ids(env.edges, id)
+    for s in srcs {
+        match env.nmap.lookup(s.clone()) {
+            .Some(sn) => { if sn.kind == "prompt_enh" { pe_post_visit(env, s.clone(), mut visited, mut post) } },
+            .None => (),
+        }
+    }
+    post.push(id.clone())
+}
+
+priv fn pe_all_enh_ids(env: PeEvalEnv) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for n in env.nodes {
+        if n.kind == "prompt_enh" { out.push(n.id.clone()) }
+    }
+    out
+}
+
+priv fn pe_topo_enh_all(env: PeEvalEnv) -> Vec<str> {
+    let visited: Vec<str> = Vec.new()
+    let post: Vec<str> = Vec.new()
+    for id_s in pe_all_enh_ids(env) { pe_post_visit(env, id_s, mut visited, mut post) }
+    post
+}
+
+priv fn pe_chain_enh_topo(env: PeEvalEnv, anchor_id: str) -> Vec<str> {
+    let enh_anc: Vec<str> = Vec.new()
+    let queue = pe_incoming_src_ids(env.edges, anchor_id)
+    let seen: Vec<str> = Vec.new()
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let cur = queue[qi].clone()
+        qi += 1
+        if seen.contains(cur.clone()) { continue }
+        seen.push(cur.clone())
+        match env.nmap.lookup(cur.clone()) {
+            .Some(cn) => { if cn.kind == "prompt_enh" { if !enh_anc.contains(cur.clone()) { enh_anc.push(cur.clone()) } } },
+            .None => (),
+        }
+        for s in pe_incoming_src_ids(env.edges, cur) { queue.push(s.clone()) }
+    }
+    let visited: Vec<str> = Vec.new()
+    let post: Vec<str> = Vec.new()
+    for eid in enh_anc { pe_post_visit(env, eid, mut visited, mut post) }
+    post
+}
+
+priv fn pe_chain_info_for_anchor(mut env: PeEvalEnv, anchor_id: str) -> PeGeneratorChainInfo needs { sql.Db } fails { ApiError } {
+    let topo_ids = pe_chain_enh_topo(env, anchor_id)
+    let empty_p: Vec<str> = Vec.new()
+    let vals: Vec<PeNodeVal> = Vec.new()
+    for tid in topo_ids { vals.push(pe_eval_enh(mut env, tid.clone(), 0, empty_p)?) }
+    let enh_names: Vec<str> = Vec.new()
+    let labels: Vec<str> = Vec.new()
+    let warns: Vec<str> = Vec.new()
+    let ai_needed: Vec<str> = Vec.new()
+    let ai_cached_n: i64 = 0
+    for v in vals {
+        enh_names.push(v.title.clone())
+        for l in v.labels { if !labels.contains(l.clone()) { labels.push(l.clone()) } }
+        for w in v.warnings { if !warns.contains(w.clone()) { warns.push(w.clone()) } }
+        if v.cache_state == "ai_needed" || v.cache_state == "ai_stale" { if !ai_needed.contains(v.node_id.clone()) { ai_needed.push(v.node_id.clone()) } }
+        if v.cache_state == "ai_cached" { ai_cached_n += 1 }
+    }
+    let direct_srcs = pe_incoming_src_ids(env.edges, anchor_id)
+    let direct_enh: Vec<str> = Vec.new()
+    for tid in topo_ids { if direct_srcs.contains(tid.clone()) { direct_enh.push(tid.clone()) } }
+    let out_parts: Vec<str> = Vec.new()
+    let neg_parts: Vec<str> = Vec.new()
+    for v in vals {
+        let is_term = if direct_enh.len() > 0 { direct_enh.contains(v.node_id.clone()) } else if vals.len() > 0 { v.node_id == vals[vals.len() - 1].node_id } else { false }
+        if is_term {
+            if !v.out.trim().is_empty() { out_parts.push(v.out.clone()) }
+            if !v.neg.trim().is_empty() { neg_parts.push(v.neg.clone()) }
+        }
+    }
+    let prompt = pe_join_uniq(out_parts, ", ")
+    if prompt.trim().is_empty() { prompt = env.base_prompt.clone() }
+    let neg_prompt = pe_dedupe_neg_phrases(std.text.join(neg_parts, ", "))
+    PeGeneratorChainInfo {
+        active: topo_ids.len() > 0,
+        prompt: prompt.trim().clone(),
+        negative_prompt: neg_prompt,
+        enh_node_ids: topo_ids.clone(),
+        enh_names,
+        branch_labels: labels,
+        warnings: warns,
+        ai_needed_ids: ai_needed,
+        ai_cached_count: ai_cached_n,
+        enh_count: topo_ids.len().to_i64(),
+    }
+}
+
+pub fn compile_prompt_chain_for_target(project_id: str, anchor_node_id: str, base_prompt: str, base_negative: str, model: str, kind: str) -> PeGeneratorChainInfo needs { sql.Db } fails { ApiError } {
+    if anchor_node_id.is_empty() { return PeGeneratorChainInfo {} }
+    match pe_node_by_id(anchor_node_id) {
+        .Some(an) => {
+            let env = pe_env_load(an.canvas_id.clone(), project_id, model, kind, base_prompt, base_negative)?
+            pe_chain_info_for_anchor(mut env, anchor_node_id)?
+        },
+        .None => PeGeneratorChainInfo {},
+    }
+}
+
+priv fn pe_resolve_canvas_id(canvas_id: str, target_id: str, gen_id: str) -> str needs { sql.Db } {
+    if !canvas_id.trim().is_empty() { return canvas_id.trim().clone() }
+    if !target_id.is_empty() {
+        match pe_node_by_id(target_id) {
+            .Some(n) => { if !n.canvas_id.is_empty() { return n.canvas_id } },
+            .None => (),
+        }
+    }
+    if !gen_id.is_empty() {
+        match pe_node_by_id(gen_id) {
+            .Some(n) => { if !n.canvas_id.is_empty() { return n.canvas_id } },
+            .None => (),
+        }
+    }
+    ""
+}
+
+priv fn pe_node_info_from_val(v: PeNodeVal) -> PePreviewNodeInfo {
+    PePreviewNodeInfo {
+        node_id: v.node_id.clone(),
+        title: v.title.clone(),
+        subtype: v.subtype.clone(),
+        in_text: v.in_text.clone(),
+        out: v.out.clone(),
+        neg: v.neg.clone(),
+        cache_state: v.cache_state.clone(),
+        ai_node: v.ai_node,
+        bypassed: v.bypassed,
+        warnings: v.warnings.clone(),
+        branch_labels: v.labels.clone(),
+        tokens_est: pe_tokens_est(v.out),
+        upstream_chain_count: v.upstream_enh_ids.len().to_i64(),
+    }
+}
+
+pub fn pe_preview_full(req: PePreviewReq) -> PePreviewResp needs { sql.Db } fails { ApiError } {
+    let canvas_id = pe_resolve_canvas_id(req.canvas_id, req.target_node_id, req.generator_node_id)
+    if canvas_id.is_empty() { return PePreviewResp {} }
+    let env = pe_env_load(canvas_id.clone(), req.project_id, req.model, req.kind, req.base_prompt, req.base_negative)?
+    let topo = pe_topo_enh_all(env)
+    let empty_p: Vec<str> = Vec.new()
+    let nodes_out: Vec<PePreviewNodeInfo> = Vec.new()
+    for id_s in topo {
+        let v = pe_eval_enh(mut env, id_s, 0, empty_p)?
+        nodes_out.push(pe_node_info_from_val(v))
+    }
+    let gen = if !req.generator_node_id.is_empty() { pe_chain_info_for_anchor(mut env, req.generator_node_id)? } else { PeGeneratorChainInfo {} }
+    PePreviewResp { nodes: nodes_out, gen, canvas_rev: env.canvas_rev }
+}
+
+priv fn pe_upsert_cache(node_id: str, canvas_id: str, subtype: str, cache_key: str, out_text: str, neg_text: str, ai_used: i64) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = now_ns()
+    let affected = q_exec(sql"INSERT INTO prompt_enh_cache(node_id, canvas_id, subtype, cache_key, out_text, neg_text, ai_used, updated_ns) VALUES(${node_id}, ${canvas_id}, ${subtype}, ${cache_key}, ${out_text}, ${neg_text}, ${ai_used}, ${now}) ON CONFLICT(node_id) DO UPDATE SET canvas_id = excluded.canvas_id, subtype = excluded.subtype, cache_key = excluded.cache_key, out_text = excluded.out_text, neg_text = excluded.neg_text, ai_used = excluded.ai_used, updated_ns = excluded.updated_ns")?
+    if affected < 0 { fail api_err(500, "db", "Failed to write prompt_enh_cache") }
+}
+
+priv fn pe_select_variant(text: str, p: PeParams, fallback_text: str, src_text: str) -> str {
+    let vars = pe_parse_variants(text, p.variant_count)
+    if vars.len() == 0 { return pe_preserve_ref_tokens(fallback_text, src_text) }
+    let cnt = core.clamp_i64(p.variant_count, 2, 5)
+    let v_i = core.clamp_i64(p.variant_index, 1, cnt)
+    if v_i < 1 { v_i = 1 }
+    if v_i.to_u64() > vars.len() { v_i = vars.len().to_i64() }
+    let idx0 = (v_i - 1).to_u64()
+    pe_preserve_ref_tokens(vars[idx0], src_text)
+}
+
+pub fn pe_run_ai_full(b: PeRunAiReq) -> PeRunAiResp needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    let canvas_id = pe_resolve_canvas_id(b.canvas_id, b.target_node_id, b.generator_node_id)
+    if canvas_id.is_empty() { return PeRunAiResp {} }
+    let env = pe_env_load(canvas_id.clone(), b.project_id, b.model, "image", b.base_prompt, b.base_negative)?
+    let topo = pe_topo_enh_all(env)
+    let empty_p: Vec<str> = Vec.new()
+    let initial_vals: Map<str, PeNodeVal> = Map.new()
+    for id_s in topo {
+        initial_vals.insert(id_s.clone(), pe_eval_enh(mut env, id_s.clone(), 0, empty_p)?)
+    }
+    let targets: Vec<str> = Vec.new()
+    if !b.target_node_id.is_empty() {
+        targets.push(b.target_node_id.clone())
+    } else if !b.generator_node_id.is_empty() {
+        let chain0 = pe_chain_info_for_anchor(mut env, b.generator_node_id)?
+        if b.force {
+            for cid in chain0.enh_node_ids {
+                match initial_vals.lookup(cid) {
+                    .Some(iv) => { if pe_node_requires_ai(iv.subtype, iv.p) && !iv.bypassed { targets.push(cid.clone()) } },
+                    .None => (),
+                }
+            }
+        } else {
+            for cid2 in chain0.ai_needed_ids { targets.push(cid2.clone()) }
+        }
+    } else {
+        for tid in pe_topo_enh_all(env) {
+            match initial_vals.lookup(tid) {
+                .Some(iv) => {
+                    let is_stale = iv.cache_state == "ai_needed" || iv.cache_state == "ai_stale"
+                    if pe_node_requires_ai(iv.subtype, iv.p) && !iv.bypassed && (b.force || is_stale) { targets.push(tid.clone()) }
+                },
+                .None => (),
+            }
+        }
+    }
+
+    let keys: GenKeys = if targets.len() > 0 && !b.use_local { load_gen_keys()? } else { GenKeys {} }
+    let results: Vec<PeRunAiItemOut> = Vec.new()
+    let ran: i64 = 0
+    let failed: i64 = 0
+
+    for i in 0..targets.len() {
+        if i >= 8 { break }
+        let nid = targets[i].clone()
+        env.memo.clear()
+        let n_opt = env.nmap.lookup(nid.clone())
+        if n_opt.is_none() { continue }
+        let val = pe_eval_enh(mut env, nid.clone(), 0, empty_p)?
+        let p = val.p.clone()
+        if !pe_node_requires_ai(p.subtype, p) || p.bypassed {
+            results.push(PeRunAiItemOut { node_id: nid, ok: false, mode: "ai", out: val.out.clone(), neg: val.neg.clone(), error: "Node is not an active AI enhancement node (check subtype or AI toggle)" })
+            failed += 1
+            continue
+        }
+        let neg_for_store = pe_dedupe_neg_phrases(pe_join_nonempty([val.in_neg.clone(), p.base_negative.clone()].to_vec(), ", "))
+        let cache_key = pe_cache_key(p, val.in_text.clone(), val.in_neg.clone(), env.model.clone(), val.ctx)
+
+        if !b.use_local && (keys.llm_key.trim().is_empty() || keys.llm_mode == "local_only") {
+            results.push(PeRunAiItemOut { node_id: nid, ok: false, mode: "ai", out: val.out.clone(), neg: val.neg.clone(), error: "LLM key not configured or LLM mode is Local only — configure in Settings or click Run Local fallback" })
+            failed += 1
+            continue
+        }
+
+        if b.use_local {
+            let lo = pe_local_ai_intent_fallback(p.subtype, p, val.in_text.clone(), val.ctx)
+            let lo_out = if lo.out.trim().is_empty() { val.in_text.clone() } else { lo.out.clone() }
+            pe_upsert_cache(nid.clone(), canvas_id.clone(), p.subtype.clone(), cache_key, lo_out.clone(), neg_for_store.clone(), 0)?
+            results.push(PeRunAiItemOut { node_id: nid.clone(), ok: true, mode: "local", out: lo_out.clone(), neg: neg_for_store.clone(), error: "" })
+            let uv = val.clone()
+            uv.out = lo_out
+            uv.neg = neg_for_store
+            uv.cache_state = "local_fallback"
+            env.overrides.insert(nid, uv)
+            ran += 1
+        } else {
+            let pair = pe_ai_prompts(p.subtype, p, val.in_text.clone(), val.ctx)
+            let call_r: (bool, str, str) = try { (true, call_refine_llm(pair.0, pair.1, p.ai_temp, keys)?, "") } catch { err => (false, "", err.detail) }
+            let cleaned = if call_r.0 { pe_clean_llm_text(call_r.1.clone()) } else { "" }
+            if !call_r.0 || cleaned.is_empty() {
+                let emsg = if !call_r.0 && !call_r.2.trim().is_empty() { call_r.2.clone() } else if !call_r.0 { "LLM call failed" } else { "LLM returned empty prompt text" }
+                results.push(PeRunAiItemOut { node_id: nid, ok: false, mode: "ai", out: val.out.clone(), neg: val.neg.clone(), error: emsg })
+                failed += 1
+            } else {
+                let final_out = if p.subtype == "ai_variations" { pe_select_variant(cleaned, p, cleaned, val.in_text.clone()) } else { pe_preserve_ref_tokens(cleaned, val.in_text.clone()) }
+                pe_upsert_cache(nid.clone(), canvas_id.clone(), p.subtype.clone(), cache_key, final_out.clone(), neg_for_store.clone(), 1)?
+                results.push(PeRunAiItemOut { node_id: nid.clone(), ok: true, mode: "ai", out: final_out.clone(), neg: neg_for_store.clone(), error: "" })
+                let uv2 = val.clone()
+                uv2.out = final_out
+                uv2.neg = neg_for_store
+                uv2.cache_state = "ai_cached"
+                env.overrides.insert(nid, uv2)
+                ran += 1
+            }
+        }
+    }
+
+    let pr = PePreviewReq {
+        project_id: b.project_id.clone(),
+        canvas_id: canvas_id,
+        target_node_id: b.target_node_id.clone(),
+        generator_node_id: b.generator_node_id.clone(),
+        all: true,
+        base_prompt: b.base_prompt.clone(),
+        base_negative: b.base_negative.clone(),
+        model: b.model.clone(),
+        kind: "image",
+    }
+    PeRunAiResp { ran, failed, results, preview: pe_preview_full(pr)? }
+}
+
+pub fn dispatch_prompt_enh_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 610 {
+        return ok_json(PeCatalogResp { items: pe_build_catalog() })
+    }
+    if rid == 611 {
+        let body = req_json<PePreviewReq>(req)?
+        return ok_json(pe_preview_full(body)?)
+    }
+    if rid == 612 {
+        let body = req_json<PeRunAiReq>(req)?
+        return ok_json(pe_run_ai_full(body)?)
+    }
+    fail api_err(404, "not_found", "Unknown prompt enhancement route")
+}
+

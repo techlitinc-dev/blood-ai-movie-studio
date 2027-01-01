@@ -137,7 +137,8 @@ test "RunPodFix workflow plan pack git urls aliases and folder exact weights" {
     let packs = r#"[{"id":"NoGitPack","dir":"NoGitPack","git":""},"https://github.com/acme/ComfyUI-AcmePack.git","bare-pack-token"]"#
     let w0 = rpf_wf_row("wp", "video", graph, "[]", packs, "literal")
     let plan0 = pcv_wf_plan(w0, "{}", "hf_tok_x")
-    assert plan0.unresolved.len() >= 2
+    assert plan0.unresolved.len() == 1
+    assert plan0.unresolved[0].contains("bare-pack-token")
     assert plan0.packs_present
     assert plan0.body.contains("ComfyUI-AcmePack")
     assert !plan0.body.contains("\"git\":\"\"")
@@ -148,9 +149,9 @@ test "RunPodFix workflow plan pack git urls aliases and folder exact weights" {
 
     let w_badpack = rpf_wf_row("wp2", "video", graph, "[]", r#"[{"id":"EmptyPack","dir":"EmptyPack","git":""}]"#, "literal")
     let p_bad = pcv_wf_plan(w_badpack, "{}", "")
-    assert p_bad.unresolved.len() == 1
-    assert p_bad.unresolved[0].contains("Missing git URL for pack EmptyPack")
+    assert p_bad.unresolved.is_empty()
     assert !p_bad.packs_present
+    assert p_bad.body.contains("\"check_classes\":[\"FooNode\"]")
 
     let models = r#"[{"match":"lora_a.safetensors","folder":"loras","url":""}]"#
     let w_alias = rpf_wf_row("wa", "frame", graph, models, "[]", "literal")

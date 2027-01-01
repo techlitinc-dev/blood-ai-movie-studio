@@ -31,6 +31,15 @@ function validGitCommitOrRef(commit) {
   return /^([0-9a-fA-F]{7,40}|[A-Za-z0-9][A-Za-z0-9._/-]{0,99})$/.test(c);
 }
 
+function isSafeRelModelName(name, exts) {
+  const s = String(name || '');
+  if (!s || s.length > 200 || s.includes('\\') || s.startsWith('/')) return false;
+  if (s.split('/').some(seg => !seg || seg === '.' || seg === '..')) return false;
+  const lower = s.toLowerCase();
+  const list = Array.isArray(exts) && exts.length ? exts : ['.safetensors', '.gguf'];
+  return list.some(ext => lower.endsWith(ext));
+}
+
 function extraRowKind(ep) {
   if (ep && (ep.kind === 'num' || ep.kind === 'bool' || ep.kind === 'combo' || ep.kind === 'str')) return ep.kind;
   return 'str';
@@ -121,10 +130,11 @@ export function openWorkflowLibraryModal(opts = {}) {
   };
   const clearAllTimers = () => { for (const k of Array.from(timers.keys())) clearTimer(k); };
 
+  const libZ = opts.zIndex || 1160;
   const ov = openOverlay({
     title: 'Workflow Library — Custom ComfyUI Models',
     subtitle: 'Enabled workflows appear in image/video model dropdowns as podwf_<id> · Saved studio-wide across films',
-    zIndex: opts.zIndex || 1160,
+    zIndex: libZ,
     width: 'min(1180px, 96vw)',
     maxWidth: '1180px',
     headExtraHtml: `<button type="button" class="pc-btn primary sm" data-wf-import-top>Import ComfyUI workflow…</button>`,
@@ -423,7 +433,7 @@ export function openWorkflowLibraryModal(opts = {}) {
     if (topImp) {
       openImportWorkflowModal({
         projectId: opts.projectId,
-        zIndex: 1240,
+        zIndex: libZ + 80,
         openLibraryOnSave: false,
         onSaved: async (row) => {
           await loadList();
@@ -436,7 +446,7 @@ export function openWorkflowLibraryModal(opts = {}) {
     if (openPodBtn) {
       try {
         const m = await import('./pod_studio.js');
-        if (m && m.openPodStudio) m.openPodStudio({ tab: 'files', zIndex: 1250 });
+        if (m && m.openPodStudio) m.openPodStudio({ tab: 'files', zIndex: libZ + 90 });
       } catch (err) { toast(err.message || 'Could not open Pod Studio', true); }
       return;
     }
@@ -489,7 +499,7 @@ export function openWorkflowLibraryModal(opts = {}) {
       if (!w) return;
       openImportWorkflowModal({
         projectId: opts.projectId,
-        zIndex: 1240,
+        zIndex: libZ + 80,
         openLibraryOnSave: false,
         editRow: w,
         sourceGraphJson: state.sourceGraphs[w.id] || '',
@@ -510,7 +520,7 @@ export function openWorkflowLibraryModal(opts = {}) {
         html: `<div>Delete <b>${esc(row ? row.name : id)}</b> from Workflow Library and remove <code>podwf_${esc(id)}</code> from model dropdowns?</div><div class="pc-note" style="margin-bottom:0"><b>Model weight files stay on the shared network volume</b> and are not deleted. Any nodes already placed on canvases using this model will no longer have a matching catalog entry.</div>`,
         okText: 'Delete workflow',
         danger: true,
-        zIndex: 1210,
+        zIndex: Math.max(1210, libZ + 50),
       });
       if (!ok) return;
       clearTimer(id);
@@ -583,8 +593,12 @@ export function openWorkflowLibraryModal(opts = {}) {
       const target = inp ? inp.value.trim() : '';
       const mn = m ? mEntryName(m) : '';
       if (!mn) { toast('Missing model filename on workflow entry', true); return; }
-      if (!target || target.includes('..') || target.startsWith('/')) {
-        toast('Alias target must be a safe loader filename/path without ".." and not starting with "/"', true, 5000);
+      if (!isSafeRelModelName(mn)) {
+        toast('Workflow model filename must be a safe relative path ending .safetensors or .gguf', true, 5000);
+        return;
+      }
+      if (!isSafeRelModelName(target)) {
+        toast('Alias target must be a safe relative path ending .safetensors or .gguf (no "..", "\\" or leading "/")', true, 5000);
         return;
       }
       aliasSave.disabled = true;
@@ -613,8 +627,12 @@ export function openWorkflowLibraryModal(opts = {}) {
       const url = (itemEl.querySelector('[data-url-inp]')?.value || '').trim();
       const folder = (itemEl.querySelector('[data-folder-inp]')?.value || mFolder(m)).trim();
       const sha256 = (itemEl.querySelector('[data-sha-inp]')?.value || '').trim();
-      if (!mn || mn.includes('/') || mn.includes('\\')) {
-        toast(`URL download needs a bare filename (no subfolders). Alias a file for loader path "${mn}" instead.`, true, 6000);
+      if (!isSafeRelModelName(mn)) {
+        toast('URL download filename must be a safe relative path ending .safetensors or .gguf (no "..", "\\" or leading "/")', true, 6000);
+        return;
+      }
+      if (!folder || folder.split('/').some(seg => !seg || seg === '.' || seg === '..') || folder.startsWith('/') || folder.includes('\\')) {
+        toast('Folder must be a relative category folder under models/ (e.g. diffusion_models, loras, vae)', true, 5000);
         return;
       }
       if (!(url.startsWith('https://') || url.startsWith('http://127.0.0.1') || url.startsWith('http://localhost'))) {
@@ -707,7 +725,7 @@ export function openImportWorkflowModal(opts = {}) {
     : (typeof opts.prefillGraphJson === 'string' ? opts.prefillGraphJson : (typeof opts.graphJson === 'string' ? opts.graphJson : ''));
   const priorBindings = editRow ? parseJsonSafe(editRow.bindings_json, {}) : null;
   const priorExtras = editRow ? asArray(parseJsonSafe(editRow.extra_params_json, [])) : [];
-  const initKind = editRow && editRow.kind === 'frame' ? 'frame' : (editRow && editRow.kind === 'video' ? 'video' : (opts.kind === 'frame' ? 'frame' : 'video'));
+  const initKind = (editRow && editRow.kind === 'video') || (!editRow && opts.kind === 'video') ? 'video' : 'frame';
   const W = {
     id: editRow && editRow.id ? editRow.id : '',
     isEdit: !!editRow,
@@ -719,7 +737,7 @@ export function openImportWorkflowModal(opts = {}) {
     name: opts.name || opts.prefillName || (editRow ? editRow.name || '' : ''),
     _nameAuto: !(opts.name || opts.prefillName || (editRow && editRow.name)),
     kind: initKind,
-    kindManual: !!editRow || opts.kind === 'frame' || opts.kind === 'video',
+    kindManual: !!editRow,
     capability: opts.capability || (editRow && editRow.capability) || 'general',
     capabilityTouched: false,
     capabilityFromOpts: !!opts.capability || !!(editRow && editRow.capability),
@@ -734,7 +752,8 @@ export function openImportWorkflowModal(opts = {}) {
     outputCandidates: [],
     modelsList: [],
     aliases: editRow ? Object.assign({}, parseJsonSafe(editRow.filename_aliases_json, {}) || {}) : {},
-    customPacks: editRow ? asArray(parseJsonSafe(editRow.node_packs_json, [])).map(p => ({ id: String(p.id || p.dir || ''), dir: String(p.dir || p.id || ''), git: String(p.git || ''), commit: String(p.commit || ''), _classes: asArray(p._classes) })).filter(p => p.dir) : [],
+    customPacks: editRow ? asArray(parseJsonSafe(editRow.node_packs_json, [])).map(p => ({ id: String(p.id || p.dir || ''), dir: String(p.dir || p.id || ''), git: String(p.git || ''), commit: String(p.commit || ''), _classes: asArray(p._classes && p._classes.length ? p._classes : p.classes).map(String) })).filter(p => p.dir) : [],
+    _autoExposedDone: false,
     ackUnknown: false,
     candidateQuery: '',
     analyzing: false,
@@ -902,18 +921,33 @@ export function openImportWorkflowModal(opts = {}) {
 
   function slotGroupHtml(arrKey, title, prefix) {
     const list = asArray(W.bindings[arrKey]);
-    return `<div style="margin-top:10px">
-      <div class="pc-lbl" style="margin-top:0">${esc(title)} <span class="pc-muted">(${list.length} · tokens ${esc(prefix)}0…)</span></div>
-      ${list.length ? `<div class="pwf-row-list">${list.map((s, i) => `
-        <div class="pwf-bind-row" data-slot-kind="${arrKey}" data-slot-idx="${i}">
-          <label title="When bound, this slot accepts attached reference media; when unbound it keeps the default value"><input type="checkbox" data-pwf-slot-b="${arrKey}:${i}" ${s.bound !== false ? 'checked' : ''} /> Bound</label>
-          <span class="pwf-tok" title="Fixed template token — preserved even if other slots are unchecked">${esc(s.token || `${prefix}${i}`)}</span>
-          <span>node <b>${esc(String(s.node_id))}</b> · <code>${esc(s.input_key || '')}</code>${s.label && s.label !== s.input_key ? ` · ${esc(s.label)}` : ''}</span>
-          <label style="margin-left:auto" title="Require caller to supply a reference for this slot (blocks Run with needs_image/needs_video/needs_audio before GPU render)">
-            <input type="checkbox" data-pwf-slot-r="${arrKey}:${i}" ${s.required ? 'checked' : ''} /> Required input
+    let boundPos = 0;
+    const rowsHtml = list.map((s, i) => {
+      const isB = s.bound !== false;
+      const posBadge = arrKey === 'image_slots'
+        ? (isB ? `<span class="pc-pill info" title="Receives attached reference image #${boundPos + 1} in Ref order">Ref ${++boundPos}</span>` : '<span class="pc-pill" style="opacity:.75">Unbound (static)</span>')
+        : '';
+      return `
+        <div class="pwf-bind-row" data-slot-kind="${arrKey}" data-slot-idx="${i}" style="flex-wrap:wrap">
+          <label title="When bound, this slot accepts attached reference media; when unbound it keeps the default value"><input type="checkbox" data-pwf-slot-b="${arrKey}" data-token="${esc(String(s.token || ''))}" ${isB ? 'checked' : ''} /> Bound</label>
+          ${posBadge}
+          <span class="pwf-tok" title="Fixed template token — stays attached to this slot even when reordered">${esc(s.token || `${prefix}${i}`)}</span>
+          <span>node <b>${esc(String(s.node_id))}</b> · <code>${esc(s.input_key || '')}</code></span>
+          <input class="pc-inp" style="width:165px;padding:3px 6px;font-size:11.5px" data-pwf-slot-label="${esc(String(s.token || ''))}" data-slot-arr="${arrKey}" value="${esc(s.label || (arrKey === 'image_slots' ? 'Reference image' : ''))}" placeholder="Slot label" title="Editable slot label" />
+          <span style="margin-left:auto" class="pc-row">
+            <button type="button" class="pc-btn sm" data-pwf-slot-up="1" data-token="${esc(String(s.token || ''))}" data-slot-arr="${arrKey}" ${i === 0 ? 'disabled' : ''} title="Move up (reorder reference slots)">↑</button>
+            <button type="button" class="pc-btn sm" data-pwf-slot-down="1" data-token="${esc(String(s.token || ''))}" data-slot-arr="${arrKey}" ${i === list.length - 1 ? 'disabled' : ''} title="Move down (reorder reference slots)">↓</button>
+          </span>
+          <label title="Require caller to supply a reference for this slot (blocks Run before GPU render)">
+            <input type="checkbox" data-pwf-slot-r="${arrKey}" data-token="${esc(String(s.token || ''))}" ${s.required ? 'checked' : ''} /> Required input
           </label>
           <div style="flex:1 1 100%;font-size:11px;color:#6b7280">Default value when unbound/omitted: <code>${esc(String(s.default_value ?? '') || '—')}</code></div>
-        </div>`).join('')}</div>` : `<div class="pc-muted">None detected.</div>`}
+        </div>`;
+    }).join('');
+    return `<div style="margin-top:10px">
+      <div class="pc-lbl" style="margin-top:0">${esc(title)} <span class="pc-muted">(${list.length} · tokens ${esc(prefix)}0…)</span></div>
+      ${arrKey === 'image_slots' ? '<div class="pc-hint" style="margin:2px 0 4px">Bound slots receive your attached reference images in Ref 1, Ref 2… order (use ↑↓ to reorder). Unfilled optional slots get a blank image automatically.</div>' : ''}
+      ${list.length ? `<div class="pwf-row-list">${rowsHtml}</div>` : `<div class="pc-muted">None detected.</div>`}
     </div>`;
   }
 
@@ -937,7 +971,7 @@ export function openImportWorkflowModal(opts = {}) {
         ${pList.length ? `<label class="pc-row" style="font-size:12.5px;color:#1f2937;cursor:pointer;margin-bottom:8px" title="Checked: prompt text updates every checked positive prompt box together. Unchecked: only the primary prompt box is updated.">
           <input type="checkbox" id="pwf-all-prompts" ${allPromptsBound ? 'checked' : ''} /> Update all positive prompt boxes together
         </label>
-        <div class="pwf-row-list">${pList.map((p, i) => `<div class="pwf-bind-row"><label><input type="checkbox" data-pwf-pb="${i}" ${p.bound !== false ? 'checked' : ''} /> Bound</label><span>node <b>${esc(String(p.node_id))}</b> · <code>${esc(p.input_key)}</code></span>${p.is_primary ? '<span class="pc-pill info">primary</span>' : ''}</div>`).join('')}</div>` : ''}
+        <div class="pwf-row-list">${pList.map((p, i) => `<div class="pwf-bind-row"><label><input type="checkbox" data-pwf-pb="${i}" ${p.bound !== false ? 'checked' : ''} /> Bound</label><span>node <b>${esc(String(p.node_id))}</b> · <code>${esc(p.input_key)}</code></span><label style="margin-left:auto;display:flex;align-items:center;gap:4px;font-size:11.5px;cursor:pointer"><input type="radio" name="pwf-primary-prompt" data-pwf-primary-p="${i}" ${p.is_primary ? 'checked' : ''} /> primary</label></div>`).join('')}</div>` : ''}
         <div style="margin-top:10px;border-top:1px solid #edf0f4;padding-top:9px">
           ${nList.length ? `<div class="pc-lbl" style="margin-top:0">Detected negative prompt slot (${nList.length})</div>${boundCheckboxList('data-pwf-nb', nList, s => `node ${s.node_id} · ${s.input_key}`)}` : `<div class="pc-muted">Negative prompt: <b>None</b> — model has no negative input (e.g. H3) or no negative link found on sampler.</div>`}
         </div>
@@ -956,7 +990,7 @@ export function openImportWorkflowModal(opts = {}) {
             ${boundCheckboxList('data-pwf-size-b', szList, s => `node ${s.node_id} · ${s.width_key || 'width'} / ${s.height_key || 'height'}`)}
           </div>
         </div>
-        <div style="margin-top:10px">
+        ${W.kind === 'video' ? `<div style="margin-top:10px">
           <label class="pc-lbl">Length slots (${lList.length})</label>
           ${boundCheckboxList('data-pwf-len-b', lList, s => `node ${s.node_id} · ${s.input_key}`, 'default_value')}
           <div class="pc-row" style="margin-top:8px;gap:8px;align-items:center">
@@ -968,13 +1002,13 @@ export function openImportWorkflowModal(opts = {}) {
               <option value="literal" ${W.frameMode === 'literal' ? 'selected' : ''}>literal — Literal frame count (fixed frame count)</option>
             </select>
           </div>
-        </div>
+        </div>` : ''}
       </div>
 
       <div class="pc-card">
         <div class="pc-card-title"><span>Reference media slots</span><span class="pc-muted" style="font-size:11px">Tokens never renumber on uncheck</span></div>
         ${slotArrayKeys().map(([k, title, prefix]) => slotGroupHtml(k, title, prefix)).join('')}
-        <div class="pc-hint">Bound slots receive attached references in slot order (sorted by node id); their fixed <code>token</code> (<code>img_0</code>, <code>vid_0</code>, <code>aud_0</code>…) matches both the Python template placeholders and the Blood runtime. Unbound slots keep their default filename.</div>
+        <div class="pc-hint">Fixed <code>token</code>s (<code>img_0</code>, <code>vid_0</code>, <code>aud_0</code>…) stay attached to their slot when reordered. Attached references are mapped positionally to bound slots in the order shown above; unbound slots keep their default filename.</div>
       </div>
 
       <div class="pc-card">
@@ -1074,17 +1108,20 @@ export function openImportWorkflowModal(opts = {}) {
   }
 
   function unmappedUnknownClasses() {
-    const uc = asArray(W.analysis && W.analysis.unknown_classes).map(String);
+    const raw = W.analysis && (W.analysis.unmapped_classes || W.analysis.unknown_classes);
+    const uc = asArray(raw).map(String).filter(Boolean);
     if (!uc.length) return [];
     const covered = new Set();
-    W.customPacks.forEach(p => asArray(p && p._classes).forEach(c => { if (c) covered.add(String(c)); }));
+    for (const p of mergedPacks()) asArray(p.classes).forEach(c => { if (c) covered.add(String(c)); });
+    W.customPacks.forEach(p => {
+      asArray(p && p._classes).forEach(c => { if (c) covered.add(String(c)); });
+      asArray(p && p.classes).forEach(c => { if (c) covered.add(String(c)); });
+    });
     return uc.filter(c => !covered.has(c));
   }
 
   function needAckRequired() {
-    const ucRem = unmappedUnknownClasses();
-    const missingGitPacks = asArray(W.analysis && W.analysis.missing_packs).filter(p => !p.git);
-    return ucRem.length > 0 || missingGitPacks.length > 0;
+    return unmappedUnknownClasses().length > 0;
   }
 
   function allUsedTokens(excludeExtraIdx = -1) {
@@ -1131,16 +1168,46 @@ export function openImportWorkflowModal(opts = {}) {
   }
 
   function mergedPacks() {
-    const out = [];
-    const seen = new Set();
-    for (const p of [...asArray(W.analysis && W.analysis.missing_packs), ...W.customPacks]) {
-      if (!p) continue;
-      const key = String(p.dir || p.id || p.git || '');
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      out.push({ id: String(p.id || p.dir || key), dir: String(p.dir || p.id || key), git: String(p.git || ''), commit: String(p.commit || '') });
-    }
-    return out;
+    const byDir = new Map();
+    const add = (p) => {
+      if (!p) return;
+      const git = String(p.git || '').trim();
+      if (!git.startsWith('https://')) return;
+      const dir = String(p.dir || p.id || '').trim();
+      if (!dir) return;
+      const classes = Array.from(new Set([...asArray(p.classes), ...asArray(p._classes)].map(String).map(s => s.trim()).filter(Boolean)));
+      if (byDir.has(dir)) {
+        const prev = byDir.get(dir);
+        byDir.set(dir, {
+          id: String(p.id || prev.id || dir),
+          dir,
+          git,
+          commit: String(p.commit || prev.commit || ''),
+          classes: Array.from(new Set([...prev.classes, ...classes])),
+        });
+      } else {
+        byDir.set(dir, { id: String(p.id || dir), dir, git, commit: String(p.commit || ''), classes });
+      }
+    };
+    asArray(W.analysis && W.analysis.missing_packs).forEach(add);
+    asArray(W.customPacks).forEach(add);
+    return Array.from(byDir.values());
+  }
+
+  function exposeCandidateRow(c) {
+    return {
+      token: uniqueToken(c.input_key, c.node_id),
+      label: String(c.input_key || c.token || '').replace(/_/g, ' '),
+      node_id: c.node_id,
+      input_key: c.input_key,
+      kind: extraRowKind(c),
+      default_raw_json: c.default_raw_json || JSON.stringify(c.val),
+      min: c.min !== null && c.min !== undefined ? c.min : 0,
+      max: c.max !== null && c.max !== undefined ? c.max : 0,
+      has_min: !!c.has_min,
+      has_max: !!c.has_max,
+      options_json: c.options_json || '[]',
+    };
   }
 
   function modelUnresolvedList() {
@@ -1182,7 +1249,7 @@ export function openImportWorkflowModal(opts = {}) {
           return `<div class="pwf-model-item" data-m3-idx="${idx}">
             <div class="pc-between">
               <div class="pc-row" style="gap:6px"><code style="font-size:12px">${esc(mn)}</code><span class="pc-pill">models/${esc(folder)}</span>${m.size ? `<span class="pc-muted">${esc(sizeLabelBytes(m.size))}</span>` : ''}</div>
-              ${alias ? `<span class="pc-pill ok">Alias → ${esc(alias)}</span>` : (auto ? `<span class="pc-pill info">Auto-downloads once to volume</span>` : `<span class="pc-pill warn">Needs resolution</span>`)}
+              ${alias ? `<span class="pc-pill ok">Alias → ${esc(alias)}</span>` : (auto ? (m.gated ? `<span class="pc-pill warn" title="Accept the model license on Hugging Face and save your HF token in Flick Settings">Auto-download · needs HF license &amp; token</span>` : `<span class="pc-pill info">Auto-downloads once to volume</span>`) : `<span class="pc-pill warn">Needs resolution</span>`)}
             </div>
             <div class="pwf-model-grid">
               <div>
@@ -1293,7 +1360,11 @@ export function openImportWorkflowModal(opts = {}) {
     const b = JSON.parse(JSON.stringify(a.bindings || {}));
     const markBound = (arr) => {
       if (!Array.isArray(b[arr])) { b[arr] = []; return; }
-      b[arr] = b[arr].map(item => Object.assign({ bound: true }, item, { bound: item && item.bound !== undefined ? !!item.bound : true }));
+      b[arr] = b[arr].map(item => {
+        const it = Object.assign({}, item);
+        it.bound = item && typeof item.bound === 'boolean' ? item.bound : true;
+        return it;
+      });
     };
     ['prompt_nodes', 'negative_nodes', 'seed_nodes', 'size_nodes', 'length_nodes', 'image_slots', 'video_slots', 'audio_slots'].forEach(markBound);
 
@@ -1316,8 +1387,14 @@ export function openImportWorkflowModal(opts = {}) {
           if (!pr) continue;
           if (pr.bound !== undefined) it.bound = !!pr.bound;
           if (pr.required !== undefined) it.required = !!pr.required;
+          if (pr.label !== undefined) it.label = String(pr.label);
+          if (pr.is_primary !== undefined) it.is_primary = !!pr.is_primary;
         }
       }
+    }
+    const pNorm = asArray(b.prompt_nodes);
+    if (pNorm.length && pNorm.filter(p => p.is_primary).length !== 1) {
+      pNorm.forEach((p, i) => { p.is_primary = i === 0; });
     }
 
     b.ref_token_style = b.ref_token_style || 'at_typed';
@@ -1334,6 +1411,20 @@ export function openImportWorkflowModal(opts = {}) {
     if (!W._extrasMerged) {
       W.extraParams = asArray(W.priorExtras).map(normExtraRow).filter(ep => ep.token && ep.node_id && ep.input_key);
       W._extrasMerged = true;
+    }
+    if (W.kind === 'frame' && !editRow && !W._autoExposedDone) {
+      const pool = candidates().concat(asArray(W.analysis && W.analysis.extra_candidates));
+      for (const key of ['steps', 'cfg']) {
+        if (allUsedTokens().has(key) || W.extraParams.some(ep => ep.token === key)) continue;
+        const c = pool.find(x => x && x.input_key === key && (x.kind ? x.kind === 'num' : true)
+          && !W.extraParams.some(ep => String(ep.node_id) === String(x.node_id) && ep.input_key === key));
+        if (!c) continue;
+        const row = exposeCandidateRow(c);
+        if (key === 'steps') { row.has_min = true; row.min = 1; }
+        else { row.has_min = false; }
+        W.extraParams.push(row);
+      }
+      W._autoExposedDone = true;
     }
     W.ackUnknown = false;
     W.saveError = '';
@@ -1401,6 +1492,7 @@ export function openImportWorkflowModal(opts = {}) {
     W.priorExtras = [];
     W.priorBindings = null;
     W._extrasMerged = false;
+    W._autoExposedDone = false;
     if (filename) W.fileName = filename;
     if (filename && W._nameAuto) W.name = stemOf(filename);
     const ta = ov.body.querySelector('#pwf-graph-json');
@@ -1567,20 +1659,25 @@ export function openImportWorkflowModal(opts = {}) {
         toast('That input is already exposed', true);
         return;
       }
-      W.extraParams.push({
-        token: uniqueToken(c.input_key, c.node_id),
-        label: String(c.input_key || c.token || '').replace(/_/g, ' '),
-        node_id: c.node_id,
-        input_key: c.input_key,
-        kind: extraRowKind(c),
-        default_raw_json: c.default_raw_json || JSON.stringify(c.val),
-        min: c.min !== null && c.min !== undefined ? c.min : 0,
-        max: c.max !== null && c.max !== undefined ? c.max : 0,
-        has_min: !!c.has_min,
-        has_max: !!c.has_max,
-        options_json: c.options_json || '[]',
-      });
+      W.extraParams.push(exposeCandidateRow(c));
       renderWizard();
+      return;
+    }
+
+    const slotUp = t.closest('[data-pwf-slot-up]');
+    const slotDown = t.closest('[data-pwf-slot-down]');
+    if (slotUp || slotDown) {
+      const btn = slotUp || slotDown;
+      if (btn.disabled) return;
+      const arrKey = btn.getAttribute('data-slot-arr') || 'image_slots';
+      const tok = btn.getAttribute('data-token') || '';
+      const list = asArray(W.bindings && W.bindings[arrKey]);
+      const i = list.findIndex(s => s && String(s.token || '') === tok);
+      const j = slotUp ? i - 1 : i + 1;
+      if (i >= 0 && j >= 0 && j < list.length) {
+        const tmp = list[i]; list[i] = list[j]; list[j] = tmp;
+        renderWizard();
+      }
       return;
     }
 
@@ -1602,8 +1699,8 @@ export function openImportWorkflowModal(opts = {}) {
       if (!m) return;
       const target = ((itemEl && itemEl.querySelector('[data-m3-alias]')) || {}).value || '';
       const clean = target.trim();
-      if (!clean || clean.includes('..') || clean.startsWith('/')) {
-        toast('Alias target must be a non-empty loader path without ".." and not starting with "/"', true, 5000);
+      if (!isSafeRelModelName(clean)) {
+        toast('Alias target must be a safe relative path ending .safetensors or .gguf (no "..", "\\" or leading "/")', true, 5000);
         return;
       }
       W.aliases[mEntryName(m)] = clean;
@@ -1629,15 +1726,15 @@ export function openImportWorkflowModal(opts = {}) {
       const url = ((itemEl.querySelector('[data-m3-url]') || {}).value || '').trim();
       const folder = ((itemEl.querySelector('[data-m3-folder]') || {}).value || mFolder(m)).trim();
       const sha256 = ((itemEl.querySelector('[data-m3-sha]') || {}).value || '').trim();
-      if (mn.includes('/') || mn.includes('\\')) {
-        toast('Direct download URL needs a bare filename (no subfolders) — use Alias for this entry instead', true, 6000);
+      if (!isSafeRelModelName(mn)) {
+        toast('Filename must be a safe relative path ending .safetensors or .gguf (no "..", "\\" or leading "/")', true, 6000);
         return;
       }
       if (!(url.startsWith('https://') || url.startsWith('http://127.0.0.1') || url.startsWith('http://localhost'))) {
         toast('Download URL must use https:// (http://127.0.0.1/localhost allowed for local tests)', true, 5000);
         return;
       }
-      if (!folder || folder.includes('..') || folder.startsWith('/') || folder.includes('\\')) {
+      if (!folder || folder.split('/').some(seg => !seg || seg === '.' || seg === '..') || folder.startsWith('/') || folder.includes('\\')) {
         toast('Folder must be a relative category folder under models/ (e.g. diffusion_models, loras, vae)', true, 5000);
         return;
       }
@@ -1645,18 +1742,22 @@ export function openImportWorkflowModal(opts = {}) {
         toast('SHA-256 must be 64 hex characters or blank', true, 4500);
         return;
       }
+      const ft = folder.replace(/^\/+|\/+$/g, '');
+      let rawClean = mn.replace(/^models\//, '');
+      if (ft && rawClean.startsWith(`${ft}/`)) rawClean = rawClean.slice(ft.length + 1);
+      const parts = rawClean.split('/').filter(Boolean);
+      const bare = parts.pop() || mn;
+      const sub = parts.join('/');
+      const dlFolder = sub ? (ft ? `${ft}/${sub}` : sub) : ft;
       const updated = {
-        match: mn,
-        name: mn,
-        category: m.category || folder,
-        folder,
+        ...m,
         url,
-        size: Number(m.size) || 0,
-        sha256,
+        folder: dlFolder,
+        match: bare,
+        name: bare,
         auto_download: true,
-        registry_id: m.registry_id || '',
-        node_id: m.node_id || '',
-        input_key: m.input_key || '',
+        sha256: sha256 || m.sha256 || '',
+        size: Number(m.size) || 0,
       };
       W.modelsList[idx] = updated;
       renderWizard();
@@ -1679,12 +1780,15 @@ export function openImportWorkflowModal(opts = {}) {
         return;
       }
       const repoBase = url.split('/').filter(Boolean).pop().replace(/\.git$/, '');
-      if (mergedPacks().some(p => p.dir === repoBase || p.id === repoBase)) {
-        toast('That pack directory is already in the pack list', true);
-        return;
-      }
       const classes = (classesInp ? classesInp.value : '').split(',').map(s => s.trim()).filter(Boolean);
-      W.customPacks.push({ id: repoBase, dir: repoBase, git: url, commit, _classes: classes });
+      const existing = W.customPacks.find(p => p.dir === repoBase);
+      if (existing) {
+        existing.git = url;
+        if (commit) existing.commit = commit;
+        existing._classes = Array.from(new Set([...asArray(existing._classes), ...classes]));
+      } else {
+        W.customPacks.push({ id: repoBase, dir: repoBase, git: url, commit, _classes: classes });
+      }
       renderWizard();
       return;
     }
@@ -1725,6 +1829,14 @@ export function openImportWorkflowModal(opts = {}) {
       t.checked = t.checked || list.every(p => p.bound !== false);
       return;
     }
+    if (t.dataset && t.dataset.pwfPrimaryP !== undefined) {
+      const i = Number(t.dataset.pwfPrimaryP);
+      const list = asArray(W.bindings && W.bindings.prompt_nodes);
+      list.forEach((p, j) => { p.is_primary = j === i; });
+      if (list[i]) list[i].bound = true;
+      renderWizard();
+      return;
+    }
     if (t.dataset && t.dataset.pwfPb !== undefined) {
       const i = Number(t.dataset.pwfPb);
       const list = asArray(W.bindings && W.bindings.prompt_nodes);
@@ -1745,14 +1857,17 @@ export function openImportWorkflowModal(opts = {}) {
         }
       }
       if (t.dataset.pwfSlotB !== undefined) {
-        const [arrKey, idxStr] = String(t.dataset.pwfSlotB).split(':');
-        const item = asArray(W.bindings && W.bindings[arrKey])[Number(idxStr)];
+        const arrKey = String(t.dataset.pwfSlotB);
+        const tok = t.getAttribute('data-token') || '';
+        const item = asArray(W.bindings && W.bindings[arrKey]).find(s => s && String(s.token || '') === tok);
         if (item) item.bound = !!t.checked;
+        if (arrKey === 'image_slots') renderWizard();
         return;
       }
       if (t.dataset.pwfSlotR !== undefined) {
-        const [arrKey, idxStr] = String(t.dataset.pwfSlotR).split(':');
-        const item = asArray(W.bindings && W.bindings[arrKey])[Number(idxStr)];
+        const arrKey = String(t.dataset.pwfSlotR);
+        const tok = t.getAttribute('data-token') || '';
+        const item = asArray(W.bindings && W.bindings[arrKey]).find(s => s && String(s.token || '') === tok);
         if (item) item.required = !!t.checked;
         return;
       }
@@ -1774,7 +1889,7 @@ export function openImportWorkflowModal(opts = {}) {
       applyExtraFieldInput(t);
       return;
     }
-    if (t.dataset && t.dataset.packClasses !== undefined) renderWizard();
+    if (t.dataset && t.dataset.packClasses !== undefined) { renderWizard(); return; }
   });
 
   function applyExtraFieldInput(t) {
@@ -1818,6 +1933,12 @@ export function openImportWorkflowModal(opts = {}) {
       if (p) p._classes = t.value.split(',').map(s => s.trim()).filter(Boolean);
       const sb = ov.body.querySelector('#pwf-save');
       if (sb) sb.disabled = W.saving || (needAckRequired() && !W.ackUnknown);
+      return;
+    }
+    if (t.dataset && t.dataset.pwfSlotLabel !== undefined) {
+      const arrKey = t.dataset.slotArr || 'image_slots';
+      const item = asArray(W.bindings && W.bindings[arrKey]).find(s => s && String(s.token || '') === String(t.dataset.pwfSlotLabel));
+      if (item) item.label = t.value;
       return;
     }
     if (t.id === 'pwf-pack-commit') {

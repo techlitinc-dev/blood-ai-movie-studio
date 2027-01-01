@@ -25,6 +25,10 @@ pub struct PatchGenBody {
     pub steps: Option<i64> = .None,
     pub loras: Option<Vec<StageLoraIn>> = .None,
     pub refs: Option<Vec<StageRefIn>> = .None,
+    pub perf_preset: Option<str> = .None,
+    pub ref_target_length: Option<i64> = .None,
+    pub voice_mode: Option<str> = .None,
+    pub original_audio_path: Option<str> = .None,
 }
 
 @derive(std.Json)

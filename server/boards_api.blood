@@ -81,7 +81,7 @@ pub struct BoardPayload {
 }
 
 priv fn board_kind_valid(k: str) -> bool {
-    k == "character" || k == "props" || k == "environment" || k == "moodboard"
+    k == "character" || k == "props" || k == "environment" || k == "moodboard" || k == "inspiration"
 }
 
 pub fn get_board_row(id: str) -> BoardRow needs { sql.Db } fails { ApiError } {
@@ -106,7 +106,7 @@ pub fn board_payload_full(board_id: str) -> BoardPayload needs { sql.Db } fails 
 
 pub fn create_board_full(project_id: str, b: BoardCreateBody) -> BoardPayload needs { sql.Db, std.sys.Clock } fails { ApiError } {
     let _proj = get_project(project_id)?
-    if !board_kind_valid(b.kind) { fail api_err(400, "bad_board_kind", "Board kind must be character, props, environment or moodboard") }
+    if !board_kind_valid(b.kind) { fail api_err(400, "bad_board_kind", "Board kind must be character, props, environment, moodboard or inspiration") }
     let id = new_id("brd")
     let cid = new_id("cv")
     let scene_key = "board:${id}"

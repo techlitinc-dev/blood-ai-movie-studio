@@ -59,10 +59,16 @@ export function inlineRefineBarHtml(bar) {
   const active = bar.mode === 'refining' || bar.mode === 'generating';
   const bg = bar.mode === 'warn' ? '#fff8eb' : bar.mode === 'error' ? '#fdf0ef' : (bar.mode === 'refined' || bar.mode === 'done') ? '#eef8f2' : '#f7f6f3';
   const bd = bar.mode === 'warn' ? '#f0dfb4' : bar.mode === 'error' ? '#f3cfcb' : (bar.mode === 'refined' || bar.mode === 'done') ? '#cde8d6' : '#e4e2dd';
+  const btnStyle = 'border:1px solid #d8d5ce;background:#fff;border-radius:5px;font-size:10px;padding:2px 7px;cursor:pointer;white-space:nowrap;color:#1f2937';
+  const actionHtml = bar.mode === 'refined'
+    ? `<button type="button" data-inline-rerun-refine="1" style="${btnStyle}">Re-refine</button>`
+    : (bar.mode === 'warn' || bar.mode === 'error')
+      ? `<span style="display:inline-flex;gap:5px;flex-shrink:0"><button type="button" data-inline-rerun-refine="1" style="${btnStyle}">Retry AI refine</button><button type="button" data-inline-local-refine="1" style="${btnStyle}">Local refine</button></span>`
+      : '';
   return `<div class="cs-ig-inline-bar" data-mode="${esc(bar.mode)}" style="margin:6px 0 4px;padding:7px 10px;border-radius:7px;background:${bg};border:1px solid ${bd};box-sizing:border-box">
-    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px;line-height:1.35;color:#2e2d29">
-      <span>${esc(bar.text)}</span>
-      ${bar.mode === 'refined' ? `<button type="button" data-inline-rerun-refine="1" style="border:1px solid #d8d5ce;background:#fff;border-radius:5px;font-size:10px;padding:2px 7px;cursor:pointer;white-space:nowrap">Re-refine</button>` : ''}
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px;font-size:11.5px;line-height:1.45;color:#2e2d29">
+      <span style="flex:1;min-width:0">${esc(bar.text)}</span>
+      ${actionHtml}
     </div>
     ${active ? `<div style="margin-top:6px;height:4px;border-radius:999px;background:#e5e3dc;overflow:hidden"><div style="height:100%;width:38%;border-radius:999px;background:#e05a44;animation:flkInlineRefineSlide 1.1s ease-in-out infinite"></div></div>` : ''}
   </div>`;
@@ -350,12 +356,13 @@ export async function autoRefineImagePrompt(opts = {}) {
         role: r.role || 'reference',
       })) : [],
       extra_context: opts.extraContext || '',
-      use_local: false,
+      use_local: !!opts.useLocal,
     });
     const out = res && typeof res.prompt === 'string' ? res.prompt.trim() : '';
-    if (res && res.mode === 'ai' && out) {
-      if (!silent) toast('✦ Prompt refined with AI');
-      return { prompt: out, negativePrompt: res.negative_prompt || '', mode: 'ai', errorMsg: '' };
+    const okMode = res && (res.mode === 'ai' || (opts.useLocal && res.mode === 'local'));
+    if (okMode && out) {
+      if (!silent) toast(res.mode === 'local' ? '✦ Prompt expanded with local craft' : '✦ Prompt refined with AI');
+      return { prompt: out, negativePrompt: res.negative_prompt || '', mode: res.mode, errorMsg: '' };
     }
     if (!silent) toast('AI prompt refinement unavailable — continuing with your prompt', false, 5200);
     return { prompt, negativePrompt: opts.negativePrompt || '', mode: (res && res.mode) || 'original', errorMsg: (res && res.note) || '' };

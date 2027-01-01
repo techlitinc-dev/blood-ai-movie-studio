@@ -1,0 +1,1234 @@
+namespace server
+
+@derive(std.Json)
+pub struct InspSearchItem {
+    pub id: str = "",
+    pub source: str = "",
+    pub kind: str = "image",
+    pub title: str = "",
+    pub caption: str = "",
+    pub thumb_url: str = "",
+    pub image_url: str = "",
+    pub video_id: str = "",
+    pub duration: str = "",
+    pub author: str = "",
+    pub license: str = "",
+    pub source_page: str = "",
+    pub row_idx: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct InspSearchOut {
+    pub source: str = "",
+    pub query: str = "",
+    pub mode: str = "",
+    pub items: Vec<InspSearchItem> = [],
+    pub next_offset: i64 = 0,
+    pub has_more: bool = false,
+    pub note: str = "",
+}
+
+@derive(std.Json)
+pub struct InspImportUrlBody {
+    pub project_id: str = "",
+    pub url: str = "",
+    pub title: str = "",
+    pub filename: str = "",
+    pub folder_id: str = "",
+    pub place: bool = false,
+    pub canvas_id: str = "",
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+    pub author: str = "",
+    pub license: str = "",
+    pub source: str = "",
+    pub source_page: str = "",
+    pub row_idx: i64 = -1,
+}
+
+@derive(std.Json)
+pub struct InspImportOut {
+    pub asset: AssetRow,
+    pub node_id: str = "",
+}
+
+@derive(std.Json)
+pub struct InspYtShotBody {
+    pub project_id: str = "",
+    pub video_id: str = "",
+    pub time_s: f64 = 0.0,
+    pub title: str = "",
+    pub folder_id: str = "",
+    pub place: bool = true,
+    pub canvas_id: str = "",
+    pub x: Option<f64> = .None,
+    pub y: Option<f64> = .None,
+}
+
+@derive(std.Json)
+pub struct InspStatusOut {
+    pub ytdlp_available: bool = false,
+    pub ytdlp_path: str = "",
+    pub hf_dataset: str = "takara-ai/MovieStills_Captioned_SmolVLM",
+    pub openverse_ready: bool = true,
+}
+
+priv struct InspHfRow {
+    pub row_idx: i64 = 0,
+    pub caption: str = "",
+    pub image_url: str = "",
+}
+
+@derive(std.Json)
+priv struct InspCapCacheRow {
+    pub i: i64 = 0,
+    pub c: str = "",
+}
+
+@derive(std.Json)
+priv struct InspCapCachePage {
+    pub offset: i64 = 0,
+    pub rows: Vec<InspCapCacheRow> = [],
+}
+
+@derive(std.Json)
+priv struct InspCapCacheFile {
+    pub pages: Vec<InspCapCachePage> = [],
+}
+
+const HF_STILLS_DATASET: str = "takara-ai%2FMovieStills_Captioned_SmolVLM"
+const HF_STILLS_DATASET_NAME: str = "takara-ai/MovieStills_Captioned_SmolVLM"
+const HF_STILLS_TOTAL: i64 = 74891
+
+fn inspHttpGet(url: str, maxBytes: u64, totalMs: u64) -> (i64, str, Vec<u8>) needs { http.Client } {
+    let t = http.ClientTimeout { connect_ms: 6_000, headers_ms: 10_000, total_ms: totalMs, idle_ms: 8_000 }
+    let r0 = http.ClientRequest.get(url).with_timeout(t).with_max_response_bytes(maxBytes)
+    let r = (try { r0.clone().with_header("User-Agent", "FLICKLONG-Studio/1.0 (inspiration reference search)")? } catch { _ => r0.clone() })
+    let er = try { http.Client.execute(r)? } catch { _ => return (-1, "", Vec.new()) }
+    if er.status < 200u16 || er.status >= 300u16 {
+        return (er.status.to_i64(), "", Vec.new())
+    }
+    let ct = (er.header("Content-Type") ?? "").clone()
+    let bytes = er.bytes()
+    let vec: Vec<u8> = Vec.new()
+    for b in bytes { vec.push(b) }
+    let txt = if ct.contains("text/") || ct.contains("json") || ct.is_empty() { (std.text.from_utf8_slice(vec.view_of()) ?? "") } else { "" }
+    (er.status.to_i64(), txt, vec)
+}
+
+fn inspHttpGetText(url: str, maxBytes: u64, totalMs: u64) -> (i64, str) needs { http.Client } {
+    let res = inspHttpGet(url, maxBytes, totalMs)
+    if !res.2.is_empty() && res.1.is_empty() {
+        return (res.0, std.text.from_utf8_slice(res.2.view_of()) ?? "")
+    }
+    (res.0, res.1)
+}
+
+fn inspHfRowsUrl(pageOffset: i64) -> str {
+    "https://datasets-server.huggingface.co/rows?dataset=${HF_STILLS_DATASET}&config=default&split=train&offset=${pageOffset}&length=100"
+}
+
+fn inspHfSearchUrl(q: str, offset: i64, limit: i64) -> str {
+    "https://datasets-server.huggingface.co/search?dataset=${HF_STILLS_DATASET}&config=default&split=train&query=${pc_url_encode(q)}&offset=${offset}&length=${limit}"
+}
+
+fn inspHfImageSrc(imgOpt: Option<std.json.Cursor>) -> str {
+    match imgOpt {
+        .Some(iv) => {
+            let k = iv.kind() catch { _ => .Null }
+            if k == .Str { return iv.as_str() catch { _ => "" } }
+            if k == .Object { return iv.str_or("src", "") catch { _ => "" } }
+            ""
+        },
+        .None => "",
+    }
+}
+
+fn inspParseHfRowsPage(text: str, fallbackOffset: i64) -> Vec<InspHfRow> {
+    let out: Vec<InspHfRow> = Vec.new()
+    if text.trim().is_empty() { return out }
+    let buf = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(buf.view_of())
+    let ro = root.get_field("rows") catch { _ => .None }
+    let .Some(arr0) = ro else { return out }
+    let arr = arr0
+    let mutIdx: i64 = 0
+    loop {
+        let en = arr.next_elem() catch { _ => .None }
+        let .Some(ec) = en else { break }
+        let rowIdx = ec.i64_or("row_idx", fallbackOffset + mutIdx) catch { _ => fallbackOffset + mutIdx }
+        mutIdx += 1
+        let innerOpt = ec.get_field("row") catch { _ => .None }
+        let inner: std.json.Cursor = match innerOpt { .Some(ic) => ic, .None => ec }
+        let cap = inner.str_or("caption", "") catch { _ => "" }
+        let img = inspHfImageSrc((inner.get_field("image") catch { _ => .None }))
+        if img.is_empty() { continue }
+        out.push(InspHfRow { row_idx: rowIdx, caption: cap, image_url: img })
+    }
+    out
+}
+
+fn inspHfRowToItem(r: InspHfRow) -> InspSearchItem {
+    let shortCap = if r.caption.len() > 90 { r.caption[0..r.caption.floor_char_boundary(90)].clone() } else { r.caption.clone() }
+    InspSearchItem {
+        id: "hf_${r.row_idx}",
+        source: "movie",
+        kind: "image",
+        title: shortCap,
+        caption: r.caption.clone(),
+        thumb_url: r.image_url.clone(),
+        image_url: r.image_url.clone(),
+        author: "MovieStills_Captioned_SmolVLM",
+        license: "",
+        source_page: "https://huggingface.co/datasets/${HF_STILLS_DATASET_NAME}",
+        row_idx: r.row_idx,
+    }
+}
+
+fn inspHfRowsToSearchItems(rows: [InspHfRow]) -> Vec<InspSearchItem> {
+    let items: Vec<InspSearchItem> = Vec.new()
+    for r in rows { items.push(inspHfRowToItem(r)) }
+    items
+}
+
+fn inspCaptionScore(capLower: str, qLower: str, words: [str]) -> i64 {
+    if qLower.is_empty() { return 1 }
+    let phrase: i64 = if capLower.contains(qLower) { 20 } else { 0 }
+    let hits: i64 = 0
+    for w in words {
+        if w.is_empty() { continue }
+        if capLower.contains(w) { hits += 1 }
+    }
+    if phrase == 0 && hits == 0 { return 0 }
+    let allBonus: i64 = if !words.is_empty() && hits == words.len().to_i64() { 6 } else { 0 }
+    phrase + allBonus + hits
+}
+
+fn inspQueryWords(qLower: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in qLower.split(" ") {
+        let t = part.trim()
+        if !t.is_empty() && t.len() >= 2 { out.push(t.clone()) }
+    }
+    out
+}
+
+@overflow(wrap)
+fn inspHashStr(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let h: u64 = 1469598103934665603
+    for i in 0..b.len() {
+        h = h ^ b[i].to_u64()
+        h = (h * 1099511628211u64) & 0x3fffffffffffffffu64
+    }
+    h
+}
+
+priv fn inspFetchHfPageRaw(pageOffset: i64) -> (i64, str) needs { http.Client } {
+    inspHttpGetText(inspHfRowsUrl(pageOffset), 16 * 1024 * 1024, 10_000)
+}
+
+fn inspReadCapCache(path: str) -> InspCapCacheFile needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return InspCapCacheFile {} }
+    let txt = std.sys.Fs.read_text(path) ?? ""
+    if txt.trim().is_empty() { return InspCapCacheFile {} }
+    jdec<InspCapCacheFile>(txt) ?? InspCapCacheFile {}
+}
+
+fn inspSaveCapCache(path: str, mut cache: InspCapCacheFile) needs { std.sys.Fs } {
+    if cache.pages.len() > 150 {
+        cache.pages = cache.pages.slice(cache.pages.len() - 150, cache.pages.len())
+    }
+    try {
+        std.sys.Fs.make_dir_all("data/tmp")?
+        let tmp = "${path}.tmp"
+        std.sys.Fs.write(tmp, std.bytes.of_str(jenc(cache)))?
+        std.sys.Fs.rename(tmp, path)?
+    } catch { _ => {} }
+}
+
+fn inspCacheHasOffset(cache: InspCapCacheFile, pageOffset: i64) -> bool {
+    for p in cache.pages {
+        if p.offset == pageOffset { return true }
+    }
+    false
+}
+
+fn inspHfFallbackSearch(q: str, offset: i64, limit: i64, cachePath: str) -> InspSearchOut needs { http.Client, std.sys.Fs } {
+    let ql = core.low(q.trim())
+    let words = inspQueryWords(ql)
+    let cache = inspReadCapCache(cachePath)
+
+    let scored: Vec<InspSearchItem> = Vec.new()
+    let seenIds: Map<str, bool> = Map.new()
+
+    let totalPages: i64 = (HF_STILLS_TOTAL + 99) / 100
+    let qHash = inspHashStr(ql)
+    let batchStep = offset / limit
+    let startPage = ((qHash % totalPages.to_u64()).to_i64() + batchStep * 8) % totalPages
+    let stride: i64 = 53
+
+    let newPages: Vec<i64> = Vec.new()
+    let attempt: i64 = 0
+    while newPages.len() < 4 && attempt < 30 {
+        let pIdx = (startPage + attempt * stride) % totalPages
+        let pOff = pIdx * 100
+        attempt += 1
+        if inspCacheHasOffset(cache, pOff) { continue }
+        if newPages.contains(pOff) { continue }
+        newPages.push(pOff)
+    }
+
+    for pOff in newPages {
+        let pr = inspFetchHfPageRaw(pOff)
+        if pr.0 != 200 { continue }
+        let parsed = inspParseHfRowsPage(pr.1, pOff)
+        if parsed.is_empty() { continue }
+        let cRows: Vec<InspCapCacheRow> = Vec.new()
+        for row in parsed {
+            cRows.push(InspCapCacheRow { i: row.row_idx, c: row.caption.clone() })
+            let sc = inspCaptionScore(core.low(row.caption), ql, words.view_of())
+            if sc <= 0 { continue }
+            let item = inspHfRowToItem(row)
+            if seenIds.contains(item.id) { continue }
+            seenIds.insert(item.id.clone(), true)
+            scored.push(item)
+        }
+        cache.pages.push(InspCapCachePage { offset: pOff, rows: cRows })
+    }
+
+    if scored.len() < limit.to_u64() {
+        let matchOffsets: Vec<i64> = Vec.new()
+        for p in cache.pages {
+            if newPages.contains(p.offset) { continue }
+            let pageBest: i64 = 0
+            for cr in p.rows {
+                let s = inspCaptionScore(core.low(cr.c), ql, words.view_of())
+                if s > pageBest { pageBest = s }
+            }
+            if pageBest > 0 { matchOffsets.push(p.offset) }
+        }
+        let rotate: u64 = if matchOffsets.is_empty() { 0 } else { batchStep.to_u64() % matchOffsets.len() }
+        let totalCached = matchOffsets.len()
+        let toFetch = if totalCached < 3 { totalCached } else { 3 }
+        let k: u64 = 0
+        while k < toFetch {
+            let idx = (rotate + k) % totalCached
+            let pOff = matchOffsets[idx]
+            k += 1
+            let pr = inspFetchHfPageRaw(pOff)
+            if pr.0 != 200 { continue }
+            let parsed = inspParseHfRowsPage(pr.1, pOff)
+            for row in parsed {
+                let sc = inspCaptionScore(core.low(row.caption), ql, words.view_of())
+                if sc <= 0 { continue }
+                let item = inspHfRowToItem(row)
+                if seenIds.contains(item.id) { continue }
+                seenIds.insert(item.id.clone(), true)
+                scored.push(item)
+            }
+        }
+    }
+
+    inspSaveCapCache(cachePath, mut cache)
+
+    let scores: Vec<i64> = Vec.new()
+    for it in scored { scores.push(inspCaptionScore(core.low(it.caption), ql, words.view_of()) * 100) }
+    let picked: Vec<InspSearchItem> = Vec.new()
+    let maxPick = limit.to_u64()
+    while picked.len() < maxPick && !scores.is_empty() {
+        let bestI: u64 = 0
+        let bestSc: i64 = -1
+        for i in 0..scores.len() {
+            let sc = scores[i]
+            if sc > bestSc { bestSc = sc; bestI = i }
+        }
+        let .Some(chosen) = scored.get_cloned(bestI) else { break }
+        picked.push(chosen)
+        let _ = scores.try_remove(bestI)
+        let _ = scored.try_remove(bestI)
+    }
+
+    let nextOff = offset + limit
+    InspSearchOut {
+        source: "movie",
+        query: q.clone(),
+        mode: "hf_rows",
+        items: picked,
+        next_offset: nextOff,
+        has_more: nextOff < HF_STILLS_TOTAL,
+        note: "Hugging Face full-text index for MovieStills_Captioned_SmolVLM is still loading on HF — searched live captions from dataset pages instead. Native full-text search across all 74,891 stills turns on automatically once HF finishes its index.",
+    }
+}
+
+fn inspHfMovieSearch(q: str, offset: i64, limit: i64, cachePath: str) -> InspSearchOut needs { http.Client, std.sys.Fs } {
+    let effQ = if q.trim().is_empty() { "cinematic lighting" } else { q.trim() }
+    let nativeUrl = inspHfSearchUrl(effQ, offset, limit)
+    let nativeRes = inspHttpGetText(nativeUrl, 16 * 1024 * 1024, 4_000)
+    if nativeRes.0 == 200 && !nativeRes.1.trim().is_empty() {
+        let rows = inspParseHfRowsPage(nativeRes.1, offset)
+        if !rows.is_empty() {
+            let items = inspHfRowsToSearchItems(rows.view_of())
+            let nextOff = offset + items.len().to_i64()
+            return InspSearchOut {
+                source: "movie",
+                query: effQ,
+                mode: "hf_search",
+                items,
+                next_offset: nextOff,
+                has_more: nextOff < HF_STILLS_TOTAL,
+                note: "",
+            }
+        }
+    }
+    if q.trim().is_empty() {
+        let pOff = ((offset / 100) % 749) * 100
+        let pr = inspFetchHfPageRaw(pOff)
+        if pr.0 == 200 {
+            let rows = inspParseHfRowsPage(pr.1, pOff)
+            let items = inspHfRowsToSearchItems(rows.view_of())
+            let nextOff = pOff + 100
+            return InspSearchOut {
+                source: "movie",
+                query: "",
+                mode: "hf_rows_browse",
+                items,
+                next_offset: nextOff,
+                has_more: nextOff < HF_STILLS_TOTAL,
+                note: "Browsing sequential rows from MovieStills_Captioned_SmolVLM (74,891 captioned film stills).",
+            }
+        }
+    }
+    inspHfFallbackSearch(effQ, offset, limit, cachePath)
+}
+
+fn inspOpenverseUrl(q: str, offset: i64, limit: i64, license: str) -> str {
+    let lim = if limit < 4 { 4 } else if limit > 40 { 40 } else { limit }
+    let page = (if offset < 0 { 0 } else { offset }) / lim + 1
+    let lic = if license.trim().is_empty() { "" } else { "&license=${pc_url_encode(license.trim())}" }
+    "https://api.openverse.org/v1/images/?q=${pc_url_encode(q)}&page_size=${lim}&page=${page}${lic}"
+}
+
+fn inspOpenverseSearch(q: str, offset: i64, limit: i64, license: str) -> InspSearchOut needs { http.Client } fails { ApiError } {
+    let effQ = if q.trim().is_empty() { "cinematic lighting" } else { q.trim() }
+    let url = inspOpenverseUrl(effQ, offset, limit, license)
+    let res = inspHttpGetText(url, 16 * 1024 * 1024, 15_000)
+    if res.0 != 200 {
+        let fb = inspCommonsSearch(q, offset, limit)?
+        return InspSearchOut {
+            source: "openverse",
+            query: fb.query.clone(),
+            mode: "commons_fallback",
+            items: fb.items,
+            next_offset: fb.next_offset,
+            has_more: fb.has_more,
+            note: "Openverse anonymous search quota was exhausted (HTTP ${res.0}, 10/day free limit) — showing Wikimedia Commons CC results automatically instead.",
+        }
+    }
+    let items: Vec<InspSearchItem> = Vec.new()
+    let buf = std.bytes.of_str(res.1)
+    let root = std.json.Cursor.new(buf.view_of())
+    let ro = root.get_field("results") catch { _ => .None }
+    let arrOpt = ro
+    match arrOpt {
+        .Some(arr0) => {
+        let arr = arr0
+        loop {
+            let en = arr.next_elem() catch { _ => .None }
+            let .Some(rc) = en else { break }
+            let imageUrl = rc.str_or("url", "") catch { _ => "" }
+            if imageUrl.is_empty() { continue }
+            let thumb = rc.str_or("thumbnail", "") catch { _ => "" }
+            let title = rc.str_or("title", "") catch { _ => "" }
+            let creator = rc.str_or("creator", "") catch { _ => "" }
+            let lic = rc.str_or("license", "") catch { _ => "" }
+            let licVer = rc.str_or("license_version", "") catch { _ => "" }
+            let licLabel = if lic.is_empty() { "CC" } else { "${core.up(lic)} ${licVer}".trim() }
+            let pageUrl = rc.str_or("foreign_landing_url", "") catch { _ => "" }
+            let id = rc.str_or("id", "") catch { _ => "" }
+            items.push(InspSearchItem {
+                id: if id.is_empty() { "ov_${inspHashStr(imageUrl)}" } else { "ov_${id}" },
+                source: "openverse",
+                kind: "image",
+                title: if title.is_empty() { "Untitled reference" } else { title },
+                caption: if creator.is_empty() { "Source: Openverse (${licLabel})" } else { "By ${creator} · ${licLabel}" },
+                thumb_url: if thumb.is_empty() { imageUrl.clone() } else { thumb },
+                image_url: imageUrl,
+                author: creator,
+                license: licLabel.clone(),
+                source_page: pageUrl,
+            })
+        }
+        }
+        .None => {},
+    }
+    let count = items.len().to_i64()
+    let nextOff = offset + count
+    InspSearchOut {
+        source: "openverse",
+        query: effQ,
+        mode: "openverse",
+        items,
+        next_offset: nextOff,
+        has_more: count >= limit,
+        note: "Openverse Creative Commons / public-domain images. Attribution and license are kept in each imported asset's name.",
+    }
+}
+
+fn inspYtRunsText(objOpt: Option<std.json.Cursor>, key: str) -> str {
+    match objOpt {
+        .Some(o) => {
+            let st = o.str_or("simpleText", "") catch { _ => "" }
+            if !st.is_empty() { return st }
+            let runsOpt = o.get_field("runs") catch { _ => .None }
+            match runsOpt {
+                .Some(r0) => {
+                    let rarr = r0
+                    let s: str = ""
+                    loop {
+                        let en = rarr.next_elem() catch { _ => .None }
+                        let .Some(rc) = en else { break }
+                        let t = rc.str_or("text", "") catch { _ => "" }
+                        s.push(t)
+                    }
+                    s
+                },
+                .None => "",
+            }
+        },
+        .None => "",
+    }
+}
+
+fn inspYtVideoItem(vr: std.json.Cursor) -> InspSearchItem {
+    let vid = vr.str_or("videoId", "") catch { _ => "" }
+    if vid.is_empty() { return InspSearchItem {} }
+    let title = inspYtRunsText((vr.get_field("title") catch { _ => .None }), "title")
+    let channel = inspYtRunsText((vr.get_field("ownerText") catch { _ => .None }), "ownerText")
+    let dur = inspYtRunsText((vr.get_field("lengthText") catch { _ => .None }), "lengthText")
+    let thumb = "https://i.ytimg.com/vi/${vid}/hqdefault.jpg"
+    match (vr.get_field("thumbnail") catch { _ => .None }) {
+        .Some(thObj) => {
+            match (thObj.get_field("thumbnails") catch { _ => .None }) {
+                .Some(thArr0) => {
+                    let thArr = thArr0
+                    loop {
+                        let en = thArr.next_elem() catch { _ => .None }
+                        let .Some(tc) = en else { break }
+                        let u = tc.str_or("url", "") catch { _ => "" }
+                        if !u.is_empty() { thumb = u }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    InspSearchItem {
+        id: "yt_${vid}",
+        source: "youtube",
+        kind: "video",
+        title: if title.is_empty() { vid.clone() } else { title },
+        caption: channel.clone(),
+        thumb_url: thumb,
+        image_url: "",
+        video_id: vid,
+        duration: dur,
+        author: channel,
+        source_page: "https://www.youtube.com/watch?v=${vid}",
+    }
+}
+
+fn inspYtWalk(c: std.json.Cursor, mut out: Vec<InspSearchItem>, mut seen: Map<str, bool>, maxItems: u64, depth: u64) {
+    if depth > 36 || out.len() >= maxItems { return }
+    let k = c.kind() catch { _ => .Null }
+    if k == .Object {
+        match (c.get_field("videoRenderer") catch { _ => .None }) {
+            .Some(vr) => {
+                let item = inspYtVideoItem(vr)
+                if !item.video_id.is_empty() && !seen.contains(item.video_id) {
+                    seen.insert(item.video_id.clone(), true)
+                    out.push(item)
+                }
+            },
+            .None => {},
+        }
+        let curObj = c
+        loop {
+            let nf = curObj.next_field() catch { _ => .None }
+            let .Some(f) = nf else { break }
+            if out.len() >= maxItems { break }
+            inspYtWalk(f.value, mut out, mut seen, maxItems, depth + 1)
+        }
+    } else if k == .Array {
+        let arr = c
+        loop {
+            let en = arr.next_elem() catch { _ => .None }
+            let .Some(ec) = en else { break }
+            if out.len() >= maxItems { break }
+            inspYtWalk(ec, mut out, mut seen, maxItems, depth + 1)
+        }
+    }
+}
+
+fn inspParseYtInitialData(html: str, limit: i64) -> Vec<InspSearchItem> {
+    let out: Vec<InspSearchItem> = Vec.new()
+    let markers = ["var ytInitialData = ", "window[\"ytInitialData\"] = ", "ytInitialData = "]
+    let startPos: u64 = std.u64.MAX
+    for m in markers {
+        let p = html.find(m) ?? std.u64.MAX
+        if p != std.u64.MAX { startPos = p + m.len(); break }
+    }
+    if startPos == std.u64.MAX { return out }
+    let endSemi = html.find_from(";</script>", startPos) ?? html.find_from(";\n", startPos) ?? std.u64.MAX
+    if endSemi == std.u64.MAX || endSemi <= startPos || endSemi - startPos > 12_000_000 { return out }
+    let jsonTxt = html[startPos..endSemi].clone()
+    let buf = std.bytes.of_str(jsonTxt)
+    let root = std.json.Cursor.new(buf.view_of())
+    let seen: Map<str, bool> = Map.new()
+    inspYtWalk(root, mut out, mut seen, limit.to_u64(), 0)
+    out
+}
+
+fn inspYouTubeSearch(q: str, limit: i64) -> InspSearchOut needs { http.Client } fails { ApiError } {
+    let effQ = if q.trim().is_empty() { "cinematography breakdown" } else { q.trim() }
+    let lim = if limit < 4 { 12 } else if limit > 40 { 40 } else { limit }
+    let url = "https://www.youtube.com/results?search_query=${pc_url_encode(effQ)}&hl=en"
+    let t = http.ClientTimeout { connect_ms: 6_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 8_000 }
+    let r0 = http.ClientRequest.get(url).with_timeout(t).with_max_response_bytes(12 * 1024 * 1024)
+    let r1 = (try { r0.clone().with_header("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")? } catch { _ => r0.clone() })
+    let r2 = (try { r1.clone().with_header("Accept-Language", "en-US,en;q=0.9")? } catch { _ => r1.clone() })
+    let resp = try { http.Client.execute(r2)? } catch { _ => fail api_err(502, "youtube_search_failed", "Could not reach YouTube search — check internet connection") }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail api_err(502, "youtube_search_http", "YouTube search returned HTTP ${resp.status}")
+    }
+    let raw = resp.bytes()
+    let bytes: Vec<u8> = Vec.new()
+    for b in raw { bytes.push(b) }
+    let html = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    let items = inspParseYtInitialData(html, lim)
+    if items.is_empty() {
+        fail api_err(502, "youtube_empty", "No YouTube video results parsed — YouTube may have returned a consent or bot-check page. Try again or import thumbnails by URL.")
+    }
+    InspSearchOut {
+        source: "youtube",
+        query: effQ,
+        mode: "youtube",
+        items,
+        next_offset: 0,
+        has_more: false,
+        note: "YouTube results from live search. Open Player to scrub and capture exact frames as images, or import a video poster thumbnail directly.",
+    }
+}
+
+fn inspIsSafePublicImageUrl(raw: str) -> (bool, str) {
+    let u = raw.trim()
+    if u.is_empty() || u.len() > 2048 { return (false, "URL is empty or too long") }
+    if u.contains(" ") || u.contains("<") || u.contains(">") || u.contains("\"") { return (false, "URL contains invalid characters") }
+    let isHttps = u.starts_with("https://")
+    if !isHttps && !u.starts_with("http://") { return (false, "Only http:// or https:// image URLs are allowed") }
+    let start: u64 = if isHttps { 8 } else { 7 }
+    let end = u.len()
+    for i in start..u.len() {
+        let b = u.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 { end = i; break }
+    }
+    if end <= start { return (false, "URL host is missing") }
+    let auth = u[start..end].clone()
+    if auth.contains("@") { return (false, "URL credentials are not allowed") }
+    if auth.starts_with("[") { return (false, "IPv6 literal URLs are not allowed") }
+    let colon = auth.find(":") ?? std.u64.MAX
+    let host = if colon == std.u64.MAX { auth.clone() } else { auth[0..colon].clone() }
+    if colon != std.u64.MAX {
+        let portStr = auth[colon + 1..].clone()
+        let port = std.num.parse_u64(portStr) ?? 0u64
+        if port != 80u64 && port != 443u64 { return (false, "Only standard HTTP/HTTPS ports (80, 443) are allowed") }
+    }
+    let hl = core.low(host)
+    if hl.is_empty() || !hl.contains(".") || hl == "localhost" || hl.ends_with(".local") || hl.ends_with(".internal") || hl.ends_with(".localhost") {
+        return (false, "Local or private hostnames are not allowed")
+    }
+    let allDigitsDots = true
+    for i in 0..hl.len() {
+        let b = hl.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || b == 46u8) { allDigitsDots = false; break }
+    }
+    if allDigitsDots { return (false, "IP-literal URLs are not allowed — use a domain name") }
+    (true, u)
+}
+
+fn inspImageExtFromMagic(bytes: [u8]) -> str {
+    if bytes.len() < 12 { return "" }
+    if bytes[0] == 255u8 && bytes[1] == 216u8 && bytes[2] == 255u8 { return "jpg" }
+    if bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8 { return "png" }
+    if bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 56u8 { return "gif" }
+    if bytes[0] == 66u8 && bytes[1] == 77u8 { return "bmp" }
+    if bytes[0] == 82u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 70u8 && bytes[8] == 87u8 && bytes[9] == 69u8 && bytes[10] == 66u8 && bytes[11] == 80u8 { return "webp" }
+    ""
+}
+
+fn inspSafeSlug(s: str, fallback: str) -> str {
+    let src = if s.trim().is_empty() { fallback } else { s.trim() }
+    let out: str = ""
+    for i in 0..src.len() {
+        if out.len() >= 72 { break }
+        let b = src.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 {
+            out.push(src[i..i + 1].clone())
+        } else if b == 32u8 || b == 45u8 {
+            if !out.ends_with("-") && !out.is_empty() { out.push("-") }
+        }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { fallback.clone() } else { out }
+}
+
+fn inspSaveBytesAsAsset(project_id: str, bytes: Vec<u8>, ext: str, title: str, filename: str, folder_id: str) -> AssetRow needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let fnName = if !filename.trim().is_empty() { filename.trim() } else { "${inspSafeSlug(title, "inspiration")}.${ext}" }
+    let cleanFn = if fnName.ends_with(".${ext}") { fnName } else { "${inspSafeSlug(fnName, "inspiration")}.${ext}" }
+    upload_reference_asset(AssetUploadBody {
+        project_id: project_id.clone(),
+        filename: cleanFn,
+        data_b64: b64_encode(bytes.view_of()),
+        kind: "image",
+        folder_id: folder_id.clone(),
+    })?
+}
+
+fn inspPlaceAssetIfRequested(bProjectId: str, asset: AssetRow, place: bool, canvasId: str, x: Option<f64>, y: Option<f64>, title: str) -> str needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    if !place || canvasId.trim().is_empty() { return "" }
+    let cv = get_canvas_by_id(canvasId)?
+    if cv.project_id != bProjectId { fail api_err(400, "canvas_project_mismatch", "Canvas does not belong to this project") }
+    let cardTitle = if title.trim().is_empty() { asset.name.clone() } else { title.trim() }
+    let n = place_asset_on_canvas(PlaceAssetBody { canvas_id: canvasId.clone(), asset_id: asset.id.clone(), x, y, title: cardTitle })?
+    n.id
+}
+
+fn inspHfRowIdxFromUrl(url: str) -> i64 {
+    if !url.contains("huggingface.co/") { return -1 }
+    let segs = url.split("/")
+    let idx: i64 = -1
+    for i in 0..segs.len() {
+        let seg: str = (segs.get_cloned(i) ?? "").clone()
+        if seg == "train" && i + 1 < segs.len() {
+            let nxt = (segs.get_cloned(i + 1) ?? "").trim().clone()
+            let v = std.num.parse_u64(nxt) ?? 0u64
+            if nxt == "${v}" && v < HF_STILLS_TOTAL.to_u64() { idx = v.to_i64() }
+            break
+        }
+    }
+    idx
+}
+
+fn inspResolveRedirectUrl(baseUrl: str, loc: str) -> str {
+    let l = loc.trim()
+    if l.is_empty() { return "" }
+    if l.starts_with("https://") || l.starts_with("http://") { return l.clone() }
+    let isHttps = baseUrl.starts_with("https://")
+    let start: u64 = if isHttps { 8 } else { 7 }
+    let mutSlash = baseUrl.len()
+    for i in start..baseUrl.len() {
+        if baseUrl.byte(i) == 47u8 { mutSlash = i; break }
+    }
+    let origin = baseUrl[0..mutSlash].clone()
+    if l.starts_with("//") { return if isHttps { "https:${l}" } else { "http:${l}" } }
+    if l.starts_with("/") { return "${origin}${l}" }
+    if mutSlash >= baseUrl.len() { return "${origin}/${l}" }
+    let pathPart = baseUrl[mutSlash..].clone()
+    let qPos = pathPart.find("?") ?? std.u64.MAX
+    let cleanPath = if qPos == std.u64.MAX { pathPart } else { pathPart[0..qPos].clone() }
+    let lastSlash: u64 = 0
+    for i in 0..cleanPath.len() {
+        if cleanPath.byte(i) == 47u8 { lastSlash = i }
+    }
+    let dirPart = cleanPath[0..lastSlash].clone()
+    "${origin}${dirPart}/${l}"
+}
+
+fn inspDownloadImageOnce(url: str) -> (bool, str, Vec<u8>) needs { http.Client } {
+    let t = http.ClientTimeout { connect_ms: 8_000, headers_ms: 12_000, total_ms: 30_000, idle_ms: 12_000 }
+    let cur = url.clone()
+    let hop: u64 = 0
+    while hop < 6u64 {
+        let chk = inspIsSafePublicImageUrl(cur)
+        if !chk.0 { return (false, "Unsafe URL or redirect target: ${chk.1}", Vec.new()) }
+        let r0 = http.ClientRequest.get(chk.1).with_timeout(t).with_max_response_bytes(40 * 1024 * 1024)
+        let r1 = (try { r0.clone().with_header("User-Agent", "FLICKLONG-Studio/1.0 (reference image import)")? } catch { _ => r0.clone() })
+        let r = (try { r1.clone().with_header("Accept", "image/avif,image/webp,image/apng,image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5")? } catch { _ => r1.clone() })
+        let resp = try { http.Client.execute(r)? } catch { _ => return (false, "Could not connect to image host (timed out or connection blocked)", Vec.new()) }
+        let st = resp.status
+        if st == 301u16 || st == 302u16 || st == 303u16 || st == 307u16 || st == 308u16 {
+            let loc: str = (resp.header("Location") ?? "").clone()
+            let next = inspResolveRedirectUrl(chk.1, loc)
+            if next.is_empty() { return (false, "Image host redirect (HTTP ${st}) had no valid Location header", Vec.new()) }
+            cur = next
+            hop += 1
+            continue
+        }
+        if st < 200u16 || st >= 300u16 {
+            let hint = if st == 403u16 { " (access denied — link may be expired or hotlink protected)" } else if st == 404u16 { " (image not found)" } else if st == 429u16 { " (rate limited — try again shortly)" } else { "" }
+            return (false, "Image host returned HTTP ${st}${hint}", Vec.new())
+        }
+        let slice = resp.bytes()
+        let bytes: Vec<u8> = Vec.new()
+        for bb in slice { bytes.push(bb) }
+        return (true, "", bytes)
+    }
+    (false, "Image URL redirected too many times", Vec.new())
+}
+
+fn inspFreshHfImageUrl(rowIdx: i64) -> (bool, str) needs { http.Client } {
+    if rowIdx < 0 || rowIdx >= HF_STILLS_TOTAL { return (false, "") }
+    let rowsUrl = "https://datasets-server.huggingface.co/rows?dataset=${HF_STILLS_DATASET}&config=default&split=train&offset=${rowIdx}&length=1"
+    let rr = inspHttpGetText(rowsUrl, 8 * 1024 * 1024, 18_000)
+    if rr.0 != 200 { return (false, "") }
+    let rows = inspParseHfRowsPage(rr.1, rowIdx)
+    for row in rows {
+        if row.row_idx == rowIdx && !row.image_url.is_empty() { return (true, row.image_url.clone()) }
+    }
+    for row in rows {
+        if !row.image_url.is_empty() { return (true, row.image_url.clone()) }
+    }
+    (false, "")
+}
+
+fn inspNormalizeImageBytes(bytes: Vec<u8>) -> (str, Vec<u8>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let ext0 = inspImageExtFromMagic(bytes.view_of())
+    if !ext0.is_empty() { return (ext0, bytes.clone()) }
+    if bytes.len() < 32 { return ("", bytes.clone()) }
+    let nid = new_id("inspcv")
+    let inPath = "data/tmp/${nid}.bin"
+    let outPath = "data/tmp/${nid}.jpg"
+    try { std.sys.Fs.make_dir_all("data/tmp")? } catch { _ => {} }
+    let wrote = try {
+        std.sys.Fs.write(inPath, bytes.clone())?
+        true
+    } catch { _ => false }
+    if !wrote { return ("", Vec.new()) }
+    let args: Vec<str> = Vec.new()
+    for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", inPath.clone(), "-frames:v", "1", "-f", "image2", outPath.clone()] { args.push(a.clone()) }
+    let ok = run_ffmpeg_try(args)
+    let outBytes = if ok { (std.sys.Fs.read(outPath) ?? Vec.new()) } else { Vec.new() }
+    remove_file_quiet_local(inPath)
+    remove_file_quiet_local(outPath)
+    let ext1 = inspImageExtFromMagic(outBytes.view_of())
+    if !ext1.is_empty() && !outBytes.is_empty() { return (ext1, outBytes) }
+    ("", Vec.new())
+}
+
+fn inspImportFromUrl(b: InspImportUrlBody) -> InspImportOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if b.project_id.trim().is_empty() { fail api_err(400, "project_required", "project_id is required") }
+    let _proj = get_project(b.project_id)?
+    let check = inspIsSafePublicImageUrl(b.url)
+    if !check.0 { fail api_err(400, "unsafe_url", check.1) }
+    let isHfHost = check.1.contains("datasets-server.huggingface.co/")
+    let rowIdx: i64 = if b.row_idx >= 0 { b.row_idx } else { inspHfRowIdxFromUrl(check.1) }
+    let canRefresh = isHfHost || (b.source == "movie" && b.row_idx >= 0)
+    let mutBytes: Vec<u8> = Vec.new()
+    let mutOk = false
+    let mutDetail = ""
+    let dl1 = inspDownloadImageOnce(check.1)
+    if dl1.0 {
+        mutOk = true
+        mutBytes = dl1.2
+    } else if canRefresh && rowIdx >= 0 {
+        let fresh = inspFreshHfImageUrl(rowIdx)
+        if fresh.0 {
+            let chk2 = inspIsSafePublicImageUrl(fresh.1)
+            if chk2.0 {
+                let dl2 = inspDownloadImageOnce(chk2.1)
+                if dl2.0 {
+                    mutOk = true
+                    mutBytes = dl2.2
+                } else {
+                    mutDetail = "${dl2.1} (even after refreshing the Hugging Face link)"
+                }
+            }
+        }
+        if !mutOk && mutDetail.is_empty() {
+            mutDetail = "${dl1.1} — and refreshing the still from Hugging Face failed; try again in a moment"
+        }
+    } else {
+        mutDetail = dl1.1
+    }
+    if !mutOk {
+        fail api_err(502, "image_download_failed", mutDetail)
+    }
+    let norm = inspNormalizeImageBytes(mutBytes)
+    let ext = norm.0
+    let bytes = norm.1
+    if ext.is_empty() { fail api_err(400, "not_image", "URL did not return a supported image file — the host returned a web page (hotlink protection) or an unreadable image format") }
+    let titleBase = if !b.title.trim().is_empty() { b.title.trim() } else { "Reference image" }
+    let srcTag = if b.source == "movie" { "moviestills" } else if b.source == "openverse" { "openverse" } else { b.source.clone() }
+    let fallbackSlug = if srcTag.is_empty() { "inspiration" } else { srcTag.clone() }
+    let fnBase = inspSafeSlug(titleBase, fallbackSlug)
+    if b.source == "openverse" && !b.license.trim().is_empty() {
+        let licTag = inspSafeSlug(b.license, "")
+        if !licTag.is_empty() && fnBase.len() < 55 { fnBase = "${fnBase}-CC-${licTag}" }
+    }
+    let filename = if !b.filename.trim().is_empty() { b.filename.trim() } else { "${fnBase}.${ext}" }
+    let row = inspSaveBytesAsAsset(b.project_id, bytes, ext, titleBase, filename, b.folder_id)?
+    let nodeId = inspPlaceAssetIfRequested(b.project_id, row.clone(), b.place, b.canvas_id, b.x, b.y, titleBase)?
+    InspImportOut { asset: row, node_id: nodeId }
+}
+
+fn inspProcEnvValue(key: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/self/environ") ?? Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let pairs: Vec<str> = Vec.new()
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 0u8 {
+            let txt = std.text.from_utf8_slice(cur.view_of()) ?? ""
+            pairs.push(txt)
+            cur = Vec.new()
+        } else {
+            cur.push(b)
+        }
+    }
+    for p in pairs {
+        if p.starts_with("${key}=") { return p[key.len() + 1..].clone() }
+    }
+    ""
+}
+
+fn inspFindOnPath(name: str) -> str needs { std.sys.Fs } {
+    let pathEnv = inspProcEnvValue("PATH")
+    for dir in pathEnv.split(":") {
+        if dir.is_empty() { continue }
+        let cand = "${dir}/${name}"
+        if std.sys.Fs.exists(cand) ?? false { return cand }
+    }
+    ""
+}
+
+fn inspFindYtDlp() -> str needs { std.sys.Fs } {
+    let custom = inspProcEnvValue("FLICK_YTDLP")
+    if !custom.trim().is_empty() && (std.sys.Fs.exists(custom.trim()) ?? false) { return custom.trim().clone() }
+    let onPath = inspFindOnPath("yt-dlp")
+    if !onPath.is_empty() { return onPath }
+    let home = inspProcEnvValue("HOME")
+    let candidates: Vec<str> = Vec.new()
+    if !home.is_empty() { candidates.push("${home}/.local/bin/yt-dlp") }
+    candidates.push("/usr/local/bin/yt-dlp")
+    candidates.push("/usr/bin/yt-dlp")
+    candidates.push("/tmp/flick_tutorial_research/yt-dlp")
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false { return c.clone() }
+    }
+    ""
+}
+
+fn inspFindNodeJsArg() -> str needs { std.sys.Fs } {
+    let home = inspProcEnvValue("HOME")
+    if !home.is_empty() && (std.sys.Fs.exists("${home}/.local/node/bin/node") ?? false) {
+        return "node:${home}/.local/node/bin/node"
+    }
+    let onPath = inspFindOnPath("node")
+    if !onPath.is_empty() { return "node:${onPath}" }
+    ""
+}
+
+fn inspProcTimeout(secs: i64, prog: str, args: [str]) -> (bool, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("timeout")
+    std.sys.arg(mut cmd, "${secs}")
+    std.sys.arg(mut cmd, prog)
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return (false, "", "") }
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    (ok, out.stdout.clone(), out.stderr.clone())
+}
+
+fn inspValidYtVideoId(id: str) -> bool {
+    if id.len() != 11 { return false }
+    for i in 0..11u64 {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn inspYtScreenshot(b: InspYtShotBody) -> InspImportOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if b.project_id.trim().is_empty() { fail api_err(400, "project_required", "project_id is required") }
+    let _proj = get_project(b.project_id)?
+    if !inspValidYtVideoId(b.video_id) { fail api_err(400, "bad_video_id", "video_id must be a valid 11-character YouTube video ID") }
+    if !(b.time_s >= 0.0 && b.time_s <= 86400.0) { fail api_err(400, "bad_time", "time_s must be between 0 and 86400 seconds") }
+    let ytdlp = inspFindYtDlp()
+    if ytdlp.is_empty() {
+        fail api_err(503, "ytdlp_missing", "yt-dlp was not found on the server. Install yt-dlp into ~/.local/bin or set FLICK_YTDLP — or use 'Import poster frame' instead.")
+    }
+    let watchUrl = "https://www.youtube.com/watch?v=${b.video_id}"
+    let nodeArg = inspFindNodeJsArg()
+    let baseArgs: Vec<str> = Vec.new()
+    for a in ["--no-playlist", "--no-warnings", "--no-progress"] { baseArgs.push(a.clone()) }
+    if !nodeArg.is_empty() { baseArgs.push("--js-runtimes"); baseArgs.push(nodeArg) }
+    baseArgs.push("-f")
+    baseArgs.push("bv[height<=720]/bv/b")
+
+    let getArgs: Vec<str> = Vec.new()
+    for a in baseArgs { getArgs.push(a.clone()) }
+    getArgs.push("-g")
+    getArgs.push(watchUrl.clone())
+    let r1 = inspProcTimeout(60, ytdlp, getArgs.view_of())
+    let streamUrl = ""
+    if r1.0 {
+        for ln in r1.1.split("\n") {
+            let s = ln.trim()
+            if s.starts_with("https://") && !s.contains(" ") { streamUrl = s.clone(); break }
+        }
+    }
+
+    try { std.sys.Fs.make_dir_all("data/tmp/yt_shots")? } catch { _ => fail api_err(500, "fs_mkdir", "Could not create temp folder for frame extraction") }
+    let tmpJpg = std.path.join("data/tmp/yt_shots", "${new_id("ytshot")}.jpg")
+    let got = false
+    if !streamUrl.is_empty() {
+        let ts = b.time_s
+        let tsStr = "${ts}"
+        let ffArgs: Vec<str> = ["-y", "-loglevel", "error", "-user_agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "-ss", tsStr, "-i", streamUrl.clone(), "-frames:v", "1", "-q:v", "2", tmpJpg.clone()]
+        let r2 = inspProcTimeout(65, "ffmpeg", ffArgs.view_of())
+        if r2.0 && (std.sys.Fs.exists(tmpJpg) ?? false) {
+            got = true
+        }
+    }
+
+    if !got {
+        let secA = if b.time_s >= 3.0 { (b.time_s - 3.0).to_i64() } else { 0 }
+        let secB = (b.time_s + 5.0).to_i64() + 1
+        let tmpMp4 = std.path.join("data/tmp/yt_shots", "${new_id("ytvid")}.mp4")
+        let secArg = "*${secA}-${secB}"
+        let dlArgs: Vec<str> = Vec.new()
+        for a in baseArgs { dlArgs.push(a.clone()) }
+        dlArgs.push("--download-sections")
+        dlArgs.push(secArg)
+        dlArgs.push("-o")
+        dlArgs.push(tmpMp4.clone())
+        dlArgs.push(watchUrl.clone())
+        let r3 = inspProcTimeout(150, ytdlp, dlArgs.view_of())
+        if r3.0 || (std.sys.Fs.exists(tmpMp4) ?? false) {
+            let relSec = b.time_s - secA.to_f64()
+            let tsRel = "${relSec}"
+            let ff2: Vec<str> = ["-y", "-loglevel", "error", "-ss", tsRel, "-i", tmpMp4.clone(), "-frames:v", "1", "-q:v", "2", tmpJpg.clone()]
+            let r4 = inspProcTimeout(45, "ffmpeg", ff2.view_of())
+            got = r4.0 && (std.sys.Fs.exists(tmpJpg) ?? false)
+        }
+        try { std.sys.Fs.remove(tmpMp4)? } catch { _ => {} }
+    }
+
+    if !got {
+        try { std.sys.Fs.remove(tmpJpg)? } catch { _ => {} }
+        fail api_err(502, "yt_shot_failed", "Could not extract a frame at this timestamp — video may be age-gated, region-locked or unavailable. Try Import poster frame instead.")
+    }
+
+    let bytes: Vec<u8> = std.sys.Fs.read(tmpJpg) ?? Vec.new()
+    try { std.sys.Fs.remove(tmpJpg)? } catch { _ => {} }
+    if bytes.len() < 16 || inspImageExtFromMagic(bytes.view_of()) != "jpg" {
+        fail api_err(502, "yt_shot_bad", "Extracted frame was empty or not a valid JPEG")
+    }
+    let mm = (b.time_s.to_i64()) / 60
+    let ss = (b.time_s.to_i64()) % 60
+    let tcLabel = "${mm}:${if ss < 10 { "0" } else { "" }}${ss}"
+    let baseTitle = if b.title.trim().is_empty() { "YouTube frame ${b.video_id} @ ${tcLabel}" } else { "${b.title.trim()} @ ${tcLabel}" }
+    let fnName = "${inspSafeSlug(baseTitle, "ytframe")}-${b.video_id}.jpg"
+    let row = inspSaveBytesAsAsset(b.project_id, bytes, "jpg", baseTitle, fnName, b.folder_id)?
+    let nodeId = inspPlaceAssetIfRequested(b.project_id, row.clone(), b.place, b.canvas_id, b.x, b.y, baseTitle)?
+    InspImportOut { asset: row, node_id: nodeId }
+}
+
+fn inspStripHtmlTags(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len());
+    let inTag = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 60u8 { inTag = true; continue }
+        if b == 62u8 { inTag = false; continue }
+        if !inTag { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn inspCommonsMetaVal(emOpt: Option<std.json.Cursor>, key: str) -> str {
+    match emOpt {
+        .Some(em) => {
+            match (em.get_field(key) catch { _ => .None }) {
+                .Some(entry) => entry.str_or("value", "") catch { _ => "" },
+                .None => "",
+            }
+        },
+        .None => "",
+    }
+}
+
+fn inspCommonsUrl(q: str, offset: i64, limit: i64) -> str {
+    let lim = if limit < 4 { 4 } else if limit > 40 { 40 } else { limit }
+    "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${pc_url_encode(q)}&gsrnamespace=6&gsrlimit=${lim}&gsroffset=${offset}&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiurlwidth=640&format=json"
+}
+
+fn inspCommonsFetchOnce(url: str) -> (i64, str) needs { http.Client } fails { ApiError } {
+    let t = http.ClientTimeout { connect_ms: 6_000, headers_ms: 10_000, total_ms: 12_000, idle_ms: 8_000 }
+    let r0 = http.ClientRequest.get(url).with_timeout(t).with_max_response_bytes(16 * 1024 * 1024)
+    let r = (try { r0.clone().with_header("User-Agent", "FLICKLONG-Studio/1.0 (https://github.com/techlitinc-dev/blood-ai-movie-studio; media reference search)")? } catch { _ => r0.clone() })
+    let resp = try { http.Client.execute(r)? } catch { _ => fail api_err(502, "commons_unavailable", "Could not reach Wikimedia Commons — check internet connection") }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail api_err(502, "commons_http", "Wikimedia Commons returned HTTP ${resp.status}")
+    }
+    let raw = resp.bytes()
+    let bytes: Vec<u8> = Vec.new()
+    for b in raw { bytes.push(b) }
+    (200, std.text.from_utf8_slice(bytes.view_of()) ?? "")
+}
+
+fn inspCommonsSearch(q: str, offset: i64, limit: i64) -> InspSearchOut needs { http.Client } fails { ApiError } {
+    let effQ = if q.trim().is_empty() { "film cinematography light" } else { q.trim() }
+    let lim = if limit < 4 { 4 } else if limit > 40 { 40 } else { limit }
+    let url = inspCommonsUrl(effQ, offset, lim)
+    let rA = inspCommonsFetchOnce(url)?
+    let res = if rA.0 == 200 && rA.1.contains("\"pages\"") && !rA.1.contains("\"error\":{") { rA } else { inspCommonsFetchOnce(url)? }
+    let txt = res.1
+    let items: Vec<InspSearchItem> = Vec.new()
+    let buf = std.bytes.of_str(txt)
+    let root = std.json.Cursor.new(buf.view_of())
+    let errObj = root.get_field("error") catch { _ => .None }
+    if errObj.is_some() { fail api_err(503, "commons_busy", "Wikimedia Commons search is temporarily busy — please retry in a few seconds") }
+    let qObj = root.get_field("query") catch { _ => .None }
+    let pagesOpt: Option<std.json.Cursor> = match qObj {
+        .Some(qo) => qo.get_field("pages") catch { _ => .None },
+        .None => .None,
+    }
+    match pagesOpt {
+        .Some(p0) => {
+            let pages = p0
+            loop {
+                let nf = pages.next_field() catch { _ => .None }
+                let .Some(fld) = nf else { break }
+                let pageObj = fld.value
+                let title = pageObj.str_or("title", "") catch { _ => "" }
+                let cleanTitle = if title.starts_with("File:") { title[5..].clone() } else { title.clone() }
+                let iiOpt = pageObj.get_field("imageinfo") catch { _ => .None }
+                match iiOpt {
+                    .Some(arr0) => {
+                        let arr = arr0
+                        let en = arr.next_elem() catch { _ => .None }
+                        match en {
+                        .Some(ii) => {
+                            let mime = ii.str_or("mime", "") catch { _ => "" }
+                            if mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" { continue }
+                            let fullUrl = ii.str_or("url", "") catch { _ => "" }
+                            let thumbUrl = ii.str_or("thumburl", "") catch { _ => "" }
+                            let descUrl = ii.str_or("descriptionurl", "") catch { _ => "" }
+                            if fullUrl.is_empty() { continue }
+                            let emOpt = ii.get_field("extmetadata") catch { _ => .None }
+                            let lic = inspCommonsMetaVal(emOpt, "LicenseShortName")
+                            let artistRaw = inspStripHtmlTags(inspCommonsMetaVal(emOpt, "Artist"))
+                            let artist = artistRaw.trim()
+                            let idxNum = pageObj.i64_or("index", 0) catch { _ => 0 }
+                            let thumb = if thumbUrl.is_empty() { fullUrl.clone() } else { thumbUrl }
+                            items.push(InspSearchItem {
+                                id: "wc_${pageObj.i64_or("pageid", 0) catch { _ => 0 }}",
+                                source: "commons",
+                                kind: "image",
+                                title: if cleanTitle.is_empty() { "Commons image" } else { cleanTitle },
+                                caption: if artist.is_empty() { "${if lic.is_empty() { "Wikimedia Commons" } else { lic }}" } else { "By ${artist}${if lic.is_empty() { "" } else { " · ${lic}" }}" },
+                                thumb_url: thumb,
+                                image_url: fullUrl,
+                                author: artist,
+                                license: if lic.is_empty() { "Commons" } else { lic },
+                                source_page: descUrl,
+                                row_idx: idxNum,
+                            })
+                        },
+                        .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    
+    items.sort_by { a, b => a.row_idx.cmp(b.row_idx) }
+    let ordered = items
+    let count = ordered.len().to_i64()
+    InspSearchOut {
+        source: "commons",
+        query: effQ,
+        mode: "commons",
+        items: ordered,
+        next_offset: offset + lim,
+        has_more: count >= lim,
+        note: "Wikimedia Commons CC / public-domain images (free API, no key). License and author kept on imported asset names.",
+    }
+}
+
+fn inspCombinedSearch(q: str, offset: i64, limit: i64, license: str) -> InspSearchOut needs { http.Client, std.sys.Fs } {
+    let cachePath = "data/tmp/moviestills_caption_cache.json"
+    let hf = inspHfMovieSearch(q, offset, limit, cachePath)
+    let ov = inspOpenverseSearch(q, offset, limit, license) catch { e => InspSearchOut { source: "openverse", note: "Openverse search failed: ${e.detail}" } }
+    let merged: Vec<InspSearchItem> = Vec.new()
+    let seenUrls: Map<str, bool> = Map.new()
+    let maxTotal = if limit > 40 { 40 } else { limit }
+    for it in hf.items {
+        if merged.len().to_i64() >= maxTotal { break }
+        if !it.image_url.is_empty() && seenUrls.contains(it.image_url) { continue }
+        seenUrls.insert(it.image_url.clone(), true)
+        merged.push(it.clone())
+    }
+    for it in ov.items {
+        if merged.len().to_i64() >= maxTotal { break }
+        if !it.image_url.is_empty() && seenUrls.contains(it.image_url) { continue }
+        seenUrls.insert(it.image_url.clone(), true)
+        merged.push(it.clone())
+    }
+    let noteParts: Vec<str> = Vec.new()
+    if !hf.note.is_empty() { noteParts.push(hf.note.clone()) }
+    if !ov.note.is_empty() { noteParts.push(ov.note.clone()) }
+    InspSearchOut {
+        source: "all",
+        query: q.clone(),
+        mode: "mixed",
+        items: merged,
+        next_offset: offset + maxTotal,
+        has_more: true,
+        note: std.text.join(noteParts, " "),
+    }
+}
+
+pub fn dispatch_refs_insp_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 600 {
+        let src = query_param(req, "source")
+        let q = query_param(req, "q")
+        let offRaw = std.num.parse_i64(query_param(req, "offset")) ?? 0
+        let offset = if offRaw < 0 { 0 } else { offRaw }
+        let limRaw = std.num.parse_i64(query_param(req, "limit")) ?? 24
+        let limit = if limRaw < 4 { 4 } else if limRaw > 40 { 40 } else { limRaw }
+        let license = query_param(req, "license")
+        let cachePath = "data/tmp/moviestills_caption_cache.json"
+        if src == "openverse" { return ok_json(inspOpenverseSearch(q, offset, limit, license)?) }
+        if src == "commons" { return ok_json(inspCommonsSearch(q, offset, limit)?) }
+        if src == "youtube" { return ok_json(inspYouTubeSearch(q, limit)?) }
+        if src == "all" { return ok_json(inspCombinedSearch(q, offset, limit, license)) }
+        return ok_json(inspHfMovieSearch(q, offset, limit, cachePath))
+    }
+    if rid == 601 {
+        let b = req_json<InspImportUrlBody>(req)?
+        return ok_json(inspImportFromUrl(b)?)
+    }
+    if rid == 602 {
+        let b = req_json<InspYtShotBody>(req)?
+        return ok_json(inspYtScreenshot(b)?)
+    }
+    if rid == 603 {
+        let p = inspFindYtDlp()
+        return ok_json(InspStatusOut {
+            ytdlp_available: !p.is_empty(),
+            ytdlp_path: p,
+            hf_dataset: HF_STILLS_DATASET_NAME,
+            openverse_ready: true,
+        })
+    }
+    fail api_err(404, "no_route", "Unknown inspirations route")
+}

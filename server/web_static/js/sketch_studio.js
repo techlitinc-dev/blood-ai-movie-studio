@@ -100,7 +100,7 @@ export async function openSketchStudio(opts = {}) {
   let guidesOn = true;
   let refVisible = true;
   let refOpacity = 0.35;
-  let includeRefInExport = false;
+  let includeRefInExport = true;
   let refImg = null;
   let refUrl = opts.referenceUrl || '';
   let onionCanvas = null;
@@ -144,8 +144,8 @@ export async function openSketchStudio(opts = {}) {
       <label style="font-size:11.5px;display:flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap"><input type="checkbox" id="sk-guides" checked> Guides</label>
       <div style="flex:1"></div>
       <select id="sk-export-mode" title="Export format" style="height:30px;border:1px solid #d8d5ce;border-radius:6px;background:#fff;font-size:11.5px;padding:0 6px">
-        <option value="clean">Clean sketch (white paper)</option>
-        <option value="composite">Sketch over reference</option>
+        <option value="composite" selected>Reference + sketch (composite)</option>
+        <option value="clean">Sketch only (clean white paper)</option>
       </select>
       <button type="button" class="btn sm" id="sk-save-board">Save to board</button>
       <button type="button" class="btn sm primary" id="sk-use-ai" title="Attach this sketch to the AI Image generator as composition reference">Use sketch in AI</button>
@@ -199,7 +199,7 @@ export async function openSketchStudio(opts = {}) {
         </div>
         <div style="border-top:1px solid #eceae5;padding-top:10px">
           <div style="font-weight:700;margin-bottom:6px;font-size:12px">Tracing reference</div>
-          <div style="color:#6b6a65;font-size:11px;margin-bottom:8px;line-height:1.4">Draw over an existing frame or reference to show AI what to change. Reference is never exported unless "Sketch over reference" export is chosen.</div>
+          <div style="color:#6b6a65;font-size:11px;margin-bottom:8px;line-height:1.4">By default your sketch saves together with the full reference image underneath (Reference + sketch). Choose "Sketch only" in the top-right export menu for white-paper strokes only.</div>
           <button type="button" class="btn sm" id="sk-load-ref" style="width:100%;margin-bottom:8px">Load reference image…</button>
           <input type="file" id="sk-ref-file" accept="image/*" style="display:none">
           <div style="display:flex;justify-content:space-between;color:#6b6a65;font-size:11px"><span>Reference opacity</span><span id="sk-ref-op-lbl">${Math.round(refOpacity * 100)}%</span></div>
@@ -281,9 +281,13 @@ export async function openSketchStudio(opts = {}) {
   function composeExportCanvas(mode) {
     const c = makeCanvas(W, H);
     const g = c.getContext('2d');
+    g.globalAlpha = 1;
+    g.globalCompositeOperation = 'source-over';
     g.fillStyle = '#ffffff';
     g.fillRect(0, 0, W, H);
-    if (mode === 'composite' && refImg) {
+    const wantRef = mode !== 'clean' && mode !== 'composite' ? includeRefInExport : mode === 'composite';
+    if (wantRef && refImg) {
+      g.globalAlpha = 1;
       drawImageFitCoverContain(g, refImg, W, H, false);
     }
     for (const l of layers) {
@@ -471,6 +475,23 @@ export async function openSketchStudio(opts = {}) {
       try {
         refImg = await loadImage(refUrl);
         overlayEl.querySelector('#sk-ref-op').value = Math.round(refOpacity * 100);
+        if (!opts.aspectRatio) {
+          const iw = refImg.naturalWidth || refImg.width || 0;
+          const ih = refImg.naturalHeight || refImg.height || 0;
+          if (iw > 0 && ih > 0) {
+            const target = Math.log(iw / ih);
+            let bestK = aspect, bestD = Infinity;
+            for (const [k, v] of Object.entries(ASPECT_PRESETS)) {
+              const d = Math.abs(Math.log(v) - target);
+              if (d < bestD) { bestD = d; bestK = k; }
+            }
+            aspect = bestK;
+            dims = dimsForAspect(aspect, 1280);
+            W = dims.w; H = dims.h;
+            viewCanvas.width = W; viewCanvas.height = H;
+            overlayEl.querySelector('#sk-aspect').value = aspect;
+          }
+        }
       } catch {}
     }
     layers = makeDefaultLayers();
@@ -634,8 +655,10 @@ export async function openSketchStudio(opts = {}) {
       refImg = await loadImage(url);
       refUrl = url;
       refVisible = true;
+      includeRefInExport = true;
       if (opacityVal !== undefined) refOpacity = opacityVal;
       overlayEl.querySelector('#sk-ref-vis').checked = true;
+      overlayEl.querySelector('#sk-export-mode').value = 'composite';
       overlayEl.querySelector('#sk-ref-op').value = Math.round(refOpacity * 100);
       overlayEl.querySelector('#sk-ref-op-lbl').textContent = `${Math.round(refOpacity * 100)}%`;
       renderDisplay();
@@ -688,6 +711,10 @@ export async function openSketchStudio(opts = {}) {
   overlayEl.querySelector('#sk-redo').onclick = doRedo;
   overlayEl.querySelector('#sk-onion').onchange = e => { onionSkin = e.target.checked; renderDisplay(); };
   overlayEl.querySelector('#sk-guides').onchange = e => { guidesOn = e.target.checked; renderDisplay(); };
+  overlayEl.querySelector('#sk-export-mode').onchange = e => {
+    includeRefInExport = e.target.value !== 'clean';
+    renderFilmstrip();
+  };
   overlayEl.querySelector('#sk-title').oninput = e => { panelTitle = e.target.value || 'Sketch'; };
 
   overlayEl.querySelector('#sk-aspect').onchange = async e => {

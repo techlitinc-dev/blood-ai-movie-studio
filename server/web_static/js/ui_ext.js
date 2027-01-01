@@ -19,7 +19,22 @@ export function closeExtMenus() {
 
 function renderMenuItems(items) {
   return items.map((it, i) => {
+    if (!it) return '';
     if (it.divider) return `<div class="exm-div"></div>`;
+    if (it.group) {
+      const open = !!it.open;
+      const kids = Array.isArray(it.children) ? it.children : [];
+      const count = kids.filter(k => k && !k.divider).length;
+      return `<div class="exm-group ${open ? 'open' : ''}" data-g="${i}">
+        <button type="button" class="exm-group-hdr" data-g="${i}" aria-expanded="${open ? 'true' : 'false'}">
+          <span class="exm-ic">${it.icon ? (it.icon.startsWith('<') ? it.icon : icon(it.icon, 14)) : ''}</span>
+          <span class="exm-glbl">${esc(it.label)}</span>
+          <span class="exm-gcount">${count}</span>
+          <span class="exm-chev">›</span>
+        </button>
+        <div class="exm-group-body">${renderMenuItems(kids)}</div>
+      </div>`;
+    }
     if (it.rowHtml) return `<div class="exm-custom" data-i="${i}">${it.rowHtml}</div>`;
     const hasKids = Array.isArray(it.children) && it.children.length > 0;
     return `<button type="button" class="exm-item ${it.danger ? 'danger' : ''} ${it.disabled ? 'disabled' : ''} ${it.active ? 'active' : ''}" data-i="${i}" ${it.disabled ? 'disabled' : ''}>
@@ -42,7 +57,23 @@ function positionPopup(el, x, y, widthHint) {
   el.style.visibility = '';
 }
 
+function keepPopupInViewport(el) {
+  if (!el || !el.isConnected) return;
+  const w = el.offsetWidth || 240;
+  const h = el.offsetHeight || 200;
+  const curLeft = parseFloat(el.style.left) || 4;
+  const curTop = parseFloat(el.style.top) || 4;
+  el.style.left = Math.max(4, Math.min(curLeft, window.innerWidth - w - 8)) + 'px';
+  el.style.top = Math.max(4, Math.min(curTop, window.innerHeight - h - 8)) + 'px';
+}
+
+function closeDeeperPopups(level) {
+  openStack.slice(level + 1).forEach(x => x && x.remove());
+  openStack.length = level + 1;
+}
+
 function openSubmenu(parentRow, subItems, level) {
+  closeDeeperPopups(level - 1);
   const r = parentRow.getBoundingClientRect();
   const el = document.createElement('div');
   el.className = 'exm-pop';
@@ -54,14 +85,31 @@ function openSubmenu(parentRow, subItems, level) {
 }
 
 function bindMenuRows(pop, items, level) {
-  pop.querySelectorAll('.exm-item').forEach(btn => {
+  pop.querySelectorAll(':scope > .exm-group').forEach(gEl => {
+    const gIt = items[Number(gEl.dataset.g)];
+    if (!gIt || !Array.isArray(gIt.children)) return;
+    const hdr = gEl.querySelector(':scope > .exm-group-hdr');
+    if (hdr) {
+      hdr.addEventListener('mouseenter', () => closeDeeperPopups(level));
+      hdr.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const isOpen = gEl.classList.toggle('open');
+        hdr.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        closeDeeperPopups(level);
+        keepPopupInViewport(openStack[0] || pop);
+      });
+    }
+    const body = gEl.querySelector(':scope > .exm-group-body');
+    if (body) bindMenuRows(body, gIt.children, level);
+  });
+  pop.querySelectorAll(':scope > .exm-item').forEach(btn => {
     const idx = Number(btn.dataset.i);
     const it = items[idx];
     if (!it) return;
     btn.addEventListener('mouseenter', () => {
-      openStack.slice(level + 1).forEach(x => x && x.remove());
-      openStack.length = level + 1;
-      if (it.children && it.children.length) openSubmenu(btn, it.children, level + 1);
+      closeDeeperPopups(level);
+      if (it.children && it.children.length && !it.group) openSubmenu(btn, it.children, level + 1);
     });
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -74,7 +122,7 @@ function bindMenuRows(pop, items, level) {
       if (it.action) it.action();
     });
   });
-  pop.querySelectorAll('.exm-custom').forEach(div => {
+  pop.querySelectorAll(':scope > .exm-custom').forEach(div => {
     const it = items[Number(div.dataset.i)];
     if (it && it.bind) it.bind(div);
   });
@@ -85,10 +133,31 @@ export function showExtMenu(x, y, items) {
   const el = document.createElement('div');
   el.className = 'exm-pop';
   el.style.zIndex = '10000';
-  el.innerHTML = renderMenuItems(items);
-  positionPopup(el, x, y, 230);
+  const groupCount = (items || []).filter(it => it && it.group).length;
+  const toolsHtml = groupCount >= 2
+    ? `<div class="exm-tools"><span class="exm-tools-title">Groups</span><button type="button" class="exm-tool-btn" data-x="expand">Expand all</button><button type="button" class="exm-tool-btn" data-x="collapse">Collapse all</button></div>`
+    : '';
+  el.innerHTML = toolsHtml + renderMenuItems(items);
+  positionPopup(el, x, y, 250);
   openStack = [el];
   bindMenuRows(el, items, 0);
+  el.addEventListener('scroll', () => closeDeeperPopups(0), { passive: true });
+  if (toolsHtml) {
+    el.querySelectorAll('.exm-tool-btn').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const open = btn.dataset.x === 'expand';
+        el.querySelectorAll('.exm-group').forEach(gEl => {
+          gEl.classList.toggle('open', open);
+          const h = gEl.querySelector(':scope > .exm-group-hdr');
+          if (h) h.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
+        closeDeeperPopups(0);
+        keepPopupInViewport(el);
+      });
+    });
+  }
   return el;
 }
 

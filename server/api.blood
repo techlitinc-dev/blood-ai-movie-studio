@@ -152,6 +152,10 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Post, "/api/v1/projects/{id}/scene-wardrobe", 578)?
         b.add(.Post, "/api/v1/nodes/locate", 579)?
         b.add(.Post, "/api/v1/shots/{id}/cast", 580)?
+        b.add(.Post, "/api/v1/performance/plan-segments", 581)?
+        b.add(.Post, "/api/v1/performance/import", 582)?
+        b.add(.Get, "/api/v1/performance/session", 583)?
+        b.add(.Post, "/api/v1/performance/session", 584)?
 
         b.add(.Get, "/api/v1/projects/{id}/story-doc", 370)?
         b.add(.Post, "/api/v1/projects/{id}/story-blocks", 371)?
@@ -286,6 +290,13 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Post, "/api/v1/stage-scenes/{id}/thumbnail", 524)?
         b.add(.Post, "/api/v1/stage-scenes/{id}/export-still", 525)?
         b.add(.Post, "/api/v1/stage-scenes/{id}/export-video", 526)?
+        b.add(.Get, "/api/v1/inspirations/search", 600)?
+        b.add(.Post, "/api/v1/inspirations/import-url", 601)?
+        b.add(.Post, "/api/v1/inspirations/youtube-shot", 602)?
+        b.add(.Get, "/api/v1/inspirations/status", 603)?
+        b.add(.Get, "/api/v1/prompt-enh/catalog", 610)?
+        b.add(.Post, "/api/v1/prompt-enh/preview", 611)?
+        b.add(.Post, "/api/v1/prompt-enh/run-ai", 612)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {

@@ -19,6 +19,15 @@
       "gated": false
     },
     {
+      "id": "text_encoder_nvfp4",
+      "match": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "folder": "text_encoders",
+      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/0bb149f51e3156ed4b90dd45d5620346bfe1df8f/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+      "size": 15687142551,
+      "sha256": "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6",
+      "gated": false
+    },
+    {
       "id": "video_vae",
       "match": "minimax_h3_video_vae_int8_convrot.safetensors",
       "folder": "vae",
@@ -134,6 +143,78 @@
       "size": 995778752,
       "sha256": "eb5a71fe4068ee87ccdb1c3aa635e547ca76bd2d30ae20ae889f2c325c0677e8",
       "gated": true
+    },
+    {
+      "id": "krea2_turbo_bf16",
+      "match": "Krea2-Turbo-bf16.safetensors",
+      "folder": "diffusion_models",
+      "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/diffusion_models/krea2_turbo_bf16.safetensors",
+      "size": 26283332608,
+      "sha256": "78bbf8f4165eda19cea3cb06c78089221932a39e2eed8af9da741f942c47ffb3",
+      "gated": false
+    },
+    {
+      "id": "krea2_qwen3vl_4b_fp8",
+      "match": "qwen3vl_4b_fp8_scaled.safetensors",
+      "folder": "text_encoders",
+      "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/text_encoders/qwen3vl_4b_fp8_scaled.safetensors",
+      "size": 5242467968,
+      "sha256": "54bd5144df0bbc25dd6ccadfcb826b521445a1b06ae5a42570bdd2974ca87094",
+      "gated": false
+    },
+    {
+      "id": "qwen_image_vae",
+      "match": "qwen_image_vae.safetensors",
+      "folder": "vae",
+      "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/vae/qwen_image_vae.safetensors",
+      "size": 253806246,
+      "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f",
+      "gated": false
+    },
+    {
+      "id": "flux2_vae",
+      "match": "flux2-vae.safetensors",
+      "folder": "vae",
+      "url": "https://huggingface.co/Comfy-Org/Flux-2-Klein-9B/resolve/1138ce884c8e977cdacacbe779784fec4426bb3f/split_files/vae/flux2-vae.safetensors",
+      "size": 336211292,
+      "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3",
+      "gated": false
+    },
+    {
+      "id": "qwen_3_8b_flux2",
+      "match": "qwen_3_8b.safetensors",
+      "folder": "text_encoders",
+      "url": "https://huggingface.co/Comfy-Org/Flux-2-Klein-9B/resolve/1138ce884c8e977cdacacbe779784fec4426bb3f/split_files/text_encoders/qwen_3_8b.safetensors",
+      "size": 16381517176,
+      "sha256": "f0ff9239d56269ca1d05e5f86da6a79fac111af464955681f11c7ab0ec5ef6c1",
+      "gated": false
+    },
+    {
+      "id": "flux_2_klein_9b",
+      "match": "flux-2-klein-9b.safetensors",
+      "folder": "diffusion_models",
+      "url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B/resolve/1498bcb8aaebb230bae82c34b02ecc4087beebac/flux-2-klein-9b.safetensors",
+      "size": 0,
+      "sha256": "",
+      "gated": true
+    },
+    {
+      "id": "famegrid_krea2_standard",
+      "match": "Famegrid Standard Krea 2.safetensors",
+      "folder": "loras",
+      "url": "https://civitai.com/api/download/models/3154245?fileId=3035036",
+      "size": 0,
+      "sha256": "40ce4ebd8af41f985ef7ff0b15c4989eacec155b9975c9649dbce00ba31fed46",
+      "gated": false
+    },
+    {
+      "id": "ultra_real_krea2_v1",
+      "match": "ultra_real_krea2_v1.safetensors",
+      "folder": "loras",
+      "url": "https://civitai.com/api/download/models/3091374?fileId=2970849",
+      "size": 0,
+      "sha256": "083edc5bf8b333dc1859dfd5ff937ead86f2977a4167e3bafd0c761ad3b24108",
+      "gated": false
     }
   ],
   "core_classes": [
@@ -171,6 +252,7 @@
     "DualCLIPLoader",
     "DualModelGuider",
     "EmptyCosmosLatentVideo",
+    "EmptyFlux2LatentImage",
     "EmptyHunyuanLatentVideo",
     "EmptyLTXVLatentVideo",
     "EmptyLatentImage",
@@ -179,6 +261,9 @@
     "EmptyWanLatentVideo",
     "FeatherMask",
     "Float",
+    "Flux2Scheduler",
+    "GetImageSize",
+    "GetLatentSize",
     "GetVideoComponents",
     "GrowMask",
     "HunyuanImageToVideo",
@@ -246,6 +331,7 @@
     "MiniMaxH3LatentUpscaleWithModel",
     "MiniMaxH3ReferenceToVideo",
     "ModelPatchLoader",
+    "ModelSamplingAuraFlow",
     "PreviewAudio",
     "PreviewImage",
     "PrimitiveBoolean",
@@ -260,6 +346,7 @@
     "RebatchLatents",
     "ReferenceLatent",
     "RepeatLatentBatch",
+    "ResolutionSelector",
     "SamplerCustom",
     "SamplerCustomAdvanced",
     "SaveAnimatedPNG",
@@ -267,6 +354,7 @@
     "SaveAudio",
     "SaveAudioMP3",
     "SaveImage",
+    "SaveImageAdvanced",
     "SaveLatent",
     "SaveLoRA",
     "SaveVideo",
@@ -295,6 +383,12 @@
     "WanVaceToVideo"
   ],
   "pack_classes": {
+    "ComfyUI-KJNodes": [
+      "ColorMatch",
+      "GetImageSizeAndCount",
+      "ImageBatchMulti",
+      "ImageResizeKJ"
+    ],
     "ComfyUI-VideoHelperSuite": [
       "VHS_BatchImages",
       "VHS_CountImages",
@@ -337,11 +431,6 @@
       "LTXVScheduleBuilder",
       "LTXVScheduler",
       "LTXVTextEncoderLoader"
-    ],
-    "ComfyUI-KJNodes": [
-      "GetImageSizeAndCount",
-      "ImageBatchMulti",
-      "ImageResizeKJ"
     ],
     "comfyui_controlnet_aux": [
       "CannyEdgePreprocessor",

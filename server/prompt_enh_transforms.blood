@@ -1,0 +1,2202 @@
+namespace server
+
+@derive(std.Json)
+priv struct PeLlmPromptOnly {
+    pub prompt: str = "",
+}
+
+priv fn pe_pick(pairs: [str], key: str, fallback: str) -> str {
+    let i: u64 = 0
+    while i + 1 < pairs.len() {
+        if pairs[i] == key { return pairs[i + 1].clone() }
+        i += 2
+    }
+    fallback.clone()
+}
+
+priv fn pe_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in s.split(",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn pe_join_uniq(items: Vec<str>, sep: str) -> str {
+    let clean: Vec<str> = Vec.new()
+    for x in items {
+        let t = x.trim()
+        if t.is_empty() { continue }
+        let found = false
+        for c in clean {
+            if core.low(c) == core.low(t) { found = true }
+        }
+        if !found { clean.push(t.clone()) }
+    }
+    std.text.join(clean, sep)
+}
+
+priv fn pe_join_nonempty(items: Vec<str>, sep: str) -> str {
+    let clean: Vec<str> = Vec.new()
+    for x in items {
+        let t = x.trim()
+        if !t.is_empty() { clean.push(t.clone()) }
+    }
+    std.text.join(clean, sep)
+}
+
+priv fn pe_trim_commas(s: str) -> str {
+    let t = s.trim()
+    let a: u64 = 0
+    while a < t.len() && (t.byte(a) == 32u8 || t.byte(a) == 44u8) { a += 1 }
+    let b = t.len()
+    while b > a && (t.byte(b - 1) == 32u8 || t.byte(b - 1) == 44u8) { b -= 1 }
+    if b <= a { return "" }
+    t[a..b].clone()
+}
+
+priv fn pe_dedupe_neg_phrases(s: str) -> str {
+    pe_join_uniq(pe_csv(s), ", ")
+}
+
+priv fn pe_append_phrase(base: str, add: str, sep: str) -> str {
+    let a = base.trim()
+    let b = add.trim()
+    if b.is_empty() { return a.clone() }
+    if a.is_empty() { return b.clone() }
+    if core.low(a).contains(core.low(b)) { return a.clone() }
+    "${a}${sep}${b}"
+}
+
+priv fn pe_has(s: str, sub: str) -> bool {
+    core.low(s).contains(core.low(sub))
+}
+
+priv fn pe_words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for w in s.replace("\n", " ").split(" ") {
+        let t = w.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn pe_word_count(s: str) -> i64 {
+    pe_words(s).len().to_i64()
+}
+
+priv fn pe_first_words(s: str, max_words: i64) -> str {
+    if max_words <= 0 { return s.trim().clone() }
+    let ws = pe_words(s)
+    if ws.len() <= max_words.to_u64() { return s.trim().clone() }
+    let take: Vec<str> = Vec.new()
+    for i in 0..max_words.to_u64() { take.push(ws[i].clone()) }
+    std.text.join(take, " ")
+}
+
+priv fn pe_cap_first(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return t.clone() }
+    let b0 = t.byte(0)
+    if b0 >= 97u8 && b0 <= 122u8 {
+        let first_up = core.up(t[0..1].clone())
+        let tail_s = t[1..].clone()
+        return "${first_up}${tail_s}"
+    }
+    t.clone()
+}
+
+priv fn pe_sentence(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return t.clone() }
+    let c = pe_cap_first(t)
+    if c.ends_with(".") || c.ends_with("!") || c.ends_with("?") { return c }
+    "${c}."
+}
+
+priv fn pe_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn pe_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn pe_is_decimal(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() { return false }
+    let i: u64 = 0
+    let dots: i64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 46u8 {
+            dots += 1
+            if dots > 1 { return false }
+        } else if !pe_is_ascii_digit(b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn pe_extract_pic_tags(s: str) -> Vec<str> {
+    let tags: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos < s.len() {
+        let f1 = s.find_from("<Picture ", pos) ?? std.u64.MAX
+        let f2 = s.find_from("<picture ", pos) ?? std.u64.MAX
+        let start = if f1 < f2 { f1 } else { f2 }
+        if start == std.u64.MAX { break }
+        let close = s.find_from(">", start) ?? std.u64.MAX
+        if close == std.u64.MAX { break }
+        let end = close + 1
+        if end - start <= 24 { tags.push(s[start..end].clone()) }
+        pos = end
+    }
+    tags
+}
+
+priv fn pe_extract_image_tokens(s: str) -> Vec<str> {
+    let tags: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos < s.len() {
+        let start = s.find_from("Image ", pos) ?? std.u64.MAX
+        if start == std.u64.MAX { break }
+        let d0 = start + 6
+        if d0 >= s.len() { break }
+        if !pe_is_ascii_digit(s.byte(d0)) {
+            pos = d0
+            continue
+        }
+        let end = d0
+        while end < s.len() && pe_is_ascii_digit(s.byte(end)) { end += 1 }
+        if end < s.len() && pe_is_ascii_alpha(s.byte(end)) {
+            pos = end
+            continue
+        }
+        tags.push(s[start..end].clone())
+        pos = end
+    }
+    tags
+}
+
+pub fn pe_tokens_est(s: str) -> i64 {
+    (s.len().to_i64() + 3) / 4
+}
+
+priv fn pe_preserve_ref_tokens(out: str, src: str) -> str {
+    let res = out.trim()
+    let missing: Vec<str> = Vec.new()
+    for t in pe_extract_pic_tags(src) {
+        if !res.contains(t.clone()) { missing.push(t.clone()) }
+    }
+    for t in pe_extract_image_tokens(src) {
+        if !res.contains(t.clone()) { missing.push(t.clone()) }
+    }
+    if missing.is_empty() { return res }
+    let joined = std.text.join(missing, ", ")
+    if res.is_empty() { return joined }
+    "${res}, ${joined}"
+}
+
+priv fn pe_strip_weight_parens(s: str) -> str {
+    let bytes_out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 40u8 {
+            let close = s.find_from(")", i) ?? std.u64.MAX
+            if close != std.u64.MAX && close - i < 80 {
+                let inner = s[i + 1..close].clone()
+                let parts = inner.split(":")
+                if parts.len() == 2 {
+                    let w = parts[1].trim()
+                    if pe_is_decimal(w) {
+                        let tag_s = parts[0].trim()
+                        bytes_out.push_str(tag_s)
+                        i = close + 1
+                        continue
+                    }
+                }
+            }
+        }
+        bytes_out.push_byte(s.byte(i))
+        i += 1
+    }
+    bytes_out.to_str() catch { _ => s.trim().clone() }
+}
+
+priv fn pe_classify_clause(cl: str) -> str {
+    let l = core.low(cl)
+    if core.contains_any(l, ["85mm", "135mm", "35mm", "50mm", "24mm", "28mm", "lens", "focal", "aperture", "f/", "camera", "close-up", "close up", "wide shot", "medium shot", "low angle", "high angle", "eye level", "dutch angle", "bokeh", "depth of field", "anamorphic", "tripod", "dolly", "composition", "framing", "rule of thirds", "shot on", "perspective"]) {
+        return "camera"
+    }
+    if core.contains_any(l, ["rembrandt", "lighting", "lit by", "light from", "backlight", "key light", "fill light", "rim light", "softbox", "chiaroscuro", "lamp", "neon", "candle", "daylight", "sunlight", "moonlight", "golden hour", "blue hour", "twilight", "shadows", "contrast", "gobo", "volumetric", "god rays", "kelvin"]) {
+        return "lighting"
+    }
+    if core.contains_any(l, ["film stock", "kodak", "vision3", "portra", "film grain", "color grade", "palette", "monochrome", "sepia", "noir style", "cinematic style", "painterly", "illustration", "anime", "watercolor", "oil painting", "art style", "aesthetic", "print", "halation", "technicolor", "cinematography by"]) {
+        return "style"
+    }
+    if core.contains_any(l, ["walking", "running", "holding", "reaching", "turning", "looking at", "staring", "sitting", "standing", "crouching", "grasping", "gripping", "opening", "closing", "jumping", "falling", "climbing", "dancing", "fighting", "swinging", "carrying", "leaning", "pressing", "placing", "moves ", "walks ", "runs ", "holds "]) {
+        return "action"
+    }
+    if core.contains_any(l, ["alley", "street", "room", "cabin", "forest", "city", "interior", "exterior", "background", "warehouse", "harbor", "bridge", "kitchen", "office", "desert", "mountain", "rain", "fog", "snow", "storm", "weather", "wall", "floor", "ceiling", "window", "corridor", "market", "subway", "cave", "beach", "field", "night", "atmosphere", "environment", "setting", "skyline"]) {
+        return "env"
+    }
+    "subject"
+}
+
+priv fn pe_bucket_names_from_csv(csv_s: str, all_names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for item in pe_csv(csv_s) {
+        for n in all_names {
+            if n == item && !out.contains(item.clone()) { out.push(item.clone()) }
+        }
+    }
+    for n in all_names {
+        if !out.contains(n.clone()) { out.push(n.clone()) }
+    }
+    out
+}
+
+priv fn pe_section_buckets(in_text: str, slot: str, order_csv: str, reorder: bool) -> Vec<str> {
+    let b_subject: Vec<str> = Vec.new()
+    let b_action: Vec<str> = Vec.new()
+    let b_env: Vec<str> = Vec.new()
+    let b_camera: Vec<str> = Vec.new()
+    let b_light: Vec<str> = Vec.new()
+    let b_style: Vec<str> = Vec.new()
+    for cl in pe_csv(in_text) {
+        let bname = pe_classify_clause(cl)
+        if bname == "camera" { b_camera.push(cl.clone()) } else if bname == "lighting" { b_light.push(cl.clone()) } else if bname == "style" { b_style.push(cl.clone()) } else if bname == "action" { b_action.push(cl.clone()) } else if bname == "env" { b_env.push(cl.clone()) } else { b_subject.push(cl.clone()) }
+    }
+    let out: Vec<str> = Vec.new()
+    if !reorder {
+        if slot == "all" || slot.is_empty() {
+            for c in b_subject { out.push(c.clone()) }
+            for c in b_action { out.push(c.clone()) }
+            for c in b_env { out.push(c.clone()) }
+            for c in b_camera { out.push(c.clone()) }
+            for c in b_light { out.push(c.clone()) }
+            for c in b_style { out.push(c.clone()) }
+            return out
+        }
+        if slot == "camera" { return b_camera }
+        if slot == "lighting" { return b_light }
+        if slot == "style" { return b_style }
+        if slot == "action" { return b_action }
+        if slot == "env" { return b_env }
+        if slot == "subject" { return b_subject }
+        return out
+    }
+    let names: Vec<str> = ["subject", "action", "env", "camera", "lighting", "style"].to_vec()
+    for sname in pe_bucket_names_from_csv(order_csv, names) {
+        if sname == "subject" { for c in b_subject { out.push(c.clone()) } }
+        if sname == "action" { for c in b_action { out.push(c.clone()) } }
+        if sname == "env" { for c in b_env { out.push(c.clone()) } }
+        if sname == "camera" { for c in b_camera { out.push(c.clone()) } }
+        if sname == "lighting" { for c in b_light { out.push(c.clone()) } }
+        if sname == "style" { for c in b_style { out.push(c.clone()) } }
+    }
+    out
+}
+
+pub fn pe_node_requires_ai(subtype: str, p: PeParams) -> bool {
+    if subtype == "ai_writer" || subtype == "ai_variations" || subtype == "scene_context_writer" { return true }
+    if subtype == "edit_adapter" { return p.edit_use_ai }
+    if subtype == "h3_adapter" { return p.h3_use_ai }
+    if subtype == "english_normalizer" { return p.norm_mode == "ai" }
+    false
+}
+
+pub fn pe_catalog_name(subtype: str) -> str {
+    pe_pick([
+        "prompt_builder", "Prompt Builder",
+        "prompt_source", "Prompt Source",
+        "prompt_merge", "Prompt Merge",
+        "prompt_clean", "Prompt Clean & Dedupe",
+        "section_reorder", "Section Reorder",
+        "section_extract", "Extract Section",
+        "prompt_switch", "Prompt Switch",
+        "prefix_suffix", "Prefix & Suffix Glue",
+        "length_targeter", "Length Targeter",
+        "camera_director", "Camera & Lens Director",
+        "shot_size", "Shot Size Preset",
+        "camera_angle", "Camera Angle",
+        "focal_lens", "Focal Length & Lens",
+        "depth_of_field", "Depth of Field",
+        "composition_grid", "Composition Grid",
+        "foreground_depth", "Foreground & Depth Layers",
+        "camera_move", "Camera Movement",
+        "pov_perspective", "POV & Perspective",
+        "lighting_director", "Lighting & Atmosphere",
+        "light_pattern", "Lighting Pattern",
+        "contrast_ratio", "Contrast Ratio",
+        "time_of_day", "Time of Day",
+        "practical_lights", "Practical Lights",
+        "volumetric_light", "Volumetric Light",
+        "weather_physics", "Weather & Surface Physics",
+        "gobo_shadows", "Gobo Shadows",
+        "color_temp", "Color Temperature",
+        "color_palette", "Color Palette",
+        "mono_toned", "Monochrome & Toned Print",
+        "film_stock", "Film Stock",
+        "grain_halation", "Grain & Halation",
+        "tone_curve", "Tone Curve",
+        "skin_tone", "Skin Tone Rendering",
+        "color_script", "Restricted Color Script",
+        "saturation_pop", "Saturation & Color Pop",
+        "print_process", "Cinema Print Look",
+        "character_bridge", "Character & Wardrobe Bridge",
+        "micro_expression", "Facial Expression",
+        "pose_mechanics", "Pose & Body Mechanics",
+        "hand_gesture", "Hand Gesture & Contact",
+        "costume_material", "Costume Material",
+        "hair_dynamics", "Hair Dynamics",
+        "lived_in_realism", "Lived-in Realism",
+        "multi_blocking", "Multi-Character Blocking",
+        "silhouette_read", "Silhouette Readability",
+        "action_choreo", "Action Choreographer",
+        "motion_dynamics", "Motion Dynamics",
+        "physics_inertia", "Physics & Weight",
+        "fx_particles", "Fluid, Fire & Particles",
+        "cloth_motion", "Cloth Motion",
+        "stunt_impact", "Stunt & Impact",
+        "micro_motion", "Micro-Motion",
+        "action_phase", "Action Phasing",
+        "time_scale", "Time Scale",
+        "env_dressing", "Environment Set Dressing",
+        "location_bridge", "Location Card Bridge",
+        "architecture_style", "Architecture Style",
+        "hero_prop", "Hero Prop Detail",
+        "clutter_dressing", "Lived-in Clutter",
+        "landscape_terrain", "Landscape Terrain",
+        "urban_street", "Urban Street Detail",
+        "scale_scope", "Scale & Scope",
+        "clean_plate", "Clean Plate Simplifier",
+        "style_director", "Style Director",
+        "director_voice", "Director / Movement Voice",
+        "genre_pack", "Genre Grammar Pack",
+        "decade_look", "Decade Film Look",
+        "mood_translator", "Mood Translator",
+        "ref_legend_guard", "Reference Legend Guard",
+        "style_canon_anchor", "Style & Canon Anchor",
+        "previz_adapter", "Previz Composition Adapter",
+        "antiai_photoreal", "Anti-AI Photoreal Anchor",
+        "ai_writer", "AI Prompt Writer",
+        "ai_variations", "AI Variations Picker",
+        "edit_adapter", "Edit Prompt Adapter",
+        "h3_adapter", "H3 Prompt Adapter",
+        "flux_adapter", "Flux Prose Adapter",
+        "tag_adapter", "Tag-Block Adapter",
+        "video_motion_adapter", "Video Motion Adapter",
+        "scene_context_writer", "Scene Context Writer",
+        "local_expander", "Local Craft Expander",
+        "negative_builder", "Negative Prompt Builder",
+        "negative_merger", "Negative Prompt Merger",
+        "continuity_guard", "Story & Continuity Guard",
+        "face_lock_guard", "Identity & Face Lock",
+        "freeze_bake", "Freeze / Bake",
+        "token_budget", "Token Budget Trim",
+        "english_normalizer", "English Normalizer",
+        "probe_viewer", "Probe Viewer",
+        "branch_stamp", "Branch Label Stamp",
+    ], subtype, subtype)
+}
+
+priv fn pe_catalog_group(num: i64) -> str {
+    if num <= 9 { return "Foundations & Structure" }
+    if num <= 18 { return "Camera, Lens & Framing" }
+    if num <= 27 { return "Lighting & Atmosphere" }
+    if num <= 36 { return "Color, Film & Print" }
+    if num <= 45 { return "Character, Pose & Wardrobe" }
+    if num <= 54 { return "Action, Motion & Physics" }
+    if num <= 63 { return "Environment & Set Dressing" }
+    if num <= 72 { return "Style, Genre & Reference" }
+    if num <= 81 { return "AI Writers & Model Adapters" }
+    "Negative, Guards & Utility"
+}
+
+pub fn pe_build_catalog() -> Vec<PeCatalogItem> {
+    let items: Vec<PeCatalogItem> = Vec.new()
+    let subs = pe_all_subtypes()
+    for i in 0..subs.len() {
+        let sid = subs[i].clone()
+        let num = (i + 1).to_i64()
+        items.push(PeCatalogItem {
+            num,
+            id: sid.clone(),
+            name: pe_catalog_name(sid.clone()),
+            group: pe_catalog_group(num),
+            ai: pe_is_ai_capable_subtype(sid.clone()),
+        })
+    }
+    items
+}
+
+priv fn pe_bank_shot_size(k: str) -> str {
+    pe_pick([
+        "extreme_wide", "extreme wide establishing shot (EWS), vast environment dwarfing tiny subjects, maximum spatial context",
+        "wide", "wide shot (WS), full figures head-to-toe visible with generous surrounding environment",
+        "medium_wide", "medium-wide cowboy shot, framing from mid-thigh upward with room for body language and set context",
+        "medium", "medium shot (MS), balanced framing from the waist up showing gesture and facial expression together",
+        "medium_close", "medium close-up (MCU), chest-up framing drawing focus onto face and shoulders while retaining subtle body language",
+        "close_up", "tight close-up shot framing the face from forehead to chin, intimate emotional focus and shallow facial perspective",
+        "extreme_close_up", "extreme close-up (ECU) isolating eyes or a single fine detail, macro facial texture and intense psychological tension",
+        "macro", "macro detail shot at 1:1 magnification, razor-thin plane of focus on surface micro-texture",
+        "over_shoulder", "over-the-shoulder shot from behind one character's shoulder framing the second character's face across conversational space",
+        "insert", "tight insert shot of a specific hand or object detail, isolated from surrounding scene context",
+    ], k, "medium shot (MS), balanced framing from the waist up showing gesture and facial expression together")
+}
+
+priv fn pe_bank_angle(k: str) -> str {
+    pe_pick([
+        "eye_level", "eye-level camera angle, neutral naturalistic perspective at the subject's own eye height",
+        "low_angle", "low-angle shot looking slightly up at the subject, imposing stature and monumental screen presence",
+        "high_angle", "high-angle shot looking down onto the subject, compressed space and vulnerable scale",
+        "dutch_tilt", "canted Dutch-angle framing with a tilted horizon line creating visual unease and off-balance tension",
+        "overhead_birdseye", "direct overhead bird's-eye top-down view, flattened graphic geometry of bodies and set",
+        "worms_eye", "extreme worm's-eye view from ground level looking steeply upward along towering vertical lines",
+        "ground_level", "low ground-level camera placement skimming the floor plane with shallow foreground separation",
+        "over_shoulder", "camera placed just behind a foreground shoulder in an over-the-shoulder viewpoint",
+        "profile_side", "exact side-profile camera angle, orthogonal two-dimensional silhouette clarity",
+        "three_quarter", "three-quarter camera angle showing both front facial planes and jawline depth",
+    ], k, "eye-level camera angle, neutral naturalistic perspective at the subject's own eye height")
+}
+
+priv fn pe_bank_focal(mm: i64) -> str {
+    if mm <= 14 { return "14mm ultra-wide rectilinear prime, sweeping near-far spatial exaggeration with controlled barrel distortion and deep edge-to-edge scope" }
+    if mm <= 18 { return "16mm wide cinema prime, dramatic near-field expansion and expansive environmental coverage" }
+    if mm <= 22 { return "20mm wide prime, immersive wide-angle perspective with strong foreground presence and clean rectilinear lines" }
+    if mm <= 26 { return "24mm classic cinema wide prime, natural wide spatial depth favored for immersive handheld interiors and environmental storytelling" }
+    if mm <= 32 { return "28mm reportage prime, slightly widened human-eye field of view with crisp foreground-to-background context" }
+    if mm <= 40 { return "35mm classic cinematic prime, natural human-perspective field of view balancing character intimacy and environmental context" }
+    if mm <= 48 { return "40mm subtly wide prime, understated natural framing between reportage and standard perspective" }
+    if mm <= 58 { return "50mm standard normal prime matching natural human visual perspective, neutral compression and clean optical rendering" }
+    if mm <= 75 { return "65mm short telephoto prime, gentle compression and flattering subject separation with soft optical falloff" }
+    if mm <= 95 { return "85mm classic portrait telephoto lens, flattering compressed facial proportions, creamy background compression and isolated subject focus" }
+    if mm <= 120 { return "105mm telephoto lens, tight compressed framing, shallow optical depth and strong separation from distant backgrounds" }
+    if mm <= 150 { return "135mm portrait telephoto prime, strong background compression, thin focal plane and sculpted three-dimensional subject relief" }
+    "200mm long telephoto lens, heavy compression flattening distant layers together, razor-thin focal slice and intimate far-off vantage point"
+}
+
+priv fn pe_bank_key_pattern(k: str) -> str {
+    pe_pick([
+        "rembrandt", "Rembrandt lighting with a small triangle of light on the shadowed cheek beneath the eye, moody chiaroscuro falloff",
+        "split", "split lighting dividing the face into one brightly lit half and one deep shadow half along the nose bridge",
+        "butterfly", "butterfly paramount lighting with soft symmetric key directly above and slightly in front of the face, butterfly-shaped shadow under the nose",
+        "loop", "loop lighting casting a small soft nose shadow angled slightly away from the cheek shadow, classic portrait modeling",
+        "broad", "broad lighting illuminating the side of the face turned toward camera, open and flattering brightness",
+        "short", "short lighting illuminating the side of the face turned away from camera, dramatic slimming shadow side toward viewer",
+        "rim_silhouette", "strong rim and edge lighting tracing the subject's contour against a dark unlit background",
+        "top_down", "overhead top light from directly above casting deep eye-socket and cheekbone shadows",
+        "underlight", "low-positioned underlighting from below chin level casting upward shadows for an eerie uncanny glow",
+        "chiaroscuro", "extreme chiaroscuro single-source lighting with violent light-dark contrast and deep enveloping shadow mass",
+        "cross_light", "cross lighting from opposing lateral directions carving three-dimensional facial structure",
+    ], k, "Rembrandt lighting with a small triangle of light on the shadowed cheek beneath the eye, moody chiaroscuro falloff")
+}
+
+priv fn pe_bank_contrast_ratio(r: str) -> str {
+    pe_pick([
+        "1_1", "1:1 lighting ratio (0 stops difference), virtually shadowless flat even fill with minimal contrast",
+        "2_1", "2:1 lighting ratio (1 stop key-to-fill difference), gentle soft contrast and delicate shadow lift",
+        "4_1", "4:1 lighting ratio (2 stops key-to-fill difference), classic cinematic modeling with readable midtone shadows",
+        "8_1", "8:1 lighting ratio (3 stops key-to-fill difference), dramatic high-contrast noir shadows with crisp falloff",
+        "16_1", "16:1 lighting ratio (4 stops key-to-fill difference), extreme low-key contrast and near-black shadow depths",
+        "32_1", "32:1 lighting ratio (5 stops key-to-fill difference), brutalist contrast where shadows plunge into pure black",
+    ], r, "4:1 lighting ratio (2 stops key-to-fill difference), classic cinematic modeling with readable midtone shadows")
+}
+
+priv fn pe_bank_tod(k: str) -> str {
+    pe_pick([
+        "golden_hour", "late golden-hour sunlight at 4 to 8 degrees elevation, warm 3200K amber rays skimming horizontally and long soft shadows",
+        "blue_hour", "civil twilight blue hour, deep cobalt ambient sky at 11000K with cool blue shadows and early warm artificial points",
+        "solar_noon", "harsh solar-noon overhead sun, short hard shadows directly beneath forms and 5600K neutral-white top light",
+        "overcast_day", "soft overcast daytime sky, giant diffused canopy with low directional contrast and cool neutral daylight fill",
+        "civil_dawn", "pre-sunrise civil dawn, pearl-grey mist and first pale rose-gold horizon glow, quiet cool-blue shadows",
+        "twilight_deep_blue", "late nautical twilight, saturated deep Prussian-blue sky against warm low horizon remnants",
+        "night_sodium", "night exterior lit by warm 2100K sodium-vapor streetlamps and cool ambient urban sky bounce",
+        "night_moonlight", "moonlit night exterior rendered in cool steel-blue 4300K directionally raked moonlight with deep black shadows",
+        "midnight_overcast", "heavy overcast midnight darkness, minimal ambient sky glow punctuated by sparse practical pools",
+        "magic_hour", "magic-hour post-sunset gradient sky, warm rose-to-violet horizon band and cool indigo zenith",
+    ], k, "late golden-hour sunlight at 4 to 8 degrees elevation, warm 3200K amber rays skimming horizontally and long soft shadows")
+}
+
+priv fn pe_bank_practical(k: str) -> str {
+    pe_pick([
+        "warm_table_lamp", "shaded warm tungsten table lamp at 2700K glowing inside the frame, soft amber pool spilling across nearby wood and fabric",
+        "neon_tube_sign", "colored neon glass tube sign casting saturated magenta and cyan light onto nearby faces and reflective surfaces",
+        "sodium_streetlamp", "overhead streetlamp with warm sodium-orange discharge cone cutting through night haze onto pavement",
+        "candle_flame", "cluster of flickering candle flames at 1850K casting warm dancing specular highlights and intimate soft shadows on faces",
+        "fluorescent_tube", "cool green-tinted 4100K fluorescent tube fixture casting flat utilitarian overhead light with slight buzz of spectral pallor",
+        "tv_screen_glow", "flickering blue television screen glow in a dark room, restless shifting color washing over faces and walls",
+        "car_headlights", "twin car headlight beams at 4300K slicing through darkness from low front angle with intense specular road reflections",
+        "fireplace_embers", "open fireplace embers and low flames casting pulsing orange-amber underlight across weathered surfaces",
+    ], k, "shaded warm tungsten table lamp at 2700K glowing inside the frame, soft amber pool spilling across nearby wood and fabric")
+}
+
+priv fn pe_bank_weather(k: str) -> str {
+    pe_pick([
+        "light_rain", "light steady rain with fine diagonal droplets catching backlight, glistening wet skin and darkening fabric patches",
+        "heavy_downpour", "torrential heavy downpour with dense streaking rain sheets, exploding ground splash crowns and sheets of runoff water",
+        "drizzle_fog", "fine cold drizzle suspended in dense fog, saturated micro-droplets haloing every light source and muffled wet surfaces",
+        "snow_flurries", "soft drifting snow flurries with varied flake sizes catching light, fresh powder settling on shoulders and ledges",
+        "heavy_blizzard", "driving blizzard of wind-whipped snow streaks, whiteout atmospheric depth and frost-crusted surfaces",
+        "heat_haze", "shimmering hot-summer heat haze rising off sun-baked ground, refractive air distortion along the horizon",
+        "sand_dust_storm", "choking windblown dust and sand haze with airborne grit catching amber sunlight and reducing far contrast",
+        "sea_spray", "wind-torn sea spray and salt mist bursting off water surfaces, tiny briny droplets catching rim light",
+        "none", "clear dry air with crisp natural visibility and clean specular surfaces",
+    ], k, "light steady rain with fine diagonal droplets catching backlight, glistening wet skin and darkening fabric patches")
+}
+
+priv fn pe_bank_gobo(k: str) -> str {
+    pe_pick([
+        "venetian_blinds", "hard venetian-blind gobo shadow stripes slanting rhythmically across the subject and background wall",
+        "window_mullions", "cast window-frame mullion shadows forming geometric crossbars of light and shadow",
+        "tree_branch_lace", "dappled gobo pattern of interlacing tree branches and leaves breaking light into organic moving patches",
+        "chainlink_fence", "diamond mesh chain-link fence shadow projected crisply across the scene",
+        "louvre_slats", "angled architectural louvre slats slicing sunlight into narrow parallel bands",
+        "stained_glass", "colored stained-glass window pattern projecting jewel-toned ruby, sapphire and amber pools onto floor and figure",
+        "banister_rail", "spiral stair banister bars casting curving repetitive shadow rhythm across stairs and faces",
+        "hard_bars", "prison-bar hard shadow bars cutting vertically across background and subject",
+    ], k, "hard venetian-blind gobo shadow stripes slanting rhythmically across the subject and background wall")
+}
+
+priv fn pe_bank_palette(k: str) -> str {
+    pe_pick([
+        "teal_orange", "teal-and-orange complementary color palette pairing cool petrol-teal shadows and environments against warm amber-orange skin and highlights",
+        "red_green_complement", "red-and-green complementary color tension with deep crimson accents cutting against forest and emerald greens",
+        "mono_chrome_blue", "monochromatic cobalt and slate-blue color scheme with tonal blue layering from indigo shadow to ice-blue highlight",
+        "pastel_sorbet", "soft pastel sorbet palette of powder pink, mint green, butter yellow and pale cream under diffused light",
+        "earthy_ochre", "earthy ochre, burnt umber, raw sienna and olive-drab palette grounded in natural pigment tones",
+        "noir_monochrome", "strictly desaturated charcoal, ash grey and ink-black monochrome palette with pure silver-white highlights",
+        "neon_magenta_cyan", "cyberpunk neon palette of electric magenta, hot pink and cyan blue against ink-black wet darkness",
+        "wes_pastel_symmetry", "curated retro pastel palette of dusty pink, mustard yellow and powder blue in controlled chromatic harmony",
+        "desert_ochre_teal", "sun-bleached desert ochre and terracotta against deep mineral turquoise sky accents",
+        "crimson_charcoal", "austere charcoal-black and ash-grey scheme punctuated by a single saturated crimson focal accent",
+    ], k, "teal-and-orange complementary color palette pairing cool petrol-teal shadows and environments against warm amber-orange skin and highlights")
+}
+
+priv fn pe_bank_film_stock(k: str) -> str {
+    pe_pick([
+        "vision3_500t", "shot on Kodak Vision3 500T 5219 tungsten-balanced 35mm motion picture film, signature warm red-orange halation around highlights, fine creamy grain and rich shadow latitude",
+        "vision3_250d", "shot on Kodak Vision3 250D 5207 daylight-balanced 35mm film, warm golden skin tones, soft highlight roll-off and ultra-fine organic grain",
+        "vision3_50d", "shot on Kodak Vision3 50D 5203 daylight film, exceptionally fine grain structure, crisp micro-contrast and clean sunlit color rendition",
+        "double_x_5222", "shot on Kodak Eastman Double-X 5222 black-and-white negative 35mm film, classic silver-rich midtones, crisp blacks and tactile classic grain",
+        "ektachrome_e100", "shot on Kodak Ektachrome E100 color reversal slide film, vivid saturated jewel tones, crisp contrast, cool white point and fine detail",
+        "portra_400", "shot on Kodak Portra 400 color negative 35mm film, creamy pastel skin tones, warm gentle highlights and wide forgiving dynamic range",
+        "superia_400", "shot on Fujicolor Superia X-TRA 400 35mm film, signature Fuji cool-green shadow cast, punchy greens and lively consumer-film color",
+        "cinestill_800t", "shot on CineStill 800T tungsten 35mm film with dramatic red halation blooms around every practical light, warm shadow cast and cinematic night character",
+        "fuji_velvia_50", "shot on Fujifilm Velvia 50 35mm reversal film, hyper-saturated landscape greens and magentas, steep contrast and razor-sharp micro-detail",
+        "kodachrome_64", "shot on vintage Kodachrome 64 slide film with legendary deep rich reds, warm amber-yellow palette, high acutance and classic archival saturation",
+        "ilford_hp5", "shot on Ilford HP5 Plus 400 black-and-white 35mm film, pronounced organic grain, deep rich blacks and gritty documentary street contrast",
+        "provia_100f", "shot on Fujichrome Provia 100F professional reversal film, natural true-to-life color balance, clean whites and ultra-fine grain",
+    ], k, "shot on Kodak Vision3 500T 5219 tungsten-balanced 35mm motion picture film, signature warm red-orange halation around highlights, fine creamy grain and rich shadow latitude")
+}
+
+priv fn pe_t(out_s: str, neg_s: str) -> PeTransformOut {
+    PeTransformOut { out: out_s.clone(), neg: neg_s.clone() }
+}
+
+priv fn pe_neg_builder_text(p: PeParams) -> str {
+    let parts: Vec<str> = Vec.new()
+    if p.neg_anatomy { parts.push("bad anatomy, deformed hands, malformed fingers, extra fingers, missing fingers, fused fingers, mutated limbs, poorly drawn hands, extra arms") }
+    if p.neg_text_watermark { parts.push("text, watermark, logo, signature, subtitles, captions, title card, frame border") }
+    if p.neg_cartoon_cgi { parts.push("cartoon, anime illustration, 3d cgi render, video game graphics, plastic waxy skin, airbrushed doll face, oversmoothed") }
+    if p.neg_extra_people { parts.push("extra people, background crowd, strangers, duplicate person, cloned figure") }
+    if p.neg_overexposed { parts.push("overexposed, blown-out highlights, clipped white sky, washed-out contrast") }
+    if p.neg_unwanted_blur { parts.push("motion blur, blurry subject, out of focus, camera shake") }
+    if !p.neg_custom.trim().is_empty() { parts.push(p.neg_custom.clone()) }
+    pe_dedupe_neg_phrases(std.text.join(parts, ", "))
+}
+
+priv fn pe_flux_prose(in_text: str, drop_weights: bool, flow_style: str) -> str {
+    let s0 = if drop_weights { pe_strip_weight_parens(in_text) } else { in_text.trim().clone() }
+    let v_clauses: Vec<str> = Vec.new()
+    for cl in s0.split(",") {
+        let t = cl.trim().replace("  ", " ")
+        if t.is_empty() { continue }
+        let words = pe_words(t)
+        let uniq: Vec<str> = Vec.new()
+        for w in words {
+            let wl = core.low(w)
+            let already = false
+            for u in uniq { if core.low(u) == wl { already = true } }
+            if !already || wl.len() < 4 { uniq.push(w.clone()) }
+        }
+        let cleaned = std.text.join(uniq, " ").trim()
+        if cleaned.len() > 0 && !pe_join_uniq(v_clauses.clone(), "||").contains(cleaned.clone()) {
+            v_clauses.push(cleaned.clone())
+        }
+    }
+    if flow_style == "tags_prose" { return pe_join_uniq(v_clauses, ", ") }
+    let sentences: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < v_clauses.len() {
+        let g1 = if i < v_clauses.len() { v_clauses[i].clone() } else { "" }
+        let g2 = if i + 1 < v_clauses.len() { v_clauses[i + 1].clone() } else { "" }
+        let g3 = if i + 2 < v_clauses.len() { v_clauses[i + 2].clone() } else { "" }
+        let chunk = if !g3.is_empty() {
+            "${g1}, ${g2} and ${g3}"
+        } else if !g2.is_empty() {
+            "${g1} with ${g2}"
+        } else {
+            g1
+        }
+        sentences.push(pe_sentence(chunk))
+        i += 3
+    }
+    std.text.join(sentences, " ")
+}
+
+priv fn pe_ai_writer_local(p: PeParams, in_text: str, ctx: PeEvalContext) -> str {
+    let target_m = if p.ai_target_model == "auto" { ctx.target_model.clone() } else { p.ai_target_model.clone() }
+    let base = in_text.trim()
+    let polish = pe_pick([
+        "faithful", "Faithful natural-light cinematography, clear subject focus and honest photographic detail",
+        "cinematic", "Cinematic composition with directional motivated lighting, natural filmic contrast, tactile material texture and atmospheric depth",
+        "detailed", "Highly specific surface micro-textures, layered foreground and background depth, nuanced light falloff, refined color harmony and crisp optical detail",
+        "concise", "Clean focused visual description",
+    ], p.ai_mode, "Cinematic composition with directional motivated lighting, natural filmic contrast and tactile material texture")
+    let v_out = if p.ai_mode == "faithful" { base } else { pe_append_phrase(base, polish, ", ") }
+    if core.low(target_m).contains("flux") || core.low(target_m).contains("sd3") {
+        v_out = pe_flux_prose(v_out, true, "prose_paragraph")
+    } else if core.low(target_m).contains("tag") || core.low(target_m).contains("sd15") || core.low(target_m).contains("sdxl_tag") {
+        v_out = "${v_out}, cinematic film still, detailed lighting, sharp focus"
+    }
+    if p.ai_target_words > 0 { v_out = pe_first_words(v_out, p.ai_target_words + 10) }
+    pe_preserve_ref_tokens(v_out, in_text)
+}
+
+priv fn pe_variant_for(p: PeParams, in_text: str, ctx: PeEvalContext, idx: i64) -> str {
+    let light_bank: Vec<str> = ["soft golden-hour rim light with warm haze", "hard cool moonlight through venetian blinds", "moody Rembrandt chiaroscuro under a single practical lamp", "overcast diffused Nordic daylight with pale slate tones", "neon cyan-and-magenta night reflections"].to_vec()
+    let ang_bank: Vec<str> = ["low-angle 35mm composition", "intimate eye-level 85mm close framing", "high-angle wide 24mm establishing view", "off-center over-the-shoulder framing", "symmetrical centered 50mm composition"].to_vec()
+    let pal_bank: Vec<str> = ["muted teal and warm amber palette", "desaturated steel-grey and crimson accent palette", "warm sepia and olive filmic palette", "deep indigo and tungsten-gold contrast", "earthy ochre and slate-blue harmony"].to_vec()
+    let m0 = (idx - 1) % 5
+    let m1 = (idx * 2 + 1) % 5
+    let m2 = (idx * 3 + 2) % 5
+    let dir = p.variant_direction
+    let extra = if dir == "lighting_mood" {
+        light_bank[m0.to_u64()].clone()
+    } else if dir == "camera_composition" {
+        ang_bank[m1.to_u64()].clone()
+    } else if dir == "color_palette" {
+        pal_bank[m2.to_u64()].clone()
+    } else if dir == "lens_and_distance" {
+        "${ang_bank[m0.to_u64()]}, ${pal_bank[m1.to_u64()]}"
+    } else {
+        "${light_bank[m1.to_u64()]}, ${ang_bank[m2.to_u64()]}"
+    }
+    let core_s = if in_text.trim().is_empty() { ctx.shot_subject.clone() } else { in_text.trim().clone() }
+    pe_preserve_ref_tokens("${core_s}, ${extra}", in_text)
+}
+
+priv fn pe_transform_a(subtype: str, p: PeParams, in_text: str, ctx: PeEvalContext) -> PeTransformOut {
+    if subtype == "prompt_builder" {
+        let order = pe_csv(p.block_order)
+        let v_blocks: Vec<str> = Vec.new()
+        for slot in order {
+            let val = if slot == "subject" { p.b_subject.clone() } else if slot == "action" { p.b_action.clone() } else if slot == "env" { p.b_env.clone() } else if slot == "camera" { p.b_camera.clone() } else if slot == "lighting" { p.b_lighting.clone() } else if slot == "mood" { p.b_mood.clone() } else if slot == "style" { p.b_style.clone() } else { "" }
+            if !val.trim().is_empty() { v_blocks.push(val.trim().clone()) }
+        }
+        let v_all = v_blocks
+        if v_all.len() == 0 { return pe_t(in_text, ctx.in_neg) }
+        let v_built = std.text.join(v_all, ", ")
+        if !in_text.trim().is_empty() && !core.low(v_built).contains(core.low(in_text.trim())) {
+            v_built = "${v_built}, ${in_text.trim()}"
+        }
+        return pe_t(v_built, ctx.in_neg)
+    }
+    if subtype == "prompt_source" {
+        let src = if !p.source_text.trim().is_empty() { p.source_text.trim() } else { in_text.trim() }
+        if p.note_style == "tags" {
+            return pe_t(pe_dedupe_neg_phrases(src.replace("\n", ", ").replace(".", ",")), ctx.in_neg)
+        }
+        if p.note_style == "prose" {
+            let lines: Vec<str> = Vec.new()
+            for l in src.lines() {
+                let t = l.trim()
+                if !t.is_empty() { lines.push(pe_sentence(t)) }
+            }
+            let joined = std.text.join(lines, " ")
+            return pe_t(joined, ctx.in_neg)
+        }
+        return pe_t(src.replace("\n", ", "), ctx.in_neg)
+    }
+    if subtype == "prompt_merge" {
+        let src_texts: Vec<str> = Vec.new()
+        for s in ctx.sources {
+            if s.text.trim().len() > 0 { src_texts.push(s.text.trim().clone()) }
+        }
+        let sep = if p.merge_sep.is_empty() { ", " } else { p.merge_sep.clone() }
+        let merged = if src_texts.len() > 0 {
+            if p.merge_mode == "prose" || p.merge_mode == "space" {
+                pe_join_uniq(src_texts, ". ")
+            } else if p.merge_mode == "newline" || sep == "\n" {
+                pe_join_uniq(src_texts, "\n")
+            } else if p.dedupe {
+                pe_join_uniq(src_texts, sep)
+            } else {
+                std.text.join(src_texts, sep)
+            }
+        } else {
+            in_text.trim().clone()
+        }
+        if p.dedupe && sep == ", " { merged = pe_dedupe_neg_phrases(merged) }
+        if merged.is_empty() { merged = in_text.trim().clone() }
+        return pe_t(merged, ctx.in_neg)
+    }
+    if subtype == "prompt_clean" {
+        let stops = pe_csv(p.custom_stopwords)
+        let fillers: Vec<str> = if p.remove_filler { ["very", "really", "just", "quite", "somewhat", "kind of", "sort of"].to_vec() } else { Vec.new() }
+        let kept: Vec<str> = Vec.new()
+        for cl in pe_csv(in_text) {
+            let v_c = cl.clone()
+            for st in stops { v_c = v_c.replace(st.clone(), "") }
+            for fw in fillers { v_c = v_c.replace(" ${fw} ", " ") }
+            v_c = pe_trim_commas(v_c)
+            let v_c2 = v_c.trim()
+            if v_c2.len() == 0 { continue }
+            let v_drop = false
+            if p.dedupe_level != "none" {
+                for k in kept {
+                    if core.low(k) == core.low(v_c2) { v_drop = true }
+                    if p.dedupe_level == "aggressive" && (core.low(k).contains(core.low(v_c2)) || core.low(v_c2).contains(core.low(k))) { v_drop = true }
+                }
+            }
+            if !v_drop { kept.push(v_c2.clone()) }
+        }
+        let v_res = std.text.join(kept, ", ")
+        if v_res.trim().is_empty() { v_res = in_text.trim() }
+        if p.max_words_clean > 0 { v_res = pe_first_words(v_res, p.max_words_clean) }
+        return pe_t(v_res, ctx.in_neg)
+    }
+    if subtype == "section_reorder" {
+        return pe_t(std.text.join(pe_section_buckets(in_text, "all", p.section_order, true), ", "), ctx.in_neg)
+    }
+    if subtype == "section_extract" {
+        let found = pe_section_buckets(in_text, p.extract_slot, p.section_order, false)
+        if found.len() == 0 {
+            let r = pe_t(in_text, ctx.in_neg)
+            r.warnings.push("No '${p.extract_slot}' clauses matched — kept input unchanged")
+            return r
+        }
+        return pe_t(std.text.join(found, ", "), ctx.in_neg)
+    }
+    if subtype == "prompt_switch" {
+        if ctx.sources.len() == 0 { return pe_t(in_text, ctx.in_neg) }
+        let v_idx: u64 = 0
+        let v_found = false
+        if !p.active_src.is_empty() {
+            for i in 0..ctx.sources.len() {
+                if ctx.sources[i].node_id == p.active_src {
+                    v_idx = i
+                    v_found = true
+                }
+            }
+        }
+        if !v_found {
+            let b1: u64 = if p.active_branch < 1 { 1 } else { p.active_branch.to_u64() }
+            let max_i = ctx.sources.len() - 1
+            v_idx = if b1 - 1 > max_i { max_i } else { b1 - 1 }
+        }
+        let chosen = ctx.sources[v_idx].clone()
+        return pe_t(chosen.text, chosen.neg)
+    }
+    if subtype == "prefix_suffix" {
+        let sep = if p.glue_sep.is_empty() { ", " } else { p.glue_sep.clone() }
+        let parts: Vec<str> = Vec.new()
+        if !p.prefix_text.trim().is_empty() { parts.push(p.prefix_text.trim().clone()) }
+        if !in_text.trim().is_empty() { parts.push(in_text.trim().clone()) }
+        if !p.suffix_text.trim().is_empty() { parts.push(p.suffix_text.trim().clone()) }
+        return pe_t(std.text.join(parts, sep), ctx.in_neg)
+    }
+    if subtype == "length_targeter" {
+        let target = if p.target_words < 8 { 80 } else { p.target_words }
+        let cur_w = pe_word_count(in_text)
+        if p.trim_mode == "hard_trim" { return pe_t(pe_first_words(in_text, target), ctx.in_neg) }
+        if cur_w > target {
+            let kept = pe_section_buckets(in_text, "all", "subject,action,camera,lighting,env,style", true)
+            let picked: Vec<str> = Vec.new()
+            let v_cur_wc: i64 = 0
+            for cl in kept {
+                let wcl = pe_word_count(cl)
+                if v_cur_wc + wcl <= target || v_cur_wc == 0 { picked.push(cl.clone())
+                    v_cur_wc += wcl }
+            }
+            let joined = std.text.join(picked, ", ")
+            if v_cur_wc > target { joined = pe_first_words(joined, target) }
+            return pe_t(joined, ctx.in_neg)
+        }
+        if cur_w < target {
+            let extras: Vec<str> = ["soft directional light falloff across textured surfaces", "natural atmospheric depth between planes", "subtle filmic color gradation in midtones and shadows", "delicate optical micro-contrast", "coherent spatial perspective and grounded scale"].to_vec()
+            let out_s = in_text.trim()
+            for e in extras {
+                if pe_word_count(out_s) >= target { break }
+                out_s = pe_append_phrase(out_s, e, ", ")
+            }
+            return pe_t(out_s, ctx.in_neg)
+        }
+        return pe_t(in_text, ctx.in_neg)
+    }
+    if subtype == "camera_director" {
+        let use_shot = p.sync_shot && (ctx.shot_focal_mm > 0 || !ctx.shot_size.is_empty())
+        let sz_txt = if use_shot && !ctx.shot_size.is_empty() { "${ctx.shot_size} framing" } else { pe_bank_shot_size(p.size_preset) }
+        let an_txt = if use_shot && !ctx.shot_angle.is_empty() { "${ctx.shot_angle} angle" } else { pe_bank_angle(p.angle_preset) }
+        let mm = if use_shot && ctx.shot_focal_mm > 0 { ctx.shot_focal_mm } else { p.lens_mm }
+        let lt = pe_pick([
+            "spherical_prime", "clean spherical prime optics",
+            "anamorphic", "anamorphic cinema optics with oval bokeh highlights and subtle horizontal flares",
+            "vintage_cine", "vintage cinema prime glass with warm edge roll-off and gentle halation",
+            "macro_optics", "flat-field macro optics with crisp micro-detail resolution",
+            "tilt_shift", "tilt-shift perspective-control optics with selective plane of focus",
+        ], p.lens_optics, "optically clean prime lens")
+        let cam_parts: Vec<str> = [sz_txt, an_txt, "${mm}mm ${lt} lens" ].to_vec()
+        let v_s = pe_join_uniq(cam_parts, ", ")
+        if !p.custom_size_note.trim().is_empty() { v_s = pe_append_phrase(v_s, p.custom_size_note, ", ") }
+        return pe_t(pe_append_phrase(in_text, v_s, ", "), ctx.in_neg)
+    }
+    if subtype == "shot_size" {
+        let sz = pe_bank_shot_size(p.shot_size)
+        let out_s = if !p.custom_size_note.trim().is_empty() { pe_append_phrase(in_text, "${sz}, ${p.custom_size_note}", ", ") } else { pe_append_phrase(in_text, sz, ", ") }
+        return pe_t(out_s, ctx.in_neg)
+    }
+    if subtype == "camera_angle" {
+        let a = pe_bank_angle(p.angle_preset)
+        if p.angle_preset == "dutch_tilt" && p.tilt_deg != 0 { a = "${a} at ${p.tilt_deg} degrees roll" }
+        return pe_t(pe_append_phrase(in_text, a, ", "), ctx.in_neg)
+    }
+    if subtype == "focal_lens" {
+        let mm = if p.lens_mm > 0 { p.lens_mm } else { p.focal_mm }
+        let lt = pe_pick([
+            "spherical_prime", "clean spherical prime optics",
+            "spherical", "clean spherical prime optics",
+            "anamorphic", "anamorphic optics with 2x horizontal squeeze, oval bokeh highlights and horizontal blue lens flares",
+            "vintage", "vintage uncoated cinema glass with gentle veiling flare, warm edge softness and classic contrast roll-off",
+            "macro", "flat-field macro lens rendering with edge-to-edge microscopic sharpness",
+            "tilt_shift", "tilt-shift perspective-control lens optics",
+        ], p.lens_optics, "clean spherical prime optics")
+        let f = if p.aperture_f.trim().is_empty() { "" } else { " shot at f/${p.aperture_f}" }
+        return pe_t(pe_append_phrase(in_text, "${pe_bank_focal(mm)}${f}, ${lt}", ", "), ctx.in_neg)
+    }
+    if subtype == "depth_of_field" {
+        let d = pe_pick([
+            "shallow", "shallow depth of field at f/${p.dof_fstop}, subject tack-sharp while background dissolves into creamy circular bokeh",
+            "deep", "deep focus at f/11 with sharp detail from near foreground through background horizon",
+            "tilt_shift_plane", "selective tilt-shift plane of focus with narrow band of sharpness across subject plane",
+            "rack_focus_hint", "precise critical focus locked on the nearest eye with rapid optical falloff behind the plane",
+            "bokeh_cream", "ultra-creamy specular bokeh balls with smooth aperture discs and zero onion-ring rings",
+        ], p.dof_mode, "shallow depth of field at f/${p.dof_fstop}, subject separation with creamy bokeh")
+        return pe_t(pe_append_phrase(in_text, d, ", "), ctx.in_neg)
+    }
+    if subtype == "composition_grid" {
+        let c = pe_pick([
+            "rule_of_thirds", "rule-of-thirds composition placing the primary subject along the left or right vertical third intersection",
+            "golden_ratio", "golden-ratio phi-grid composition with spiral eye flow guiding gaze naturally toward the focal point",
+            "center_symmetry", "precise centered symmetry with balanced architectural axes on either side of the subject",
+            "leading_lines", "strong diagonal leading lines in environment converging directly toward the subject's eye line",
+            "frame_within_frame", "frame-within-a-frame composition using doorways, windows or arches to isolate the subject",
+            "diagonal_dynamic", "dynamic diagonal composition slicing frame corners with energetic visual tension",
+            "negative_space", "generous negative space occupying two-thirds of the frame, emphasizing isolation and scale",
+            "triangular_blocking", "classical triangular composition anchoring multiple forms into a stable pyramid",
+        ], p.comp_rule, "rule-of-thirds composition placing the primary subject at an intersecting third line")
+        return pe_t(pe_append_phrase(in_text, c, ", "), ctx.in_neg)
+    }
+    if subtype == "foreground_depth" {
+        let fg = pe_pick([
+            "doorway_edge", "out-of-focus doorway edge framing the near foreground",
+            "foliage_leaves", "soft blurred foreground leaves and branches creating natural depth curtain",
+            "window_rain_glass", "foreground window glass with beaded raindrops slightly soft in front of the subject",
+            "silhouette_shoulder", "dark blurred shoulder silhouette in immediate foreground creating voyeuristic depth",
+            "practical_prop", "defocused foreground table prop catching specular highlight",
+            "none", "clean unobstructed near plane",
+        ], p.fg_occluder, "out-of-focus foreground edge framing the shot")
+        let bg = pe_pick([
+            "atmospheric", "background layers separated by atmospheric haze and progressively cooler contrast",
+            "bokeh_blur", "deep background blur separating sharp subject plane cleanly from far bokeh",
+            "light_pool_separation", "a pool of background light behind the subject creating luminous separation halo",
+            "tonal_contrast", "tonal value separation between midground subject and darker or brighter far plane",
+        ], p.bg_separation, "background layers separated by atmospheric haze")
+        let fg_part = if p.fg_occluder == "none" { "" } else { fg }
+        return pe_t(pe_append_phrase(in_text, pe_join_nonempty([fg_part, bg].to_vec(), ", "), ", "), ctx.in_neg)
+    }
+    if subtype == "camera_move" {
+        let mv = pe_pick([
+            "slow_dolly_in", "slow dolly-in camera energy moving steadily toward the subject's emotional center",
+            "lateral_track", "lateral tracking camera movement paralleling the subject with parallax background slide",
+            "crane_descend", "crane descending movement dropping gracefully from high establishing vantage down to eye level",
+            "crane_up", "crane ascending camera move rising above the scene to reveal wider context",
+            "orbit_arc", "smooth orbital arc camera circling around the subject revealing three-dimensional form",
+            "handheld_push", "organic handheld camera push with subtle micro-shake and breathing operator weight",
+            "static_locked", "locked-off static camera on a solid tripod with zero drift",
+            "whip_pan", "whip-pan directional motion streak connecting subject to off-screen space",
+            "zoom_burst", "sudden snap zoom perspective punch",
+        ], p.move_kind, "slow dolly-in camera movement")
+        let spd_lbl = p.move_speed.replace("_", " ")
+        return pe_t(pe_append_phrase(in_text, "${mv} at ${spd_lbl} pace", ", "), ctx.in_neg)
+    }
+    if subtype == "pov_perspective" {
+        let pv = pe_pick([
+            "first_person", "first-person POV viewpoint directly from the character's eyes, hands entering bottom of frame naturally",
+            "over_shoulder_pov", "subjective over-the-shoulder POV looking past the protagonist's shoulder toward the scene",
+            "third_person_observer", "detached third-person observational camera perspective, naturalistic observer distance", // fix below
+            "dutch_subjective", "subjective unsteady POV with canted disoriented perspective and heightened sensory tension",
+            "fisheye_subjective", "curved fisheye subjective POV with hemispherical barrel perspective",
+            "body_cam", "body-worn camera perspective with chest-height wide-angle view and natural body bob",
+            "aerial_drone", "high aerial drone perspective looking down across layered landscape geometry",
+            "security_cam", "high corner-mounted surveillance camera wide-angle perspective with deep flat focus",
+        ], p.pov_kind, "first-person subjective perspective")
+        return pe_t(pe_append_phrase(in_text, pv, ", "), ctx.in_neg)
+    }
+    if subtype == "lighting_director" {
+        let use_shot = p.sync_light_shot && !ctx.shot_key_dir.is_empty()
+        let kp = if use_shot { "${ctx.shot_key_dir} key direction" } else { pe_bank_key_pattern(p.key_pattern) }
+        let cr = pe_bank_contrast_ratio(p.light_ratio)
+        let td = pe_bank_tod(p.tod_preset)
+        let hz_txt = if p.atmos_haze == "clear_dry_air" { "" } else if p.atmos_haze == "heavy_haze" { "dense atmospheric haze making every light beam visibly volumetric" } else if p.atmos_haze == "moderate" { "medium atmospheric haze catching rim and backlight glow" } else { "subtle atmospheric haze softening highlight bloom" }
+        let parts: Vec<str> = Vec.new()
+        parts.push(kp)
+        parts.push(cr)
+        parts.push(td)
+        if !hz_txt.is_empty() { parts.push(hz_txt) }
+        return pe_t(pe_append_phrase(in_text, std.text.join(parts, ", "), ", "), ctx.in_neg)
+    }
+    if subtype == "light_pattern" {
+        return pe_t(pe_append_phrase(in_text, pe_bank_key_pattern(p.key_pat), ", "), ctx.in_neg)
+    }
+    if subtype == "contrast_ratio" {
+        let sd = pe_pick([
+            "retain_shadow_detail", "with nuanced shadow detail retained above noise floor",
+            "crushed_blacks", "with deep crushed inky blacks and dense shadow toe",
+            "lifted_milky_blacks", "with lifted matte blacks giving a soft faded filmic toe",
+        ], p.shadow_detail, "with nuanced shadow detail retained above noise floor")
+        return pe_t(pe_append_phrase(in_text, "${pe_bank_contrast_ratio(p.contrast_ratio)} ${sd}", ", "), ctx.in_neg)
+    }
+    if subtype == "time_of_day" {
+        return pe_t(pe_append_phrase(in_text, pe_bank_tod(p.tod_kind), ", "), ctx.in_neg)
+    }
+    if subtype == "practical_lights" {
+        if p.practical_kind == "none" { return pe_t(in_text, ctx.in_neg) }
+        let pr = pe_bank_practical(p.practical_kind)
+        let mix = pe_pick([
+            "dominant", "serving as the dominant key light source",
+            "balanced", "balanced alongside soft ambient fill",
+            "accent_only", "acting as a local accent pool while overall exposure stays subtle",
+        ], p.practical_mix, "motivated practical light source")
+        return pe_t(pe_append_phrase(in_text, "${pr} ${mix}", ", "), ctx.in_neg)
+    }
+    if subtype == "volumetric_light" {
+        let vk = pe_pick([
+            "dust_god_rays", "volumetric god rays of warm sunlight slicing through suspended dust motes",
+            "fog_beams", "piercing volumetric light shafts cutting through thick low-lying fog",
+            "smoke_shafts", "cinematic volumetric light cones visible in drifting stage smoke",
+            "steam_backlight", "backlit steam plumes glowing as translucent volumetric clouds",
+            "rain_mist_glow", "luminous halo glow of light beams scattering through fine rain mist",
+        ], p.volumetric_kind, "volumetric light shafts cutting through atmospheric haze")
+        let dens = if p.volumetric_density >= 70 { "pronounced dense" } else if p.volumetric_density >= 35 { "clearly visible" } else { "delicate faint" }
+        return pe_t(pe_append_phrase(in_text, "${dens} ${vk}", ", "), ctx.in_neg)
+    }
+    if subtype == "weather_physics" {
+        let w = pe_bank_weather(p.weather_kind)
+        let wet = if p.wet_intensity >= 65 { "surfaces thoroughly drenched with mirror-like puddles and slick specular reflections" } else if p.wet_intensity >= 30 { "damp ground with patchy wet specular sheen and darkened porous textures" } else { "dry matte ground surfaces with minimal moisture" }
+        return pe_t(pe_append_phrase(in_text, "${w}, ${wet}", ", "), ctx.in_neg)
+    }
+    if subtype == "gobo_shadows" {
+        return pe_t(pe_append_phrase(in_text, pe_bank_gobo(p.gobo_kind), ", "), ctx.in_neg)
+    }
+    if subtype == "color_temp" {
+        let ct = pe_pick([
+            "warm_interior_cool_window", "warm 3200K tungsten interior light contrasted against cool 6500K blue window daylight spill",
+            "cool_ambient_warm_practical", "cool 6500K steel-blue ambient fill balanced against warm 2700K tungsten practical pools",
+            "tungsten_pure_3200k", "pure warm 3200K tungsten color temperature throughout with amber-tinted highlights",
+            "daylight_5600k", "clean neutral 5600K daylight color temperature with crisp white balance",
+            "mixed_fluorescent_sodium", "mixed greenish 4100K fluorescent overheads clashing with warm orange 2100K sodium practicals",
+            "teal_shadow_warm_skin", "cool teal-cyan ambient shadow temperature with skin highlights held in warm 4300K neutral-gold range",
+        ], p.temp_mix, "warm 3200K tungsten interior light contrasted against cool 6500K window daylight")
+        return pe_t(pe_append_phrase(in_text, ct, ", "), ctx.in_neg)
+    }
+    pe_t(in_text, ctx.in_neg)
+}
+
+priv fn pe_transform_b(subtype: str, p: PeParams, in_text: str, ctx: PeEvalContext) -> PeTransformOut {
+    if subtype == "color_palette" {
+        let base = if p.palette_preset == "custom" && !p.palette_custom.trim().is_empty() { p.palette_custom.trim().clone() } else { pe_bank_palette(p.palette_preset) }
+        let out_s = if !p.palette_custom.trim().is_empty() && p.palette_preset != "custom" { pe_append_phrase(base, p.palette_custom, ", ") } else { base }
+        return pe_t(pe_append_phrase(in_text, out_s, ", "), ctx.in_neg)
+    }
+    if subtype == "mono_toned" {
+        let m = pe_pick([
+            "silver_gelatin", "black-and-white silver gelatin photographic print, rich neutral tonal scale from velvety blacks to luminous paper whites, crisp silver micro-contrast",
+            "warm_sepia", "warm selenium-sepia toned monochrome print with brown-amber shadows and creamy antique highlights",
+            "selenium_split_tone", "selenium split-toned monochrome with cool plum-purple blacks and warm ivory midtones",
+            "cyanotype_blue", "Prussian-blue cyanotype monochrome print with deep indigo shadows and pale cyan-white highlights",
+            "platinum_palladium", "matte platinum-palladium contact print with long delicate tonal scale, soft warm-grey blacks and exceptional shadow gradation",
+            "duotone_ink", "refined two-ink duotone print in deep slate and warm grey inks with crisp graphic midtone separation",
+        ], p.mono_kind, "black-and-white silver gelatin photographic print with rich tonal scale")
+        return pe_t(pe_append_phrase(in_text, m, ", "), ctx.in_neg)
+    }
+    if subtype == "film_stock" {
+        return pe_t(pe_append_phrase(in_text, pe_bank_film_stock(p.stock_kind), ", "), ctx.in_neg)
+    }
+    if subtype == "grain_halation" {
+        let g = if p.grain_amount >= 75 { "pronounced coarse organic silver-halide film grain across midtones and shadows" } else if p.grain_amount >= 45 { "medium visible organic 35mm film grain texture with natural clumping" } else if p.grain_amount >= 15 { "fine subtle organic film grain, clean but unmistakably analog" } else { "ultra-clean low-grain fine film emulsion texture" }
+        let h = pe_pick([
+            "none", "clean highlight rendering without optical halation",
+            "subtle", "subtle warm red-orange halation fringe around intense specular highlights and practical bulbs",
+            "medium", "distinct warm amber-red halation bloom hugging bright highlights and window edges",
+            "heavy", "pronounced glowing red-orange halation halo spreading softly from streetlights and hot highlights",
+        ], p.halation_level, "subtle warm halation around highlights")
+        return pe_t(pe_append_phrase(in_text, "${g}, ${h}", ", "), ctx.in_neg)
+    }
+    if subtype == "tone_curve" {
+        let c = pe_pick([
+            "filmic_roll", "smooth filmic S-curve with gentle highlight shoulder roll-off preserving cloud detail and soft toe shadow lift",
+            "s_log_flat", "flat log-curve tonal response with low contrast wide dynamic latitude, muted midtones and smooth gradation",
+            "crushed_matte", "matte crushed-blacks curve with dense deep shadow points and firm midtone contrast",
+            "hard_s_curve", "steep high-contrast S-curve with punchy blacks and bright crisp specular peaks",
+            "lifted_faded", "lifted faded black point with milky charcoal shadows and soft pastel highlight shoulder",
+            "hdr_glow", "extended highlight dynamic range with luminous unclipped highlights and clean deep shadows",
+            "bleach_curve", "silver-retention bleach-bypass curve with steep metallic midtone contrast and desaturated deep blacks",
+        ], p.curve_kind, "smooth filmic S-curve with gentle highlight roll-off")
+        return pe_t(pe_append_phrase(in_text, c, ", "), ctx.in_neg)
+    }
+    if subtype == "skin_tone" {
+        let sm = pe_pick([
+            "natural_texture", "natural realistic skin tone with authentic warm-cool blood-flow undertone variation",
+            "porcelain_smooth", "luminous refined skin tone with smooth porcelain-like surface sheen and gentle subsurface glow",
+            "sunburnt_warm", "sun-warmed bronzed skin tone with warm red-gold cheek and nose flush",
+            "cool_pallid", "cool pale skin tone with subtle bluish subsurface undertones and desaturated lip color",
+            "deep_rich_melanin", "rich deep melanin skin tones with luminous warm specular highlights and deep copper undertones",
+            "freckled_detailed", "sun-dappled freckled skin tone with visible individual melanin spots across nose bridge and cheeks",
+        ], p.skin_mode, "natural realistic skin tone with authentic undertone variation")
+        let extra: Vec<str> = Vec.new()
+        if p.show_pores { extra.push("visible fine skin pores and authentic dermal micro-texture") }
+        if p.anti_waxy { extra.push("natural matte skin finish with real subsurface scattering, never waxy or airbrushed") }
+        let all_s = pe_join_nonempty([sm, std.text.join(extra, ", ")].to_vec(), ", ")
+        return pe_t(pe_append_phrase(in_text, all_s, ", "), ctx.in_neg)
+    }
+    if subtype == "color_script" {
+        let parts: Vec<str> = Vec.new()
+        parts.push("restricted three-color script palette")
+        parts.push("70% dominant ${p.dominant_col}")
+        parts.push("25% secondary ${p.secondary_col}")
+        if !p.accent_hex.trim().is_empty() { parts.push("5% accent ${p.accent_col} (${p.accent_hex})") } else { parts.push("5% accent ${p.accent_col}") }
+        return pe_t(pe_append_phrase(in_text, std.text.join(parts, ": "), ", "), ctx.in_neg)
+    }
+    if subtype == "saturation_pop" {
+        let s = pe_pick([
+            "muted_realism", "muted naturalistic saturation with restrained earth-tone chroma and soft color contrast",
+            "vibrant_cinema", "rich vibrant cinematic color saturation with clean saturated primaries and deep color separation",
+            "pop_accent_only", "selectively desaturated background palette making ${p.accent_color_target} accent color pop vividly at focal point",
+            "desaturated_cold", "low-saturation cold desaturated grade with chalky pastel neutrals",
+            "hyper_saturated", "bold hyper-saturated chroma with intense dye-density punch",
+        ], p.sat_mode, "muted naturalistic saturation")
+        return pe_t(pe_append_phrase(in_text, s, ", "), ctx.in_neg)
+    }
+    if subtype == "print_process" {
+        let pr = pe_pick([
+            "kodak_2383", "Kodak Vision 2383 cinema print film emulation with rich saturated blacks, warm skin neutrality, snappy midtone contrast and classic dye-density color",
+            "kodak_2393", "Kodak 2393 high-contrast print stock emulation with punchy saturated color, deep inky blacks and bright clean whites",
+            "fuji_3513", "Fuji 3513DI print film emulation with cool green-tinted shadows, crisp cyan-blue midtones and smooth highlight roll-off",
+            "technicolor_imbibition", "three-strip Technicolor dye-imbibition print look with candy-rich primary saturation, dense velvet blacks and luminous clear highlights",
+            "bleach_bypass_enr", "ENR silver-retention bleach-bypass print process with gritty metallic contrast, muted desaturated color and heavy black density",
+            "cross_process_e6_c41", "cross-processed E6 slide film in C41 chemistry with twisted lime-yellow highlights, magenta shadows and unpredictable high contrast",
+            "lomo_toy_print", "vintage toy-camera photographic print look with saturated vignette corners, warm cast and organic edge softness",
+        ], p.print_kind, "Kodak 2383 cinema print film emulation")
+        return pe_t(pe_append_phrase(in_text, pr, ", "), ctx.in_neg)
+    }
+    if subtype == "character_bridge" {
+        let v_out = in_text.trim().clone()
+        let canons: Vec<str> = Vec.new()
+        for c in ctx.character_canons {
+            if c.trim().len() > 0 && !core.low(v_out).contains(core.low(c.trim())) { canons.push(c.trim().clone()) }
+        }
+        let canon_join = std.text.join(canons, "; ")
+        if !canon_join.is_empty() { v_out = pe_append_phrase(v_out, canon_join, ", ") }
+        if p.include_costume && ctx.costume_texts.len() > 0 {
+            let cst = pe_join_uniq(ctx.costume_texts, ", ")
+            if !cst.is_empty() { v_out = pe_append_phrase(v_out, "wardrobe: ${cst}", ", ") }
+        }
+        if p.include_material_detail {
+            v_out = pe_append_phrase(v_out, "authentic garment weave, seam stitching, collar and cuff material texture true to character reference", ", ")
+        }
+        if p.preserve_canon_clause {
+            v_out = pe_append_phrase(v_out, "preserve exact canonical facial identity, hairstyle and signature outfit of each character without alteration", ", ")
+        }
+        if v_out.trim().is_empty() { v_out = in_text.trim() }
+        return pe_t(v_out, ctx.in_neg)
+    }
+    if subtype == "micro_expression" {
+        let ex = pe_pick([
+            "jaw_tension", "subtle masseter jaw tension and clenched lower lip, barely perceptible nostril flare betraying suppressed stress",
+            "quiet_suppressed_grief", "glistening lower eyelid rim on the verge of tears, slight inner brow pull and tightly pressed trembling mouth corner",
+            "wary_suspicion", "slightly narrowed upper eyelids, asymmetric brow micro-raise and guarded chin tuck",
+            "softened_relief", "released forehead tension, gentle lower-eyelid softening and barely lifted lip corners in quiet relief",
+            "controlled_fury", "cold narrowed gaze, flared nostrils held under tight breath control and firm unsmiling lip line",
+            "flicker_of_doubt", "micro-furrow between brows, fleeting downward eye dart and hesitant parted lips",
+            "restrained_smile", "small closed-lip Duchenne smile with subtle cheek elevation and crinkled outer eye corners, never exaggerated",
+            "exhausted_numbness", "heavy upper eyelids at half-mast, slackened facial muscles and distant unfocused micro-gaze",
+            "startled_realization", "sudden slight eye widening with raised inner brows and sharp soft intake of breath parting the lips",
+        ], p.expr_beat, "subtle authentic facial muscle micro-expression")
+        let gd = pe_pick([
+            "off_camera_left", "gaze directed slightly off-camera to screen-left, listening intently to someone unseen",
+            "direct_lens", "direct piercing eye contact straight into the camera lens",
+            "downcast_eyes", "downcast gaze with upper eyelids lowered in inward thought",
+            "past_shoulder", "distant gaze looking just past the listener's shoulder",
+            "eye_contact_subject", "locked intimate eye contact with the person directly across from them",
+            "distant_thousand_yard", "vacant thousand-yard stare fixed on a far unseen point",
+        ], p.gaze_dir, "natural candid gaze direction")
+        return pe_t(pe_append_phrase(in_text, "${ex}, ${gd}", ", "), ctx.in_neg)
+    }
+    if subtype == "pose_mechanics" {
+        let ps = pe_pick([
+            "natural_relaxed", "natural relaxed contrapposto stance with weight settled onto one hip, soft asymmetric shoulder drop and uncrossed open joints",
+            "coiled_tension", "coiled athletic readiness with engaged core, slightly flexed knees and weight shifted forward onto balls of feet",
+            "weary_slumped", "weary forward-slumped upper spine, rounded shoulders and heavy gravitational pull on neck and head",
+            "assertive_open", "open upright chest posture with squared shoulders pulled back, chin level and grounded wide stance",
+            "off_balance_lean", "off-balance mid-motion lean with counter-rotated shoulders and hips for dynamic equilibrium",
+            "mid_turn_pivot", "caught mid-turn on a pivoting lead foot with torso rotation leading hips by thirty degrees",
+            "contrapposto", "classical contrapposto weight distribution with bent supporting knee and relaxed free leg",
+            "braced_against_wind", "body braced diagonally against strong lateral force with lowered center of gravity",
+        ], p.pose_energy, "natural relaxed posture with balanced weight distribution")
+        return pe_t(pe_append_phrase(in_text, ps, ", "), ctx.in_neg)
+    }
+    if subtype == "hand_gesture" {
+        let ha = pe_pick([
+            "grip_cup", "fingers curled naturally around a cup handle or rim with thumb opposing index finger in anatomically accurate opposition",
+            "clench_fist", "firmly clenched hand with four knuckles aligned in a natural arc, thumb wrapped over index and middle fingers",
+            "reach_out_fingers", "hand reaching toward subject with gracefully splayed fingers, index finger leading and tendons extended on back of hand",
+            "rest_on_surface", "hand resting flat on a surface with soft natural finger arch, knuckle creases and contact compression on fingertips",
+            "adjust_collar", "fingers lightly pinching fabric collar edge with precise thumb-and-forefinger contact",
+            "hold_prop_delicate", "delicate precision pinch holding a small prop between thumb pad and side of index finger",
+            "point_direct", "extended index finger pointing decisively with other three fingers curled into palm",
+            "clasp_hands", "two hands clasped together with interlocked fingers and natural wrist flexion",
+            "wipe_face", "open hand raised to brow wiping sweat with palm heel and bent finger joints",
+            "grip_rail", "hand gripping a rail firmly with four fingers wrapped over top edge and thumb locked underneath",
+        ], p.hand_action, "natural relaxed hand position with anatomically correct fingers")
+        let lvl = if p.hand_detail_level == "anatomical" { "five fingers per hand, exact knuckle count, realistic tendon and vein detail, natural skin creases" } else if p.hand_detail_level == "expressive" { "expressive hand silhouette, elegant finger spacing and clear gestural intent" } else { "natural hand anatomy and believable finger proportions" }
+        return pe_t(pe_append_phrase(in_text, "${ha}, ${lvl}", ", "), ctx.in_neg)
+    }
+    if subtype == "costume_material" {
+        let fb = pe_pick([
+            "worn_leather", "full-grain leather with creased grain at flex points, burnished edge patina and soft specular sheen on raised seams",
+            "raw_denim", "heavy raw selvedge denim with visible indigo twill diagonal weave, whisker fade lines and honeycomb crease fading behind knees",
+            "heavy_wool_tweed", "thick herringbone wool tweed with coarse spun fiber texture and slightly fuzzy halo in rim light",
+            "silk_charmeuse", "liquid silk charmeuse with fluid bias-drape folds and luminous satin specular highlights along fold crests",
+            "linen_slub", "washed flax linen with irregular slub yarn texture, soft crushed wrinkles and breathable matte weave",
+            "weatherproof_canvas", "waxed cotton canvas with stiff structural folds, water-repellent matte sheen and reinforced double-stitched seams",
+            "shearling_suede", "rough matte suede outer with dense curly shearling wool collar and visible stitching",
+            "knit_merino", "fine-gauge merino wool knit with distinct ribbed stitch columns and soft pill-free yarn texture",
+            "technical_nylon", "ripstop technical nylon fabric with grid weave pattern, crisp crinkled folds and subtle metallic wind-sheen",
+        ], p.fabric_kind, "textured natural garment fabric with visible weave")
+        let w = if p.wear_level >= 70 { "heavily broken-in wear with frayed cuffs, scuff marks, faded patches and lived-in grime at seams" } else if p.wear_level >= 35 { "moderate natural wear with softened folds and light edge scuffing" } else { "lightly worn, clean freshly pressed garment condition" }
+        return pe_t(pe_append_phrase(in_text, "${fb}, ${w}", ", "), ctx.in_neg)
+    }
+    if subtype == "hair_dynamics" {
+        let hm = pe_pick([
+            "backlit_wisps", "individual backlit flyaway hair wisps glowing like fine gold filaments around the head silhouette",
+            "wind_swept_strands", "loose hair strands blown diagonally by wind with natural clumping and root-to-tip motion flow",
+            "wet_clumped_locks", "wet hair locks clumped into distinct glossy strands with water droplets at tips and darker saturated tone",
+            "static_flyaways", "fine static-charged flyaway hairs lifting slightly off the scalp in soft light",
+            "braid_swing", "heavy braid swinging mid-arc with hair strands slightly fanned outward by centrifugal motion",
+            "still_smooth_fall", "smooth healthy hair falling naturally with gravity, clean part line and soft natural sheen band",
+            "hat_pressed_tousled", "slightly tousled hat-pressed hair with unruly volume at crown and natural root lift",
+        ], p.hair_motion, "natural hair strand detail and soft backlit flyaways")
+        let oc = if p.override_canon_hair { " (explicit hair override for this shot)" } else { "" }
+        return pe_t(pe_append_phrase(in_text, "${hm}${oc}", ", "), ctx.in_neg)
+    }
+    if subtype == "lived_in_realism" {
+        let parts: Vec<str> = Vec.new()
+        if p.under_eye_fatigue { parts.push("subtle under-eye shadows and faint skin discoloration, slight natural facial asymmetry and unretouched pores") }
+        if p.fabric_wrinkles { parts.push("natural compression wrinkles at elbows, waist and knees where fabric bends against the body") }
+        if p.realism_level >= 70 { parts.push("candid unposed micro-imperfections: dry skin texture at knuckles, slightly chapped lips, faint dust on shoes and everyday wear marks on personal items") } else if p.realism_level >= 30 { parts.push("believable everyday imperfections in skin, fabric and posture without glamour retouching") }
+        if parts.len() == 0 { parts.push("honest documentary realism and unpolished natural texture") }
+        return pe_t(pe_append_phrase(in_text, std.text.join(parts, ", "), ", "), ctx.in_neg)
+    }
+    if subtype == "multi_blocking" {
+        let ordered: Vec<str> = Vec.new()
+        if !p.char_ids_csv.trim().is_empty() {
+            for tok in pe_csv(p.char_ids_csv) {
+                let matched = tok.clone()
+                for cn in ctx.character_names {
+                    if cn == tok || core.low(cn).contains(core.low(tok)) { matched = cn.clone() }
+                }
+                if !ordered.contains(matched.clone()) { ordered.push(matched) }
+            }
+        }
+        for cn in ctx.character_names {
+            if !ordered.contains(cn.clone()) { ordered.push(cn.clone()) }
+        }
+        if ordered.len() == 0 { return pe_t(pe_append_phrase(in_text, "clear multi-character blocking with distinct screen positions and natural sightlines between characters", ", "), ctx.in_neg) }
+        let slot_pos: Vec<str> = ["at screen-left facing inward toward center", "at center foreground facing slightly toward screen-left", "at screen-right facing inward toward center", "in left midground behind the lead, angled three-quarters", "in right background separated by negative space"].to_vec()
+        let block_items: Vec<str> = Vec.new()
+        for i in 0..ordered.len() {
+            if i >= 5 { break }
+            block_items.push("${ordered[i]} ${slot_pos[i]}")
+        }
+        let layout = pe_pick([
+            "two_shot_triangle", "classic triangular two-shot blocking with complementary eye-lines",
+            "l_shaped_group", "L-shaped group blocking creating clear foreground and background planes",
+            "line_profile_confrontation", "confrontational opposing profile line with characters squared off across axis",
+            "deep_staggered_layers", "deep triangular depth blocking from foreground shoulder to far background figure",
+            "circle_gathering", "circular inward gathering around a shared focal point",
+            "oppositional_staredown", "oppositional two-hander standoff with dominant left-right framing balance",
+            "over_shoulder_dominant", "over-shoulder dominance blocking with one character large in foreground and other framed clearly beyond",
+        ], p.block_layout, "balanced multi-character blocking")
+        return pe_t(pe_append_phrase(in_text, "${layout}: ${std.text.join(block_items, ", ")}", ", "), ctx.in_neg)
+    }
+    if subtype == "silhouette_read" {
+        let parts: Vec<str> = Vec.new()
+        if p.limb_separation { parts.push("clean negative-space gaps between arms and torso so every limb silhouette reads distinctly at a glance") }
+        if p.rim_boost { parts.push("crisp rim-light edge tracing each character's outer silhouette contour against the set") }
+        if p.bg_contrast_sep == "tonal" { parts.push("strong tonal figure-ground separation with dark silhouettes against brighter background or light figures against dark ground") } else { parts.push("clean luminance and color-contrast separation between subject outline and background") }
+        parts.push("unmistakable instantly readable character silhouettes without overlapping tangent merges")
+        return pe_t(pe_append_phrase(in_text, std.text.join(parts, ", "), ", "), ctx.in_neg)
+    }
+    if subtype == "action_choreo" {
+        let base_act = if !p.action_input.trim().is_empty() { p.action_input.trim().clone() } else { "" }
+        let st = pe_pick([
+            "grounded", "grounded weight-driven movement obeying realistic momentum and balance recovery",
+            "martial_flow", "fluid martial-arts kinetic chain flowing from foot pivot through hip rotation into whip-like limb extension",
+            "brutal_kinetic", "explosive brutal kinetic action with heavy impact commitment and sharp recoil",
+            "graceful_ballet", "graceful choreographed movement with extended lines, pointed precision and continuous rotational flow",
+            "chaotic_brawl", "raw unpolished brawl choreography with desperate improvised swings, staggered footwork and off-balance recovery",
+            "precision_stunt", "precision stunt choreography with clear silhouette beats, timed aerial trajectory and clean landing geometry",
+        ], p.action_style, "grounded physical action choreography")
+        let out_s = if base_act.is_empty() { in_text.trim() } else { pe_join_nonempty([base_act, in_text.trim()].to_vec(), ", ") }
+        return pe_t(pe_append_phrase(out_s, "clear start-to-finish action beat: ${st}", ", "), ctx.in_neg)
+    }
+    if subtype == "motion_dynamics" {
+        let sh = if p.shutter_mode == "frozen_crisp" {
+            pe_pick(["frozen_crisp", "high-speed strobe flash freeze at ${p.shutter_speed}, every droplet and fabric thread tack-sharp with zero motion blur"], p.shutter_mode, "frozen crisp action")
+        } else {
+            pe_pick([
+                "motion_blur_180", "natural 180-degree shutter directional motion blur streaking fast-moving hands and feet while core face stays readable",
+                "long_exposure_trails", "long-exposure light and limb motion trails weaving luminous kinetic ribbons through the frame at ${p.shutter_speed}",
+                "step_print_smear", "step-printed staccato motion smear with ghosted multi-exposure limb echoes and kinetic grit",
+                "high_speed_flash", "high-speed synchro flash catching crisp peak motion amid faint ambient motion trails at ${p.shutter_speed}",
+            ], p.shutter_mode, "natural cinematic motion blur on fast-moving extremities")
+        }
+        let sh_txt = if p.shutter_mode == "frozen_crisp" { "tack-sharp motion-freeze at ${p.shutter_speed}, crisp edges on every moving element" } else { sh }
+        return pe_t(pe_append_phrase(in_text, sh_txt, ", "), ctx.in_neg)
+    }
+    if subtype == "physics_inertia" {
+        let mf = pe_pick([
+            "heavy_realistic", "weighty realistic mass with strong ground reaction force, visible muscle load and gravity-bound deceleration",
+            "light_agile", "light agile body mechanics with springy fast acceleration and effortless directional change",
+            "momentum_laden", "carrying heavy forward momentum that must be absorbed through bent knees and follow-through",
+            "underwater_drag", "underwater viscous drag slowing limbs with billowing resistance wake around every moving form",
+            "zero_g_float", "microgravity inertia where limbs drift with sustained momentum and hair floats without directional fall",
+        ], p.mass_feel, "believable physical mass and gravity")
+        let rec = if p.recoil_follow { "secondary follow-through motion of hair, loose straps and soft tissue lagging behind primary body movement" } else { "" }
+        return pe_t(pe_append_phrase(in_text, pe_join_nonempty([mf, rec].to_vec(), ", "), ", "), ctx.in_neg)
+    }
+    if subtype == "fx_particles" {
+        let fx = pe_pick([
+            "water_splash", "suspended water splash droplets with crystal specular refraction, stretched crown sheets and fine mist spray catching rim light",
+            "fire_sparks", "shower of glowing orange-yellow sparks trailing incandescent motion arcs amid curling heat distortion",
+            "embers_ash", "floating glowing embers and grey ash flakes drifting upward on thermal currents with soft bokeh glow",
+            "dust_cloud", "billowing volumetric dust cloud with backlit particle density and settling fine grit on surfaces",
+            "smoke_plume", "dense curling smoke plume with turbulent eddy billows and translucent backlit edges",
+            "shattered_glass", "suspended shards of shattered glass tumbling in mid-air with razor-edged specular refractions and glinting facets",
+            "debris_burst", "explosive burst of debris fragments radiating outward with varied sizes, motion streaks and dust shockwave",
+            "snow_spray", "fine powdery snow spray kicked up in crystalline backlit arcs",
+            "oil_mist", "dark glossy mist of fine oil droplets catching neon specular highlights",
+        ], p.fx_kind, "suspended atmospheric particles catching directional backlight")
+        let d = if p.fx_density >= 70 { "dense high-volume particle field filling midground air" } else if p.fx_density >= 35 { "medium-density particle spread with clear clusters and negative-space pockets" } else { "sparse delicate particles isolated against clean background" }
+        return pe_t(pe_append_phrase(in_text, "${fx}, ${d}", ", "), ctx.in_neg)
+    }
+    if subtype == "cloth_motion" {
+        let item = pe_pick([
+            "coat_tails", "long coat tails", "loose_shirt", "loose overshirt fabric", "flowing_dress", "flowing skirt and dress hem", "scarf_ribbon", "long scarf ends", "cape_fabric", "heavy cape fabric", "trouser_cuff", "loose trouser cuffs",
+        ], p.cloth_item, "outer garment hem and loose fabric")
+        let wf = if p.wind_force >= 70 { "lifted high by strong gale-force wind in deep billowing arcs and whip-like directional ripples" } else if p.wind_force >= 35 { "billowing gently in moderate crosswind with clear traveling fold waves" } else { "stirred slightly by a light breeze with subtle hem lift and gravity folds" }
+        return pe_t(pe_append_phrase(in_text, "${item} ${wf}, sharp crease tension lines radiating from stress points", ", "), ctx.in_neg)
+    }
+    if subtype == "stunt_impact" {
+        let sk = pe_pick([
+            "parkour_vault", "athlete mid-parkour vault over obstacle with palm plant loading, tucked knees clearing edge and extended lead leg preparing landing",
+            "roll_breakfall", "shoulder roll breakfall absorbing impact diagonally across back with rounded spine and momentum carry-through",
+            "wall_run_push", "explosive wall-run push-off frame with horizontal body lean, foot strike compression against concrete and arms pumping",
+            "impact_collision", "moment of physical impact collision with bodies compressing together, shock ripple and displaced dust burst",
+            "slide_tackle", "low sliding momentum across wet ground throwing up spray and gravel with outstretched balancing arms",
+            "explosion_wave", "concussive shockwave pushing bodies off feet amid pressure-blasted dust ring and flying fragments",
+            "leap_gap", "apex of a rooftop gap leap with full body extension, tucked trailing leg and arms reaching toward landing ledge",
+        ], p.stunt_kind, "dynamic stunt peak action with grounded body mechanics")
+        return pe_t(pe_append_phrase(in_text, "${sk}, realistic joint compression and impact shock physics, plausible human anatomy under extreme load", ", "), ctx.in_neg)
+    }
+    if subtype == "micro_motion" {
+        let ms = pe_pick([
+            "breath_breeze", "quiet momentary rise of chest mid-breath and stray hair strands stirred by a faint breath of air",
+            "eyelash_flutter", "caught instant of mid-blink eyelash flutter and tiny eye glint shift",
+            "finger_tremor", "barely perceptible fingertip tremor on the edge of touching an object, tension suspended before contact",
+            "candle_flicker", "candle flame bent slightly mid-flicker casting a momentary elongated shadow",
+            "steam_curl", "delicate tendril of steam curling mid-turn above a warm cup in otherwise still air",
+            "rain_drip_slide", "a single raindrop halfway down the slide of a windowpane or cheekbone",
+        ], p.micro_set, "subtle frozen micro-movement in an otherwise quiet frame")
+        let sub = if p.motion_subtlety == "barely_perceptible" { "almost imperceptible, whisper-quiet detail" } else if p.motion_subtlety == "gentle" { "gentle unhurried detail" } else { "delicate understated detail" }
+        return pe_t(pe_append_phrase(in_text, "${ms}, ${sub}", ", "), ctx.in_neg)
+    }
+    if subtype == "action_phase" {
+        let ph = pe_pick([
+            "windup_anticipation", "frozen in the windup anticipation beat just before explosive motion, coiled muscles gathering tension",
+            "before_impact", "captured micro-second before impact with potential energy maximally compressed and imminent collision implied",
+            "point_of_contact", "exact instant of contact where force transfer peaks, surfaces meeting and deforming under pressure",
+            "follow_through", "follow-through phase after action release where limbs and fabric complete their momentum arc",
+            "aftermath_stillness", "quiet aftermath stillness immediately following action, settling dust and recovering breathing posture",
+            "mid_fall_apex", "suspended at the weightless apex of a jump or fall where upward velocity transitions to gravity drop",
+        ], p.phase_beat, "decisive peak action phase")
+        return pe_t(pe_append_phrase(in_text, ph, ", "), ctx.in_neg)
+    }
+    if subtype == "time_scale" {
+        let ts = pe_pick([
+            "real_time_24", "natural real-time 24fps cinematic motion cadence with standard human perception of speed",
+            "slow_motion_120", "120fps high-speed slow-motion capture suspending mid-air droplets, hair strands and fine fabric ripples in crystalline temporal detail",
+            "ultra_slow_1000fps", "1000fps ultra-high-speed Phantom camera slow motion stretching milliseconds into hyper-detailed micro-events of fluid and impact",
+            "timelapse_flow", "time-lapse temporal compression with cloud and shadow streaks gliding rapidly across static foreground architecture",
+            "speed_ramp_accel", "dynamic speed-ramp feel blending slow-motion build into sudden real-time burst at peak action",
+        ], p.time_mode, "natural cinematic motion cadence")
+        return pe_t(pe_append_phrase(in_text, ts, ", "), ctx.in_neg)
+    }
+    if subtype == "env_dressing" {
+        let ec = pe_pick([
+            "minimal_clean", "minimal restrained set dressing with clean open floor space and only essential architectural furniture",
+            "lived_in", "lived-in set dressing with everyday objects placed according to habitual use: cups near seats, books stacked by lamps, jackets on hooks",
+            "cluttered_dense", "densely layered set dressing packed with overlapping foreground and midground objects, stacked boxes, shelves and wall coverings",
+            "abandoned_decay", "abandoned set dressing with peeling paint, fallen plaster, dust-covered forgotten furniture and cobwebbed corners",
+            "industrial_workshop", "functional workshop set dressing with tool racks, coiled cables, metal workbenches and grease-stained concrete",
+            "domestic_cozy", "warm domestic interior set dressing with layered textiles, soft cushions, family objects and personal mementos",
+        ], p.env_clutter, "grounded environmental set dressing")
+        let dl = if p.env_depth_layers { "distinct foreground, midground and background prop layers creating deep spatial staging" } else { "clean background without distracting foreground clutter" }
+        return pe_t(pe_append_phrase(in_text, "${ec}, ${dl}", ", "), ctx.in_neg)
+    }
+    if subtype == "location_bridge" {
+        let canon = if !ctx.location_canon.trim().is_empty() { ctx.location_canon.trim().clone() } else if !ctx.location_name.trim().is_empty() { ctx.location_name.trim().clone() } else { "" }
+        let lm = if !p.loc_lighting_mood.trim().is_empty() { "lit with ${p.loc_lighting_mood} lighting mood while keeping architecture unchanged" } else { "" }
+        let v_out = in_text.trim()
+        if !canon.is_empty() { v_out = pe_append_phrase(v_out, canon, ", ") }
+        if !lm.is_empty() { v_out = pe_append_phrase(v_out, lm, ", ") }
+        v_out = pe_append_phrase(v_out, "preserve exact location architecture, wall structure, windows and spatial layout of location reference", ", ")
+        return pe_t(v_out, ctx.in_neg)
+    }
+    if subtype == "architecture_style" {
+        let ak = pe_pick([
+            "brutalist_concrete", "raw board-formed brutalist concrete architecture with massive monolithic cantilevers, deep recessed geometric window bays and raw structural honesty",
+            "art_deco_geometric", "1920s Art Deco architecture with stepped ziggurat setbacks, chevron and sunburst relief ornament, fluted stone piers and polished brass trim",
+            "victorian_gothic", "Victorian Gothic Revival architecture with pointed-arch lancet windows, ornate carved stone tracery, steep gables and polychrome brickwork",
+            "mid_century_modern", "mid-century modern post-and-beam architecture with floor-to-ceiling glass, warm teak paneling, low horizontal rooflines and clean open-plan geometry",
+            "japanese_minimalist", "Japanese minimalist architecture with warm hinoki timber screens, tatami proportions, shoji light filtration and precise shadow-gap detailing",
+            "industrial_loft", "converted industrial loft architecture with cast-iron columns, exposed riveted steel beams, weathered brick walls and tall factory sash windows",
+            "bauhaus_rationalist", "Bauhaus rationalist architecture with crisp cubic white plaster volumes, ribbon glazing and functional unornamented tubular steel details",
+            "mediterranean_stone", "aged Mediterranean limestone architecture with thick plastered masonry walls, terracotta roof tiles, arched loggias and deep cool shutters",
+            "soviet_modernist", "Soviet modernist concrete panel housing architecture with repeating rhythmic balconies, monumental geometric facade grids and weathered public plazas",
+        ], p.arch_kind, "distinctive architectural language with coherent materials and proportions")
+        return pe_t(pe_append_phrase(in_text, ak, ", "), ctx.in_neg)
+    }
+    if subtype == "hero_prop" {
+        let focus = pe_pick([
+            "materials_wear", "close attention to authentic surface materials, handling wear, fingerprints and contact scuffs on edges",
+            "engraved_inscriptions", "crisp engraved markings, embossed serial details and fine machined lettering catching raking light",
+            "mechanical_parts", "precision mechanical components: gears, springs, knurled dials, screws and moving seams rendered with engineering accuracy",
+            "patina_corrosion", "aged patina with verdigris oxidation, micro-corrosion spots and darkened recesses contrasting polished high spots",
+            "craftsmanship_finish", "master craftsmanship finish with flawless joinery, hand-stitched detail and satin-brushed material luster",
+        ], p.prop_detail_focus, "rich tactile material detail")
+        let prop_ctx: Vec<str> = Vec.new()
+        if !ctx.prop_name.trim().is_empty() { prop_ctx.push(ctx.prop_name.trim().clone()) }
+        if !ctx.prop_desc.trim().is_empty() { prop_ctx.push(ctx.prop_desc.trim().clone()) }
+        let pc_s = std.text.join(prop_ctx, ": ")
+        let clean_s = if p.clean_markings { "clean unmarked surfaces free of logos or text markings" } else { "" }
+        let out_s = pe_append_phrase(in_text, pc_s, ", ")
+        return pe_t(pe_append_phrase(out_s, pe_join_nonempty([focus, clean_s].to_vec(), ", "), ", "), ctx.in_neg)
+    }
+    if subtype == "clutter_dressing" {
+        let dens = if p.clutter_density >= 70 { "abundant layered clutter of stacked papers, overflowing containers and miscellaneous personal belongings crowding surfaces" } else if p.clutter_density >= 35 { "moderate everyday surface clutter: keys, mugs, loose papers, small tools and half-used objects in believable clusters" } else { "sparse curated trace objects with mostly clear negative space" }
+        let so = if !p.story_objects.trim().is_empty() { "story-relevant hero objects placed prominently: ${p.story_objects}" } else { "everyday background objects" }
+        return pe_t(pe_append_phrase(in_text, "${dens}, ${so}, dust accumulation on untouched corners and clean wiped zones where hands frequently reach", ", "), ctx.in_neg)
+    }
+    if subtype == "landscape_terrain" {
+        let tk = pe_pick([
+            "misty_mountains", "layered mountain ridgelines receding into cool blue-grey mist, glacial valleys and atmospheric perspective bands",
+            "volcanic_basalt", "jagged black volcanic basalt columns, cooled lava flows and stark mineral ash plains under dramatic sky",
+            "desert_dunes", "wind-sculpted barchan sand dunes with razor-sharp slip-face crests, ripple micro-texture and long curved shadow flanks",
+            "glacial_valley", "U-shaped glacial valley with polished granite walls, braided meltwater streams and distant blue ice",
+            "coastal_cliffs", "sheer eroded sea cliffs with sedimentary rock strata, crashing wave white foam at base and salt-spray haze",
+            "rolling_hills", "undulating pastoral rolling hills with patchwork hedgerows, wild grass texture and soft cloud shadows",
+            "salt_flats", "vast mirror-flat salt flats with hexagonal crystalline crust patterns and infinite horizon reflections",
+            "karst_pinnacles", "towering limestone karst pinnacles rising out of misty river valley shrouded in lush vegetation",
+        ], p.terrain_kind, "natural geological landform with layered atmospheric depth")
+        return pe_t(pe_append_phrase(in_text, tk, ", "), ctx.in_neg)
+    }
+    if subtype == "urban_street" {
+        let us = pe_pick([
+            "wet_neon_street", "rain-slicked city street reflecting glowing neon shop signs in stretched colored puddles, steam rising from manhole grates and gritty curb litter",
+            "old_town_cobblestone", "narrow historic cobblestone lane with worn uneven granite setts, shuttered facades, wrought-iron lamps and trailing ivy",
+            "shibuya_crossing", "bustling Tokyo scramble crossing with dense layered commercial billboards, glowing signage bokeh and wet zebra stripes",
+            "industrial_dockyard", "gritty working harbor dockyard with rusted shipping containers, heavy crane silhouettes, wet concrete and salt-stained bollards",
+            "suburban_strip_mall", "ordinary roadside strip mall with asphalt parking lot, plastic fascia signage, fluorescent storefront windows and chain-link fencing",
+            "foggy_london_lane", "Victorian London brick lane shrouded in coal-grey fog with wet cobbles, gas-style lamp halos and soot-darkened brick",
+            "chaotic_market_alley", "crowded open-air market alley with tarpaulin canopies, hanging produce baskets, stacked crates and tangled overhead wires",
+            "modern_glass_canyon", "sheer glass skyscraper canyon with mirror curtain-wall reflections, steel mullions and wind-tunnel pedestrian plaza",
+        ], p.urban_set, "detailed urban street environment with authentic wear and signage")
+        return pe_t(pe_append_phrase(in_text, us, ", "), ctx.in_neg)
+    }
+    if subtype == "scale_scope" {
+        let sc = pe_pick([
+            "epic_tiny_figure", "overwhelming epic scale contrast with a tiny solitary human figure dwarfed by colossal environment features",
+            "monumental_architecture", "monumental architecture framed to emphasize dizzying height and human architectural ambition",
+            "intimate_micro_world", "intimate miniature-scale close-up world where small surface textures feel like vast terrain",
+            "vast_horizon", "sweeping endless horizon with deep atmospheric layers stretching to the curvature of the earth",
+            "colossal_shadow", "colossal looming shadow cast across foreground landscape establishing massive unseen scale",
+            "miniature_diorama", "tilt-shift miniature diorama perspective making full-size scenes read like handcrafted scale models",
+        ], p.scale_kind, "clear sense of monumental scale")
+        let hint = if !p.scale_subject_hint.trim().is_empty() { "${p.scale_subject_hint} establishing scale reference" } else { "human-scale reference elements for size comparison" }
+        return pe_t(pe_append_phrase(in_text, "${sc}, ${hint}", ", "), ctx.in_neg)
+    }
+    if subtype == "clean_plate" {
+        let cl = pe_pick([
+            "clean_backdrop", "clean empty plate background with simplified uncluttered backdrop surfaces, no distracting foreground props or passersby",
+            "remove_people_props", "clean plate of the empty location completely free of people, vehicles, animals and loose clutter",
+            "minimal_empty_stage", "minimal clean studio-like plate preserving only structural walls, floor plane and horizon line",
+            "sky_plate_clean", "clean unobstructed sky and distant horizon plate with pure uninterrupted atmospheric gradient",
+        ], p.clean_level, "clean empty plate background")
+        let gsh = if p.keep_ground_shadow { "soft natural ambient ground contact shadow retained on the clean floor plane" } else { "uniform clean shadow-free ground plane" }
+        return pe_t(pe_append_phrase(in_text, "${cl}, ${gsh}, pure clean plate geometry and lighting continuity", ", "), ctx.in_neg)
+    }
+    pe_t(in_text, ctx.in_neg)
+}
+
+priv fn pe_voice_phrase(k: str) -> str {
+    pe_pick([
+        "neorealism", "Italian neorealist visual grammar: unembellished real locations, available natural light, non-glamorous textures and observational framing",
+        "french_new_wave", "French New Wave grammar: spontaneous handheld natural-light street framing, jumpy off-center compositions and unpolished documentary energy",
+        "tarkovsky_contemplative", "contemplative long-take cinema grammar: slow meditative spatial revelation, poetic natural elements (water, wind, fire, mist) and weathered spiritual atmosphere",
+        "kubrick_formalism", "Kubrickian formalist grammar: precise one-point perspective symmetry, clinical architectural geometry, slow deliberate staging and cool controlled lighting",
+        "wong_kar_wai", "Wong Kar-wai mood grammar: saturated jewel-toned practical light, step-printed motion smear, intimate cramped urban framing and wistful romantic longing expressed through color",
+        "fincher_precision", "Fincher-esque precision grammar: clinical locked camera geometry, desaturated greenish-amber palette, controlled low-key lighting and obsessive micro-detail sharpness",
+        "villeneuve_monumental", "monumental sci-fi minimalism grammar: brutalist scale contrast, muted desert-and-slate palette, enveloping atmospheric fog and hushed negative space",
+        "kurosawa_geometry", "Akira Kurosawa blocking grammar: dynamic axial staging in deep depth planes, weather-driven visual energy (wind, rain, mist) and crisp monochrome-like tonal contrast",
+        "hitchcock_suspense", "Hitchcockian suspense grammar: subjective voyeur framing, strong graphic diagonals, shadow-drenched architecture and compositionally isolated focal details",
+        "expressionism", "German Expressionist grammar: distorted angular architecture, painted diagonal shadow shapes, exaggerated chiaroscuro and psychologically warped perspective",
+        "film_noir", "classic 1940s film noir grammar: hard venetian-blind shadows, low-key chiaroscuro, wet dark city streets and fatalistic high-contrast composition",
+        "slow_cinema", "slow-cinema contemplative grammar: fixed wide tableau framing, unhurried real-time duration, natural ambient light and profound stillness",
+        "dogme95", "Dogme 95 raw austerity: handheld DV-like directness, purely natural available light, stripped-down mise-en-scène and zero cosmetic polish",
+        "mumblecore_naturalism", "intimate mumblecore naturalism: close handheld observational framing, soft domestic practical light, awkward authentic everyday body language",
+        "neo_noir_cinema", "contemporary neo-noir grammar: sodium and cyan night palette, wet reflective asphalt, moody negative fill and isolated pool-of-light compositions",
+        "humanist_naturalism", "warm humanist naturalism: soft window daylight, honest skin texture, gentle non-intrusive framing and compassionate observational distance",
+    ], k, "cinematic auteur voice with cohesive visual grammar")
+}
+
+priv fn pe_genre_phrase(k: str) -> str {
+    pe_pick([
+        "neo_noir", "neo-noir genre grammar: rain-slick urban night, sodium and neon practical pools, moral ambiguity, high-contrast shadows and retro-modern tension",
+        "folk_horror", "folk horror genre grammar: ancient rural landscape, overcast pagan daylight, weathered organic textures, earthy muted colors and dread rooted in isolation",
+        "sci_fi_hard", "hard science-fiction genre grammar: functional industrial spacecraft or lab hardware, cool practical instrument light, restrained palette and realistic scale engineering",
+        "rom_com_warm", "warm romantic comedy grammar: golden practical interiors, sun-dappled daylight exteriors, inviting warm color palette and buoyant open compositions",
+        "western_ombre", "revisionist western grammar: hard low-angle desert sun, dusty ochre and bone palette, wide horizon framing and wind-beaten weathered faces",
+        "psychological_thriller", "psychological thriller grammar: cold clinical shadows, subtly wrong interior symmetry, desaturated steel-blue palette and claustrophobic negative space",
+        "epic_fantasy", "epic fantasy grammar: monumental practical sets, torchlight and firelight warm-cool interplay, richly textured aged metal and stone, sweeping atmospheric vistas",
+        "crime_procedural", "crime procedural grammar: utilitarian fluorescent interiors, overcast documentary exteriors, neutral desaturated palette and grounded functional detail",
+        "coming_of_age", "coming-of-age grammar: nostalgic late-afternoon sunlight, soft pastel-warm color palette, intimate 35mm grain and open summer sky spaces",
+        "body_horror", "body horror genre grammar: clinical cold practical light, unsettling organic texture close-ups, visceral damp surfaces and invasive close framing",
+        "noir_classic", "classic noir genre grammar: expressionist low-key lighting, deep black velvet shadows, smoke-filled practical haze and silver-gelatin contrast",
+        "cosmic_horror", "cosmic horror grammar: oppressive non-Euclidean vastness, sickly green-amber pallor, fog-obscured architecture and human insignificance",
+    ], k, "coherent cinematic genre visual grammar")
+}
+
+priv fn pe_decade_phrase(k: str) -> str {
+    pe_pick([
+        "1920s_silent", "1920s silent-era orthochromatic film look, deep blacks and pale blue-white skin highlights, soft period uncoated lens, hand-cranked 18fps cadence, sepia or blue tinting",
+        "1930s_monochrome", "1930s pre-war monochrome nitrate film look, luminous silver halide contrast, soft glamour key light, subtle gate weave and vintage lens glow",
+        "1940s_noir", "1940s high-contrast black-and-white nitrate film look, hard Rembrandt key light, deep inky blacks and rich silver emulsion grain",
+        "1950s_technicolor", "1950s three-strip Technicolor look with dye-transfer saturated crimson and emerald primaries, warm golden skin tones, glossy studio lighting and fine fine-grain print texture",
+        "1960s_new_wave", "1960s Nouvelle Vague 35mm black-and-white and early Eastmancolor look, high-speed Tri-X grain, available natural light, handheld reportage framing and crisp contrast",
+        "1970s_new_hollywood", "1970s New Hollywood film stock look on warm Kodak 100T/5247 palette: tobacco browns, mustard yellows, olive greens, halation around practicals, zoom-lens softness and gritty grain",
+        "1980s_neon_analog", "1980s analog 35mm look with neon magenta and cyan accents, cool steel blues, warm magenta shadow casts, anamorphic flare and rich film grain",
+        "1990s_grunge_16mm", "1990s indie 16mm film look with coarse Super16 grain, slightly underexposed desaturated greens and browns, halogen practicals and raw documentary texture",
+        "2000s_early_digital", "early 2000s digital video / Super 35 transition look with crisp shadow detail, cooler fluorescent whites, lower dynamic range and early telecine color response",
+        "2010s_dslr_naturalism", "2010s large-sensor digital cinema look with ultra-shallow full-frame depth of field, clean noise-free blacks, natural skin tones and restrained filmic color grading",
+    ], k, "period-accurate film stock and photographic look")
+}
+
+priv fn pe_mood_phrase(k: str) -> str {
+    pe_pick([
+        "dread", "visual translation of dread: encroaching shadow masses at frame edges, oppressively low ceiling or cramped negative space, cold desaturated palette with a single sickly warm point, still air tension",
+        "euphoria", "visual translation of euphoria: luminous warm backlight blooming softly, airy bright high-key palette, expansive open framing and buoyant weightless highlights",
+        "melancholy", "visual translation of melancholy: cool blue-grey overcast diffusion, rain-beaded window reflections, muted desaturated midtones and solitary negative space around the subject",
+        "tenderness", "visual translation of tenderness: soft diffused golden side-light, intimate close 50mm warmth, gentle skin highlights and quiet uncluttered framing",
+        "isolation", "visual translation of isolation: tiny figure surrounded by vast empty negative space, wide symmetrical frame, cold distant horizon and emotional distance",
+        "nostalgia", "visual translation of nostalgia: warm faded amber-and-cream palette, lifted matte shadows, soft lens halation and sun-drenched dust motes",
+        "anxiety", "visual translation of anxiety: tight claustrophobic framing, unstable Dutch tilt angles, harsh off-center fluorescent light and sharp unsettling shadows",
+        "serenity", "visual translation of serenity: balanced horizontal compositions, soft pastel morning light, clean open sky and calm mirror-like surfaces",
+        "awe", "visual translation of awe: monumental scale dwarfing the observer, shafts of divine golden light piercing mist, deep saturated shadow and brilliant highlight contrast",
+        "foreboding", "visual translation of foreboding: heavy bruised storm sky, long ominous diagonal shadows, darkened corners and subtle tension in muted color contrast",
+        "grief", "visual translation of grief: muted ash-grey and desaturated slate palette, soft fallen light, empty space beside the subject and hushed stillness",
+    ], k, "visual cinematography language expressing the requested mood")
+}
+
+priv fn pe_tod_class(tod: str) -> str {
+    let l = core.low(tod)
+    if core.contains_any(l, ["night", "midnight", "nocturnal"]) { return "night" }
+    if core.contains_any(l, ["dawn", "sunrise", "dusk", "sunset", "golden", "twilight", "magic"]) { return "twilight" }
+    if core.contains_any(l, ["day", "morning", "noon", "afternoon"]) { return "day" }
+    "other"
+}
+
+priv fn pe_outerwear_color(s: str) -> str {
+    let cols: Vec<str> = ["crimson", "scarlet", "red", "navy", "blue", "black", "white", "green", "olive", "yellow", "brown", "grey", "gray", "purple", "pink", "orange", "amber", "charcoal", "tan", "beige"].to_vec()
+    let l = core.low(s)
+    for c in cols {
+        if l.contains(" ${c} ") || l.starts_with("${c} ") || l.ends_with(" ${c}") { return c.clone() }
+    }
+    ""
+}
+
+priv fn pe_outerwear_garment(s: str) -> str {
+    let gars: Vec<str> = ["jacket", "overcoat", "coat", "parka", "blazer", "raincoat", "trenchcoat"].to_vec()
+    let l = core.low(s)
+    for g in gars {
+        if l.contains(" ${g}") || l.starts_with("${g}") { return g.clone() }
+    }
+    ""
+}
+
+priv fn pe_canon_outerwear_conflict(in_text: str, ctx: PeEvalContext, autofix: bool) -> (Vec<str>, str) {
+    let warns: Vec<str> = Vec.new()
+    let out_s = in_text.trim()
+    let p_col = pe_outerwear_color(in_text)
+    let p_gar = pe_outerwear_garment(in_text)
+    if p_col.is_empty() || p_gar.is_empty() { return (warns, out_s) }
+    for canon in ctx.character_canons {
+        let c_col = pe_outerwear_color(canon)
+        let c_gar = pe_outerwear_garment(canon)
+        if c_col.is_empty() || c_gar.is_empty() { continue }
+        if p_col != c_col {
+            warns.push("Wardrobe continuity conflict: prompt has ${p_col} ${p_gar} while character canon specifies ${c_col} ${c_gar}")
+            if autofix {
+                let old_p1 = "${p_col} ${p_gar}"
+                let new_p1 = "${c_col} ${p_gar}"
+                out_s = out_s.replace(old_p1, new_p1)
+                let old_p2 = "${pe_cap_first(p_col)} ${p_gar}"
+                let new_p2 = "${pe_cap_first(c_col)} ${p_gar}"
+                out_s = out_s.replace(old_p2, new_p2)
+            }
+        }
+    }
+    (warns, out_s)
+}
+
+priv fn pe_continuity_guard(p: PeParams, in_text: str, ctx: PeEvalContext) -> PeTransformOut {
+    let warns: Vec<str> = Vec.new()
+    let v_out = in_text.trim().clone()
+    if p.cg_check_scene_tod && !ctx.scene_tod.trim().is_empty() {
+        let sc = pe_tod_class(ctx.scene_tod)
+        let l = core.low(v_out)
+        let night_words: Vec<str> = ["midnight", "nighttime", "night", "moonlit", "moonlight", "nocturnal"].to_vec()
+        let day_words: Vec<str> = ["daylight", "daytime", "midday sun", "sunny afternoon", "bright midday", "blazing sun"].to_vec()
+        if sc == "day" {
+            for nw in night_words {
+                if core.contains_any(l, ["${nw}", " ${nw} "]) && l.contains(nw.clone()) {
+                    warns.push("Time-of-day continuity conflict: prompt mentions '${nw}' while scene time_of_day is '${ctx.scene_tod}'")
+                    if p.cg_autofix { v_out = v_out.replace(nw.clone(), "daylight") }
+                    break
+                }
+            }
+        } else if sc == "night" {
+            for dw in day_words {
+                if l.contains(dw.clone()) {
+                    warns.push("Time-of-day continuity conflict: prompt mentions '${dw}' while scene time_of_day is '${ctx.scene_tod}'")
+                    if p.cg_autofix { v_out = v_out.replace(dw.clone(), "nighttime moonlight") }
+                    break
+                }
+            }
+        }
+    }
+    if p.cg_check_scene_intext && !ctx.scene_int_ext.trim().is_empty() {
+        let ie = core.up(ctx.scene_int_ext).replace(".", "").replace(" ", "")
+        let l2 = core.low(v_out)
+        if ie.starts_with("INT") && core.contains_any(l2, ["exterior wide", "exterior shot", "outdoors in open", "open-air exterior"]) {
+            warns.push("INT/EXT continuity conflict: prompt suggests exterior while scene is INT (${ctx.scene_int_ext})")
+            if p.cg_autofix { v_out = v_out.replace("exterior", "interior") }
+        } else if ie.starts_with("EXT") && core.contains_any(l2, ["interior shot", "interior room", "indoors inside"]) {
+            warns.push("INT/EXT continuity conflict: prompt suggests interior while scene is EXT (${ctx.scene_int_ext})")
+            if p.cg_autofix { v_out = v_out.replace("interior", "exterior") }
+        }
+    }
+    if p.cg_check_wardrobe && ctx.character_canons.len() > 0 {
+        let pair = pe_canon_outerwear_conflict(v_out, ctx, p.cg_autofix)
+        for w in pair.0 { warns.push(w.clone()) }
+        v_out = pair.1
+    }
+    if p.cg_inject_missing_canon {
+        for c in ctx.character_canons {
+            let ct = c.trim()
+            if !ct.is_empty() && !core.low(v_out).contains(core.low(ct)) { v_out = pe_append_phrase(v_out, ct, ", ") }
+        }
+        for cst in ctx.costume_texts {
+            let ct2 = cst.trim()
+            if !ct2.is_empty() && !core.low(v_out).contains(core.low(ct2)) { v_out = pe_append_phrase(v_out, ct2, ", ") }
+        }
+    }
+    let r = pe_t(v_out, ctx.in_neg)
+    r.warnings = warns
+    r
+}
+
+priv fn pe_norm_english(in_text: str, fix_art: bool, ai_polish: bool) -> str {
+    let out_s = in_text.trim().replace("  ", " ").replace("  ", " ").replace(" ,", ",").replace(" .", ".").replace(",,", ",")
+    if fix_art {
+        let ws = pe_words(out_s)
+        let adj_w: Vec<str> = Vec.new()
+        for i in 0..ws.len() {
+            let w = ws[i].clone()
+            let wl = core.low(w)
+            if i + 1 < ws.len() && ws[i + 1].len() > 0 {
+                let nb = ws[i + 1].byte(0)
+                let is_vowel = nb == 97u8 || nb == 101u8 || nb == 105u8 || nb == 111u8 || nb == 117u8 || nb == 65u8 || nb == 69u8 || nb == 73u8 || nb == 79u8 || nb == 85u8
+                if wl == "a" && is_vowel {
+                    adj_w.push(if w.starts_with("A") { "An" } else { "an" })
+                    continue
+                }
+                if wl == "an" && !is_vowel {
+                    adj_w.push(if w.starts_with("A") { "A" } else { "a" })
+                    continue
+                }
+            }
+            adj_w.push(w)
+        }
+        out_s = std.text.join(adj_w, " ")
+    }
+    out_s = out_s.replace(" ,", ",").trim().clone()
+    out_s = pe_cap_first(out_s)
+    if ai_polish { out_s = pe_flux_prose(out_s, true, "prose_paragraph") }
+    out_s
+}
+
+priv fn pe_local_expand(p: PeParams, in_text: str, ctx: PeEvalContext) -> str {
+    let cat = p.local_category_hint
+    let bank: Vec<str> = if cat == "portrait" {
+        ["soft directional window key light sculpting natural cheekbone relief", "catchlights alive in both eyes with crisp iris detail", "authentic skin pore micro-texture and fine peach-fuzz rim glow", "shallow depth separation with creamy neutral bokeh behind shoulders", "relaxed natural shoulder tension and unforced hand placement", "fine individual hair strands catching delicate edge light"].to_vec()
+    } else if cat == "landscape" {
+        ["layered atmospheric perspective from crisp foreground to hazy far ridges", "low grazing sunlight carving raking texture across ground relief", "natural micro-detail of rock grain, grass blades and soil variation", "expansive unobstructed horizon geometry and clean sky gradation", "subtle wind interaction on foliage and surface water ripples", "deep dynamic range holding shadow texture and highlight roll-off"].to_vec()
+    } else if cat == "product" {
+        ["controlled studio softbox gradient reflections across product surfaces", "razor-clean edge definition with crisp bevel highlights", "authentic material micro-roughness and fine brushed or matte texture", "clean uncluttered seamless background with natural grounding contact shadow", "accurate brand-neutral form proportions and geometry fidelity", "subtle rim kicker separating dark edges from background"].to_vec()
+    } else {
+        ["motivated directional cinematography with natural highlight roll-off", "layered foreground, midground and background spatial separation", "tactile surface micro-texture and authentic material wear", "subtle organic 35mm film grain and gentle optical contrast", "cohesive restrained color palette with harmonious skin tones", "believable practical light falloff into soft ambient shadows", "precise natural lens rendering with clean corner-to-corner fidelity"].to_vec()
+    }
+    let want_n: u64 = if p.local_richness == "light" { 2 } else if p.local_richness == "rich" { 7 } else { 4 }
+    let v_out = in_text.trim()
+    let added: u64 = 0
+    for ph in bank {
+        if added >= want_n { break }
+        if !core.low(v_out).contains(core.low(ph)) {
+            v_out = pe_append_phrase(v_out, ph, ", ")
+            added += 1
+        }
+    }
+    v_out
+}
+
+priv fn pe_transform_c(subtype: str, p: PeParams, in_text: str, ctx: PeEvalContext) -> PeTransformOut {
+    if subtype == "style_director" {
+        let raw_style = if p.style_source == "custom" {
+            if !p.custom_style_prompt.trim().is_empty() { p.custom_style_prompt.trim().clone() } else { ctx.project_style_prompt.trim().clone() }
+        } else if p.style_source == "project" {
+            if !ctx.project_style_prompt.trim().is_empty() { ctx.project_style_prompt.trim().clone() } else { p.custom_style_prompt.trim().clone() }
+        } else {
+            if !p.curated_style_prompt.trim().is_empty() { p.curated_style_prompt.trim().clone() } else { pe_builtin_curated(p.curated_style_id) }
+        }
+        if raw_style.is_empty() { return pe_t(in_text, ctx.in_neg) }
+        let sw = pe_pick([
+            "light", "apply as a subtle light stylistic accent that never overwhelms subject identity",
+            "medium", "apply as a balanced cohesive visual style direction",
+            "strong", "apply as a strong defining stylistic direction governing palette, light and texture",
+        ], p.style_strength, "apply as a cohesive visual style direction")
+        return pe_t(pe_append_phrase(in_text, "${raw_style}, ${sw}", ", "), ctx.in_neg)
+    }
+    if subtype == "director_voice" {
+        let vw = pe_pick(["light_touch", "with a light stylistic touch", "balanced", "with a balanced stylistic voice", "signature_strong", "with an unmistakable signature voice"], p.voice_weight, "balanced stylistic voice")
+        return pe_t(pe_append_phrase(in_text, "${pe_voice_phrase(p.voice_kind)}, ${vw}", ", "), ctx.in_neg)
+    }
+    if subtype == "genre_pack" {
+        return pe_t(pe_append_phrase(in_text, pe_genre_phrase(p.genre_kind), ", "), ctx.in_neg)
+    }
+    if subtype == "decade_look" {
+        return pe_t(pe_append_phrase(in_text, pe_decade_phrase(p.decade_kind), ", "), ctx.in_neg)
+    }
+    if subtype == "mood_translator" {
+        let mc = if !p.mood_custom.trim().is_empty() { ", mood anchor: ${p.mood_custom.trim()}" } else { "" }
+        return pe_t(pe_append_phrase(in_text, "${pe_mood_phrase(p.mood_emotion)}${mc}", ", "), ctx.in_neg)
+    }
+    if subtype == "ref_legend_guard" {
+        let tags: Vec<str> = Vec.new()
+        for t in pe_extract_pic_tags(in_text) { if !tags.contains(t.clone()) { tags.push(t.clone()) } }
+        let target_n = if p.expected_refs > 0 { p.expected_refs } else { tags.len().to_i64() }
+        let legend_parts: Vec<str> = Vec.new()
+        for k in 1..target_n + 1 {
+            let tag = "<Picture ${k}>"
+            if k == 1 { legend_parts.push("${tag} = primary subject / composition reference") } else if k == 2 { legend_parts.push("${tag} = character identity reference") } else { legend_parts.push("${tag} = additional wardrobe / style reference") }
+        }
+        let v_out = in_text.trim()
+        if legend_parts.len() > 0 && !core.low(v_out).contains("reference legend:") {
+            v_out = pe_append_phrase(v_out, "Reference legend: ${std.text.join(legend_parts, ", ")}", ". ")
+        }
+        if p.restore_face_clause && target_n > 0 {
+            v_out = pe_append_phrase(v_out, "facial identity and likeness in every reference image remain unchanged and recognizable", ", ")
+        }
+        return pe_t(v_out, ctx.in_neg)
+    }
+    if subtype == "style_canon_anchor" {
+        let prompt_anchor: str = ""
+        let neg_anchor: str = ""
+        if p.anchor_source == "project_style" {
+            prompt_anchor = ctx.project_style_prompt.trim()
+        } else if p.anchor_source == "project_negative" {
+            neg_anchor = ctx.project_style_negative.trim()
+        } else if p.anchor_source == "both_project_style_and_neg" {
+            prompt_anchor = ctx.project_style_prompt.trim()
+            neg_anchor = ctx.project_style_negative.trim()
+        } else if p.anchor_source == "canon_blocks" {
+            prompt_anchor = pe_join_uniq(ctx.character_canons, "; ")
+        } else {
+            prompt_anchor = ctx.project_style_prompt.trim()
+        }
+        let out_s = in_text.trim()
+        if !prompt_anchor.is_empty() {
+            if p.anchor_position == "start" {
+                if !p.suppress_dup || !core.low(out_s).contains(core.low(prompt_anchor)) {
+                    out_s = if out_s.is_empty() { prompt_anchor } else { "${prompt_anchor}, ${out_s}" }
+                }
+            } else {
+                out_s = pe_append_phrase(out_s, prompt_anchor, ", ")
+            }
+        }
+        let out_neg = if neg_anchor.is_empty() { ctx.in_neg } else { pe_dedupe_neg_phrases(pe_join_nonempty([ctx.in_neg.clone(), neg_anchor].to_vec(), ", ")) }
+        return pe_t(out_s, out_neg)
+    }
+    if subtype == "previz_adapter" {
+        let cleaned = in_text.trim()
+        if p.strip_art_words {
+            let arts: Vec<str> = ["3d render", "low-poly", "lowpoly", "clay render", "clay", "mannequin", "viewport", "previz", "previs", "greybox", "graybox", "untextured"].to_vec()
+            for aw in arts { cleaned = cleaned.replace(aw, "") }
+            cleaned = pe_dedupe_neg_phrases(cleaned)
+        }
+        let keeps: Vec<str> = Vec.new()
+        if p.pv_keep_camera { keeps.push("exact camera position, focal length and framing") }
+        if p.pv_keep_positions { keeps.push("exact character and prop positions and spatial layout") }
+        if p.pv_keep_poses { keeps.push("exact body poses, limb angles and silhouettes") }
+        if p.pv_keep_scale { keeps.push("exact scale and proportion relationships") }
+        let keep_s = if keeps.len() > 0 { std.text.join(keeps, ", ") } else { "overall composition structure" }
+        let chg = if !p.pv_change_target.trim().is_empty() { p.pv_change_target.trim() } else { "lighting, materials and final rendering detail" }
+        let v_out = pe_append_phrase(cleaned, "Keep ${keep_s} unchanged from reference", ", ")
+        v_out = pe_append_phrase(v_out, "Change only ${chg} into photorealistic live-action film photography with real-world materials and natural light", ", ")
+        return pe_t(v_out, ctx.in_neg)
+    }
+    if subtype == "antiai_photoreal" {
+        let pa = pe_pick([
+            "natural", "photographed on a real camera by a human photographer, natural skin and material micro-texture, realistic optical micro-contrast, unretouched authentic detail and organic tonal response",
+            "documentary", "unposed documentary candid photograph with imperfect spontaneous framing, real ambient light falloff, slight natural lens vignette and unstaged everyday detail",
+            "hardcore_analog", "hardcore analog film authenticity with organic silver halide grain, real lens chromatic fringe at high-contrast edges, natural halation and honest unretouched photographic texture",
+        ], p.photo_anchor_level, "photographed on a real camera with natural photographic texture")
+        return pe_t(pe_append_phrase(in_text, pa, ", "), ctx.in_neg)
+    }
+    if subtype == "ai_writer" {
+        return pe_t(pe_ai_writer_local(p, in_text, ctx), ctx.in_neg)
+    }
+    if subtype == "ai_variations" {
+        let cnt = core.clamp_i64(p.variant_count, 2, 5)
+        let v_idx = core.clamp_i64(p.variant_index, 1, cnt)
+        return pe_t(pe_variant_for(p, in_text, ctx, v_idx), ctx.in_neg)
+    }
+    if subtype == "edit_adapter" {
+        let focus = if !p.change_focus.trim().is_empty() { p.change_focus.trim() } else { in_text.trim() }
+        let keeps: Vec<str> = Vec.new()
+        if p.keep_subject { keeps.push("subject identity, pose and proportions") }
+        if p.keep_face_identity { keeps.push("exact facial identity, likeness and expression unless specified") }
+        if p.keep_background { keeps.push("background environment, spatial layout and framing") }
+        keeps.push("original lighting direction, color temperature and film grain")
+        let esw = core.low(p.edit_strength_word)
+        let strength_p = if esw.contains("subtle") { "subtle touch-up, minimally invasive local adjustment blended invisibly into the original image" } else if esw.contains("bold") { "bold restyle, commit decisively to the requested change while preserving locked elements" } else { "balanced edit, natural seamless integration matching the original photograph's optics and texture" }
+        let out_s = if focus.is_empty() { in_text.trim() } else { "Change: ${focus}. Keep unchanged: ${std.text.join(keeps, ", ")}. ${strength_p}." }
+        return pe_t(out_s, ctx.in_neg)
+    }
+    if subtype == "h3_adapter" {
+        let tags = pe_extract_pic_tags(in_text)
+        let body = in_text.trim()
+        if p.h3_preserve_tags {
+            for t in tags { body = body.replace(t, "") }
+            body = pe_dedupe_neg_phrases(body)
+        }
+        let tag_s = if p.h3_preserve_tags && tags.len() > 0 { std.text.join(tags, " ") } else { "" }
+        let parts: Vec<str> = Vec.new()
+        if !tag_s.is_empty() { parts.push(tag_s) }
+        if !body.is_empty() { parts.push(body) }
+        if !p.h3_motion_line.trim().is_empty() { parts.push(p.h3_motion_line.trim().clone()) } else if p.h3_kind == "video" { parts.push("continuous natural motion and subtle ambient camera stability throughout the shot") }
+        if !p.h3_sound_cue.trim().is_empty() { parts.push("Sound: ${p.h3_sound_cue.trim()}") }
+        return pe_t(pe_join_uniq(parts, ", "), ctx.in_neg)
+    }
+    if subtype == "flux_adapter" {
+        return pe_t(pe_flux_prose(in_text, p.flux_drop_tag_weights, p.flux_flow_style), ctx.in_neg)
+    }
+    if subtype == "tag_adapter" {
+        let clean_in = if p.flux_drop_tag_weights { pe_strip_weight_parens(in_text) } else { in_text.trim().clone() }
+        let tags: Vec<str> = Vec.new()
+        for raw in clean_in.replace("\n", ",").split(",") {
+            let t = raw.trim().clone()
+            for pre in ["a ", "an ", "the "] {
+                if core.low(t).starts_with(pre) { t = t[pre.len()..].trim().clone() }
+            }
+            if !t.is_empty() && !tags.contains(t.clone()) { tags.push(t) }
+        }
+        let max_n: u64 = if p.tag_max_count < 1 { 40 } else { p.tag_max_count.to_u64() }
+        let out_tags: Vec<str> = Vec.new()
+        for i in 0..tags.len() {
+            if i >= max_n { break }
+            let tg = tags[i].clone()
+            if p.tag_use_weights && !tg.starts_with("<Picture") { out_tags.push("(${tg}:1.1)") } else { out_tags.push(tg) }
+        }
+        let joined = std.text.join(out_tags, ", ")
+        let v_out = if !p.tag_quality_prefix.trim().is_empty() { "${p.tag_quality_prefix.trim()}, ${joined}" } else { joined }
+        if v_out.trim().is_empty() { v_out = in_text.trim() }
+        return pe_t(v_out, ctx.in_neg)
+    }
+    if subtype == "video_motion_adapter" {
+        let pace = pe_pick([
+            "slow_deliberate", "slow deliberate motion pace with unhurried weight transfer and smooth ease-in/ease-out",
+            "natural_pace", "natural real-time human motion pace with grounded weight and believable timing",
+            "fast_energetic", "fast energetic motion pace with crisp acceleration and sustained kinetic drive",
+            "still_locked", "near-still locked moment with only subtle breathing and ambient drift",
+            "punchy_rhythm", "punchy rhythmic motion beats with decisive transitions and sharp peak accents",
+        ], p.vid_motion_pace, "natural real-time human motion pace")
+        let body = in_text.trim()
+        let v_out = if p.vid_cam_priority == "camera_first" {
+            "${pace} camera and subject motion, ${body}, single continuous shot with smooth stable camera movement"
+        } else {
+            "${body}, ${pace}, single continuous shot with smooth natural subject motion"
+        }
+        v_out = pe_append_phrase(v_out, "Subject identity, wardrobe, lighting and spatial layout remain consistent throughout the shot with no cuts", ", ")
+        if !p.vid_audio_line.trim().is_empty() { v_out = pe_append_phrase(v_out, "Sound: ${p.vid_audio_line.trim()}", ", ") }
+        return pe_t(v_out, ctx.in_neg)
+    }
+    if subtype == "scene_context_writer" {
+        let parts: Vec<str> = Vec.new()
+        if !ctx.location_name.trim().is_empty() { parts.push(ctx.location_name.trim().clone()) } else if !ctx.scene_heading.trim().is_empty() { parts.push(ctx.scene_heading.trim().clone()) }
+        if !ctx.scene_tod.trim().is_empty() { parts.push(ctx.scene_tod.trim().clone()) }
+        if !ctx.scene_weather.trim().is_empty() { parts.push("${ctx.scene_weather.trim()} weather") }
+        if !ctx.scene_mood.trim().is_empty() { parts.push("${ctx.scene_mood.trim()} atmosphere") }
+        if !ctx.shot_size.trim().is_empty() { parts.push(pe_bank_shot_size(ctx.shot_size)) }
+        if !ctx.shot_subject.trim().is_empty() { parts.push(ctx.shot_subject.trim().clone()) }
+        if !ctx.shot_action.trim().is_empty() { parts.push(ctx.shot_action.trim().clone()) }
+        if ctx.character_names.len() > 0 { parts.push(std.text.join(ctx.character_names, ", ")) }
+        if !ctx.shot_key_dir.trim().is_empty() { parts.push("key light from ${ctx.shot_key_dir}") }
+        if !ctx.shot_light_mood.trim().is_empty() { parts.push(ctx.shot_light_mood.trim().clone()) }
+        if !in_text.trim().is_empty() { parts.push(in_text.trim().clone()) }
+        let scw_out = pe_join_uniq(parts, ", ")
+        let lim = if p.scw_length < 30 { 100 } else { p.scw_length }
+        if pe_word_count(scw_out) > (lim * 5) / 4 { scw_out = pe_first_words(scw_out, (lim * 5) / 4) }
+        if scw_out.is_empty() { scw_out = "Cinematic shot-accurate film frame with grounded natural lighting" }
+        return pe_t(scw_out, ctx.in_neg)
+    }
+    if subtype == "local_expander" {
+        return pe_t(pe_local_expand(p, in_text, ctx), ctx.in_neg)
+    }
+    if subtype == "negative_builder" {
+        let built = pe_neg_builder_text(p)
+        let neg_s = if p.neg_mode == "replace" { built } else { pe_dedupe_neg_phrases(pe_join_nonempty([ctx.in_neg.clone(), built].to_vec(), ", ")) }
+        return pe_t(in_text, neg_s)
+    }
+    if subtype == "negative_merger" {
+        let in_src = if p.neg_mode == "replace" { "" } else { ctx.in_neg.clone() }
+        let base_src = if p.neg_include_base { p.base_negative.clone() } else { "" }
+        let raw_merged = pe_dedupe_neg_phrases(pe_join_nonempty([in_src, base_src, p.neg_extra_text.clone()].to_vec(), ", "))
+        let neg_keep: Vec<str> = Vec.new()
+        let pos_l = core.low(in_text)
+        for cl in pe_csv(raw_merged) {
+            let cl_l = core.low(cl)
+            let drop_it = false
+            if p.neg_resolve_conflicts {
+                if core.contains_any(pos_l, ["motion blur", "motion trails", "long exposure"]) && core.contains_any(cl_l, ["blur", "out of focus", "soft focus"]) { drop_it = true }
+                if core.contains_any(pos_l, ["high key", "bright airy", "overexposed intentionally"]) && core.contains_any(cl_l, ["overexposed", "blown-out", "blown out"]) { drop_it = true }
+                if core.contains_any(pos_l, ["colorful", "vibrant", "highly saturated"]) && core.contains_any(cl_l, ["desaturated", "muted color", "monochrome"]) { drop_it = true }
+                if core.contains_any(pos_l, ["shallow depth of field", "creamy bokeh"]) && core.contains_any(cl_l, ["blurry background", "shallow depth of field", "out of focus background"]) { drop_it = true }
+            }
+            if !drop_it { neg_keep.push(cl.clone()) }
+        }
+        return pe_t(in_text, std.text.join(neg_keep, ", "))
+    }
+    if subtype == "continuity_guard" {
+        return pe_continuity_guard(p, in_text, ctx)
+    }
+    if subtype == "face_lock_guard" {
+        let out_s = in_text.trim()
+        if !p.fl_strict_phrase.trim().is_empty() { out_s = pe_append_phrase(out_s, p.fl_strict_phrase, ", ") }
+        if p.fl_include_names && ctx.character_names.len() > 0 {
+            out_s = pe_append_phrase(out_s, "facial likeness locked for ${std.text.join(ctx.character_names, ", ")}", ", ")
+        }
+        let neg_s = pe_dedupe_neg_phrases(pe_join_nonempty([ctx.in_neg.clone(), "face swap, altered facial structure, identity drift, different person, distorted facial proportions"].to_vec(), ", "))
+        return pe_t(out_s, neg_s)
+    }
+    if subtype == "freeze_bake" {
+        if p.frozen {
+            let fo = if !p.frozen_text.trim().is_empty() { p.frozen_text.trim() } else { in_text.trim() }
+            let fn_s = if !p.frozen_neg.trim().is_empty() { p.frozen_neg.trim() } else { ctx.in_neg.trim() }
+            return pe_t(fo, fn_s)
+        }
+        return pe_t(in_text, ctx.in_neg)
+    }
+    if subtype == "token_budget" {
+        let budget = if p.token_budget_n < 8 { 220 } else { p.token_budget_n }
+        let max_chars: u64 = budget.to_u64() * 4
+        let reserve_tags: Vec<str> = pe_extract_pic_tags(in_text)
+        let res_str = std.text.join(reserve_tags, " ")
+        let res_cost: u64 = if res_str.is_empty() { 0 } else { res_str.len() + 2 }
+        let avail: u64 = if max_chars > res_cost + 24 { max_chars - res_cost } else { 24 }
+        let ordered = pe_section_buckets(in_text, "all", p.budget_priority_order, true)
+        let picked: Vec<str> = Vec.new()
+        let cur_len: u64 = 0
+        for cl in ordered {
+            let cl_s = cl.trim()
+            if cl_s.is_empty() { continue }
+            let add_cost = if cur_len == 0 { cl_s.len() } else { cl_s.len() + 2 }
+            if cur_len + add_cost <= avail {
+                picked.push(cl_s.clone())
+                cur_len += add_cost
+            } else if cur_len == 0 {
+                let cut = avail
+                let end_b = cl_s.floor_char_boundary(cut)
+                picked.push(cl_s[0..end_b].clone())
+                cur_len = avail
+            }
+        }
+        let trimmed = std.text.join(picked, ", ")
+        if !res_str.is_empty() { trimmed = if trimmed.is_empty() { res_str } else { "${trimmed}, ${res_str}" } }
+        return pe_t(trimmed, ctx.in_neg)
+    }
+    if subtype == "english_normalizer" {
+        return pe_t(pe_norm_english(in_text, p.norm_fix_articles, p.norm_mode == "ai"), ctx.in_neg)
+    }
+    if subtype == "probe_viewer" {
+        return pe_t(in_text, ctx.in_neg)
+    }
+    if subtype == "branch_stamp" {
+        let r = pe_t(in_text, ctx.in_neg)
+        r.labels.push(if p.branch_label.is_empty() { "Branch" } else { p.branch_label.clone() })
+        return r
+    }
+    pe_t(in_text, ctx.in_neg)
+}
+
+priv fn pe_transform_inner(subtype: str, p: PeParams, in_text: str, ctx: PeEvalContext) -> PeTransformOut {
+    let num = pe_subtype_num(subtype)
+    if num >= 1 && num <= 27 { return pe_transform_a(subtype, p, in_text, ctx) }
+    if num >= 28 && num <= 63 { return pe_transform_b(subtype, p, in_text, ctx) }
+    if num >= 64 && num <= 90 { return pe_transform_c(subtype, p, in_text, ctx) }
+    pe_t(in_text, ctx.in_neg)
+}
+
+pub fn pe_apply_local_transform(subtype: str, p: PeParams, in_text: str, ctx: PeEvalContext) -> PeTransformOut {
+    let r = pe_transform_inner(subtype, p, in_text, ctx)
+    if !(subtype == "freeze_bake" && p.frozen) && subtype != "probe_viewer" && subtype != "branch_stamp" {
+        r.out = pe_preserve_ref_tokens(r.out, in_text)
+    }
+    r.ai_needed = pe_node_requires_ai(subtype, p) && !p.bypassed
+    r
+}
+
+priv fn pe_local_ai_intent_fallback(subtype: str, p: PeParams, in_text: str, ctx: PeEvalContext) -> PeTransformOut {
+    if subtype == "ai_writer" {
+        let base = pe_ai_writer_local(p, in_text, ctx)
+        let craft = pe_pick([
+            "faithful", "clean natural exposure and true-to-source detail",
+            "cinematic", "layered depth planes, motivated practical key direction and refined filmic highlight roll-off",
+            "detailed", "crisp material micro-texture from fabric weave to skin pores, nuanced reflected color and subtle atmospheric depth",
+            "concise", "tight focused composition",
+        ], p.ai_mode, "motivated cinematic lighting and natural texture")
+        let enhanced = pe_preserve_ref_tokens(pe_append_phrase(base, "local craft pass: ${craft}", ", "), in_text)
+        let r = pe_t(enhanced, ctx.in_neg)
+        r.ai_ran = true
+        return r
+    }
+    if subtype == "ai_variations" {
+        let cnt = core.clamp_i64(p.variant_count, 2, 5)
+        let v_idx = core.clamp_i64(p.variant_index, 1, cnt)
+        let r = pe_t(pe_variant_for(p, in_text, ctx, v_idx), ctx.in_neg)
+        r.ai_ran = true
+        return r
+    }
+    let base_t = pe_transform_inner(subtype, p, in_text, ctx)
+    let r2 = base_t
+    r2.out = pe_preserve_ref_tokens(r2.out, in_text)
+    r2.ai_ran = true
+    r2
+}
+
+pub fn pe_clean_llm_text(s: str) -> str {
+    let t = s.trim().clone()
+    if t.starts_with("```") {
+        let nl = t.find_from("\n", 0) ?? std.u64.MAX
+        if nl != std.u64.MAX {
+            t = t[nl + 1..].trim().clone()
+        }
+        if t.ends_with("```") {
+            let end_n = t.len() - 3
+            t = t[0..t.floor_char_boundary(end_n)].trim().clone()
+        }
+    }
+    if t.starts_with("{") {
+        let pj = std.json.decode<PeLlmPromptOnly>(t) catch { _ => PeLlmPromptOnly {} }
+        if !pj.prompt.trim().is_empty() { t = pj.prompt.trim().clone() }
+    }
+    if t.len() > 2 && t.byte(0) == 34u8 && t.byte(t.len() - 1) == 34u8 {
+        t = t[1..t.len() - 1].trim().clone()
+    }
+    if t.len() > 2 && t.byte(0) == 39u8 && t.byte(t.len() - 1) == 39u8 {
+        t = t[1..t.len() - 1].trim().clone()
+    }
+    let tl = core.low(t)
+    if tl.starts_with("prompt:") {
+        t = t[7..].trim().clone()
+    } else if tl.starts_with("here is") || tl.starts_with("here's") || tl.starts_with("sure,") {
+        let nl2 = t.find_from("\n", 0) ?? std.u64.MAX
+        if nl2 != std.u64.MAX {
+            let rest = t[nl2 + 1..].trim()
+            if !rest.is_empty() { t = rest.clone() }
+        }
+    }
+    t.trim()
+}
+
+priv fn pe_strip_variant_num(s: str) -> str {
+    let v_t = s.trim().clone()
+    let b0 = v_t.byte(0)
+    if pe_is_ascii_digit(b0) {
+        let dot = v_t.find_from(".", 0) ?? std.u64.MAX
+        let par = v_t.find_from(")", 0) ?? std.u64.MAX
+        let sep = if dot < par { dot } else { par }
+        if sep != std.u64.MAX && sep <= 4 {
+            v_t = v_t[sep + 1..].trim().clone()
+        }
+    } else if v_t.starts_with("- ") || v_t.starts_with("* ") {
+        v_t = v_t[2..].trim().clone()
+    }
+    v_t
+}
+
+pub fn pe_parse_variants(llm_text: str, count: i64) -> Vec<str> {
+    let cleaned = pe_clean_llm_text(llm_text)
+    let out: Vec<str> = Vec.new()
+    for chunk in cleaned.split("===VARIANT===") {
+        let c = pe_strip_variant_num(chunk)
+        if !c.is_empty() { out.push(c) }
+    }
+    let _ = count
+    out
+}
+
+priv fn pe_clip_chars(s: str, max_b: u64) -> str {
+    if s.len() <= max_b { return s.trim().clone() }
+    let eb = s.floor_char_boundary(max_b)
+    "${s[0..eb].trim()} ..."
+}
+
+priv fn pe_ai_target_model_style(p: PeParams, ctx: PeEvalContext) -> str {
+    let tm = core.low(if p.ai_target_model == "auto" { ctx.target_model.clone() } else { p.ai_target_model.clone() })
+    if tm.contains("flux") { return "Target model is Flux: write flowing natural-language prose sentences, never comma-tag soup or weight parentheses." }
+    if tm.contains("h3") || tm.contains("minimax") { return "Target model is MiniMax H3: write vivid cinematic natural prose with concrete detail and preserve every <Picture N> reference tag verbatim." }
+    if tm.contains("tag") || tm.contains("sd15") || tm.contains("sdxl_tag") { return "Target model uses tag-block encoding: write clean comma-separated descriptive tags without sentences." }
+    "Write cinematic natural prose with concrete visual specifics, clear light direction and material texture."
+}
+
+pub fn pe_ai_prompts(subtype: str, p: PeParams, in_text: str, ctx: PeEvalContext) -> (str, str) {
+    let custom = if !p.ai_custom_instruction.trim().is_empty() { "Additional user instruction: ${p.ai_custom_instruction.trim()}" } else { "" }
+    let names_join = std.text.join(ctx.character_names, ", ")
+    if subtype == "ai_writer" {
+        let sys = "You are an elite film prompt writer for cinematic AI image generation. Output ONLY the final plain-text prompt: no preamble, no explanation, no markdown, no quotes. Write approximately ${p.ai_target_words} words. Mode '${p.ai_mode}': faithful stays strictly close to source content; cinematic enriches lighting, composition and atmosphere faithfully; detailed adds concrete material, texture and camera specifics; concise tightens into compact vivid clauses. ${pe_ai_target_model_style(p, ctx)} CRITICAL: preserve every <Picture N> and Image N token verbatim in the output, and preserve all character names (${names_join}) exactly. ${custom}"
+        return (sys, in_text.trim().clone())
+    }
+    if subtype == "ai_variations" {
+        let cnt = core.clamp_i64(p.variant_count, 2, 5)
+        let sys = "You are a film prompt variation generator. Produce EXACTLY ${cnt} distinct variations along direction '${p.variant_direction}' (lighting_mood: vary key lighting pattern, atmosphere and mood; camera_composition: vary shot size, camera angle and focal length; color_palette: vary palette and grade; lens_and_distance: vary lens and camera-subject distance). Every variation must remain faithful to the core subject and action, preserve every <Picture N> token and all character names (${names_join}), and read as a complete standalone prompt (~${p.ai_target_words} words). Output ONLY the variations separated by a single line containing exactly ===VARIANT=== with no numbering, no markdown and no commentary. ${custom}"
+        return (sys, in_text.trim().clone())
+    }
+    if subtype == "edit_adapter" {
+        let keeps: Vec<str> = Vec.new()
+        if p.keep_subject { keeps.push("subject identity and pose") }
+        if p.keep_face_identity { keeps.push("exact facial identity and likeness") }
+        if p.keep_background { keeps.push("background and spatial layout") }
+        let keep_s = if keeps.len() > 0 { std.text.join(keeps, ", ") } else { "unmentioned elements" }
+        let focus = if !p.change_focus.trim().is_empty() { p.change_focus.trim() } else { in_text.trim() }
+        let sys = "You write precise image-editing prompts. Output plain text only in the form 'Change: <requested change> Keep unchanged: <items>'. Keep list must include ${keep_s} and original lighting and grain. Do NOT redundantly re-describe the whole scene. Strength mode '${p.edit_strength_word}'. Preserve every <Picture N> token. ${custom}"
+        return (sys, "Requested change: ${focus}\nSource context: ${in_text.trim()}")
+    }
+    if subtype == "h3_adapter" {
+        let tags = std.text.join(pe_extract_pic_tags(in_text), " ")
+        let sound_part = if !p.h3_sound_cue.trim().is_empty() { "Include a natural sound cue line using '${p.h3_sound_cue.trim()}'." } else { "" }
+        let motion_part = if !p.h3_motion_line.trim().is_empty() { "Include motion direction '${p.h3_motion_line.trim()}'." } else if p.h3_kind == "video" { "Include clear, physically plausible subject and camera motion for video." } else { "" }
+        let sys = "You write MiniMax H3 prompts. Output plain cinematic prose only, no preamble, no markdown, no negative prompt. Preserve every <Picture N> tag verbatim in exact original order (${tags}). ${motion_part} ${sound_part} ${custom}"
+        return (sys, in_text.trim().clone())
+    }
+    if subtype == "scene_context_writer" {
+        let script_clip = pe_clip_chars(ctx.scene_script_text, 3000)
+        let focus_lbl = p.scw_focus.replace("_", " ")
+        let sys = "You are a film continuity scene-context writer. Write ONE shot-accurate image prompt of about ${p.scw_length} words in plain cinematic prose (no preamble, no markdown, no quotes). Be strictly faithful to the scene script action/dialogue and shot camera specifications; NEVER invent plot events, new characters or contradictory actions. Preserve character names and their canonical appearance details, and preserve any <Picture N> tokens. Focus: ${focus_lbl}. ${custom}"
+        let facts: Vec<str> = Vec.new()
+        facts.push("Scene heading: ${ctx.scene_heading}, int_ext: ${ctx.scene_int_ext}, time_of_day: ${ctx.scene_tod}, weather: ${ctx.scene_weather}, mood: ${ctx.scene_mood}")
+        if !ctx.scene_synopsis.is_empty() { facts.push("Synopsis: ${ctx.scene_synopsis}") }
+        if !script_clip.is_empty() { facts.push("Script excerpt:\n${script_clip}") }
+        facts.push("Shot spec: size=${ctx.shot_size}, angle=${ctx.shot_angle}, focal_mm=${ctx.shot_focal_mm}, key_dir=${ctx.shot_key_dir}, light_mood=${ctx.shot_light_mood}, subject=${ctx.shot_subject}, action=${ctx.shot_action}")
+        if ctx.character_names.len() > 0 { facts.push("Characters: ${std.text.join(ctx.character_names, ", ")}") }
+        if ctx.character_canons.len() > 0 { facts.push("Character canon: ${std.text.join(ctx.character_canons, "; ")}") }
+        if !in_text.trim().is_empty() { facts.push("Chain prompt input: ${in_text.trim()}") }
+        return (sys, std.text.join(facts, "\n"))
+    }
+    let art_note = if p.norm_fix_articles { "Fix English articles (a/an), prepositions and non-native collocations." } else { "" }
+    let sys = "You are a native-English film prompt editor. Rewrite the input into fluent idiomatic cinematic English while keeping meaning, subjects and details intact. Output plain text only, no preamble. Preserve every <Picture N> token and all character names (${names_join}). ${art_note} ${custom}"
+    (sys, in_text.trim().clone())
+}
+
+priv fn pe_builtin_curated(id: str) -> str {
+    if id == "neo-noir-anamorphic" { return "Shot on 35mm anamorphic lenses with 2.39:1 widescreen framing, subtle oval bokeh and horizontal cyan lens flares. Palette of deep petrol teal and slate blue shadows (#0e222b, #1d4e5f) pierced by sodium-vapor amber practicals (#e39b3b). Wet asphalt with mirror-like specular reflections, soft halation around streetlights, gentle halation bloom on highlights, fine Kodak Vision3 500T film grain, crushed rich blacks, shallow depth of field, natural skin texture with moody rim lighting." }
+    if id == "golden-hour-35mm" { return "Photographed on Kodak Vision3 250D 35mm motion picture film with vintage Cooke prime lenses. Warm golden-hour backlighting in honey gold (#e8a94e) and burnt sienna (#c8642d), creamy skin tones, lifted warm brown shadows (#5b3b2e) and ivory highlights (#f3ddb6). Gentle lens halation around the sun, subtle chromatic aberration at frame edges, organic film grain, soft contrast roll-off, natural atmospheric haze and dusty sunbeams, 2.39:1 anamorphic composition." }
+    if id == "bleach-bypass-thriller" { return "Bleach-bypass photochemical processing with heavy silver retention: desaturated cold steel grey palette (#6e7a80, #aeb6b8), deep crushed charcoal blacks (#121518), muted slate midtones and hard directional overcast daylight. Stark architectural shadows, gritty high-density 35mm grain, slight cyan tint in deepest shadows, high micro-contrast on weathered skin and concrete surfaces, 40mm lens perspective, tension-filled thriller cinematography." }
+    if id == "technicolor-musical" { return "Three-strip Technicolor dye-transfer look with rich saturated crimson (#c92a2a), emerald green (#1d7a52) and warm ivory (#f3e6c8) balanced against sapphire accents. Glossy golden-age Hollywood studio lighting: big Fresnel key light, soft fill, crisp shadow edges with velvety blacks, painted cyclorama sky backdrop, slight film gate weave and fine vintage grain, theatrical production design, 50mm studio lens sharpness with glowing specular highlights." }
+    if id == "nordic-noir-fog" { return "Contemporary Nordic noir cinematography on large-format digital sensor with soft diffusion filtration. Muted slate blue-grey palette (#4c5d6b, #8fa1ad), pale coastal winter fog (#cfd6da) and deep spruce shadows (#27333d). Wide static compositions with generous negative space, diffused low-contrast overcast lighting, dewy mist layers, subtle fine grain, matte black levels, natural desaturated skin, restrained 40mm framing." }
+    if id == "neon-seoul-thriller" { return "Night exterior street cinematography with glowing magenta (#d62c8a) and cyan (#18b8c9) neon tube signage casting colored pools onto rain-slick asphalt, deep ink-black shadows (#111623), warm tungsten window accents (#f2c66d). Shot on ARRI Alexa with vintage anamorphic primes: clean noise-controlled blacks, crisp neon halation, volumetric mist around signs, specular puddle reflections, shallow depth of field with bokeh city lights, rich cinematic contrast." }
+    if id == "mid-century-upa" { return "1950s mid-century modern cartoon illustration inspired by UPA shorts: bold simplified geometric shapes, tapered brush-ink outlines (#24201d) of varying line weight, flat unshaded fills in vermilion (#e24a33), mustard yellow (#f2c230), deep teal (#227c7c) and warm cream paper (#f6ecd9). Stylized proportions, angular limbs, playful off-register color offsets, subtle aged paper tooth texture, minimal graphic background props, clean screenprint feel." }
+    if id == "cel-shaded-action" { return "Classic 2D cel-animated action cartoon: crisp uniform black ink outlines (4-6px contour weight), hard-edged two-tone cel shading with zero soft blending, vibrant primary palette of cobalt blue (#1f5eff), signal yellow (#ffcf2e) and scarlet (#ef3b36) on clean white highlights (#f9f9f4). Dynamic foreshortened poses, sharp speed-line accents, flat painted background layers, bright saturated fills, clean animation cel clarity." }
+    if id == "rubber-hose-retro" { return "1930s rubber-hose ink-and-paint cartoon aesthetic: bouncy curved noodle limbs, white gloves, pie-cut eyes and oval head shapes, bold hand-inked black outlines (#2b2620) on aged cream cels (#f1e5cc). Sepia and warm taupe watercolor background washes (#b59b74, #7a664b), high-contrast monochrome characters, hand-painted celluloid matte lines, subtle dust specks, gate weave and analog film grain, gentle vignette." }
+    if id == "graphic-pop-comic" { return "1960s Pop Art comic book print style: thick uniform black contour ink (#111111), flat primary CMYK fills of process yellow (#ffcf00), fire-engine red (#e52521) and bright blue (#1c75bc) on crisp white (#ffffff). Large visible Ben-Day halftone dot patterns for shading and skin tones, dramatic diagonal panel composition, mechanical four-color offset print registration, crisp posterized values with no soft gradients." }
+    if id == "storybook-gouache-toon" { return "Hand-painted children’s storybook cartoon in opaque gouache: rounded, chunky appealing character shapes outlined with soft warm sepia colored pencil (#5a4338). Earthy palette of terracotta (#c9734c), sage green (#8ba36f), buttercream (#efd9a7) and warm paper (#fbf4e4). Visible matte gouache brush texture and subtle paper grain, soft chalky highlights, gentle storybook warmth with simplified flat-ish shading and cozy woodland details." }
+    if id == "bold-vector-flat" { return "Contemporary flat vector cartoon illustration: pure geometric shapes with clean Bézier curves, absolutely zero gradients or textures, punchy color blocking in coral (#ff6b57), cobalt blue (#2d4fe0), mint green (#37c99a) and deep ink navy (#1d2433) on warm off-white (#f7f5ee). Strong negative-space cutouts for facial features, bold oversized proportions, crisp modern editorial poster aesthetic, hard silhouette separation." }
+    if id == "cel-90s-ova" { return "Late-1980s / 1990s hand-painted cel anime OVA aesthetic: crisp dark line art, multi-step cel shading with hard shadow shapes and bright specular hair glints, hand-painted gouache background art in sunset amber (#e8874a), twilight violet (#4b3b78) and warm peach (#f5d6a2) over deep indigo shadows (#252238) with crimson accents (#c93b4b). 35mm film scan grain, slight color halation on highlights, detailed mechanical and city line work, nostalgic analog color palette." }
+    if id == "painted-meadow-anime" { return "Hand-painted theatrical 2D anime film look: lush watercolor and poster-color (nicker gouache) background paintings with soft wet-edge pigment blooms, towering white cumulus clouds (#f4f1e6) in cerulean skies (#4e86c8), sunlit meadow greens (#7fa850) and golden grass highlights (#d6b26a) with deep forest accents (#355c3a). Fine warm-brown pencil line art on characters, soft two-tone cel shadows, warm nostalgic afternoon sunlight, gentle wind-swept foliage detail." }
+    if id == "manga-screentone" { return "Authentic Japanese black-and-white seinen manga illustration: sharp G-pen nib ink strokes with tapered thick-to-thin line weight, pure carbon black (#111111) shadows and unprinted paper white (#ffffff). Midtones built exclusively from fine 60-line screentone dot sheets (25%, 40%, 60% density), dramatic radial speed lines and impact lines, cross-hatched deep shadows, crisp ink bleed-free edges, high-contrast graphic page composition." }
+    if id == "cyberpunk-anime-cel" { return "High-budget cyberpunk anime film aesthetic: dark cel-shaded characters with razor-sharp neon magenta (#ff2e93) and electric cyan (#00e5ff) rim lighting against deep midnight violet (#161426), ultraviolet secondary glow (#7b4dff) and crisp white holographic highlights (#f4f6ff). Intricate rain-streaked dystopian cityscape backgrounds with dense signage, cables and reflective wet surfaces, clean digital linework with subtle chromatic glow, dramatic low-angle framing." }
+    if id == "shojo-sparkle" { return "Classic shojo manga/anime dreamscape illustration: soft airbrushed pastel gradients in rose pink (#f7a8c4), lavender (#b79ced) and warm cream (#fff3d6), delicate thin sepia-plum outlines, oversized luminous eyes with multi-layered star catchlights. Floating four-point star sparkles, drifting sakura petals, translucent floral bokeh overlays, feathery hair strand linework with berry-rose accents (#e56b9d) and soft mauve shadows (#6e5a8e)." }
+    if id == "minimal-line-anime" { return "Modern minimalist slice-of-life anime film style: thin warm-brown clean outlines, restrained desaturated Morandi palette of sage grey (#a8b5a2), dusty sand (#d9c5b2) and slate teal (#6e7d7c) on warm off-white (#f3ede3) with soft umber shadows (#4b433d). Gentle diffused window sunlight with soft rectangular light patches on walls, minimal two-step cel shading, calm negative space, subtle paper-like digital grain, quiet contemplative atmosphere." }
+    if id == "graphite-portrait" { return "Traditional academic graphite pencil drawing on warm cream laid paper (#f4efe4, #ded8ca): fine 2B–6B graphite strokes, layered cross-hatching in cool neutral greys (#a9a59c, #6e6c66) and deep velvety graphite blacks (#2b2a28). Blended stump midtones contrasted with crisp sharp contour hatching, visible paper tooth catching silver sheen, delicate eraser-kneaded highlights, hand-drawn construction line traces, authentic dry-medium texture." }
+    if id == "architectural-ink" { return "Precise architectural pen-and-ink illustration on cotton rag paper: crisp black fineliner lines (#1b1b1b) of 0.1mm–0.5mm weights, disciplined parallel line hatching and cross-hatching for shadows, stippled texture accents, minimal translucent sepia watercolor wash (#b9925b, #4f4a42) on warm paper (#e9e2d3, #ffffff). Clean straightedge perspective lines mixed with organic foliage scribble ink marks, generous uninked white space, technical elegance." }
+    if id == "charcoal-gesture" { return "Expressive life-drawing charcoal study on mid-tone grey newsprint (#b8b3aa, #ebe6dc): bold blocks of compressed willow charcoal black (#151515) and mid-value smudges (#3c3b39, #7b7872) building strong chiaroscuro form masses. Wide vine-charcoal sweeping strokes, finger-smudged atmospheric transitions, energetic erased-out highlights and kneaded eraser marks, raw granular charcoal dust texture, dynamic gestural anatomy lines." }
+    if id == "blueprint-cyanotype" { return "Vintage architectural cyanotype blueprint print: rich Prussian blue sensitized paper background (#10386b, #1c5296) with luminous white ferric line work (#f2f7ff, #a9cdf0). Fine white technical fineliner outlines, white parallel hatching, faint drafting grid lines, compass construction arcs, dimension arrows and crosshair registration marks, subtle photochemical exposure mottling and slight paper fiber texture, orthographic schematic precision." }
+    if id == "colored-pencil-naturalist" { return "Natural history colored-pencil plate on textured cotton paper (#efe7d3): painstakingly layered wax-based pencil strokes with visible directional hatching and cross-strokes, translucent wax bloom over paper grain. Warm earthy palette of yellow ochre (#c29b57), olive green (#5f7344), burnt umber (#8c6a3f) and deep sepia (#3e3327). Fine botanical/specimen precision with hand-sharpened pencil point texture, soft overlapping pigment layers, no hard ink outlines." }
+    if id == "renaissance-sanguine" { return "Italian Renaissance red-chalk (sanguine) drawing on warm toned laid paper (#d8b896, #f4e3cc): rich terracotta-red chalk strokes in burnt sienna (#9b3f2b) and warm rust (#c46b4e) with deep iron-oxide shadows (#7a3524). Classical cross-contour hatching following anatomical form, soft sfumato chalk blending, white chalk heightening on lit ridges, subtle paper fiber texture, delicate silverpoint construction lines underneath." }
+    if id == "risograph-zine" { return "Authentic two-color Risograph stencil print on uncoated recycled off-white paper (#f5f1e6): fluorescent pink riso drum ink (#ff48b0) and federal blue riso ink (#0078bf) with multiply overprinting creating rich violet secondary tones, plus small warm yellow accent (#ffd800). Visible riso drum grain stipple texture, slight 2mm misregistration offsets between color layers, halftone dot gradients, bold hand-drawn ink linework (#232323), indie zine aesthetic." }
+    if id == "editorial-linocut" { return "Hand-carved linocut relief print on warm uncoated paper (#f2ead9): bold solid carved shapes in dense carbon black relief ink (#181816), characteristic V-gouge and U-gouge tool marks leaving rhythmic sliver-white negative cuts, selective spot-ink pass of vermilion red (#e23d28) and muted sage (#4f7c73) with warm tan accents (#b8a88e). Slightly uneven hand burnished ink texture and organic block edges, strong graphic silhouette readability." }
+    if id == "flat-editorial-mag" { return "Contemporary editorial magazine illustration: sophisticated geometric-stylized human and object shapes, clean silhouettes with subtle rounded corners, palette of deep petrol (#264653), teal (#2a9d8f), warm ochre (#e9c46a), sandy apricot (#f4a261) and terracotta coral (#e76f51). Fine uniform stipple noise shading along inner shadow edges (paper-cut grain), layered flat depth overlap, crisp negative-space composition, modern conceptual magazine cover sensibility." }
+    if id == "woodblock-ukiyo-e" { return "Traditional Japanese ukiyo-e woodblock print (nishiki-e) on textured mulberry washi paper (#f3ead3, #d6c7a1): fine indigo-black sumi keyblock outlines, flat unmodulated color blocks in Prussian blue (#1f4e79) and vermilion beni red (#e4572e), hand-printed bokashi vertical gradation in the sky from indigo to warm paper, carved woodgrain texture hints in flat areas, decorative stylized wave foam claws, small red hanko seal stamp accent." }
+    if id == "silkscreen-poster" { return "Mid-century WPA / national-park travel silkscreen poster: bold limited four-ink screenprint palette of burnt orange-red (#d9532f), deep teal (#1e6f6c), golden yellow (#f2c14e) and warm cream paper (#f5ecd7) with dark slate accents (#26323a). Dramatic radial sunburst beams, simplified monumental landscape geometry, visible halftone and screen mesh texture, slightly distressed hand-inked edge wear, clean screenprint layering with multiply overlaps." }
+    if id == "stipple-dot-illustration" { return "Fine art pen-and-ink stipple illustration: thousands of tiny precise black ink dots (#1c1b1a) hand-placed to build continuous tonal gradients from pure paper white (#f6f1e5) through warm greys (#a39e94, #57544f) to solid ink blacks. Surreal, thought-provoking editorial subject composition with crisp clean contour line, one restrained spot-color accent in vermilion red (#d94a38), subtle cotton paper texture, gallery print quality." }
+    if id == "impressionist-plein-air" { return "French Impressionist plein-air oil painting on coarse linen canvas: thick buttery impasto dabs applied with hog-bristle brushes and palette knife, broken-color technique placing pure cadmium yellow (#f2c14e) and coral vermilion (#e86a58) strokes side by side against lavender-violet shadow touches (#6c63a8) and sunlit meadow green (#7a9e58) with warm cream highlights (#f7eed2). Dappled sunlight vibration, visible canvas weave, soft optical blending at a distance, no hard outlines." }
+    if id == "baroque-oil-chiaroscuro" { return "17th-century Baroque oil painting on oak panel with aged dammar varnish glaze: extreme tenebrist chiaroscuro where a single warm candle/flame key light carves luminous ivory flesh highlights (#e8cfa0) and burnished gold drapery (#b5793b) out of deep bituminous umber darkness (#23160e, #5c381e), punctuated by madder lake crimson (#7d2b1d). Subtle oil craquelure network, soft sfumato transitions into shadow, rich translucent glazing layers, museum old-master patina." }
+    if id == "botanical-watercolor" { return "Delicate transparent botanical watercolor on 300gsm cold-press cotton paper (#faf7f0): luminous layered pigment glazes in sage green (#5e8c61), tender leaf green (#a8c686), peach ochre (#e5a97b) and soft violet (#7a6f9b). Authentic wet-on-wet backrun cauliflower blooms, granulating pigment settling into cold-press paper dimples, crisp wet-on-dry botanical detail strokes, untouched white paper highlights, soft water tide-line edges." }
+    if id == "abstract-expressionist" { return "Mid-century Abstract Expressionist large-canvas oil painting: sweeping gestural palette-knife slabs and broad house-brush strokes in vermilion (#d9381e), cadmium ochre (#e5a822) and carbon black (#1e1e1c) colliding over warm raw unprimed linen (#f0e8d8) with cobalt counterpoint (#3a6ea5). Energetic paint splatters, long gravity drips, scraped-back texture revealing underlayers, thick impasto ridges casting tiny physical shadows, raw emotional scale." }
+    if id == "surrealist-dreamscape" { return "20th-century figurative Surrealist oil painting with smooth invisible-brush technique (fini): uncanny desert plain at twilight with impossible floating monolithic stone architecture, hyper-smooth blended sky in dusty apricot (#d89b66) melting into muted violet (#6f4e7c) and deep indigo (#2d2a4a). Long dramatic raking sunset shadows, crystalline sharp foreground details on distant tiny objects, warm cream light accents (#edd9b4) and terracotta earth (#9c4a3c), enamel-like oil surface." }
+    if id == "sumi-e-ink-wash" { return "Traditional Japanese sumi-e ink wash painting on absorbent handmade rice paper (#efeadf): expressive varying-density black pine-soot sumi ink (#161616) from deep wet pools to misty diluted grey washes (#4a4a48, #96948e). Bold single-stroke calligraphic brush gestures with dry-brush flying-white (kasure) bristle streaks, spontaneous bamboo/mountain rhythm, vast intentional unpainted negative space (ma), one small vermilion cinnabar seal stamp (#c42b1c)." }
+    if id == "claymation-studio" { return "Stop-motion claymation photographed on a physical miniature set: soft matte plasticine clay surfaces with subtle thumbprint indentations and hand-sculpted tool marks, warm terracotta (#d97757), butter yellow (#f2c48d) and sage green (#6d8f71) set pieces on warm linen (#e8dfd1) with dark umber shadows (#3b302b). Warm tungsten Fresnel practical lighting with soft bounce fill, macro probe-lens shallow depth of field (f/2.8 tilt-shift), gentle contact shadows and tactile handmade imperfections." }
+    if id == "feature-3d-stylized" { return "High-end stylized 3D feature-animation render (path-traced Octane/Redshift quality): rounded, appealing sculpted forms with clean silhouette design, warm subsurface scattering (SSS) giving skin and soft surfaces a peachy internal glow (#f28c52), soft-box studio key lighting with glossy rectangular catchlights, cobalt blue (#4a86c8) and warm yellow (#f4d35e) material accents balanced by deep navy shadow fill (#2a3b55) on cream background (#f7efe6). Global illumination bounce light, cinematic shallow depth of field, clean subsurface polish." }
+    if id == "isometric-lowpoly" { return "Clean isometric low-poly 3D miniature diorama rendered orthographically: deliberate low-polygon faceted geometry with flat-shaded triangular planes, matte plastic shader with subtle roughness, pastel palette of apricot (#f4a261), teal (#2a9d8f), warm yellow (#e9c46a) and slate navy (#264653) on soft mint-cream studio ground (#f1faee). Crisp directional sunlight casting sharp ambient-occlusion corner shadows, floating island composition, immaculate toy-like cleanliness." }
+    if id == "liquid-chrome-y2k" { return "Y2K futurist 3D chrome render: mirror-polished liquid metal metaballs and inflated chrome torus forms with flawless raytraced environment reflections, holographic iridescent rim sheen shifting between periwinkle (#c7d2fe), bubblegum pink (#f9a8d4) and cyan (#67e8f9), crisp dark studio contrast bands (#334155) on bright silver-white backdrop (#f8fafc). High-gloss specular highlights, clean HDRI studio softbox strips, ultra-smooth surface tension curves, sleek 2000s album-cover aesthetic." }
+    if id == "frosted-glass-subsurface" { return "Refined studio 3D product-art render: overlapping frosted glass slabs and smooth glass spheres with physical transmission and dispersion, soft internal subsurface glow in seafoam cyan (#a5d8dd), blush pink (#ffcad4) and aqua teal (#4ecdc4) on warm porcelain (#f1faee) with apricot accent light (#ff9f68). Realistic caustic light refractions cast onto a matte stone plinth, clean soft-gradient cyclorama lighting, shallow macro focus, airy minimalist composition." }
+    if id == "unreal-pathtraced" { return "Photoreal cinematic path-traced real-time engine render (UE5 Lumen + Nanite fidelity): physically-based (PBR) weathered concrete, oxidized metal and natural stone micro-roughness maps, volumetric god-ray light shafts filtering through atmospheric dust, accurate global illumination bounce light and raytraced contact shadows. Palette of moss olive (#3b4a3f), warm taupe (#8b7e6b), sunlit limestone (#d4c5a9), slate blue-grey (#5c6b73) and deep charcoal (#1e2426), 35mm lens with natural highlight roll-off." }
+    pe_pick(["neo-noir-anamorphic", "35mm anamorphic cinematography, 2.39:1 widescreen framing, oval bokeh and horizontal cyan lens flares, petrol-teal and sodium-amber palette, wet asphalt reflections, subtle halation and fine film grain"], id, "")
+}
