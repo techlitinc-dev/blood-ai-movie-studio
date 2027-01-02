@@ -184,7 +184,7 @@ priv fn guide_ref_is_dup(existing: [StageRefIn], added: [StageRefIn], node_id: s
     false
 }
 
-priv fn compile_guide_chain_for_target(defs: [GdDef], anchor_id: str, model: str, kind: str, max_img_refs: i64, supports_neg: bool, existing_refs: [StageRefIn]) -> GdChainOut needs { sql.Db } fails { ApiError } {
+priv fn compile_guide_chain_for_target(defs: [GdDef], anchor_id: str, model: str, kind: str, max_img_refs: i64, supports_neg: bool, existing_refs: [StageRefIn]) -> GdChainOut needs { sql.Db, std.sys.Fs } fails { ApiError } {
     if anchor_id.is_empty() { return GdChainOut {} }
     let an_opt = node_row_by_id_sql(anchor_id)?
     let an = match an_opt {
@@ -203,10 +203,14 @@ priv fn compile_guide_chain_for_target(defs: [GdDef], anchor_id: str, model: str
         reach_pass += 1
         for e in edges {
             if e.role != "prompt" { continue }
-            if reach_ids.contains(e.dst_id.clone()) && !reach_ids.contains(e.src_id.clone()) {
-                reach_ids.push(e.src_id.clone())
-                reach_change = true
+            if !reach_ids.contains(e.dst_id.clone()) || reach_ids.contains(e.src_id.clone()) { continue }
+            let dst_is_pe = match gd_node_in(nodes, e.dst_id) {
+                .Some(dn) => dn.kind == "prompt_enh",
+                .None => false,
             }
+            if dst_is_pe { continue }
+            reach_ids.push(e.src_id.clone())
+            reach_change = true
         }
     }
 
@@ -260,6 +264,21 @@ priv fn compile_guide_chain_for_target(defs: [GdDef], anchor_id: str, model: str
     let memo_rows: Vec<GdMemo> = Vec.new()
     for nid in order_ids {
         if nid == anchor_id { continue }
+        let nrow_check = gd_node_in(nodes, nid)
+        let is_pe_node = match nrow_check {
+            .Some(nn) => nn.kind == "prompt_enh",
+            .None => false,
+        }
+        if is_pe_node {
+            let info = pe_source_prompt_and_neg_for_chain(nid)?
+            let tvec: Vec<str> = Vec.new()
+            let nvec: Vec<str> = Vec.new()
+            let t1 = push_unique(tvec, info.0)
+            let n1 = push_unique(nvec, info.1)
+            memo_ids.push(nid.clone())
+            memo_rows.push(GdMemo { texts: t1, negs: n1, gnm_media_ids: [], nodes_used: 0 })
+            continue
+        }
         let texts: Vec<str> = Vec.new()
         let negs: Vec<str> = Vec.new()
         let gnm_ids: Vec<str> = Vec.new()
@@ -292,8 +311,9 @@ priv fn compile_guide_chain_for_target(defs: [GdDef], anchor_id: str, model: str
                     }
                 }
             } else {
-                let src_txt = pe_node_source_prompt_text(nrow)?
-                texts = push_unique(texts, src_txt)
+                let info2 = pe_source_prompt_and_neg_for_chain(nrow.id.clone())?
+                texts = push_unique(texts, info2.0)
+                if supports_neg { negs = push_unique(negs, info2.1) }
             },
             .None => (),
         }

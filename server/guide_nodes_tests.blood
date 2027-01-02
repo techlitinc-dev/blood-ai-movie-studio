@@ -229,3 +229,77 @@ test "guide_nodes_03 GNM face guide injects H3 motion ref video tag and bypasses
         assert ch_img1.refs.len() == 1 && ch_img1.refs[0].kind == "image"
     }
 }
+
+test "guide_nodes_04 guide nodes append into prompt_merge enhancer and cross chains never duplicate or leak JSON" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Prompt Merge Guide Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. STREET - NIGHT", time_of_day: "night", weather: "rain", mood: "tense" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let enh_params = PeParams { subtype: "shot_size", shot_size: "close_up" }
+        let pm_params = PeParams { subtype: "prompt_merge", merge_sep: " | " }
+        let g1_body = jenc(GdParams { subtype: "env_urban_rain_night", custom: "neon reflection detail", strength: 100 })
+        let g2_body = jenc(GdParams { subtype: "nskin_pores_real", custom: "", strength: 100 })
+        let ops: Vec<CanvasOpItem> = [
+            gn_t_add("pm_merge_1", "prompt_enh", "", "Prompt Merge", jenc(pm_params)),
+            gn_t_add("pm_enh_in", "prompt_enh", "", "Shot Size", jenc(enh_params)),
+            gn_t_add("g_env_into_pm", "guide_node", "env_urban_rain_night", "Rain Env Guide", g1_body),
+            gn_t_add("g_skin_into_pm", "guide_node", "nskin_pores_real", "Natural Skin Guide", g2_body),
+            gn_t_edge("g_env_into_pm", "pm_merge_1", "prompt"),
+            gn_t_edge("g_skin_into_pm", "pm_merge_1", "prompt"),
+            gn_t_edge("pm_enh_in", "g_env_into_pm", "prompt"),
+        ]
+        let br = gn_t_batch(cv.id, ops)?
+        assert br.skipped == 0
+
+        let _ = gn_t_batch(cv.id, [
+            gn_t_add("note_in_pm", "text_note", "", "Scene note", "MARA_NOTE_IN_PROMPT_MERGE"),
+            gn_t_edge("note_in_pm", "pm_merge_1", "prompt"),
+        ].to_vec())?
+
+        let ph_r = http.call(.Post, "/api/v1/generations/placeholder", "Content-Type: application/json", jenc(PlaceholderBody { project_id: p.id.clone(), scene_id: sc.id.clone(), model: "studio_concept", title: "PM Anchor", x: .Some(1600.0), y: .Some(100.0) }))
+        assert ph_r.status == 201u16
+        let ph = jdec<PlaceholderOut>(gn_t_resp(ph_r))?
+
+        let be = gn_t_batch(cv.id, [gn_t_edge("pm_merge_1", ph.node_id.clone(), "prompt")].to_vec())?
+        assert be.skipped == 0
+
+        let pv = pe_preview_full(PePreviewReq { project_id: p.id.clone(), canvas_id: cv.id.clone(), generator_node_id: ph.node_id.clone(), all: true, model: "studio_concept" })?
+        let pm_out = ""
+        for n in pv.nodes {
+            if n.node_id == "pm_merge_1" { pm_out = n.out.clone() }
+        }
+        assert pm_out.contains("city street at night in heavy rain")
+        assert pm_out.contains("neon reflection detail")
+        assert pm_out.contains("unretouched photographic human skin")
+        assert pm_out.contains("MARA_NOTE_IN_PROMPT_MERGE")
+        assert !pm_out.contains("{\"subtype\"")
+
+        let chain_info = compile_prompt_chain_for_target(p.id.clone(), ph.node_id.clone(), "BASE", "", "studio_concept", "image")?
+        assert chain_info.active && chain_info.prompt.contains("unretouched photographic human skin")
+        let chain_preview = gn_t_preview(GdPreviewReq { anchor_id: ph.node_id.clone(), model: "studio_concept", kind: "frame" })?
+        assert !chain_preview.active
+
+        let rr = http.call(.Post, "/api/v1/generations/${ph.gen_id}/run-panel", "Content-Type: application/json", jenc(PanelRunBody { prompt: "PANEL_BASE", model: "studio_concept", edit_mode: "generate" }))
+        assert rr.status == 200u16
+        let st_res = jdec<StageBatchResult>(gn_t_resp(rr))?
+        assert st_res.gen_ids.len() > 0
+        let cg = get_gen(st_res.gen_ids[0])?
+        assert cg.prompt.contains("city street at night in heavy rain") && cg.prompt.contains("unretouched photographic human skin")
+        assert cg.prompt.contains("MARA_NOTE_IN_PROMPT_MERGE")
+        assert !cg.prompt.contains("{\"subtype\"")
+
+        let g_rev_body = jenc(GdParams { subtype: "act_happy_warm", strength: 100 })
+        let br2 = gn_t_batch(cv.id, [
+            gn_t_add("g_rev_after_enh", "guide_node", "act_happy_warm", "Happy After Enh", g_rev_body),
+        ].to_vec())?
+        assert br2.skipped == 0
+        let _ = gn_t_batch(cv.id, [gn_t_edge("pm_enh_in", "g_rev_after_enh", "prompt"), gn_t_edge("g_rev_after_enh", ph.node_id.clone(), "prompt")].to_vec())?
+        let chain_rev = gn_t_preview(GdPreviewReq { anchor_id: ph.node_id.clone(), model: "studio_concept", kind: "frame" })?
+        assert chain_rev.active
+        assert chain_rev.merged_prompt.contains("genuine warm Duchenne smile")
+        assert !chain_rev.merged_prompt.contains("{\"subtype\"")
+    }
+}

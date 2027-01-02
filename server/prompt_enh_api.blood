@@ -34,6 +34,7 @@ priv struct PeEvalEnv {
     pub overrides: Map<str, PeNodeVal> = Map.new(),
     pub memo: Map<str, PeNodeVal> = Map.new(),
     pub proj: Option<ProjectRow> = .None,
+    pub gd_defs: Vec<GdDef> = [],
 }
 
 priv fn pe_norm_model(m: str) -> str {
@@ -90,7 +91,23 @@ priv fn pe_costume_for(scene_id: str, act_id: str, char_id: str) -> Option<Costu
     q_opt<CostumeRow>(sql"SELECT id, character_id, name, prompt, sheet_path, rev FROM costumes WHERE character_id = ${char_id} ORDER BY id ASC LIMIT 1")?
 }
 
-priv fn pe_env_load(canvas_id: str, project_id: str, model: str, kind: str, base_prompt: str, base_negative: str) -> PeEvalEnv needs { sql.Db } fails { ApiError } {
+priv fn pe_source_prompt_and_neg_for_chain(nid: str) -> (str, str) needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    match pe_node_by_id(nid) {
+        .Some(sn) => {
+            if sn.kind == "prompt_enh" {
+                let env0 = pe_env_load(sn.canvas_id.clone(), "", "auto", "image", "", "")?
+                let v = pe_eval_enh(mut env0, nid.clone(), 0, Vec.new())?
+                return (v.out.clone(), v.neg.clone())
+            }
+            if sn.kind == "guide_node" { return ("", "") }
+            let t = pe_node_source_prompt_text(sn)?
+            (t, "")
+        },
+        .None => ("", ""),
+    }
+}
+
+priv fn pe_env_load(canvas_id: str, project_id: str, model: str, kind: str, base_prompt: str, base_negative: str) -> PeEvalEnv needs { sql.Db, std.sys.Fs } fails { ApiError } {
     let cv_rev: i64 = 0
     let scene_id: str = ""
     let pid = project_id.trim().clone()
@@ -110,6 +127,7 @@ priv fn pe_env_load(canvas_id: str, project_id: str, model: str, kind: str, base
     let rows = q_all<PeCacheRow>(sql"SELECT node_id, canvas_id, subtype, cache_key, out_text, neg_text, ai_used, updated_ns FROM prompt_enh_cache WHERE canvas_id = ${canvas_id}")?
     for r in rows { cache_map.insert(r.node_id.clone(), r.clone()) }
     let proj_opt = pe_project_opt(pid.clone())
+    let gd_cat = try { load_guide_catalog()? } catch { _ => GdCatalog {} }
     PeEvalEnv {
         canvas_id: canvas_id.clone(),
         project_id: pid,
@@ -126,6 +144,7 @@ priv fn pe_env_load(canvas_id: str, project_id: str, model: str, kind: str, base
         overrides: Map.new(),
         memo: Map.new(),
         proj: proj_opt,
+        gd_defs: gd_cat.defs,
     }
 }
 
@@ -308,12 +327,12 @@ priv fn pe_eval_enh(mut env: PeEvalEnv, node_id: str, depth: i64, path: Vec<str>
     for sid in src_ids {
         match env.nmap.lookup(sid.clone()) {
             .Some(sn) => {
-                if sn.kind == "prompt_enh" {
+                if sn.kind == "prompt_enh" || sn.kind == "guide_node" {
                     let up = pe_eval_enh(mut env, sid.clone(), depth + 1, next_path)?
-                    sources.push(PeSourceInput { node_id: sid.clone(), kind: "prompt_enh", text: up.out.clone(), neg: up.neg.clone(), ref_id: "" })
+                    sources.push(PeSourceInput { node_id: sid.clone(), kind: sn.kind.clone(), text: up.out.clone(), neg: up.neg.clone(), ref_id: "" })
                     if !up.neg.trim().is_empty() { up_negs.push(up.neg.clone()) }
                     for aid in up.upstream_enh_ids { if !anc_enh.contains(aid.clone()) { anc_enh.push(aid.clone()) } }
-                    if !anc_enh.contains(sid.clone()) { anc_enh.push(sid.clone()) }
+                    if sn.kind == "prompt_enh" && !anc_enh.contains(sid.clone()) { anc_enh.push(sid.clone()) }
                 } else if sn.kind == "text_note" || sn.kind == "note" {
                     sources.push(PeSourceInput { node_id: sid.clone(), kind: sn.kind.clone(), text: sn.body.clone(), neg: "", ref_id: sn.ref_id.clone() })
                 } else if sn.kind == "shot_card" {
@@ -423,6 +442,32 @@ priv fn pe_eval_enh(mut env: PeEvalEnv, node_id: str, depth: i64, path: Vec<str>
     } else {
         p.base_text.trim().clone()
     }
+
+    if n.kind == "guide_node" {
+        let gp = guide_params_from_body(n.body.clone(), n.ref_id.clone())
+        let gsub = if gp.subtype.trim().is_empty() { n.ref_id.clone() } else { gp.subtype.trim().clone() }
+        let up_joined = std.text.join(up_texts, ", ")
+        let g_out = up_joined.clone()
+        let g_neg = in_neg.clone()
+        if !gp.bypassed {
+            match gd_def_in(env.gd_defs.view_of(), gsub) {
+                .Some(gd) => {
+                    g_out = pe_join_nonempty([up_joined.clone(), guide_text_for(gd, gp)].to_vec(), ", ")
+                    let gn_txt = guide_neg_for(gd)
+                    if !gn_txt.trim().is_empty() { g_neg = pe_dedupe_neg_phrases(pe_join_nonempty([in_neg.clone(), gn_txt].to_vec(), ", ")) }
+                },
+                .None => (),
+            }
+        }
+        let gtitle = if !n.title.trim().is_empty() { n.title.trim().clone() } else { gsub.clone() }
+        let gval = PeNodeVal {
+            node_id: node_id.clone(), title: gtitle, subtype: gsub, p: PeParams {}, ctx: PeEvalContext {},
+            in_text: up_joined, in_neg: in_neg.clone(), out: g_out, neg: g_neg,
+            cache_state: "local", ai_node: false, bypassed: gp.bypassed, warnings: Vec.new(), labels: Vec.new(), upstream_enh_ids: anc_enh,
+        }
+        env.memo.insert(node_id.clone(), gval.clone())
+        return gval
+    }
     if in_text.trim().is_empty() && !env.base_prompt.trim().is_empty() { in_text = env.base_prompt.trim().clone() }
     ctx.sources = sources
     ctx.in_neg = in_neg.clone()
@@ -495,13 +540,30 @@ priv fn pe_eval_enh(mut env: PeEvalEnv, node_id: str, depth: i64, path: Vec<str>
     val
 }
 
+priv fn pe_post_visit_guide_sources(env: PeEvalEnv, gid: str, mut visited: Vec<str>, mut post: Vec<str>) -> () {
+    if visited.contains(gid.clone()) { return }
+    visited.push(gid.clone())
+    for s in pe_incoming_src_ids(env.edges, gid) {
+        match env.nmap.lookup(s.clone()) {
+            .Some(sn) => {
+                if sn.kind == "prompt_enh" { pe_post_visit(env, s.clone(), mut visited, mut post) }
+                else if sn.kind == "guide_node" { pe_post_visit_guide_sources(env, s.clone(), mut visited, mut post) }
+            },
+            .None => (),
+        }
+    }
+}
+
 priv fn pe_post_visit(env: PeEvalEnv, id: str, mut visited: Vec<str>, mut post: Vec<str>) -> () {
     if visited.contains(id.clone()) { return }
     visited.push(id.clone())
     let srcs = pe_incoming_src_ids(env.edges, id)
     for s in srcs {
         match env.nmap.lookup(s.clone()) {
-            .Some(sn) => { if sn.kind == "prompt_enh" { pe_post_visit(env, s.clone(), mut visited, mut post) } },
+            .Some(sn) => {
+                if sn.kind == "prompt_enh" { pe_post_visit(env, s.clone(), mut visited, mut post) }
+                else if sn.kind == "guide_node" { pe_post_visit_guide_sources(env, s.clone(), mut visited, mut post) }
+            },
             .None => (),
         }
     }
@@ -591,7 +653,7 @@ priv fn pe_chain_info_for_anchor(mut env: PeEvalEnv, anchor_id: str) -> PeGenera
     }
 }
 
-pub fn compile_prompt_chain_for_target(project_id: str, anchor_node_id: str, base_prompt: str, base_negative: str, model: str, kind: str) -> PeGeneratorChainInfo needs { sql.Db } fails { ApiError } {
+pub fn compile_prompt_chain_for_target(project_id: str, anchor_node_id: str, base_prompt: str, base_negative: str, model: str, kind: str) -> PeGeneratorChainInfo needs { sql.Db, std.sys.Fs } fails { ApiError } {
     if anchor_node_id.is_empty() { return PeGeneratorChainInfo {} }
     match pe_node_by_id(anchor_node_id) {
         .Some(an) => {
@@ -637,7 +699,7 @@ priv fn pe_node_info_from_val(v: PeNodeVal) -> PePreviewNodeInfo {
     }
 }
 
-pub fn pe_preview_full(req: PePreviewReq) -> PePreviewResp needs { sql.Db } fails { ApiError } {
+pub fn pe_preview_full(req: PePreviewReq) -> PePreviewResp needs { sql.Db, std.sys.Fs } fails { ApiError } {
     let canvas_id = pe_resolve_canvas_id(req.canvas_id, req.target_node_id, req.generator_node_id)
     if canvas_id.is_empty() { return PePreviewResp {} }
     let env = pe_env_load(canvas_id.clone(), req.project_id, req.model, req.kind, req.base_prompt, req.base_negative)?
@@ -669,7 +731,7 @@ priv fn pe_select_variant(text: str, p: PeParams, fallback_text: str, src_text: 
     pe_preserve_ref_tokens(vars[idx0], src_text)
 }
 
-pub fn pe_run_ai_full(b: PeRunAiReq) -> PeRunAiResp needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+pub fn pe_run_ai_full(b: PeRunAiReq) -> PeRunAiResp needs { sql.Db, std.sys.Clock, std.sys.Fs, http.Client } fails { ApiError } {
     let canvas_id = pe_resolve_canvas_id(b.canvas_id, b.target_node_id, b.generator_node_id)
     if canvas_id.is_empty() { return PeRunAiResp {} }
     let env = pe_env_load(canvas_id.clone(), b.project_id, b.model, "image", b.base_prompt, b.base_negative)?
