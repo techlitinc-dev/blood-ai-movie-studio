@@ -17,6 +17,8 @@ priv fn run_studio_server() -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Pro
         run_migrations()?
         put_kv("auth_gate_enabled", "1")?
         let seeded = seed_demo_if_empty()?
+        ensure_krea_identity_workflow()?
+        ensure_krea_unsensored_workflow()?
         if seeded > 0 {
             std.sys.Stdio.eprintln("Seeded demo film: The Last Ferry")
         }

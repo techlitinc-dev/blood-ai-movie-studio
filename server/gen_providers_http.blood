@@ -226,7 +226,7 @@ pub fn runpod_health_json(endpoint_id: str, api_key: str) -> str needs { http.Cl
         pod_v2_st = runpod_probe_status("https://api.runpod.io/v2/network-volumes", pk)
     }
 
-    let h3_ep = h3_image_endpoint(k)
+    let h3_ep = k.runpod_h3_ep.clone()
     let h3_st = if h3_ep.is_empty() { "" } else if h3_ep == endpoint_id { primary_st.clone() } else { runpod_probe_status("https://api.runpod.ai/v2/${h3_ep}/health", api_key) }
     let img_st = if k.runpod_img_ep.is_empty() || k.runpod_img_ep == endpoint_id || k.runpod_img_ep == h3_ep { "" } else { runpod_probe_status("https://api.runpod.ai/v2/${k.runpod_img_ep}/health", api_key) }
     let wan_st = if k.runpod_vid_ep.is_empty() { "" } else if k.runpod_vid_ep == endpoint_id { primary_st.clone() } else { runpod_probe_status("https://api.runpod.ai/v2/${k.runpod_vid_ep}/health", api_key) }

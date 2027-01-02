@@ -1,0 +1,237 @@
+{
+  "2": {
+    "inputs": {
+      "seed": 269879384429694,
+      "steps": 4,
+      "cfg": 1,
+      "sampler_name": "euler",
+      "scheduler": "beta",
+      "denoise": 1,
+      "model": [
+        "57",
+        0
+      ],
+      "positive": [
+        "104",
+        0
+      ],
+      "negative": [
+        "17",
+        0
+      ],
+      "latent_image": [
+        "106:10",
+        0
+      ]
+    },
+    "class_type": "KSampler",
+    "_meta": {
+      "title": "KSampler"
+    }
+  },
+  "3": {
+    "inputs": {
+      "samples": [
+        "2",
+        0
+      ],
+      "vae": [
+        "106:4",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode"
+    }
+  },
+  "17": {
+    "inputs": {
+      "text": "",
+      "clip": [
+        "57",
+        1
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "Negative Prompt"
+    }
+  },
+  "33": {
+    "inputs": {
+      "filename_prefix": "Krea2/2027-01-02/Imagen",
+      "images": [
+        "3",
+        0
+      ]
+    },
+    "class_type": "SaveImage",
+    "_meta": {
+      "title": "Save Image"
+    }
+  },
+  "57": {
+    "inputs": {
+      "PowerLoraLoaderHeaderWidget": {
+        "type": "PowerLoraLoaderHeaderWidget"
+      },
+      "lora_1": {
+        "on": false,
+        "lora": "rbt4k.safetensors",
+        "strength": 1.03
+      },
+      "lora_2": {
+        "on": true,
+        "lora": "krea2_turbo_4step_rank_64_lora.safetensors",
+        "strength": 1
+      },
+      "lora_3": {
+        "on": true,
+        "lora": "snofs_krea_v1_1.safetensors",
+        "strength": 0.5
+      },
+      "lora_4": {
+        "on": true,
+        "lora": "realcumkrea4.safetensors",
+        "strength": 0.5
+      },
+      "lora_5": {
+        "on": true,
+        "lora": "nicegirls_krea2.safetensors",
+        "strength": 1
+      },
+      "➕ Add Lora": "",
+      "model": [
+        "106:1",
+        0
+      ],
+      "clip": [
+        "106:13",
+        0
+      ]
+    },
+    "class_type": "Power Lora Loader (rgthree)",
+    "_meta": {
+      "title": "Power Lora Loader (rgthree)"
+    }
+  },
+  "95": {
+    "inputs": {
+      "separator": ".",
+      "prompt1": [
+        "96",
+        0
+      ],
+      "prompt2": [
+        "97",
+        0
+      ]
+    },
+    "class_type": "easy promptConcat",
+    "_meta": {
+      "title": "PromptConcat"
+    }
+  },
+  "96": {
+    "inputs": {
+      "positive": ""
+    },
+    "class_type": "easy positive",
+    "_meta": {
+      "title": "PRE-PROMPT"
+    }
+  },
+  "97": {
+    "inputs": {
+      "positive": "Cinematic film still of a young leabian couple in a tender intimate moment, an Indian woman with long dark hair nude and another woman  in an strapon, foreheads touching, eyes closed, breath close — seated by rain-streaked window in a dim amber-lit room. Her hand rests on her  pussy, her  fingers brush a strand of hair from her face.girl  Warm tungsten lamplight, soft shadows, shallow depth of field, 50mm anamorphic lens, subtle haze in the air, film grain, muted warm color grade, emotional Bollywood romance scene, award-winning cinematography, 8K, photorealistic"
+    },
+    "class_type": "easy positive",
+    "_meta": {
+      "title": "Positive"
+    }
+  },
+  "98": {
+    "inputs": {
+      "positive": ""
+    },
+    "class_type": "easy positive",
+    "_meta": {
+      "title": "POST-PROMPT"
+    }
+  },
+  "99": {
+    "inputs": {
+      "separator": ".",
+      "prompt1": [
+        "95",
+        0
+      ],
+      "prompt2": [
+        "98",
+        0
+      ]
+    },
+    "class_type": "easy promptConcat",
+    "_meta": {
+      "title": "PromptConcat"
+    }
+  },
+  "104": {
+    "inputs": {
+      "text": [
+        "99",
+        0
+      ],
+      "clip": [
+        "57",
+        1
+      ]
+    },
+    "class_type": "CLIPTextEncode",
+    "_meta": {
+      "title": "COMBINED PROMPT"
+    }
+  },
+  "106:4": {
+    "inputs": {
+      "vae_name": "wan_2.1_vae.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE"
+    }
+  },
+  "106:10": {
+    "inputs": {
+      "width": 848,
+      "height": 2048,
+      "batch_size": 1
+    },
+    "class_type": "EmptyLatentImage",
+    "_meta": {
+      "title": "Empty Latent Image"
+    }
+  },
+  "106:13": {
+    "inputs": {
+      "clip_name": "qwen3vl_4b_fp8_scaled.safetensors",
+      "type": "krea2",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Load CLIP"
+    }
+  },
+  "106:1": {
+    "inputs": {
+      "unet_name": "Krea2IntoRealismV1-Int8.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Load Diffusion Model"
+    }
+  }
+}

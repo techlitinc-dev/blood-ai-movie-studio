@@ -4,7 +4,7 @@ import {
   esc, icon, toast, S,
 } from './pod_common.js';
 import { formatMoneyMicros } from './cv_image_studio.js';
-import { showH3VideoTermsModal, showH3ImagePodTermsModal } from './prompt_refine_ui.js';
+import { showH3VideoTermsModal } from './prompt_refine_ui.js';
 import { mountFileBrowser } from './pod_files.js';
 import { mountLoraStudio } from './lora_picker.js';
 
@@ -13,6 +13,10 @@ const CURATED_GPUS = [
   ['NVIDIA RTX 6000 Ada Generation', 'RTX 6000 Ada (48 GB VRAM)'],
   ['NVIDIA GeForce RTX 4090', 'RTX 4090 (24 GB VRAM)'],
   ['NVIDIA GeForce RTX 5090', 'RTX 5090 (32 GB VRAM)'],
+  ['NVIDIA L40', 'L40 (48 GB VRAM)'],
+  ['NVIDIA RTX A6000', 'RTX A6000 (48 GB VRAM)'],
+  ['NVIDIA RTX PRO 5000 Blackwell', 'RTX PRO 5000 Blackwell (48 GB VRAM)'],
+  ['NVIDIA A100 80GB PCIe', 'A100 80GB PCIe (80 GB VRAM)'],
 ];
 
 const TABS = [
@@ -325,8 +329,6 @@ export function openPodStudio(opts = {}) {
       <div class="pc-row" style="gap:10px;align-items:center">
         <span class="pc-pill ${t.h3_video_accepted ? 'ok' : 'warn'}">MiniMax H3 Video terms: ${t.h3_video_accepted ? 'accepted ✓' : 'not accepted'}</span>
         ${!t.h3_video_accepted ? '<button type="button" class="pc-btn sm" data-term-h3v>Review &amp; accept</button>' : ''}
-        <span class="pc-pill ${t.h3_image_accepted ? 'ok' : 'warn'}">MiniMax H3 Image terms: ${t.h3_image_accepted ? 'accepted ✓' : 'not accepted'}</span>
-        ${!t.h3_image_accepted ? '<button type="button" class="pc-btn sm" data-term-h3i>Review &amp; accept</button>' : ''}
         <span class="pc-pill ${t.ltx_hf_confirmed && t.has_hf_token ? 'ok' : 'warn'}">LTX 2.5 (HF token &amp; license): ${t.ltx_hf_confirmed && t.has_hf_token ? 'ready ✓' : 'setup needed'}</span>
       </div>
       <details style="margin-top:10px" ${t.ltx_hf_confirmed && t.has_hf_token ? '' : 'open'}>
@@ -370,7 +372,7 @@ export function openPodStudio(opts = {}) {
       </div>
       ${pc.stage ? `<div class="pc-muted" style="font-size:12px">Stage: <b>${esc(pc.stage)}</b>${pc.detail ? ' — ' + esc(pc.detail) : ''}</div>` : (pc.detail ? `<div class="pc-muted">${esc(pc.detail)}</div>` : '')}
       ${Number(pc.percent) > 0 && pc.status !== 'ready' ? `<div class="pc-prog"><i style="width:${Math.min(100, Number(pc.percent))}%"></i></div><div class="pc-hint">${Number(pc.percent)}%</div>` : ''}
-      ${pc.status === 'error' || pc.error ? `<div class="pc-note err">${esc(pc.error || pc.detail || 'Pod error — check RunPod console or retry wake/create')}</div>` : ''}
+      ${pc.status === 'error' || pc.error ? `<div class="pc-note err">${esc(pc.error || pc.detail || 'Pod error — check RunPod console or retry wake/create')}</div><div style="margin-top:4px"><button type="button" class="pc-btn sm primary" data-pod-open-gpu>Choose GPU offer / raise hourly cap →</button><span class="pc-hint" style="margin-left:8px">Or use Select Pod tab to start an existing pod manually.</span></div>` : ''}
       ${ov.auto_terminate_warning ? `<div class="pc-note warn">${esc(ov.auto_terminate_warning)}</div>` : ''}
 
       <div class="pc-grid3" style="margin-top:8px">
@@ -436,6 +438,8 @@ export function openPodStudio(opts = {}) {
     const srvTimeout = Number(st.runpod_serverless_timeout_seconds) || 1800;
     const prof = st.runpod_pod_setup_profile === 'image_only' ? 'image_only' : 'video';
     const enabled = st.runpod_pod_enabled !== false;
+    const capCentsVal = Number(st.runpod_pod_max_hour_cents) || 120;
+    const capUsdVal = (capCentsVal / 100).toFixed(2);
     return `<div class="pc-card">
       <div class="pc-card-title"><span>Pod &amp; generation limits</span><span class="pc-pill ${enabled ? 'ok' : 'warn'}">${enabled ? 'Pod models enabled' : 'Pod models disabled'}</span></div>
       <label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;cursor:pointer;margin-bottom:6px">
@@ -470,6 +474,12 @@ export function openPodStudio(opts = {}) {
           <input type="number" class="pc-inp" style="width:100%" min="60" max="86400" step="60" data-lim-srv-timeout value="${esc(srvTimeout)}" />
           <div class="pc-hint">60–86400 s per serverless job</div>
         </div>
+      </div>
+      <div class="pc-row" style="margin-top:10px;align-items:center;gap:12px">
+        <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600">Max GPU hourly cap ($/hr)
+          <input type="number" class="pc-inp" style="width:100px" min="0.2" max="1000" step="0.05" data-lim-cap-usd value="${esc(capUsdVal)}" />
+        </label>
+        <span class="pc-muted" style="font-size:12px" data-lim-cap-hint>≈ ${esc(formatMoneyMicros(Math.round(capCentsVal * 10000)))}/hr — auto GPU fallback never exceeds this cap</span>
       </div>
       <div class="pc-row" style="margin-top:10px">
         <button type="button" class="pc-btn primary sm" data-lim-save>Save pod &amp; generation limits</button>
@@ -525,6 +535,14 @@ export function openPodStudio(opts = {}) {
     const rtry = main.querySelector('[data-ov-retry]');
     if (rtry) rtry.onclick = () => refreshOverview();
 
+    const limCapInp = main.querySelector('[data-lim-cap-usd]');
+    if (limCapInp) limCapInp.oninput = () => {
+      const h = main.querySelector('[data-lim-cap-hint]');
+      if (h) h.textContent = `≈ ${formatMoneyMicros(Math.round((Number(limCapInp.value) || 0) * 1e6))}/hr — auto GPU fallback never exceeds this cap`;
+    };
+    const ogBtn = main.querySelector('[data-pod-open-gpu]');
+    if (ogBtn) ogBtn.onclick = () => switchTab('gpu');
+
     const limSave = main.querySelector('[data-lim-save]');
     if (limSave) limSave.onclick = async () => {
       const enabled = !!main.querySelector('[data-lim-enabled]').checked;
@@ -537,6 +555,9 @@ export function openPodStudio(opts = {}) {
       if (!(lease >= 120 && lease <= 7200)) { toast('Controller lease seconds must be at least 120 (max 7200)', true); return; }
       if (!(maxRender >= 60 && maxRender <= 86400)) { toast('Max pod render seconds must be 60–86400', true); return; }
       if (!(srvTimeout >= 60 && srvTimeout <= 86400)) { toast('Max serverless job seconds must be 60–86400', true); return; }
+      const capUsdInpVal = Number((main.querySelector('[data-lim-cap-usd]') || {}).value);
+      if (!(capUsdInpVal >= 0.2 && capUsdInpVal <= 1000)) { toast('Max GPU hourly cap must be $0.20–$1000 per hour', true); return; }
+      const capCentsNew = Math.round(capUsdInpVal * 100);
       limSave.disabled = true;
       try {
         await patchSettings({
@@ -546,6 +567,7 @@ export function openPodStudio(opts = {}) {
           runpod_pod_setup_profile: profile === 'image_only' ? 'image_only' : 'video',
           pod_max_render_seconds: maxRender,
           runpod_serverless_timeout_seconds: srvTimeout,
+          runpod_pod_max_hour_cents: capCentsNew,
         });
         V.settings = S.settings || V.settings;
         try { S.models = await api('/api/v1/models'); } catch {}
@@ -932,11 +954,6 @@ export function openPodStudio(opts = {}) {
     if (h3vBtn) h3vBtn.onclick = async () => {
       const ok = await showH3VideoTermsModal(studioZ + 60);
       if (ok) { toast('MiniMax H3 video terms accepted'); await refreshOverview(true); }
-    };
-    const h3iBtn = main.querySelector('[data-term-h3i]');
-    if (h3iBtn) h3iBtn.onclick = async () => {
-      const ok = await showH3ImagePodTermsModal(studioZ + 60);
-      if (ok) { toast('MiniMax H3 Image terms accepted'); await refreshOverview(true); }
     };
     const hfSave = main.querySelector('[data-ltx-hf-save]');
     if (hfSave) hfSave.onclick = async () => {

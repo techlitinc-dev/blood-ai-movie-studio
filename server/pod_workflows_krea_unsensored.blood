@@ -1,0 +1,87 @@
+namespace server
+
+priv fn k2_unsensored_template() -> str {
+    "{\"1\":{\"inputs\":{\"unet_name\":\"Krea2IntoRealismV1-Int8.safetensors\",\"weight_dtype\":\"default\"},\"class_type\":\"UNETLoader\"},\"2\":{\"inputs\":{\"clip_name\":\"qwen3vl_4b_fp8_scaled.safetensors\",\"type\":\"krea2\",\"device\":\"default\"},\"class_type\":\"CLIPLoader\"},\"3\":{\"inputs\":{\"vae_name\":\"wan_2.1_vae.safetensors\"},\"class_type\":\"VAELoader\"},\"10\":{\"inputs\":{\"lora_name\":\"krea2_turbo_4step_rank_64_lora.safetensors\",\"strength_model\":\"__FLK_NUM_lora_turbo__\",\"strength_clip\":\"__FLK_NUM_lora_turbo__\",\"model\":[\"1\",0],\"clip\":[\"2\",0]},\"class_type\":\"LoraLoader\"},\"11\":{\"inputs\":{\"lora_name\":\"snofs_krea_v1_1.safetensors\",\"strength_model\":\"__FLK_NUM_lora_snofs__\",\"strength_clip\":\"__FLK_NUM_lora_snofs__\",\"model\":[\"10\",0],\"clip\":[\"10\",1]},\"class_type\":\"LoraLoader\"},\"12\":{\"inputs\":{\"lora_name\":\"realcumkrea4.safetensors\",\"strength_model\":\"__FLK_NUM_lora_real__\",\"strength_clip\":\"__FLK_NUM_lora_real__\",\"model\":[\"11\",0],\"clip\":[\"11\",1]},\"class_type\":\"LoraLoader\"},\"13\":{\"inputs\":{\"lora_name\":\"nicegirls_krea2.safetensors\",\"strength_model\":\"__FLK_NUM_lora_nice__\",\"strength_clip\":\"__FLK_NUM_lora_nice__\",\"model\":[\"12\",0],\"clip\":[\"12\",1]},\"class_type\":\"LoraLoader\"},\"20\":{\"inputs\":{\"text\":\"__FLK_STR_prompt__\",\"clip\":[\"13\",1]},\"class_type\":\"CLIPTextEncode\"},\"21\":{\"inputs\":{\"text\":\"__FLK_STR_negative__\",\"clip\":[\"13\",1]},\"class_type\":\"CLIPTextEncode\"},\"30\":{\"inputs\":{\"width\":\"__FLK_NUM_width__\",\"height\":\"__FLK_NUM_height__\",\"batch_size\":1},\"class_type\":\"EmptyLatentImage\"},\"31\":{\"inputs\":{\"seed\":\"__FLK_NUM_seed__\",\"steps\":\"__FLK_NUM_steps__\",\"cfg\":\"__FLK_NUM_cfg__\",\"sampler_name\":\"euler\",\"scheduler\":\"beta\",\"denoise\":1,\"model\":[\"13\",0],\"positive\":[\"20\",0],\"negative\":[\"21\",0],\"latent_image\":[\"30\",0]},\"class_type\":\"KSampler\"},\"32\":{\"inputs\":{\"samples\":[\"31\",0],\"vae\":[\"3\",0]},\"class_type\":\"VAEDecode\"},\"33\":{\"inputs\":{\"filename_prefix\":\"flick_k2_unsensored\",\"images\":[\"32\",0]},\"class_type\":\"SaveImage\"}}"
+}
+
+priv fn k2_unsensored_bindings() -> str {
+    "{\"prompt_nodes\":[{\"node_id\":\"20\",\"input_key\":\"text\",\"is_primary\":true,\"bound\":true}],\"negative_nodes\":[{\"node_id\":\"21\",\"input_key\":\"text\",\"is_primary\":true,\"bound\":true}],\"seed_nodes\":[{\"node_id\":\"31\",\"input_key\":\"seed\",\"bound\":true}],\"size_nodes\":[{\"node_id\":\"30\",\"width_key\":\"width\",\"height_key\":\"height\",\"bound\":true}],\"length_nodes\":[],\"image_slots\":[],\"video_slots\":[],\"audio_slots\":[],\"output_node_ids\":[\"33\"],\"audio_mux\":false,\"length_default\":0,\"ref_token_style\":\"none\"}"
+}
+
+priv fn k2_unsensored_extra_params() -> str {
+    "[{\"token\":\"steps\",\"label\":\"Steps (4-step turbo)\",\"kind\":\"num\",\"default_raw_json\":\"4\",\"node_id\":\"31\",\"input_key\":\"steps\",\"min\":1,\"max\":32,\"has_min\":true,\"has_max\":true,\"options_json\":\"[]\"},{\"token\":\"cfg\",\"label\":\"CFG\",\"kind\":\"num\",\"default_raw_json\":\"1\",\"node_id\":\"31\",\"input_key\":\"cfg\",\"min\":0.5,\"max\":20,\"has_min\":true,\"has_max\":true,\"options_json\":\"[]\"},{\"token\":\"lora_turbo\",\"label\":\"Turbo 4-step LoRA strength\",\"kind\":\"num\",\"default_raw_json\":\"1\",\"node_id\":\"10\",\"input_key\":\"strength_model\",\"min\":0,\"max\":2,\"has_min\":true,\"has_max\":true,\"options_json\":\"[]\"},{\"token\":\"lora_snofs\",\"label\":\"Snofs LoRA strength\",\"kind\":\"num\",\"default_raw_json\":\"0.5\",\"node_id\":\"11\",\"input_key\":\"strength_model\",\"min\":0,\"max\":2,\"has_min\":true,\"has_max\":true,\"options_json\":\"[]\"},{\"token\":\"lora_real\",\"label\":\"Realism LoRA strength\",\"kind\":\"num\",\"default_raw_json\":\"0.5\",\"node_id\":\"12\",\"input_key\":\"strength_model\",\"min\":0,\"max\":2,\"has_min\":true,\"has_max\":true,\"options_json\":\"[]\"},{\"token\":\"lora_nice\",\"label\":\"NiceGirls LoRA strength\",\"kind\":\"num\",\"default_raw_json\":\"1\",\"node_id\":\"13\",\"input_key\":\"strength_model\",\"min\":0,\"max\":2,\"has_min\":true,\"has_max\":true,\"options_json\":\"[]\"}]"
+}
+
+priv fn k2_unsensored_models() -> str {
+    "[{\"name\":\"Krea2IntoRealismV1-Int8.safetensors\",\"match\":\"Krea2IntoRealismV1-Int8.safetensors\",\"folder\":\"diffusion_models\",\"category\":\"diffusion_models\",\"url\":\"https://civitai.com/api/download/models/3122202?fileId=3002609\",\"size\":12903237026,\"sha256\":\"8b0a8dea2a7aeb62ddb195d430e86d77d3631f5a5cc68f765d4b3a945fdef4a5\",\"auto_download\":true,\"gated\":false,\"node_id\":\"1\",\"input_key\":\"unet_name\"},{\"name\":\"qwen3vl_4b_fp8_scaled.safetensors\",\"match\":\"qwen3vl_4b_fp8_scaled.safetensors\",\"folder\":\"text_encoders\",\"category\":\"text_encoders\",\"url\":\"https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/text_encoders/qwen3vl_4b_fp8_scaled.safetensors\",\"size\":5242467968,\"sha256\":\"54bd5144df0bbc25dd6ccadfcb826b521445a1b06ae5a42570bdd2974ca87094\",\"auto_download\":true,\"gated\":false,\"node_id\":\"2\",\"input_key\":\"clip_name\"},{\"name\":\"wan_2.1_vae.safetensors\",\"match\":\"wan_2.1_vae.safetensors\",\"folder\":\"vae\",\"category\":\"vae\",\"url\":\"https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors\",\"size\":253815318,\"sha256\":\"2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b\",\"auto_download\":true,\"gated\":false,\"node_id\":\"3\",\"input_key\":\"vae_name\"},{\"name\":\"krea2_turbo_4step_rank_64_lora.safetensors\",\"match\":\"krea2_turbo_4step_rank_64_lora.safetensors\",\"folder\":\"loras\",\"category\":\"loras\",\"url\":\"https://civitai.com/api/download/models/3306914?fileId=3192024\",\"size\":438160440,\"sha256\":\"20c1fb1bb66477fb3b19e501d69b55e1d2a25c7ce6550bb142529220838d80a4\",\"auto_download\":true,\"gated\":false,\"node_id\":\"10\",\"input_key\":\"lora_name\"},{\"name\":\"snofs_krea_v1_1.safetensors\",\"match\":\"snofs_krea_v1_1.safetensors\",\"folder\":\"loras\",\"category\":\"loras\",\"url\":\"https://civitai.com/api/download/models/3104629?fileId=2984442\",\"size\":1562410272,\"sha256\":\"af6f66910ab1c0ec158b83cdd551a6ccfd14d0f2f79ceee7485f42fddac90a65\",\"auto_download\":true,\"gated\":false,\"node_id\":\"11\",\"input_key\":\"lora_name\"},{\"name\":\"realcumkrea4.safetensors\",\"match\":\"realcumkrea4.safetensors\",\"folder\":\"loras\",\"category\":\"loras\",\"url\":\"https://civitai.com/api/download/models/3208030?fileId=3089602\",\"size\":457116048,\"sha256\":\"ed63d69a856c7b6bff0ce60e3a8539ff4758ee5327e808536635981de8eaada7\",\"auto_download\":true,\"gated\":false,\"node_id\":\"12\",\"input_key\":\"lora_name\"},{\"name\":\"nicegirls_krea2.safetensors\",\"match\":\"nicegirls_krea2.safetensors\",\"folder\":\"loras\",\"category\":\"loras\",\"url\":\"https://civitai.com/api/download/models/3075498?fileId=2954554\",\"size\":114324736,\"sha256\":\"25847a032823dbd634e5b9f79866319b174557bce753367e4a08fddfea7eb57b\",\"auto_download\":true,\"gated\":false,\"node_id\":\"13\",\"input_key\":\"lora_name\"}]"
+}
+
+priv fn k2_unsensored_source_graph() -> str {
+    "{\"1\":{\"inputs\":{\"unet_name\":\"Krea2IntoRealismV1-Int8.safetensors\",\"weight_dtype\":\"default\"},\"class_type\":\"UNETLoader\"},\"2\":{\"inputs\":{\"clip_name\":\"qwen3vl_4b_fp8_scaled.safetensors\",\"type\":\"krea2\",\"device\":\"default\"},\"class_type\":\"CLIPLoader\"},\"3\":{\"inputs\":{\"vae_name\":\"wan_2.1_vae.safetensors\"},\"class_type\":\"VAELoader\"},\"10\":{\"inputs\":{\"lora_name\":\"krea2_turbo_4step_rank_64_lora.safetensors\",\"strength_model\":1,\"strength_clip\":1,\"model\":[\"1\",0],\"clip\":[\"2\",0]},\"class_type\":\"LoraLoader\"},\"11\":{\"inputs\":{\"lora_name\":\"snofs_krea_v1_1.safetensors\",\"strength_model\":0.5,\"strength_clip\":0.5,\"model\":[\"10\",0],\"clip\":[\"10\",1]},\"class_type\":\"LoraLoader\"},\"12\":{\"inputs\":{\"lora_name\":\"realcumkrea4.safetensors\",\"strength_model\":0.5,\"strength_clip\":0.5,\"model\":[\"11\",0],\"clip\":[\"11\",1]},\"class_type\":\"LoraLoader\"},\"13\":{\"inputs\":{\"lora_name\":\"nicegirls_krea2.safetensors\",\"strength_model\":1,\"strength_clip\":1,\"model\":[\"12\",0],\"clip\":[\"12\",1]},\"class_type\":\"LoraLoader\"},\"20\":{\"inputs\":{\"text\":\"\",\"clip\":[\"13\",1]},\"class_type\":\"CLIPTextEncode\"},\"21\":{\"inputs\":{\"text\":\"\",\"clip\":[\"13\",1]},\"class_type\":\"CLIPTextEncode\"},\"30\":{\"inputs\":{\"width\":848,\"height\":2048,\"batch_size\":1},\"class_type\":\"EmptyLatentImage\"},\"31\":{\"inputs\":{\"seed\":269879384429694,\"steps\":4,\"cfg\":1,\"sampler_name\":\"euler\",\"scheduler\":\"beta\",\"denoise\":1,\"model\":[\"13\",0],\"positive\":[\"20\",0],\"negative\":[\"21\",0],\"latent_image\":[\"30\",0]},\"class_type\":\"KSampler\"},\"32\":{\"inputs\":{\"samples\":[\"31\",0],\"vae\":[\"3\",0]},\"class_type\":\"VAEDecode\"},\"33\":{\"inputs\":{\"filename_prefix\":\"flick_k2_unsensored\",\"images\":[\"32\",0]},\"class_type\":\"SaveImage\"}}"
+}
+
+pub fn ensure_krea_unsensored_workflow() -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now_wall = now_ns()
+    let ex = get_pod_workflow("k2_unsensored")?
+    let stamp = get_kv("builtin_wf_k2_unsensored_ver")?
+    if stamp == "1" {
+        match ex {
+            .Some(_) => {},
+            .None => {
+                insert_pod_workflow_row(PodWorkflowRow {
+                    id: "k2_unsensored",
+                    name: "Krea2 Uncensored 4-step (RunPod Pod)",
+                    project_id: "",
+                    kind: "frame",
+                    capability: "general",
+                    graph_template: k2_unsensored_template(),
+                    bindings_json: k2_unsensored_bindings(),
+                    extra_params_json: k2_unsensored_extra_params(),
+                    models_json: k2_unsensored_models(),
+                    filename_aliases_json: "{}",
+                    node_packs_json: "[]",
+                    static_images_json: "[]",
+                    max_refs: 0,
+                    frame_mode: "literal",
+                    enabled: 1,
+                    created_ns: now_wall,
+                    updated_ns: now_wall,
+                })?
+            },
+        }
+        return
+    }
+    let created_at = match ex {
+        .Some(r) => r.created_ns,
+        .None => now_wall,
+    }
+    let enabled_val = match ex {
+        .Some(r) => r.enabled,
+        .None => 1,
+    }
+    let row = PodWorkflowRow {
+                    id: "k2_unsensored",
+                    name: "Krea2 Uncensored 4-step (RunPod Pod)",
+                    project_id: "",
+                    kind: "frame",
+                    capability: "general",
+                    graph_template: k2_unsensored_template(),
+                    bindings_json: k2_unsensored_bindings(),
+                    extra_params_json: k2_unsensored_extra_params(),
+                    models_json: k2_unsensored_models(),
+                    filename_aliases_json: "{}",
+                    node_packs_json: "[]",
+                    static_images_json: "[]",
+                    max_refs: 0,
+                    frame_mode: "literal",
+                    enabled: enabled_val,
+                    created_ns: created_at,
+                    updated_ns: now_wall,
+                }
+    match ex {
+        .Some(_) => update_pod_workflow_row(row)?,
+        .None => insert_pod_workflow_row(row)?,
+    }
+    put_kv("wf_src_graph_k2_unsensored", k2_unsensored_source_graph())?
+    put_kv("builtin_wf_k2_unsensored_ver", "1")?
+}

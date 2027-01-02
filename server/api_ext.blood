@@ -11,9 +11,6 @@ pub fn route_ext(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
     if rid >= 615 && rid < 620 {
         return dispatch_phone_cam_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
     }
-    if rid >= 456 && rid < 460 {
-        return dispatch_h3_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
-    }
     if rid >= 460 && rid < 466 {
         return dispatch_ai_refine_ext(rid, mut req) catch { e => http.Response.json(e.status, e) }
     }

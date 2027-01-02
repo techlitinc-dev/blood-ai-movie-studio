@@ -221,7 +221,7 @@ priv fn preflight_panel_model_refs(project_id: str, kind: str, model_id: str, pr
     let trigger = (max_refs <= 0 && (explicit_ref_count > 0 || locked_face_count > 0)) || locked_face_count > max_refs
     if !trigger { return (model_id.clone(), provider.clone()) }
     let min_req = if locked_face_count > 1 { locked_face_count } else { 1 }
-    let priority_ids = ["google-nano-banana-2-edit", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "nano-banana-pro-edit", "seedream-v4-edit", "minimax-h3-image", "h3-pod-image", "p-image-edit", "qwen-image-edit-2511"]
+    let priority_ids = ["google-nano-banana-2-edit", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "nano-banana-pro-edit", "seedream-v4-edit", "p-image-edit", "qwen-image-edit-2511"]
     for want_id in priority_ids {
         for m in cat {
             if m.id == want_id && m.kind == "frame" && m.available && m.provider != "local" && !m.id.starts_with("podwf_") && m.max_identity_refs > 0 && m.max_identity_refs >= min_req {
@@ -397,7 +397,7 @@ pub fn create_placeholder_full(b: PlaceholderBody) -> PlaceholderOut needs { sql
     } else {
         let dims = public_dims_for_aspect(ar, b.resolution)
         let wh_ph = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims }
-        if model == "minimax-h3-image" { h3_dims_for(ar, wh_ph.0, wh_ph.1) } else { wh_ph }
+        wh_ph
     }
     let q_ph = pcat_str_or(b.quality, "medium")
     let dur_ms_ph: i64 = if kind_v == "video" {
@@ -769,9 +769,6 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
         model = sw_pair.0
         prov = sw_pair.1
     }
-    if model == "minimax-h3-image" && !h3_image_terms_accepted()? {
-        fail api_err(400, "h3_image_terms_required", "Accept MiniMax H3 Image licence terms in the Image panel first")
-    }
     if prov == "local" && mode != "" && mode != "generate" {
         fail api_err(400, "local_cannot_edit", "Local Concept Art preview cannot edit images — choose a RunPod Public edit model and add your RunPod API key in Settings")
     }
@@ -785,7 +782,7 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
     let fmt = if !b.format.is_empty() { b.format.clone() } else { p0.format.clone() }
     let dims_p = public_dims_for_aspect(ar, res)
     let wh_pn = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims_p }
-    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_pn.0, wh_pn.1) } else if (model == "h3-pod-image" || model == "h3-pod-image-edit") && p0.sheet_preset != "three_panel_ghost" { h3_image_dims_4mp(ar) } else { wh_pn }
+    let (w, h) = wh_pn
     let neg = if !model_supports_negative(cat.view_of(), model) { "" } else if !b.negative_prompt.is_empty() { b.negative_prompt.clone() } else { p0.negative_prompt.clone() }
     if chain_info.active && !chain_info.negative_prompt.is_empty() && model_supports_negative(cat.view_of(), model) {
         neg = chain_info.negative_prompt.clone()
@@ -962,7 +959,7 @@ pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std
     let ar = if !b.aspect_ratio.is_empty() { b.aspect_ratio.clone() } else { get_project(pid)?.aspect_ratio }
     let dims = public_dims_for_aspect(ar, b.resolution)
     let wh_se = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims }
-    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_se.0, wh_se.1) } else if model == "h3-pod-image" || model == "h3-pod-image-edit" { h3_image_dims_4mp(ar) } else { wh_se }
+    let (w, h) = wh_se
     refs_out = apply_ref_cap_priority(refs_out, max_ref_cap)
 
     let item = StageItemIn {

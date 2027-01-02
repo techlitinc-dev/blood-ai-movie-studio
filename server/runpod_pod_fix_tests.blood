@@ -183,11 +183,7 @@ test "RunPodFix terms version pinning revocation and LTX podwf gates" {
         pc_terms_post(PcTermsInBody { kind: "h3_image", accept: true, version: "client-bogus" })?
         assert h3_image_terms_accepted()?
         pc_terms_post(PcTermsInBody { kind: "h3_image", accept: false })?
-        let hi_err = try {
-            pc_check_pod_model_gates("h3-pod-image")?
-            "ok"
-        } catch { e => e.code }
-        assert hi_err == "h3_image_terms_required"
+        pc_check_pod_model_gates("h3-pod-image")?
         pc_terms_post(PcTermsInBody { kind: "h3_image", accept: true })?
 
         let ltx_row = rpf_wf_row("wfltx", "video", "{\"1\":{\"class_type\":\"LTXVConditioning\"}}", r#"[{"match":"ltx-2.5-model.safetensors","folder":"diffusion_models"}]"#, "[]", "ltx_grid")
@@ -224,14 +220,6 @@ test "RunPodFix terms version pinning revocation and LTX podwf gates" {
         } catch { e => e.code }
         assert h3f_err == "h3_image_terms_required"
 
-        let proj = create_project_with_structure(CreateProjectBody { name: "RPF Aspect Film", act_mode: "preset3" })?
-        let _ = q_exec(sql"UPDATE projects SET aspect_ratio = '9:16' WHERE id = ${proj.id}")?
-        rpf_insert_job("g_dims", "t_dims", proj.id, "h3-pod-image", "queued", "")?
-        let gd = get_gen("g_dims")?
-        let d_auto = pcv_h3_image_dims(gd, StageItemIn { aspect_ratio: "auto", width: 1344, height: 768 })?
-        assert d_auto == (1536, 2720)
-        let d_169 = pcv_h3_image_dims(gd, StageItemIn { aspect_ratio: "16:9", width: 1344, height: 768 })?
-        assert d_169 == (2720, 1536)
     }
 }
 
@@ -241,8 +229,8 @@ test "RunPodFix per model job failure and lazy fetch error isolation" {
         let pid = "p_iso"
         rpf_insert_job("g_aq", "t_aq", pid, "ltx-pod-video", "queued", "")?
         rpf_insert_job("g_ar", "t_ar", pid, "ltx-pod-video", "running", "prompt:pa")?
-        rpf_insert_job("g_bq", "t_bq", pid, "h3-pod-image", "queued", "")?
-        rpf_insert_job("g_br", "t_br", pid, "h3-pod-image", "running", "prompt:pb")?
+        rpf_insert_job("g_bq", "t_bq", pid, "h3-pod-video", "queued", "")?
+        rpf_insert_job("g_br", "t_br", pid, "h3-pod-video", "running", "prompt:pb")?
 
         pc_fail_pod_jobs_for_model("ltx-pod-video", false, "ltx terms revoked")?
         assert get_gen("g_aq")?.status == "failed"
@@ -258,11 +246,12 @@ test "RunPodFix per model job failure and lazy fetch error isolation" {
 
         let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_lazy_test" })?
         put_kv("h3_image_terms_version", h3_image_terms_current_version())?
+        pc_terms_post(PcTermsInBody { kind: "h3_video", accept: true })?
         let gate = "https://podlazy-8189.proxy.runpod.net"
         rpf_pod_row("podlazy", gate)?
-        rpf_insert_job("g_lq", "t_lq", pid, "h3-pod-image", "queued", "")?
-        rpf_insert_job("g_lw", "t_lw", pid, "h3-pod-image", "running", "pod_wait")?
-        rpf_insert_job("g_lp", "t_lp", pid, "h3-pod-image", "running", "prompt:keepme")?
+        rpf_insert_job("g_lq", "t_lq", pid, "h3-pod-video", "queued", "")?
+        rpf_insert_job("g_lw", "t_lw", pid, "h3-pod-video", "running", "pod_wait")?
+        rpf_insert_job("g_lp", "t_lp", pid, "h3-pod-video", "running", "prompt:keepme")?
         http.ClientStubCtrl.clear_routes()
         http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":{}}"#)
         http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/fetch" }, 200, r#"{"state":"error","percent":12,"detail":"disk full","error":"No space left on device"}"#)

@@ -1,7 +1,7 @@
 import { api, esc, icon, toast, openModal, closeModal } from './api.js';
 import { S } from './state.js';
 import { modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, modelUnavailableHint, videoDurationsFor, videoDurationLabel, videoUnavailableReason } from './cv_image_studio.js';
-import { refinePromptModal, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { refinePromptModal, ensurePodTermsForModel } from './prompt_refine_ui.js';
 
 export const genCache = { list: [], loadedAt: 0 };
 let sbRefreshHook = null;
@@ -210,9 +210,6 @@ export async function stageItemsModal(items, title = 'Review staged generations'
 
   if (o.direct) {
     try {
-      if (items.some(it => it && it.model === 'minimax-h3-image')) {
-        if (!(await ensureH3ImageTermsAccepted())) return;
-      }
       return await submitStageBatch(items, title);
     } catch (e) { toast(e.message, true, 5500); return; }
   }
@@ -424,10 +421,6 @@ export async function stageItemsModal(items, title = 'Review staged generations'
     btn.disabled = true;
     try {
       const merged = buildMergedItems();
-      if (merged.some(it => it.model === 'minimax-h3-image')) {
-        const ok = await ensureH3ImageTermsAccepted();
-        if (!ok) { btn.disabled = false; return; }
-      }
       await submitStageBatch(merged, title);
     } catch (e) {
       btn.disabled = false;

@@ -942,6 +942,105 @@ pub fn render_pod_workflow_template(template: str, str_keys: [str], str_vals: [s
     out
 }
 
+@derive(std.Json)
+priv struct PwfOptImgDropLink {
+    pub node_id: str = "",
+    pub input_key: str = "",
+}
+
+@derive(std.Json)
+priv struct PwfOptImgRule {
+    pub min_images: i64 = 2,
+    pub drop_nodes: Vec<str> = [],
+    pub drop_links: Vec<PwfOptImgDropLink> = [],
+}
+
+priv fn pwf_json_remove_key(obj_json: str, key: str) -> str {
+    let clean = obj_json.trim()
+    if !clean.starts_with("{") { return obj_json.clone() }
+    let buf = std.bytes.of_str(clean)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let first = true
+    while true {
+        let nf = cur.next_field() catch { _ => .None }
+        let .Some(f) = nf else { break }
+        let kname = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if kname == key { continue }
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_byte(34u8)
+        out.push_bytes(f.key_raw)
+        out.push_byte(34u8)
+        out.push_byte(58u8)
+        out.push_str(pwf_cursor_raw(f.value))
+    }
+    out.push_byte(125u8)
+    out.to_str() ?? obj_json.clone()
+}
+
+priv fn pwf_prune_node_inputs(node_json: str, nid: str, links: [PwfOptImgDropLink]) -> str {
+    let clean_node = node_json.clone()
+    for dl in links {
+        if dl.node_id != nid || dl.input_key.is_empty() { continue }
+        let obj_buf = std.bytes.of_str(clean_node)
+        let oc = std.json.Cursor.new(obj_buf.view_of())
+        let in_opt = oc.get_field("inputs") catch { _ => .None }
+        let .Some(ic) = in_opt else { continue }
+        let new_inputs = pwf_json_remove_key(pwf_cursor_raw(ic), dl.input_key)
+        clean_node = pwf_json_obj_set(clean_node, "inputs", new_inputs)
+    }
+    clean_node
+}
+
+priv fn pwf_apply_optional_img_prune(rendered_graph: str, bindings_json: str, img_count: i64) -> str fails { ApiError } {
+    let clean_b = bindings_json.trim()
+    if !clean_b.starts_with("{") || !clean_b.contains("\"optional_img_prune\"") { return rendered_graph.clone() }
+    let bbuf = std.bytes.of_str(clean_b)
+    let broot = std.json.Cursor.new(bbuf.view_of())
+    let arr_opt = broot.get_field("optional_img_prune") catch { _ => .None }
+    let .Some(arr_c) = arr_opt else { return rendered_graph.clone() }
+    let rules: Vec<PwfOptImgRule> = try { std.json.decode<Vec<PwfOptImgRule>>(pwf_cursor_raw(arr_c))? } catch {
+        _ => fail api_err(500, "bad_optional_img_prune", "Workflow optional_img_prune rule JSON is invalid")
+    }
+    let drop_nodes: Vec<str> = Vec.new()
+    let drop_links: Vec<PwfOptImgDropLink> = Vec.new()
+    for r in rules {
+        if img_count >= r.min_images { continue }
+        for dn in r.drop_nodes { drop_nodes.push(dn.clone()) }
+        for dl in r.drop_links { drop_links.push(dl.clone()) }
+    }
+    if drop_nodes.is_empty() && drop_links.is_empty() { return rendered_graph.clone() }
+    let gbuf = std.bytes.of_str(rendered_graph)
+    let gcur = std.json.Cursor.new(gbuf.view_of())
+    if (gcur.kind() catch { _ => .Null }) != .Object { return rendered_graph.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let any_out = false
+    while true {
+        let nf = gcur.next_field() catch { _ => .None }
+        let .Some(f) = nf else { break }
+        let nid = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if drop_nodes.contains(nid.clone()) { continue }
+        let node_raw = pwf_cursor_raw(f.value)
+        let node_clean = pwf_prune_node_inputs(node_raw, nid, drop_links.view_of())
+        if any_out { out.push_byte(44u8) }
+        any_out = true
+        out.push_byte(34u8)
+        out.push_bytes(f.key_raw)
+        out.push_byte(34u8)
+        out.push_byte(58u8)
+        out.push_str(node_clean)
+    }
+    out.push_byte(125u8)
+    let res = out.to_str() ?? rendered_graph.clone()
+    let _chk = std.json.format_pretty(res) catch {
+        _ => fail api_err(500, "workflow_graph_invalid_json", "Optional image pruning produced invalid workflow JSON")
+    }
+    res
+}
+
 priv fn build_pod_workflow_graph(w: PodWorkflowRow, prompt: str, negative: str, seed: i64, width: i64, height: i64, length: i64, img_names: [str], vid_names: [str], aud_names: [str], param_overrides_json: str, generate_audio: bool, mention_map_json: str) -> str fails { ApiError } {
     build_pod_workflow_graph_blank(w, prompt, negative, seed, width, height, length, img_names, vid_names, aud_names, param_overrides_json, generate_audio, mention_map_json, "")?
 }
@@ -1089,7 +1188,8 @@ priv fn build_pod_workflow_graph_blank(w: PodWorkflowRow, prompt: str, negative:
         str_vals.push(ga_val)
     }
 
-    render_pod_workflow_template(tpl, str_keys.view_of(), str_vals.view_of(), num_keys.view_of(), num_vals.view_of())?
+    let rendered = render_pod_workflow_template(tpl, str_keys.view_of(), str_vals.view_of(), num_keys.view_of(), num_vals.view_of())?
+    pwf_apply_optional_img_prune(rendered, w.bindings_json, img_names.len().to_i64())?
 }
 
 priv fn pwf_tool_path() -> str needs { std.sys.Fs } {

@@ -55,17 +55,6 @@ pub fn ltx_dims_mp32(aspect: str, preset: str) -> (i64, i64) {
     pg_mp32_size(aspect, 0.25)
 }
 
-pub fn h3_image_dims_4mp(aspect: str) -> (i64, i64) {
-    if aspect == "9:16" { return (1536, 2720) }
-    if aspect == "1:1" { return (2048, 2048) }
-    if aspect == "4:3" { return (2368, 1760) }
-    if aspect == "3:4" { return (1760, 2368) }
-    if aspect == "21:9" { return (3136, 1344) }
-    if aspect == "2.39:1" || aspect == "2.39" { return (3088, 1280) }
-    if aspect == "2.35:1" || aspect == "2.35" { return (3072, 1312) }
-    (2720, 1536)
-}
-
 priv fn pg_jnum(x: f64) -> str {
     if x != x { return "1.0" }
     let s = "${x}"
@@ -103,54 +92,6 @@ priv fn pg_lora_chain(mut nodes: Vec<str>, start_model: str, loras: [PodGraphLor
         model = pg_link(id, 0)
     }
     model
-}
-
-pub fn build_h3_pod_image_graph(prompt: str, width: i64, height: i64, seed: i64, ref_names: [str], loras: [PodGraphLora]) -> str {
-    let nodes: Vec<str> = Vec.new()
-    pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"minimax_h3_image_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"}")
-    let model = pg_lora_chain(mut nodes, pg_link("unet", 0), loras)
-    pg_push(mut nodes, "clip", "CLIPLoader", "{\"clip_name\":\"qwen3vl_32b_minimax_h3_int4_convrot.safetensors\",\"type\":\"minimax\",\"device\":\"default\"}")
-    pg_push(mut nodes, "vae", "VAELoader", "{\"vae_name\":\"minimax_h3_image_vae_fp16.safetensors\"}")
-
-    let nrefs: u64 = if ref_names.len() > 16 { 16 } else { ref_names.len() }
-    let ref_extra: Vec<str> = Vec.new()
-    for i in 0..nrefs {
-        let idx = i + 1
-        let load_id = "load${idx}"
-        let scale_id = "scale${idx}"
-        pg_push(mut nodes, load_id, "LoadImage", "{\"image\":${std.json.encode(ref_names[i])}}")
-        pg_push(mut nodes, scale_id, "ImageScaleToTotalPixels", "{\"image\":${pg_link(load_id, 0)},\"upscale_method\":\"area\",\"megapixels\":4,\"resolution_steps\":32}")
-        ref_extra.push("\"images.image_${idx}\":${pg_link(scale_id, 0)}")
-    }
-    let extra_frag = if ref_extra.len() > 0 { ",${std.text.join(ref_extra, ",")}" } else { "" }
-    pg_push(mut nodes, "cond", "MiniMaxH3ImageConditioning", "{\"clip\":[\"clip\",0],\"vae\":[\"vae\",0],\"prompt\":${std.json.encode(prompt)},\"width\":${width},\"height\":${height}${extra_frag}}")
-    pg_push(mut nodes, "neg", "ConditioningZeroOut", "{\"conditioning\":[\"cond\",0]}")
-    pg_push(mut nodes, "ks", "KSampler", "{\"model\":${model},\"seed\":${seed},\"steps\":6,\"cfg\":1.0,\"sampler_name\":\"euler\",\"scheduler\":\"simple\",\"denoise\":1.0,\"positive\":[\"cond\",0],\"negative\":[\"neg\",0],\"latent_image\":[\"cond\",1]}")
-    pg_push(mut nodes, "decode", "VAEDecode", "{\"samples\":[\"ks\",0],\"vae\":[\"vae\",0]}")
-    pg_push(mut nodes, "save", "SaveImage", "{\"images\":[\"decode\",0],\"filename_prefix\":\"flicklong/podimg\"}")
-    pg_graph(nodes)
-}
-
-pub fn build_h3_pod_still_graph(prompt: str, width: i64, height: i64, seed: i64, loras: [PodGraphLora], steps: i64) -> str {
-    let nodes: Vec<str> = Vec.new()
-    let st = if steps <= 0 { 8 } else { core.clamp_i64(steps, 1, 32) }
-    pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"Minimax H3/minimax_h3_fl2va_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"}")
-    pg_push(mut nodes, "lora", "LoraLoaderModelOnly", "{\"model\":[\"unet\",0],\"lora_name\":\"MiniMax H3/Turbo/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors\",\"strength_model\":1.0}")
-    let model = pg_lora_chain(mut nodes, pg_link("lora", 0), loras)
-    pg_push(mut nodes, "clip", "CLIPLoader", "{\"clip_name\":\"qwen3vl_32b_minimax_h3_int4_convrot.safetensors\",\"type\":\"minimax\",\"device\":\"default\"}")
-    pg_push(mut nodes, "vae", "VAELoader", "{\"vae_name\":\"minimax_h3_video_vae_int8_convrot.safetensors\"}")
-    // 22 frames = 17*1+5 on the H3 grid; batch_index 11 extracts the middle decoded frame.
-    pg_push(mut nodes, "cond", "MiniMaxH3ImageToVideo", "{\"clip\":[\"clip\",0],\"vae\":[\"vae\",0],\"prompt\":${std.json.encode(prompt)},\"width\":${width},\"height\":${height},\"length\":22}")
-    pg_push(mut nodes, "guider", "BasicGuider", "{\"model\":${model},\"conditioning\":[\"cond\",0]}")
-    pg_push(mut nodes, "sampler", "KSamplerSelect", "{\"sampler_name\":\"er_sde\"}")
-    pg_push(mut nodes, "sched", "BasicScheduler", "{\"model\":${model},\"scheduler\":\"beta\",\"steps\":${st},\"denoise\":1.0}")
-    pg_push(mut nodes, "noise", "RandomNoise", "{\"noise_seed\":${seed}}")
-    pg_push(mut nodes, "samp", "SamplerCustomAdvanced", "{\"noise\":[\"noise\",0],\"guider\":[\"guider\",0],\"sampler\":[\"sampler\",0],\"sigmas\":[\"sched\",0],\"latent_image\":[\"cond\",1]}")
-    pg_push(mut nodes, "split", "LTXVSeparateAVLatent", "{\"av_latent\":[\"samp\",0]}")
-    pg_push(mut nodes, "decode", "VAEDecode", "{\"samples\":[\"split\",0],\"vae\":[\"vae\",0]}")
-    pg_push(mut nodes, "frame", "ImageFromBatch", "{\"image\":[\"decode\",0],\"batch_index\":11,\"length\":1}")
-    pg_push(mut nodes, "save", "SaveImage", "{\"images\":[\"frame\",0],\"filename_prefix\":\"flicklong/podstill\"}")
-    pg_graph(nodes)
 }
 
 priv fn build_h3_pod_video_graph(prompt: str, width: i64, height: i64, length: i64, seed: i64, first_frame_name: str, last_frame_name: str, loras: [PodGraphLora]) -> str {
@@ -579,87 +520,5 @@ pub fn build_ltx25_video_graph_opts(prompt: str, negative: str, width: i64, heig
     }
     let f = pg_ltx_pass(mut nodes, "f", model, f_spec)
     pg_ltx_save(mut nodes, "save", f, "flicklong/podltx", generate_audio)
-    pg_graph(nodes)
-}
-@derive(std.Json)
-pub struct H3PodEditParams {
-    pub prompt: str = "",
-    pub width: i64 = 2048,
-    pub height: i64 = 2048,
-    pub seed: i64 = 1,
-    pub steps: i64 = 6,
-    pub cfg: f64 = 1.0,
-    pub expand_prompt: bool = true,
-    pub megapixels: f64 = 4.0,
-    pub follow_ref_size: bool = true,
-    pub sys_template: str = "",
-    pub sys_instr: str = "",
-    pub trigger_suffix: str = "",
-}
-
-pub fn build_h3_pod_image_edit_graph(p: H3PodEditParams, ref_names: [str], loras: [PodGraphLora]) -> str {
-    let nodes: Vec<str> = Vec.new()
-    let nref = if ref_names.len() > 16 { 16 } else { ref_names.len() }
-    let steps_c = core.clamp_i64(if p.steps > 0 { p.steps } else { 6 }, 1, 32)
-    let cfg_c = if p.cfg < 0.5 { 1.0 } else if p.cfg > 20.0 { 20.0 } else { p.cfg }
-    let mp_c = if p.megapixels < 1.0 { 4.0 } else if p.megapixels > 16.0 { 16.0 } else { p.megapixels }
-
-pg_push(mut nodes, "unet", "UNETLoader", "{\"unet_name\":\"minimax_h3_image_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"}")
-    let model_link = pg_lora_chain(mut nodes, pg_link("unet", 0), loras)
-    pg_push(mut nodes, "clip", "CLIPLoader", "{\"clip_name\":\"qwen3vl_32b_minimax_h3_int8_convrot.safetensors\",\"type\":\"minimax\",\"device\":\"default\"}")
-    pg_push(mut nodes, "vae", "VAELoader", "{\"vae_name\":\"minimax_h3_image_vae_fp16.safetensors\"}")
-
-    let cond_kv: Vec<str> = Vec.new()
-    let llm_kv: Vec<str> = Vec.new()
-    for i in 0..nref {
-        let idx = i + 1
-        let load_id = "load${idx}"
-        let mp_id = "mp${idx}"
-        let sc_id = "scale${idx}"
-        pg_push(mut nodes, load_id, "LoadImage", "{\"image\":${std.json.encode(ref_names[i])}}")
-        pg_push(mut nodes, mp_id, "ResizeImageMaskNode", "{\"input\":${pg_link(load_id, 0)},\"resize_type\":\"scale total pixels\",\"resize_type.megapixels\":${pg_jnum(mp_c)},\"scale_method\":\"area\"}")
-        pg_push(mut nodes, sc_id, "ResizeImageMaskNode", "{\"input\":${pg_link(mp_id, 0)},\"resize_type\":\"scale to multiple\",\"resize_type.multiple\":32,\"scale_method\":\"area\"}")
-        cond_kv.push("\"images.image_${idx}\":${pg_link(sc_id, 0)}")
-        llm_kv.push("\"images.image${idx}\":${pg_link(sc_id, 0)}")
-    }
-    let cond_img_frag = if cond_kv.len() > 0 { ",${std.text.join(cond_kv, ",")}" } else { "" }
-    let llm_img_frag = if llm_kv.len() > 0 { ",${std.text.join(llm_kv, ",")}" } else { "" }
-
-let use_ref_size = p.follow_ref_size && nref > 0
-    let mut_w = "${core.clamp_i64(p.width / 32, 1, 2048) * 32}"
-    let mut_h = "${core.clamp_i64(p.height / 32, 1, 2048) * 32}"
-    if p.width < 32 { mut_w = "2048" }
-    if p.height < 32 { mut_h = "2048" }
-    let w_in = if use_ref_size { pg_link("sizes", 0) } else { mut_w }
-    let h_in = if use_ref_size { pg_link("sizes", 1) } else { mut_h }
-    if use_ref_size {
-        pg_push(mut nodes, "sizes", "GetImageSize", "{\"image\":${pg_link("scale1", 0)}}")
-    }
-
-    let tpl_val = if p.sys_template.contains("{input text}") { p.sys_template.clone() } else { "{input text}" }
-    let sys_val = if !p.sys_instr.trim().is_empty() { p.sys_instr.clone() } else { "Return only a JSON object with key expanded_caption containing the expanded edit caption." }
-    pg_push(mut nodes, "raw_p", "PrimitiveStringMultiline", "{\"value\":${std.json.encode(p.prompt)}}")
-    pg_push(mut nodes, "sys_tpl", "PrimitiveStringMultiline", "{\"value\":${std.json.encode(tpl_val)}}")
-    pg_push(mut nodes, "sys_sys", "PrimitiveStringMultiline", "{\"value\":${std.json.encode(sys_val)}}")
-    pg_push(mut nodes, "sub", "StringReplace", "{\"string\":[\"sys_tpl\",0],\"find\":\"{input text}\",\"replace\":[\"raw_p\",0]}")
-
-pg_push(mut nodes, "llm_clip", "CLIPLoader", "{\"clip_name\":\"qwen3.5_9b_w4a8_gptq.safetensors\",\"type\":\"minimax\",\"device\":\"default\"}")
-    pg_push(mut nodes, "llm", "TextGenerateV2", "{\"prompt\":[\"sub\",0],\"max_length\":8196,\"sampling_mode\":\"on\",\"sampling_mode.temperature\":1,\"sampling_mode.top_k\":20,\"sampling_mode.top_p\":0.95,\"sampling_mode.min_p\":0,\"sampling_mode.repetition_penalty\":1,\"sampling_mode.presence_penalty\":0,\"sampling_mode.seed\":0,\"thinking\":true,\"use_default_template\":true,\"mtp\":\"auto\",\"clip\":[\"llm_clip\",0],\"system_prompt\":[\"sys_sys\",0]${llm_img_frag}}")
-    pg_push(mut nodes, "extract", "JsonExtractString", "{\"json_string\":[\"llm\",0],\"key\":\"expanded_caption\"}")
-    let b_txt = if p.expand_prompt { "true" } else { "false" }
-    pg_push(mut nodes, "sw_b", "PrimitiveBoolean", "{\"value\":${b_txt}}")
-    pg_push(mut nodes, "sw", "ComfySwitchNode", "{\"switch\":[\"sw_b\",0],\"on_false\":[\"raw_p\",0],\"on_true\":[\"extract\",0]}")
-
-    let prompt_ref = pg_link("sw", 0)
-    if !p.trigger_suffix.trim().is_empty() {
-        pg_push(mut nodes, "trig", "PrimitiveStringMultiline", "{\"value\":${std.json.encode(p.trigger_suffix.trim())}}")
-        pg_push(mut nodes, "trig_cat", "StringConcatenate", "{\"string_a\":[\"sw\",0],\"string_b\":[\"trig\",0],\"delimiter\":\" \"}")
-        prompt_ref = pg_link("trig_cat", 0)
-    }
-    pg_push(mut nodes, "cond", "MiniMaxH3ImageConditioning", "{\"clip\":[\"clip\",0],\"vae\":[\"vae\",0],\"prompt\":${prompt_ref},\"width\":${w_in},\"height\":${h_in}${cond_img_frag}}")
-    pg_push(mut nodes, "neg", "ConditioningZeroOut", "{\"conditioning\":[\"cond\",0]}")
-    pg_push(mut nodes, "ks", "KSampler", "{\"model\":${model_link},\"seed\":${p.seed},\"steps\":${steps_c},\"cfg\":${pg_jnum(cfg_c)},\"sampler_name\":\"euler\",\"scheduler\":\"simple\",\"denoise\":1,\"positive\":[\"cond\",0],\"negative\":[\"neg\",0],\"latent_image\":[\"cond\",1]}")
-    pg_push(mut nodes, "decode", "VAEDecode", "{\"samples\":[\"ks\",0],\"vae\":[\"vae\",0]}")
-    pg_push(mut nodes, "save", "SaveImage", "{\"images\":[\"decode\",0],\"filename_prefix\":\"flicklong/podimg_edit\"}")
     pg_graph(nodes)
 }

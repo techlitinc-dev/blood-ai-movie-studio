@@ -1,0 +1,153 @@
+namespace server
+
+priv fn krea_test_row() -> PodWorkflowRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    ensure_krea_identity_workflow()?
+    match get_pod_workflow("krea_identity_edit")? {
+        .Some(w) => w,
+        .None => fail api_err(500, "test_missing_krea_row", "krea_identity_edit row was not seeded"),
+    }
+}
+
+test "Krea Identity Edit seed idempotency and toggle preservation" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        ensure_krea_identity_workflow()?
+        ensure_krea_identity_workflow()?
+        assert list_pod_workflows()?.len() == 1
+        let w0 = krea_test_row()?
+        assert w0.enabled == 1
+        assert w0.name == "Krea 2 Identity Edit (RunPod Pod)"
+        assert w0.max_refs == 2
+        assert w0.kind == "frame"
+
+        let row_off = w0.clone()
+        row_off.enabled = 0
+        update_pod_workflow_row(row_off)?
+        put_kv("builtin_wf_krea_identity_edit_ver", "0")?
+        ensure_krea_identity_workflow()?
+        assert list_pod_workflows()?.len() == 1
+        let w1 = krea_test_row()?
+        assert w1.enabled == 0
+        assert get_kv("builtin_wf_krea_identity_edit_ver")? == "1"
+    }
+}
+
+test "Krea Identity Edit model plan resolution and packs" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let w = krea_test_row()?
+        let plan0 = pcv_wf_plan(w, "{}", "")
+        assert plan0.unresolved.is_empty()
+        assert plan0.models_count == 4
+        assert plan0.packs_present
+        assert plan0.body.contains("loras/Krea2")
+        assert plan0.body.contains("krea2_turbo_fp8_scaled.safetensors")
+        assert plan0.body.contains("krea2_identity_edit_v1_2.safetensors")
+        assert plan0.body.contains("13ef60f20828949becada815d3cbc371eb5ccaab")
+        assert plan0.body.contains("Krea2EditModelPatch")
+
+        let all_files = "{\"diffusion_models/krea2_turbo_fp8_scaled.safetensors\":13141730784,\"text_encoders/qwen3vl_4b_fp8_scaled.safetensors\":5242467968,\"vae/qwen_image_vae.safetensors\":253806246,\"loras/Krea2/krea2_identity_edit_v1_2.safetensors\":1828256432}"
+        let plan1 = pcv_wf_plan(w, all_files, "")
+        assert plan1.models_count == 0
+        assert plan1.unresolved.is_empty()
+    }
+}
+
+test "Krea Identity Edit graph render one ref prune and two ref overrides" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let w = krea_test_row()?
+        pwf_validate_template_tokens(w.graph_template, w.bindings_json, w.extra_params_json)?
+
+        let imgs1 = ["up/a.jpg"].to_vec()
+        let g1 = build_pod_workflow_graph_blank(w, "Put a red coat on the woman", "blurry", 123, 1024, 1024, 0, imgs1.view_of(), [], [], "{}", false, "", "blank_64.png")?
+        let _pretty1 = std.json.format_pretty(g1)?
+        assert !g1.contains("\"112\"")
+        assert !g1.contains("blank_64.png")
+        assert !g1.contains("source_image_b")
+        assert !g1.contains("image_b")
+        assert g1.contains("up/a.jpg")
+        assert g1.contains("\"source_image\":[\"72\",0]")
+        assert g1.contains("\"image\":[\"72\",0]")
+        assert g1.contains("Put a red coat on the woman")
+        assert g1.contains("blurry")
+        assert g1.contains("\"seed\":123")
+        assert g1.contains("\"steps\":10")
+        assert g1.contains("\"aspect_ratio\":\"1:1 (Square)\"")
+
+        let imgs2 = ["up/a.jpg", "up/b.jpg"].to_vec()
+        let ov = "{\"steps\":6,\"cfg\":1.5,\"aspect_ratio\":\"16:9 (Widescreen)\",\"megapixels\":2,\"lora_strength\":0.8,\"ref_boost\":3.5,\"ref_position\":\"beside (right of target)\",\"grounding_px\":1024}"
+        let g2 = build_pod_workflow_graph_blank(w, "Put a red coat on the woman", "blurry", 123, 1024, 1024, 0, imgs2.view_of(), [], [], ov, false, "", "blank_64.png")?
+        let _pretty2 = std.json.format_pretty(g2)?
+        assert g2.contains("\"112\"")
+        assert g2.contains("\"source_image_b\":[\"112\",0]")
+        assert g2.contains("\"image_b\":[\"112\",0]")
+        assert g2.contains("\"source_image\":[\"72\",0]")
+        assert g2.contains("\"steps\":6")
+        assert g2.contains("\"cfg\":1.5")
+        assert g2.contains("\"aspect_ratio\":\"16:9 (Widescreen)\"")
+        assert g2.contains("\"megapixels\":2")
+        assert g2.contains("\"strength_model\":0.8")
+        assert g2.contains("\"ref_boost\":3.5")
+        assert g2.contains("\"ref_position\":\"beside (right of target)\"")
+        assert g2.contains("\"grounding_px\":1024")
+        assert !g2.contains("__FLK_")
+        assert !g2.contains("blank_64.png")
+
+        let bad_steps = try {
+            let _ = build_pod_workflow_graph_blank(w, "p", "n", 1, 1024, 1024, 0, imgs2.view_of(), [], [], "{\"steps\":99}", false, "", "blank_64.png")?
+            false
+        } catch {
+            e => e.code == "bad_param_override"
+        }
+        assert bad_steps
+
+        let bad_ratio = try {
+            let _ = build_pod_workflow_graph_blank(w, "p", "n", 1, 1024, 1024, 0, imgs2.view_of(), [], [], "{\"aspect_ratio\":\"5:1\"}", false, "", "blank_64.png")?
+            false
+        } catch {
+            e => e.code == "bad_param_override"
+        }
+        assert bad_ratio
+    }
+}
+
+test "Krea Identity Edit input limits and catalog entry" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let w = krea_test_row()?
+        assert pod_workflow_min_images(w) == 1
+        assert pod_workflow_caps(w).max_images == 2
+
+        validate_pod_workflow_inputs(w, 1, 0, 0)?
+        validate_pod_workflow_inputs(w, 2, 0, 0)?
+        let err0 = try {
+            validate_pod_workflow_inputs(w, 0, 0, 0)?
+            "ok"
+        } catch { e => e.code }
+        assert err0 == "workflow_input_missing"
+        let err3 = try {
+            validate_pod_workflow_inputs(w, 3, 0, 0)?
+            "ok"
+        } catch { e => e.code }
+        assert err3 == "workflow_refs_too_many"
+
+        let found_k = false
+        let h3_v1 = false
+        let h3_v2 = false
+        let h3_v3 = false
+        for m in models_catalog()? {
+            if m.id == "podwf_krea_identity_edit" {
+                found_k = m.provider == "runpod_pod" && m.kind == "frame" && m.supports_edit && !m.supports_t2i
+                found_k = found_k && m.max_identity_refs == 2 && m.wf_min_image_refs == 1
+                found_k = found_k && m.supports_seed && m.wf_extra_params.contains("lora_strength")
+            }
+            if m.id == "h3-pod-video" { h3_v1 = true }
+            if m.id == "h3-pod-video-fast" { h3_v2 = true }
+            if m.id == "h3-pod-ref-video" { h3_v3 = true }
+            assert m.id != "minimax-h3-image" && m.id != "h3-pod-image" && m.id != "h3-pod-still" && m.id != "h3-pod-image-edit"
+        }
+        assert found_k
+        assert h3_v1 && h3_v2 && h3_v3
+    }
+}

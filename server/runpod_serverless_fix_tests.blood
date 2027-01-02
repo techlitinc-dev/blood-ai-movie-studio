@@ -267,7 +267,7 @@ test "RunPod 429 poll throws runpod_rate_limited and health JSON keeps jobs/work
     }
 }
 
-test "Stage rejects LTX end without start, podwf end frame, T2I refs, podwf missing refs; h3-pod-image stages 4MP and edit-only no_ref at enqueue" {
+test "Stage rejects LTX end without start, podwf end frame, T2I refs, podwf missing refs, removed H3 image model rejected and edit-only no_ref at enqueue" {
     provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
         run_migrations()?
         let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_stage_fixes", hf_token: "hf_stage_fixes" })?
@@ -345,13 +345,13 @@ test "Stage rejects LTX end without start, podwf end frame, T2I refs, podwf miss
         let g_t2i_params = jdec<StageItemIn>(g_t2i.params_json)?
         assert eff_cap > 0 && g_t2i_params.refs.len() > 0
 
-        let h3_pod_st = stage_items_full(p.id, [StageItemIn {
-            kind: "frame", scene_id: sc.id.clone(), model: "h3-pod-image", provider: "runpod_pod", prompt: "portrait", aspect_ratio: "9:16", place_node: false,
-        }], "")?
-        let g_h3p = get_gen(h3_pod_st.gen_ids[0])?
-        assert g_h3p.width == 1536 && g_h3p.height == 2720
-        let (ew4, eh4) = h3_image_dims_4mp("9:16")
-        assert g_h3p.width == ew4 && g_h3p.height == eh4
+        let h3_removed = try {
+            let _ = stage_items_full(p.id, [StageItemIn {
+                kind: "frame", scene_id: sc.id.clone(), model: "h3-pod-image", provider: "runpod_pod", prompt: "portrait", aspect_ratio: "9:16", place_node: false,
+            }], "")?
+            false
+        } catch { e => e.status == 400u16 }
+        assert h3_removed
 
         let _ = q_exec(sql"UPDATE projects SET approval_mode = 'manual' WHERE id = ${p.id}")?
         let st_edit0 = stage_items_full(p.id, [StageItemIn {

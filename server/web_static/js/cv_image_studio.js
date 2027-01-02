@@ -124,7 +124,7 @@ export function podJobEstMicros(model, durMs = 5000, w = 0, h = 0) {
   const width = Number(w) || 0, height = Number(h) || 0;
   const ms = Number(durMs) || 0;
   let baseSec = 100;
-  if (id === 'h3-pod-image' || id === 'h3-pod-still') {
+  if (id.startsWith('podwf_')) {
     baseSec = 60;
   } else if (id === 'h3-pod-video' || id === 'h3-pod-video-fast' || id === 'h3-pod-ref-video') {
     const durS = clampInt(ms > 0 ? ms / 1000 : 5, 4, 15);

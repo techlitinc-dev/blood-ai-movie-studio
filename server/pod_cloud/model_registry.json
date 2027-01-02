@@ -64,24 +64,6 @@
       "gated": false
     },
     {
-      "id": "h3image",
-      "match": "minimax_h3_image_pruned_int8_convrot.safetensors",
-      "folder": "diffusion_models",
-      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/0bb149f51e3156ed4b90dd45d5620346bfe1df8f/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
-      "size": 20979314802,
-      "sha256": "83eb140f1ff95c068f8a6886e6d3f3d0d4ab2e07bb2fe6d2ef992a51146ee622",
-      "gated": false
-    },
-    {
-      "id": "h3image_vae",
-      "match": "minimax_h3_image_vae_fp16.safetensors",
-      "folder": "vae",
-      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/0bb149f51e3156ed4b90dd45d5620346bfe1df8f/vae/minimax_h3_image_vae_fp16.safetensors",
-      "size": 1168505312,
-      "sha256": "d80e9c2e5cfc9844869961ff5a58c9a9e52182df6bfb30b26018dd7f348721af",
-      "gated": false
-    },
-    {
       "id": "upscaler3d",
       "match": "minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
       "folder": "latent_upscale_models",
@@ -217,22 +199,20 @@
       "gated": false
     },
     {
-      "id": "h3image_te_int8",
-      "match": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
-      "folder": "text_encoders",
-      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/0bb149f51e3156ed4b90dd45d5620346bfe1df8f/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
-      "size": 27141342152,
-      "sha256": "bc2ced0fbea64757fa9acddccfc0b3f4819d1dcf1da6c124d690d368be283923",
-      "gated": false
+      "id": "krea2_turbo_fp8_scaled",
+      "match": "krea2_turbo_fp8_scaled.safetensors",
+      "folder": "diffusion_models",
+      "url": "https://huggingface.co/Comfy-Org/Krea-2/resolve/588feaf955b08b9ac4723eeb751752ab045dba71/diffusion_models/krea2_turbo_fp8_scaled.safetensors",
+      "size": 13141730784,
+      "sha256": "eb4dd8c612cfd10f64f25b057e6e6bbcb5737c94a7372177e456dbf7579502f1"
     },
     {
-      "id": "h3image_llm_9b",
-      "match": "qwen3.5_9b_w4a8_gptq.safetensors",
-      "folder": "text_encoders",
-      "url": "https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/0bb149f51e3156ed4b90dd45d5620346bfe1df8f/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
-      "size": 7343591088,
-      "sha256": "4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c",
-      "gated": false
+      "id": "krea2_identity_edit_v1_2",
+      "match": "krea2_identity_edit_v1_2.safetensors",
+      "folder": "loras",
+      "url": "https://huggingface.co/conradlocke/krea2-identity-edit/resolve/main/krea2_identity_edit_v1_2.safetensors",
+      "size": 1828256432,
+      "sha256": "6adf9a69cc9502d286db7b69964d37da7e9cfe4b05b4d004bc275f087d3fd3cf"
     }
   ],
   "core_classes": [
@@ -471,6 +451,10 @@
     "ComfyUI_IPAdapter_plus": [
       "IPAdapterAdvanced",
       "IPAdapterUnifiedLoader"
+    ],
+    "comfyui-krea2edit": [
+      "Krea2EditGroundedEncode",
+      "Krea2EditModelPatch"
     ]
   },
   "pack_repos": {
@@ -489,6 +473,10 @@
     "ComfyUI_IPAdapter_plus": {
       "git": "https://github.com/cubiq/ComfyUI_IPAdapter_plus",
       "dir": "ComfyUI_IPAdapter_plus"
+    },
+    "comfyui-krea2edit": {
+      "git": "https://github.com/lbouaraba/comfyui-krea2edit",
+      "dir": "comfyui-krea2edit"
     }
   }
 }

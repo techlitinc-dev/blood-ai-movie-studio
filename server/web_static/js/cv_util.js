@@ -11,7 +11,7 @@ export function modelAvailableFor(id) {
   const m = modelInfo(id);
   return m ? !!m.available : false;
 }
-import { ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { ensurePodTermsForModel } from './prompt_refine_ui.js';
 
 if (!S.linesMode || (S.linesMode === 'none' && !S.__linesInit)) {
   S.linesMode = 'all';
@@ -1021,7 +1021,6 @@ export async function runGenById(gid) {
   try {
     const g = (CV.gensById && CV.gensById.get(gid)) || (S.gens || []).find(x => x.id === gid) || null;
     const mdl = (g && g.model) || '';
-    if (mdl === 'minimax-h3-image' && !(await ensureH3ImageTermsAccepted())) return false;
     if (!(await ensurePodTermsForModel(mdl))) return false;
     await api(`/api/v1/generations/${encodeURIComponent(gid)}/run`, 'POST');
     toast('Running generation…');
@@ -1042,7 +1041,6 @@ export async function runGenById(gid) {
 export async function retryNodeGen(n) {
   const g = genForNode(n);
   if (g) {
-    if (g.model === 'minimax-h3-image' && !(await ensureH3ImageTermsAccepted())) return;
     if (!(await ensurePodTermsForModel(g.model))) return;
     try {
       await api(`/api/v1/generations/${encodeURIComponent(g.id)}/retry`, 'POST', { reuse_seed: false, dispatch: true });

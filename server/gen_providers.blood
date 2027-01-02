@@ -408,21 +408,6 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
     })
     let pub_models = public_image_catalog_entries(k.runpod_key.len() > 0)
     for pm in pub_models { out_list.push(pm.clone()) }
-    let h3_ep_eff = h3_image_endpoint(k)
-    let h3_avail = k.runpod_key.len() > 0 && !h3_ep_eff.is_empty()
-    let h3_ep_src = if !k.runpod_h3_ep.is_empty() { "runpod_h3_ep" } else if !k.runpod_img_ep.is_empty() { "runpod_img_ep" } else { "" }
-    let h3_note = if h3_avail {
-        "MiniMax H3 Image on your RunPod Serverless ComfyUI endpoint (${h3_ep_src}: ${h3_ep_eff}) — 4 MP, up to 16 reference images, per-second GPU billing."
-    } else {
-        "Add a RunPod API key and H3 Image Serverless ComfyUI endpoint ID (or image endpoint ID fallback) in Settings to enable native 4 MP T2I and 16-reference edits."
-    }
-    out_list.push(ModelInfoView {
-        id: "minimax-h3-image", label: "MiniMax H3 Image (RunPod Serverless)", provider: "runpod", kind: "frame",
-        est_cost_cents: 6, max_identity_refs: 16, supports_start_frame: false, supports_end_frame: false,
-        supports_negative: false, supports_seed: true, available: h3_avail, note: h3_note, eta_ms: 90000,
-        cost_usd_micros: 60000, price_detail: "~$0.06 GPU est. · per-second serverless GPU billing",
-        supports_t2i: true, supports_edit: true, supports_resolution: false, resolutions: "4mp", formats: "png,jpeg",
-    })
     let wan5_money = format_money_for_server(450000)?
     let wan_min_money = format_money_for_server(100000)?
     out_list.push(ModelInfoView {
@@ -472,31 +457,6 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
         max_image_refs: 9, max_video_refs: 3, max_audio_refs: 3, supports_t2v: false, supports_video_ref: true,
         supports_motion_ref: true, supports_video_edit: true, supports_dialogue_lipsync: true,
         video_ref_max_s: 15, audio_ref_max_s: 15, pod_hourly_rate_micros: 1090000, ref_token_style: "h3_typed",
-    })
-    out_list.push(ModelInfoView {
-        id: "h3-pod-still", label: "MiniMax H3 (frame still on Pod · auto-stop)", provider: "runpod_pod", kind: "frame",
-        est_cost_cents: 3, max_identity_refs: 0, supports_start_frame: false, supports_end_frame: false,
-        supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_pod_enabled,
-        note: "Single frame still on your RunPod Pod (hourly GPU billing, auto-stop after 20 min idle). No character edit refs. MiniMax H3 video terms required on first run.",
-        eta_ms: 90000, cost_usd_micros: 25000, price_detail: "Hourly pod GPU (auto-start/stop)",
-        supports_t2i: true, supports_edit: false, formats: "png,jpeg", pricing_mode: "hourly_pod", est_job_gpu_seconds: 60,
-    })
-    out_list.push(ModelInfoView {
-        id: "h3-pod-image", label: "MiniMax H3 Image (RunPod Pod · auto-stop)", provider: "runpod_pod", kind: "frame",
-        est_cost_cents: 4, max_identity_refs: 16, supports_start_frame: false, supports_end_frame: false,
-        supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_pod_enabled,
-        note: "MiniMax H3 Image T2I & multi-ref edit with up to 16 reference images at 4 MP output plus LoRA stacks on your RunPod Pod (hourly GPU billing, auto-stop after 20 min idle). Lazy image weights h3image+VAE ~22.15 GB plus shared 14.95 GB text encoder (~37.10 GB total on a fresh volume). H3 Image terms required.",
-        eta_ms: 90000, cost_usd_micros: 30000, price_detail: "Hourly pod GPU (auto-start/stop)",
-        supports_t2i: true, supports_edit: true, formats: "png,jpeg", pricing_mode: "hourly_pod", est_job_gpu_seconds: 60,
-    })
-    out_list.push(ModelInfoView {
-        id: "h3-pod-image-edit", label: "MiniMax H3 Image Edit · LLM expand (RunPod Pod)", provider: "runpod_pod", kind: "frame",
-        est_cost_cents: 4, max_identity_refs: 16, supports_start_frame: false, supports_end_frame: false,
-        supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_pod_enabled,
-        note: "MiniMax H3 Image edit workflow from your reference JSON on RunPod Pod: 1-16 ordered reference images (<Picture 1> = edited image), optional Qwen3.5 9B LLM prompt expansion (ComfyUI lazy switch skips LLM when off), steps/CFG/megapixels and follow-reference or custom output size. First run downloads ~56.6 GB weights once (H3 Image INT8 UNET 21 GB + Qwen3-VL 32B INT8 text encoder 27.1 GB + image VAE 1.2 GB + Qwen3.5 9B W4A8 GPTQ 7.3 GB). 48 GB+ GPU VRAM recommended. H3 Image terms required.",
-        eta_ms: 150000, cost_usd_micros: 45000, price_detail: "Hourly pod GPU (auto-stop after 10 min idle)",
-        supports_t2i: true, supports_edit: true, formats: "png,jpeg", pricing_mode: "hourly_pod", est_job_gpu_seconds: 90,
-        pod_hourly_rate_micros: 1090000, ref_token_style: "h3_typed",
     })
     let ltx_prev_d = ltx_dims_mp32("16:9", "preview")
     let ltx_vid_mic = pod_est_cost_micros("ltx-pod-video", ltx_prev_d.0, ltx_prev_d.1, 5000)
@@ -553,7 +513,7 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
             supports_start_frame: is_vid && caps.max_images > 0, supports_end_frame: false,
             supports_negative: has_neg, supports_seed: w.graph_template.contains("__FLK_NUM_seed__"),
             available: k.runpod_key.len() > 0 && k.runpod_pod_enabled,
-            note: "Custom imported ComfyUI workflow (${w.capability} capability tag) running on your RunPod Pod with hourly GPU billing and auto-stop. Slot limits from workflow bindings: ${caps.max_images} image(s), ${caps.max_videos} video(s), ${caps.max_audios} audio(s). You are responsible for third-party model and LoRA licences on this workflow.",
+            note: if w.id == "krea_identity_edit" { "Fast Krea 2 Turbo Identity Edit on your RunPod Pod (hourly GPU, auto-stop). Attach 1-2 reference images: Image 1 = base/scene image to edit, optional Image 2 = subject/person reference. Default 10 steps, CFG 1, Krea2 Identity Edit v1.2 LoRA - no slow LLM prompt expansion. First run installs comfyui-krea2edit pack and downloads ~20.5 GB FP8 weights to the network volume once (reused after). Third-party Krea 2 & LoRA licences apply." } else if w.id == "k2_unsensored" { "Krea2 Uncensored 4-step text-to-image on your RunPod Pod (hourly GPU, auto-stop). Pure text-to-image (no reference images) built with standard ComfyUI nodes only - no custom node packs to install. Default 4 steps, CFG 1, chain of 4 LoRAs (turbo 4-step, snofs, realism, nicegirls) with adjustable strengths and resolution. First run downloads UNET, text encoder, Wan VAE and 4 LoRAs to the network volume once. Civitai downloads require civitai_key in Settings. Third-party model and LoRA licences apply." } else { "Custom imported ComfyUI workflow (${w.capability} capability tag) running on your RunPod Pod with hourly GPU billing and auto-stop. Slot limits from workflow bindings: ${caps.max_images} image(s), ${caps.max_videos} video(s), ${caps.max_audios} audio(s). You are responsible for third-party model and LoRA licences on this workflow." },
             eta_ms: if is_vid { 180000 } else { 90000 }, cost_usd_micros: pod_c_mic,
             price_detail: "Hourly pod GPU · custom workflow",
             supports_t2i: can_t2, supports_edit: !is_vid && caps.max_images > 0, supports_resolution: false,

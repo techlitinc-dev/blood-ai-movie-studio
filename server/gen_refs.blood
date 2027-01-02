@@ -139,7 +139,7 @@ pub fn resolve_refs_for_gen(g: GenRow) -> Vec<RefInputItem> needs { sql.Db, std.
     if g.provider == "local" || g.provider.is_empty() { return out }
     let p = jdec<StageItemIn>(g.params_json) catch { _ => StageItemIn {} }
     let cat_r = models_catalog()?
-    let max_refs: i64 = if is_public_image_slug(g.model) { public_model_max_refs(g.model) } else if g.provider == "openai" || g.provider == "runpod_pod" || g.model == "minimax-h3-image" { pcat_max_refs(cat_r.view_of(), g.model) } else { 8 }
+    let max_refs: i64 = if is_public_image_slug(g.model) { public_model_max_refs(g.model) } else if g.provider == "openai" || g.provider == "runpod_pod" { pcat_max_refs(cat_r.view_of(), g.model) } else { 8 }
     if max_refs <= 0 { return out }
 
     let preset3 = is_three_panel_sheet(p)

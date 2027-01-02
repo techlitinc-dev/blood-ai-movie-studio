@@ -1,0 +1,33 @@
+namespace server
+
+priv fn gstest_gpus() -> Vec<PodGpuInfo> {
+    [
+        PodGpuInfo { id: "NVIDIA L40S", memory: 48, price: PodGpuPrice { secure: 1.09 }, availability: "LOW" },
+        PodGpuInfo { id: "NVIDIA A100-SXM4-80GB", memory: 80, price: PodGpuPrice { secure: 2.19 }, availability: "MEDIUM", dataCenters: [PodGpuDcAvail { id: "EUR-IS-1", availability: "LOW" }, PodGpuDcAvail { id: "US-WA-1", availability: "LOW" }].to_vec() },
+        PodGpuInfo { id: "NVIDIA A100 80GB PCIe", memory: 80, price: PodGpuPrice { secure: 2.09 }, availability: "LOW", dataCenters: [PodGpuDcAvail { id: "CA-MTL-3", availability: "LOW" }, PodGpuDcAvail { id: "AP-IN-1", availability: "LOW" }].to_vec() },
+        PodGpuInfo { id: "NVIDIA H100 80GB HBM3", memory: 80, price: PodGpuPrice { secure: 4.39 }, availability: "HIGH", dataCenters: [PodGpuDcAvail { id: "AP-IN-1", availability: "LOW" }].to_vec() },
+        PodGpuInfo { id: "NVIDIA Phantom Max-Q", memory: 96, price: PodGpuPrice { secure: 0.50 }, availability: "NONE" },
+    ].to_vec()
+}
+
+test "GPUStock fallback order extends to A100 L40 and skips NONE preferred GPUs" {
+    let gs = gstest_gpus()
+    let low = pod_gpu_fallback_order("NVIDIA L40S", gs.view_of(), 120)
+    assert low.contains("NVIDIA L40S") && !low.contains("NVIDIA A100 80GB PCIe") && !low.contains("NVIDIA A100-SXM4-80GB")
+    let mid = pod_gpu_fallback_order("NVIDIA L40S", gs.view_of(), 250)
+    assert mid.contains("NVIDIA A100 80GB PCIe") && mid.contains("NVIDIA A100-SXM4-80GB")
+    assert !mid.contains("NVIDIA Phantom Max-Q")
+    let ph_pref = pod_gpu_fallback_order("NVIDIA Phantom Max-Q", gs.view_of(), 500)
+    assert !ph_pref.contains("NVIDIA Phantom Max-Q")
+}
+
+test "GPUStock dc stock summary sorts prices and message names stocked GPUs" {
+    let gs = gstest_gpus()
+    let s_ap = pc_stocked_gpus_in_dc(gs.view_of(), "AP-IN-1")
+    assert s_ap.len() == 2
+    assert s_ap[0].id == "NVIDIA A100 80GB PCIe" && s_ap[1].id == "NVIDIA H100 80GB HBM3"
+    let m1 = pc_no_gpu_msg("AP-IN-1", gs.view_of(), "cap74", "min210")
+    assert m1.contains("No GPU capacity in AP-IN-1") && m1.contains("In stock in AP-IN-1 now") && m1.contains("A100 80GB PCIe") && m1.contains("min210")
+    let m2 = pc_no_gpu_msg("US-EMPTY-9", gs.view_of(), "cap74", "min999")
+    assert m2.contains("No Secure Cloud GPUs in stock in US-EMPTY-9")
+}

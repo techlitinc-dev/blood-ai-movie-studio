@@ -165,8 +165,8 @@ test "PodVideo pod manifests and pure cost estimates cover new video models" {
     assert std.text.join(pod_model_fetch_ids("h3-pod-video-fast"), "|") == std.text.join(pod_model_fetch_ids("h3-pod-video"), "|")
     assert pod_model_required_files("podwf_custom1").len() == 0
 
-    let img_c = pod_est_cost_micros("h3-pod-image", 1024, 1024, 0)
-    assert img_c == pod_est_cost_micros("h3-pod-still", 1024, 1024, 0) && img_c > 0
+    let wf_c = pod_est_cost_micros("podwf_krea_identity_edit", 1024, 1024, 0)
+    assert wf_c > 0
     let v5 = pod_est_cost_micros("h3-pod-video", 864, 480, 5000)
     let vf5 = pod_est_cost_micros("h3-pod-video-fast", 864, 480, 5000)
     let vr5 = pod_est_cost_micros("h3-pod-ref-video", 864, 480, 5000)

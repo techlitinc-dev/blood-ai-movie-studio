@@ -74,67 +74,6 @@ export function inlineRefineBarHtml(bar) {
   </div>`;
 }
 
-export async function ensureH3ImageTermsAccepted() {
-  let st;
-  try { st = await api('/api/v1/h3-image/status'); }
-  catch (e) { toast(e.message || 'Could not check MiniMax H3 Image status', true); return false; }
-  if (!st.has_key || !st.model_available) {
-    toast(st.note || 'MiniMax H3 Image needs a RunPod API key and H3 Image endpoint ID in Settings', true, 6000);
-    return false;
-  }
-  if (st.terms_accepted) return true;
-  ensureStyles();
-  return new Promise(resolve => {
-    const overlay = document.createElement('div');
-    overlay.id = 'prf-terms-overlay';
-    overlay.style.cssText = `position:fixed;inset:0;z-index:${PRF_Z + 20};background:rgba(22,22,22,.28);display:flex;align-items:center;justify-content:center;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1d1d1f`;
-    overlay.innerHTML = `
-      <div style="background:#fff;border:1px solid #e4e2dd;border-radius:14px;max-width:580px;width:100%;padding:22px 24px;box-shadow:0 24px 64px rgba(0,0,0,.18)">
-        <div style="font-size:16px;font-weight:650;margin-bottom:6px">MiniMax H3 Image — licence & terms</div>
-        <p style="font-size:12.5px;line-height:1.6;color:#45443f;margin:0 0 10px">MiniMax H3 Image runs on <strong>your RunPod Serverless ComfyUI endpoint</strong> and is governed by the <strong>MiniMax H3 Image Community License</strong> (separate from MiniMax H3 video weights). Review the licence and acceptable-use terms before generating.</p>
-        <p style="font-size:12px;line-height:1.55;color:#55534e;margin:0 0 14px">Commercial product/service use above $20M USD annual revenue may require prior written authorization from MiniMax. Keep <strong>MiniMax H3</strong> attribution visible in UI labels.</p>
-        <a href="https://huggingface.co/MiniMaxAI" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:#2b6fc2">MiniMax AI on Hugging Face — review H3 Image model card & licence ↗</a>
-        <label style="display:flex;gap:8px;align-items:flex-start;font-size:12px;margin:14px 0 18px;cursor:pointer">
-          <input type="checkbox" id="prf-h3-agree" style="margin-top:2px" />
-          <span>I have reviewed the MiniMax H3 Image licence and confirm my use complies with its terms and local law.</span>
-        </label>
-        <div style="display:flex;justify-content:flex-end;gap:8px">
-          <button type="button" class="prf-btn" id="prf-h3-cancel">Cancel</button>
-          <button type="button" class="prf-btn primary" id="prf-h3-ok" disabled>Agree & continue</button>
-        </div>
-      </div>`;
-    overlay.setAttribute('data-pod-ui', '1');
-    document.body.appendChild(overlay);
-    const onKey = e => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      done(false);
-    };
-    const done = v => {
-      window.removeEventListener('keydown', onKey, true);
-      overlay.remove();
-      resolve(v);
-    };
-    window.addEventListener('keydown', onKey, true);
-    const cb = overlay.querySelector('#prf-h3-agree');
-    const ok = overlay.querySelector('#prf-h3-ok');
-    cb.onchange = () => { ok.disabled = !cb.checked; };
-    overlay.querySelector('#prf-h3-cancel').onclick = () => done(false);
-    overlay.addEventListener('mousedown', e => { if (e.target === overlay) done(false); });
-    ok.onclick = async () => {
-      ok.disabled = true;
-      try {
-        await api('/api/v1/h3-image/terms', 'POST', { accept: true, version: st.terms_version || '2026-12-30' });
-        done(true);
-      } catch (e) {
-        toast(e.message || 'Could not record terms acceptance', true);
-        ok.disabled = false;
-      }
-    };
-  });
-}
-
 function podTermsOverlay({ title, bodyHtml, zIndex = 1200, onMount }) {
   ensureStyles();
   return new Promise(resolve => {
@@ -261,54 +200,9 @@ function showLtxTermsModal(initialTerms, zIndex = 1200) {
   });
 }
 
-function showH3ImagePodTermsModal(zIndex = 1200) {
-  const bodyHtml = `
-    <p style="font-size:12.5px;line-height:1.6;color:#45443f;margin:0 0 10px">This accepts the <strong>MiniMax H3 Image Community License</strong> used for MiniMax H3 Image on <strong>both your RunPod Pod and RunPod Serverless</strong>. You only need to accept it once.</p>
-    <p style="font-size:12px;line-height:1.55;color:#55534e;margin:0 0 12px">Commercial product/service use above $20M USD annual revenue may require prior written authorization from MiniMax. Keep <strong>MiniMax H3</strong> attribution visible in UI labels and follow the model's acceptable-use policy.</p>
-    <a href="https://huggingface.co/MiniMaxAI/MiniMax-H3-Image" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:#2b6fc2">Review MiniMax-H3-Image model card &amp; license on Hugging Face ↗</a>
-    <label style="display:flex;gap:8px;align-items:flex-start;font-size:12px;margin:14px 0 18px;cursor:pointer">
-      <input type="checkbox" data-pt-agree style="margin-top:2px" />
-      <span>I have reviewed and agree to the MiniMax H3 Image Community License terms and confirm my use complies with applicable law.</span>
-    </label>
-    <div style="display:flex;justify-content:flex-end;gap:8px">
-      <button type="button" class="prf-btn" data-pt-cancel>Cancel</button>
-      <button type="button" class="prf-btn primary" data-pt-ok disabled>Accept terms &amp; continue</button>
-    </div>`;
-  return podTermsOverlay({
-    title: 'MiniMax H3 Image terms',
-    bodyHtml,
-    zIndex,
-    onMount: (overlay, done) => {
-      const cb = overlay.querySelector('[data-pt-agree]');
-      const ok = overlay.querySelector('[data-pt-ok]');
-      cb.onchange = () => { ok.disabled = !cb.checked; };
-      ok.onclick = async () => {
-        ok.disabled = true;
-        try {
-          await api('/api/v1/runpod-pod/terms', 'POST', { kind: 'h3_image' });
-          done(true);
-        } catch (e) {
-          toast(e.message || 'Could not record H3 Image terms acceptance', true);
-          ok.disabled = false;
-        }
-      };
-    },
-  });
-}
-
 export async function ensurePodTermsForModel(model) {
   if (!model) return true;
-  if (model === 'h3-pod-image' || model === 'h3-pod-image-edit') {
-    try {
-      const st = await api('/api/v1/runpod-pod/terms');
-      if (st && st.h3_image_accepted) return true;
-    } catch (e) {
-      toast(e.message || 'Could not check H3 Image terms status', true);
-      return false;
-    }
-    return showH3ImagePodTermsModal(1200);
-  }
-  if (model === 'h3-pod-video' || model === 'h3-pod-still') {
+  if (model === 'h3-pod-video') {
     try {
       const st = await api('/api/v1/runpod-pod/terms');
       if (st && st.h3_video_accepted) return true;
@@ -332,7 +226,7 @@ export async function ensurePodTermsForModel(model) {
   return true;
 }
 
-export { showH3VideoTermsModal, showH3ImagePodTermsModal };
+export { showH3VideoTermsModal };
 
 export async function autoRefineImagePrompt(opts = {}) {
   const prompt = String(opts.prompt || '').trim();

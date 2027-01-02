@@ -72,8 +72,6 @@ CORE_MODEL_RELPATHS = frozenset({
     "models/vae/minimax_h3_audio_vae_fp32.safetensors",
     "models/loras/MiniMax H3/Turbo/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors",
     "models/diffusion_models/Minimax H3/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
-    "models/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
-    "models/vae/minimax_h3_image_vae_fp16.safetensors",
     "models/latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_fp16.safetensors",
     "models/loras/minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
     "models/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",

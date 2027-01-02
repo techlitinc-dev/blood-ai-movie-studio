@@ -100,7 +100,7 @@ test "Wave2Integ OpenAI and pod staging gates quality cost negative and ref cap 
         assert g_oai.est_cost_cents == cost_cents_ceil_micros(want_mic_low)
         assert want_mic_high > want_mic_low
         assert image_cost_micros_for("openai", "gpt-image-2.6-flare", 1360, 768, "1k") > 0
-        assert image_cost_micros_for("runpod_pod", "h3-pod-image", 1024, 1024, "1k") == pod_est_cost_micros("h3-pod-image", 1024, 1024, 60000)
+        assert image_cost_micros_for("runpod_pod", "podwf_cost_probe", 1024, 1024, "1k") == pod_est_cost_micros("podwf_cost_probe", 1024, 1024, 60000)
 
         let gem_ret = try {
             let _ = stage_items_full(p.id, [StageItemIn { kind: "frame", model: "gemini-2.5-flash-image", provider: "gemini", prompt: "x" }], "")?
@@ -125,41 +125,33 @@ test "Wave2Integ OpenAI and pod staging gates quality cost negative and ref cap 
 
         let loras_in: Vec<StageLoraIn> = [StageLoraIn { lora_id: "lora_wave2_a", strength: 0.75 }]
         let pod_it = StageItemIn {
-            kind: "frame", scene_id: sc.id.clone(), model: "h3-pod-image", provider: "runpod_pod",
-            prompt: "mist over ferry wake", negative_prompt: "fog, blur", loras: loras_in, quality: "high",
+            kind: "video", scene_id: sc.id.clone(), model: "h3-pod-video", provider: "runpod_pod",
+            prompt: "mist over ferry wake", negative_prompt: "fog, blur", loras: loras_in, quality: "high", duration_s: 4,
         }
         let res_pod = stage_items_full(p.id, [pod_it], "")?
         let g_pod = get_gen(res_pod.gen_ids[0])?
-        assert g_pod.provider == "runpod_pod" && g_pod.model == "h3-pod-image" && g_pod.status == "staged"
+        assert g_pod.provider == "runpod_pod" && g_pod.model == "h3-pod-video" && g_pod.status == "staged"
         assert g_pod.negative_prompt == ""
-        assert g_pod.est_cost_cents == cost_cents_ceil_micros(pod_est_cost_micros("h3-pod-image", g_pod.width, g_pod.height, g_pod.duration_ms))
+        assert g_pod.est_cost_cents == cost_cents_ceil_micros(pod_est_cost_micros("h3-pod-video", g_pod.width, g_pod.height, g_pod.duration_ms))
         let p_pod = jdec<StageItemIn>(g_pod.params_json)?
         assert p_pod.loras.len() == 1 && p_pod.loras[0].lora_id == "lora_wave2_a" && p_pod.loras[0].strength > 0.74
         assert p_pod.quality == "high"
 
         let cat = models_catalog()?
-        assert pcat_max_refs(cat.view_of(), "h3-pod-image") == 16
+        assert pcat_max_refs(cat.view_of(), "h3-pod-ref-video") == 9
         assert pcat_max_refs(cat.view_of(), "gpt-image-2.6-flare") == 16
-        assert pcat_max_refs(cat.view_of(), "minimax-h3-image") == 16
-        assert pcat_max_refs(cat.view_of(), "h3-pod-still") == 0
+        for mid in ["minimax-h3-image", "h3-pod-image", "h3-pod-still", "h3-pod-image-edit"] {
+            assert pcat_max_refs(cat.view_of(), mid) == 0
+        }
 
-        let ph_still = create_placeholder_full(PlaceholderBody {
-            project_id: p.id.clone(), scene_id: sc.id.clone(), model: "h3-pod-image", provider: "runpod_pod",
+        let ph_t2i = create_placeholder_full(PlaceholderBody {
+            project_id: p.id.clone(), scene_id: sc.id.clone(), model: "black-forest-labs-flux-1-schnell", provider: "runpod",
         })?
-        let panel_still_err = try {
-            let _ = run_panel_full(ph_still.gen_id, PanelRunBody { prompt: "restyle", model: "h3-pod-still", edit_mode: "edit" })?
+        let panel_t2i_err = try {
+            let _ = run_panel_full(ph_t2i.gen_id, PanelRunBody { prompt: "restyle", model: "black-forest-labs-flux-1-schnell", edit_mode: "edit" })?
             false
         } catch { e => e.status == 400u16 && e.code == "model_not_editable" }
-        assert panel_still_err
-
-        let se_still_err = try {
-            let _ = stage_edit_full(StageEditBody {
-                project_id: p.id.clone(), model: "h3-pod-still", provider: "runpod_pod", edit_mode: "character_ref", prompt: "turnaround",
-                refs: [StageRefIn { path: "/media/nonexistent_ref.png", role: "character" }],
-            })?
-            false
-        } catch { e => e.status == 400u16 && e.code == "model_not_editable" }
-        assert se_still_err
+        assert panel_t2i_err
 
         let bad_oai_ph = try {
             let _ = create_placeholder_full(PlaceholderBody {

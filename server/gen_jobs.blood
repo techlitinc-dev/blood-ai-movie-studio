@@ -152,7 +152,6 @@ priv fn estimate_item_cost(provider: str, kind: str) -> i64 {
 pub fn estimate_item_cost_for(provider: str, model: str, kind: str, dur_ms: i64) -> i64 {
     if provider == "local" || model == "studio_animatic" { return 0 }
     if provider == "runpod" {
-        if model == "minimax-h3-image" { return 6 }
         if kind == "video" { return wan_video_cost_cents(dur_ms) }
         let mic = public_image_cost_micros(if model.is_empty() { "black-forest-labs-flux-1-schnell" } else { model }, 1024, 1024, "1k")
         return (mic + 9999) / 10000
@@ -364,7 +363,7 @@ fn default_model_for(provider: str, kind: str, model_in: str) -> str {
     }
     if provider == "runpod_pod" {
         if kind == "video" { return "h3-pod-video" }
-        return "h3-pod-image"
+        return "podwf_krea_identity_edit"
     }
     if provider == "openai" { return "gpt-image-2.6-flare" }
     if provider == "gemini" { return "gemini-2.5-flash-image" }
@@ -496,7 +495,7 @@ fn resolve_item_model(it: StageItemIn, provider: str, keys: GenKeys, proj: Proje
     }
     if provider == "runpod_pod" {
         if it.kind == "video" { return "h3-pod-video" }
-        return "h3-pod-image"
+        return "podwf_krea_identity_edit"
     }
     if provider == "openai" {
         if keys.openai_model.starts_with("gpt-image-2.6") { return keys.openai_model.clone() }
@@ -916,7 +915,7 @@ priv fn stage_preflight_still_refs(it0: StageItemIn, catalog: [ModelInfoView], k
     let needed_refs: i64 = if needed_raw < 1 { 1 } else { needed_raw }
     let found_id = ""
     let found_prov = ""
-    let priorities = ["google-nano-banana-2-edit", "gpt-image-2.6-flare", "nano-banana-pro-edit", "seedream-v4-edit", "p-image-edit", "minimax-h3-image", "h3-pod-image", "qwen-image-edit-2511"]
+    let priorities = ["google-nano-banana-2-edit", "gpt-image-2.6-flare", "nano-banana-pro-edit", "seedream-v4-edit", "p-image-edit", "qwen-image-edit-2511"]
     for pid in priorities {
         if found_id.is_empty() {
             for m in catalog {
@@ -1005,8 +1004,8 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
         }
         if batch_prov_acc.is_empty() { batch_prov_acc = provider.clone() } else if batch_prov_acc != provider { batch_prov_acc = "mixed" }
         if it.kind != "video" {
-            if provider == "runpod" && !is_public_image_slug(model) && model != "minimax-h3-image" {
-                fail api_err(400, "unknown_image_model", "Image model ${model} is not a RunPod Public Endpoint or MiniMax H3 Image — choose a supported image model")
+            if provider == "runpod" && !is_public_image_slug(model) {
+                fail api_err(400, "unknown_image_model", "Image model ${model} is not a RunPod Public Endpoint — choose a supported image model")
             }
             if provider == "runpod_pod" {
                 for m in catalog { if m.id == model && m.kind != "frame" { fail api_err(400, "model_kind_mismatch", "Model ${model} is not a Pod image model") } }
@@ -1048,7 +1047,7 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
             let hv = if it.height > 0 { it.height } else { rdims.1 }
             (wv, hv)
         }
-        let (w, h) = if model == "minimax-h3-image" { h3_dims_for(it.aspect_ratio, wh_base.0, wh_base.1) } else if model == "h3-pod-image" || model == "h3-pod-image-edit" { h3_image_dims_4mp(ar_eff) } else { wh_base }
+        let (w, h) = wh_base
         let is_podwf_frame = it.kind != "video" && model.starts_with("podwf_")
         let prompt = if it.kind == "video" {
             let s_opt: Option<ShotRow> = if !it.shot_id.is_empty() { .Some(get_shot(it.shot_id)?) } else { .None }
@@ -1085,9 +1084,6 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
         if it_store.quality.is_empty() { it_store.quality = "medium" }
         if it_store.complexity.is_empty() { it_store.complexity = "medium" }
         if it_store.background.is_empty() { it_store.background = "auto" }
-        if model == "minimax-h3-image" || model == "h3-pod-image" || model == "h3-pod-image-edit" {
-            if it_store.refs.len() > 16 { it_store.refs = it_store.refs.slice(0, 16) }
-        }
         if it.kind == "video" {
             it_store.video_action = video_default_action_sql(it, "", model)?
         }
@@ -1219,7 +1215,6 @@ pub fn image_cost_micros_for_params(provider: str, model: str, w: i64, h: i64, r
         let q = if quality.is_empty() { "medium" } else { quality }
         return openai_image_est_micros(q, openai_size_for("", resolution, w, h), prompt_len)
     }
-    if model == "minimax-h3-image" { return 60000 }
     public_image_cost_micros(model, w, h, resolution)
 }
 
@@ -1411,9 +1406,6 @@ pub fn enqueue_generation_ids(ids: [str]) -> () needs { sql.Db, std.sys.Clock } 
                 if !staged_public_edit_has_refs_sql(g0, p_chk)? {
                     fail api_err(400, "no_ref_image", "Model ${g0.model} requires at least one reference image — attach a reference image or pick a text-to-image model")
                 }
-            }
-            if g0.model == "minimax-h3-image" && !h3_image_terms_accepted()? {
-                fail api_err(400, "h3_image_terms_required", "Accept MiniMax H3 Image licence terms in the Image panel first")
             }
             sum_c += g0.est_cost_cents
         }
@@ -2247,7 +2239,7 @@ pub struct GenProvMeta {
 
 priv fn step_runpod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     if g.kind != "video" {
-        if g.model == "minimax-h3-image" { step_h3_image_gen(g)? } else { step_runpod_public_image_gen(g)? }
+        step_runpod_public_image_gen(g)?
         return
     }
     let keys = load_gen_keys()?
@@ -2477,7 +2469,7 @@ pub fn cancel_generation_full(id: str) -> GenRow needs { sql.Db, std.sys.Clock, 
         }
         if g.provider == "runpod" && g.status == "running" && !g.provider_job_id.is_empty() && g.provider_job_id != "local_ready" && g.provider_job_id != "pod_wait" && g.provider_job_id != "submitting" {
             let keys = load_gen_keys()?
-            let ep = if g.model == "minimax-h3-image" { h3_image_endpoint(keys) } else if g.kind == "video" { keys.runpod_vid_ep.clone() } else { g.model.clone() }
+            let ep = if g.kind == "video" { keys.runpod_vid_ep.clone() } else { g.model.clone() }
             if ep.is_empty() {
                 fail api_err(502, "cancel_failed", "cancel_failed: cannot verify RunPod cancellation because endpoint ID is not configured — job ${g.provider_job_id} left running locally")
             }
@@ -2686,7 +2678,7 @@ pub fn patch_staged_generation_full(gid: str, b: PatchGenBody) -> GenRow needs {
         if prov_final == "openai" || prov_final == "runpod_pod" {
             if !mut_found_nm { fail api_err(400, "unknown_image_model", "Unknown image model ${final_m} for provider ${prov_final}") }
         }
-        if prov_final == "runpod" && !is_public_image_slug(final_m) && final_m != "minimax-h3-image" {
+        if prov_final == "runpod" && !is_public_image_slug(final_m) {
             fail api_err(400, "unknown_image_model", "Model ${final_m} is not a supported RunPod image model")
         }
     }

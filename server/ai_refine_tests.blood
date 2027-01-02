@@ -55,7 +55,7 @@ test "Local H3 prompt refine layers references with Picture tags and empty negat
             kind: "image",
             prompt: "Maya at the ferry winch in heavy rain",
             negative_prompt: "no text",
-            model: "minimax-h3-image",
+            model: "gpt-image-2.6-flare",
             edit_mode: "edit",
             scene_id: sc.id.clone(),
             source_node_id: "nd_pr_src_node",
@@ -66,8 +66,8 @@ test "Local H3 prompt refine layers references with Picture tags and empty negat
         assert hr.status == 200u16
         let out = jdec<PromptRefineOut>(ai_t_body(hr))?
         assert out.mode == "local" && out.model_used == "local-craft-v1"
-        assert out.prompt.contains("<Picture 1>") && out.prompt.contains("<Picture 2>")
-        assert out.prompt.contains("<Picture 1>'s composition and pose are preserved")
+        assert out.prompt.contains("Reference 1") && out.prompt.contains("Reference 2")
+        assert !out.prompt.contains("<Picture")
         assert out.prompt.contains("Cold sodium work light")
         assert out.negative_prompt == ""
         assert out.used_refs == 2
@@ -96,7 +96,7 @@ test "Stubbed AI prompt refine returns LLM text with bearer auth and never fakes
         http.ClientStubCtrl.on(.Post, .Url { url: "http://stub-llm.local/v1/chat/completions" }, 200, reply)
 
         let b = PromptRefineBody {
-            model: "minimax-h3-image",
+            model: "gpt-image-2.6-flare",
             prompt: "boat in fog",
             use_local: false,
         }

@@ -559,9 +559,7 @@ function openSettingsModal() {
         <div style="display:flex;justify-content:space-between;align-items:center"><b style="color:var(--teal)">RunPod Public Endpoints</b><span class="badge ${st.has_runpod ? 'green' : ''}">${st.has_runpod ? 'Key saved ' + esc(st.runpod_mask) : 'Not configured'}</span></div>
         <label class="field-label">RunPod Public Endpoints API key (image generation &amp; editing)</label><input type="password" class="inp" id="set-rp-key" placeholder="rpa_… (leave blank to keep saved)" style="width:100%">
         <div style="font-size:11px;margin-top:4px"><a href="https://console.runpod.io/hub?tabSelected=public_endpoints" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">Open RunPod Public Endpoints Hub ↗</a></div>
-        <label class="field-label">MiniMax H3 Image serverless endpoint ID (ComfyUI on RunPod)</label><input class="inp" id="set-rp-h3" value="${esc(st.runpod_h3_ep || '')}" placeholder="Endpoint ID for MiniMax H3 Image (blank = use image endpoint)" style="width:100%">
-        <div style="font-size:11px;color:var(--text-2);margin-top:3px;line-height:1.45">Leave blank to use your main image endpoint below — it must have MiniMax H3 Image weights installed. <a href="https://www.runpod.io/blog/minimax-h3-image-runpod-comfyui" target="_blank" rel="noopener" style="color:var(--teal);text-decoration:underline">H3 Image on RunPod guide ↗</a></div>
-        <label class="field-label">Main ComfyUI image serverless endpoint ID (fallback for H3 Image)</label><input class="inp" id="set-rp-img" value="${esc(st.runpod_img_ep || '')}" placeholder="Optional image ComfyUI endpoint ID" style="width:100%">
+        <label class="field-label">Main ComfyUI image serverless endpoint ID (optional)</label><input class="inp" id="set-rp-img" value="${esc(st.runpod_img_ep || '')}" placeholder="Optional image ComfyUI endpoint ID" style="width:100%">
         <label class="field-label">Video (Wan 2.2 I2V) serverless endpoint ID</label><input class="inp" id="set-rp-vid" value="${esc(st.runpod_vid_ep || '')}" placeholder="Wan 2.2 I2V serverless video endpoint ID" style="width:100%">
         <div style="display:flex;gap:8px;align-items:center;margin-top:12px">
           <button class="btn sm" id="set-test-rp">Test RunPod connection</button>
@@ -592,7 +590,7 @@ function openSettingsModal() {
       </div>
       <div style="border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--bg-1)">
         <div><b style="color:#1b7a6f">Image generation &amp; editing</b></div>
-        <div class="muted" style="font-size:12px;line-height:1.6;margin-top:10px">Image generation uses <b>RunPod Public Endpoints</b> (Flux, Qwen, Seedream, Nano Banana, P-Image, Z-Image) plus <b>MiniMax H3 Image</b> on your RunPod Serverless ComfyUI endpoint (T2I &amp; multi-reference edit up to 16 refs, native audio-free stills, 4 MP grid). Model costs are shown in every model dropdown.</div>
+        <div class="muted" style="font-size:12px;line-height:1.6;margin-top:10px">Image generation uses <b>RunPod Public Endpoints</b> (Flux, Qwen, Seedream, Nano Banana, P-Image, Z-Image), OpenAI GPT Image 2.6, and your RunPod Pod image workflows (Krea 2 Identity Edit and imported ComfyUI workflows). Model costs are shown in every model dropdown.</div>
         <div class="muted" style="font-size:11.5px;line-height:1.6;margin-top:10px">Studio Concept Art (Local preview) stays available offline at $0. Adjust Color and Upscale also run locally at $0.</div>
         <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:10px">
           <div class="pc-between" style="display:flex;justify-content:space-between;align-items:center"><b style="color:#1b7a6f">OpenAI GPT Image 2.6 (Flare &amp; Sunburst)</b><span class="badge ${st.has_openai ? 'green' : ''}">${st.has_openai ? 'Key saved ' + esc(st.openai_mask || '') : 'OpenAI key needed'}</span></div>
@@ -693,8 +691,6 @@ function openSettingsModal() {
     try {
       const saved = await api('/api/v1/settings', 'POST', {
         runpod_key: document.getElementById('set-rp-key').value,
-        runpod_h3_ep: document.getElementById('set-rp-h3').value,
-        clear_runpod_h3_ep: !document.getElementById('set-rp-h3').value.trim(),
         runpod_img_ep: document.getElementById('set-rp-img').value,
         clear_runpod_img_ep: !document.getElementById('set-rp-img').value.trim(),
         runpod_vid_ep: document.getElementById('set-rp-vid').value,
@@ -723,8 +719,6 @@ function openSettingsModal() {
     try {
       const saved = await api('/api/v1/settings', 'POST', {
         runpod_key: document.getElementById('set-rp-key').value,
-        runpod_h3_ep: document.getElementById('set-rp-h3').value,
-        clear_runpod_h3_ep: !document.getElementById('set-rp-h3').value.trim(),
         runpod_img_ep: document.getElementById('set-rp-img').value,
         clear_runpod_img_ep: !document.getElementById('set-rp-img').value.trim(),
         runpod_vid_ep: document.getElementById('set-rp-vid').value,

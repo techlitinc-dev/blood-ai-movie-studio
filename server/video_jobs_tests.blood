@@ -64,7 +64,7 @@ test "Video catalog exposes H3 fast ref LTX and honest local Wan video flags" {
         assert f_h3 && f_fast && f_ref && f_ltx && f_local && f_wan
         assert pcat_max_refs(cat.view_of(), "h3-pod-ref-video") == 9
         assert pcat_max_refs(cat.view_of(), "h3-pod-video") == 0
-        assert pcat_max_refs(cat.view_of(), "h3-pod-image") == 16
+        assert pcat_max_refs(cat.view_of(), "h3-pod-image") == 0
 
         let w1 = estimate_item_cost_for("runpod", "wan22-i2v", "video", 1000)
         let w5 = estimate_item_cost_for("runpod", "wan22-i2v", "video", 5000)

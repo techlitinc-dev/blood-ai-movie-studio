@@ -1,7 +1,7 @@
 import { api, esc, toast, STATUS_META } from './api.js';
 import { S } from './state.js';
 import { openSceneInStory, openSceneInStoryboard, openSceneInCanvas } from './scene_links.js';
-import { ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { ensurePodTermsForModel } from './prompt_refine_ui.js';
 import { formatMoneyMicros, modelCostRangeLabel } from './cv_image_studio.js';
 
 // Dedicated body-level fixed light overlays — never openModal / #modal-root, so Story, Storyboard,
@@ -462,10 +462,6 @@ export async function openSceneManagerModal(opts = {}) {
     const mInfo = (S.models || []).find(m => m.id === model);
     const opt = modelSel.selectedOptions && modelSel.selectedOptions[0];
     const provider = (mInfo && mInfo.provider) || (opt && opt.dataset.provider) || '';
-    if (model === 'minimax-h3-image') {
-      const ok = await ensureH3ImageTermsAccepted();
-      if (!ok) return;
-    }
     if (!(await ensurePodTermsForModel(model))) return;
     btn.disabled = true;
     btn.textContent = 'Staging…';

@@ -4,7 +4,7 @@ import { CV, imageUrlForNode } from './cv_util.js';
 import { modelCostRangeLabel } from './cv_image_studio.js';
 import { openOverlay } from './pod_common.js';
 import { ensureModelsLoaded, renderApprovalDecisionUI } from './sb_stage.js';
-import { ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { ensurePodTermsForModel } from './prompt_refine_ui.js';
 
 export const THREE_PANEL_SHEET_PRESET = 'three_panel_ghost';
 export const THREE_PANEL_SHEET_PROMPT = "A character reference sheet made of THREE SEPARATE PANELS placed side by side in one wide horizontal image, divided by thin vertical lines into three equal columns. The left column shows the character's full body from the front with no head, the middle column shows the character's full body from directly behind with the head attached, and the right column shows a tight close-up of the character's face from the collarbones up. The same character, body, face and outfit appear consistently in all three columns. No text, no labels, no letters, no numbers, no logos and no watermarks anywhere in the image.\n\nReference 1 (Image 1) is the BODY reference: it gives the character's body shape, build, height and proportions. When clothing, shoes and body accessories are shown in Reference 1, the outfit, shoes and those accessories come from Reference 1; when Reference 1 shows no clothing, the outfit and shoes come from Reference 2. If Reference 1 is a 3D body model, mannequin, mesh, turnaround diagram or app screenshot, copy ONLY its body shape and proportions — never copy blue or colored mannequin skin, 3D render surfaces, wireframe or mesh lines, background screens, buttons, sliders or labels. Reference 2 (Image 2) is the FACE AND HEAD reference: apply this exact face onto the body from Reference 1 in every panel where the head is present, matching facial structure, forehead, eyes, eyebrows, nose, cheeks, lips, jawline, chin, ears and true natural skin tone from Reference 2. Hair color, hairstyle, hair length and earrings also come from Reference 2. Never invent a different hairstyle, hair color, face or body shape, and never add accessories that are not in the references. Any eyeglasses or reading glasses are NEVER worn on the face in any column; if a glasses chain is present in the references, the folded glasses hang on the chain at mid-chest.\n\nLEFT COLUMN — full body front, headless, dead-on to camera from the shoulders down to the shoes, shoulders and hips square and level, arms relaxed at the sides, feet parallel, weight even, no turn, no hand on the hip. There is no head, no neck, and no hair: the collar and neckline of the outfit hold their own natural shape and the neck opening is an empty dark hollow, like an invisible ghost mannequin, with no stump, no skin, no blur. If a glasses chain or hanging glasses are present in the references, they loop naturally around the empty collar with the folded glasses resting at mid-chest. Full empty headroom above the shoulders.\n\nMIDDLE COLUMN — full body from directly behind, head attached, dead-on, shoulders square, spine centered, arms relaxed, feet parallel, no turn, no glance back. Show the back of the character's own hairstyle, hair color and hair length from Reference 2 falling naturally at the nape, the outfit falling naturally over the back and hips, and the hem or trouser legs breaking naturally over the shoes, with both shoes fully visible.\n\nRIGHT COLUMN — tight close-up from just above the crown down to the collarbones, the face from Reference 2 filling the column, dead-on to camera, both ears equally visible with any earrings from Reference 2, eyes directly into the lens with a slightly narrowed knowing look, lips closed and pursed slightly to one side, teeth hidden. The outfit collar and neckline and any reference chain enter at the bottom of the column; any folded glasses remain below the frame on their chain and never on the face.\n\nSkin renders at the same true natural tone from Reference 2 in every column. Every column has the same single flat 18% neutral gray background field, one uniform value everywhere, no gradient, no vignette, no floor, no surface. Completely flat shadowless frontal lighting identical across all three columns, both sides of the face and body equally bright, no shadow side, no rim light. Absolutely zero shadow outside the figure: no floor shadow beneath the shoes, no contact shadow, no halo, no light spill onto the background. Matte natural skin with fine even pore texture, real hair strands, real knit and fabric texture and natural drape, and real metal on any earrings, glasses, chains and watches present in the references, never plastic or waxy. Even sharpness edge to edge, no blur, no bokeh, no vignette. Photographed on a 50mm prime, soft natural film grain. Photographed not generated.";
@@ -12,7 +12,7 @@ export const THREE_PANEL_SHEET_NEGATIVE = "text, labels, captions, typography, l
 
 const MODEL_PRIORITY = [
   'google-nano-banana-2-edit', 'nano-banana-pro-edit', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst',
-  'seedream-v4-edit', 'minimax-h3-image', 'h3-pod-image', 'qwen-image-edit-2511', 'p-image-edit',
+  'seedream-v4-edit', 'qwen-image-edit-2511', 'p-image-edit',
 ];
 
 function charactersList() {
@@ -48,13 +48,11 @@ function isWideNativeModel(m) {
   if (!m) return false;
   if (m.provider === 'openai') return true;
   if (m.id === 'google-nano-banana-2-edit' || m.id === 'nano-banana-pro-edit' || m.id === 'seedream-v4-edit') return true;
-  if (m.id === 'minimax-h3-image' || m.id === 'h3-pod-image') return true;
   return false;
 }
 
 function modelResolutions(m) {
   if (!m) return ['1k'];
-  if (m.id === 'minimax-h3-image' || m.id === 'h3-pod-image') return ['4mp'];
   const list = String(m.resolutions || '1k').split(',').map(s => s.trim()).filter(Boolean);
   return list.length ? list : ['1k'];
 }
@@ -701,7 +699,6 @@ export async function openThreePanelSheetModal(opts = {}) {
     btn.disabled = true;
     btn.textContent = 'Staging…';
     try {
-      if (m.id === 'minimax-h3-image' && !(await ensureH3ImageTermsAccepted())) { btn.textContent = 'Generate 3-panel sheet'; updateStatus(); return; }
       if (!(await ensurePodTermsForModel(m.id))) { btn.textContent = 'Generate 3-panel sheet'; updateStatus(); return; }
 
       const placeNode = q('#tp3-place').checked && !!targetSceneId;

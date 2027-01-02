@@ -1,0 +1,135 @@
+namespace server
+
+@derive(std.Json)
+priv struct K2TestModelEntry {
+    pub name: str = "",
+    @std.Json(rename: "match")
+    pub file_match: str = "",
+    pub folder: str = "",
+    pub size: Option<i64> = .None,
+}
+
+priv fn k2_test_row() -> PodWorkflowRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    ensure_krea_unsensored_workflow()?
+    match get_pod_workflow("k2_unsensored")? {
+        .Some(w) => w,
+        .None => fail api_err(500, "test_missing_k2_row", "k2_unsensored row was not seeded"),
+    }
+}
+
+test "Krea2 Unsensored seed idempotency and toggle preservation" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        ensure_krea_unsensored_workflow()?
+        ensure_krea_unsensored_workflow()?
+        assert list_pod_workflows()?.len() == 1
+        let w0 = k2_test_row()?
+        assert w0.enabled == 1
+        assert w0.name == "Krea2 Uncensored 4-step (RunPod Pod)"
+        assert w0.kind == "frame" && w0.max_refs == 0
+        assert w0.node_packs_json == "[]"
+        assert w0.frame_mode == "literal"
+        assert get_kv("builtin_wf_k2_unsensored_ver")? == "1"
+        let src_kv = get_kv("wf_src_graph_k2_unsensored")?
+        assert std.json.format_pretty(src_kv)?.len() > 0
+        assert !src_kv.contains("__FLK_")
+
+        let row_off = w0.clone()
+        row_off.enabled = 0
+        update_pod_workflow_row(row_off)?
+        put_kv("builtin_wf_k2_unsensored_ver", "0")?
+        ensure_krea_unsensored_workflow()?
+        assert list_pod_workflows()?.len() == 1
+        let w1 = k2_test_row()?
+        assert w1.enabled == 0
+        assert get_kv("builtin_wf_k2_unsensored_ver")? == "1"
+    }
+}
+
+test "Krea2 Unsensored model plan has 7 weights and zero custom packs" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let w = k2_test_row()?
+        let plan0 = pcv_wf_plan(w, "{}", "")
+        assert plan0.unresolved.is_empty()
+        assert plan0.models_count == 7
+        assert !plan0.packs_present
+        assert !plan0.body.contains("https://github.com")
+        assert plan0.body.contains("LoraLoader") && plan0.body.contains("KSampler")
+        assert plan0.body.contains("loras") && plan0.body.contains("diffusion_models")
+
+        let models = std.json.decode<Vec<K2TestModelEntry>>(w.models_json)?
+        assert models.len() == 7
+
+        let map = Map.new<str, i64>()
+        for m in models {
+            map.insert("${m.folder}/${m.file_match}", m.size ?? 0)
+        }
+        assert map.len() == 7
+        let all_files = std.json.encode(map)
+        let plan1 = pcv_wf_plan(w, all_files, "")
+        assert plan1.models_count == 0
+        assert plan1.unresolved.is_empty()
+    }
+}
+
+test "Krea2 Unsensored graph render core nodes only and overrides validated" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let w = k2_test_row()?
+        pwf_validate_template_tokens(w.graph_template, w.bindings_json, w.extra_params_json)?
+
+        let imgs: Vec<str> = Vec.new()
+        let ov = "{\"lora_snofs\":0.8,\"steps\":4}"
+        let g = build_pod_workflow_graph_blank(w, "a serene mountain lake at dawn", "blurry", 123, 1024, 1024, 0, imgs.view_of(), [], [], ov, false, "", "")?
+        assert std.json.format_pretty(g)?.len() > 0
+        assert g.contains("\"seed\":123") && g.contains("\"steps\":4")
+        assert g.contains("a serene mountain lake at dawn") && g.contains("blurry")
+        assert g.contains("\"lora_name\"") && g.contains("strength_clip")
+        assert g.contains("\"strength_model\":0.8") && g.contains("\"strength_clip\":0.8")
+        assert !g.contains("__FLK_")
+        assert !g.contains("rgthree") && !g.contains("Power Lora") && !g.contains("easy ")
+
+        let models = std.json.decode<Vec<K2TestModelEntry>>(w.models_json)?
+        for m in models {
+            assert g.contains(m.file_match)
+        }
+
+        let bad_turbo = try {
+            let _ = build_pod_workflow_graph_blank(w, "p", "n", 1, 1024, 1024, 0, imgs.view_of(), [], [], "{\"lora_turbo\":5}", false, "", "")?
+            false
+        } catch { e => e.code == "bad_param_override" }
+        assert bad_turbo
+
+        let bad_steps = try {
+            let _ = build_pod_workflow_graph_blank(w, "p", "n", 1, 1024, 1024, 0, imgs.view_of(), [], [], "{\"steps\":99}", false, "", "")?
+            false
+        } catch { e => e.code == "bad_param_override" }
+        assert bad_steps
+    }
+}
+
+test "Krea2 Unsensored input limits catalog and GPU fallback extras" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let w = k2_test_row()?
+        assert pod_workflow_min_images(w) == 0
+        assert pod_workflow_caps(w).max_images == 0
+        validate_pod_workflow_inputs(w, 0, 0, 0)?
+
+        let found_k2 = false
+        for m in models_catalog()? {
+            if m.id == "podwf_k2_unsensored" {
+                found_k2 = m.provider == "runpod_pod" && m.kind == "frame" && m.supports_t2i && !m.supports_edit
+                found_k2 = found_k2 && m.max_identity_refs == 0 && m.max_image_refs == 0 && m.wf_min_image_refs == 0
+                found_k2 = found_k2 && m.supports_seed && m.wf_size_bound && m.wf_extra_params.contains("lora_turbo")
+                found_k2 = found_k2 && m.note.contains("Civitai")
+            }
+        }
+        assert found_k2
+
+        let gpus = pc_ext_gpu_ids()
+        assert gpus.contains("NVIDIA L4") && gpus.contains("NVIDIA RTX PRO 4000 Blackwell")
+        assert gpus.contains("NVIDIA L40")
+    }
+}

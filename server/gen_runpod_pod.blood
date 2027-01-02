@@ -60,9 +60,7 @@ pub fn get_pod_cloud_row() -> PodCloudRow needs { sql.Db } fails { ApiError } {
 }
 
 pub fn pod_est_cost_micros(model: str, width: i64, height: i64, duration_ms: i64) -> i64 {
-    let base_seconds: i64 = if model == "h3-pod-image" || model == "h3-pod-still" || model == "h3-pod-image-edit" {
-        60
-    } else if model.starts_with("podwf_") {
+    let base_seconds: i64 = if model.starts_with("podwf_") {
         60
     } else if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "h3-pod-ref-video" {
         let dur_s = core.clamp_i64(if duration_ms > 0 { duration_ms / 1000 } else { 5 }, 4, 15)
@@ -348,11 +346,63 @@ priv fn pc_known_curated(id: str) -> bool {
     false
 }
 
+priv fn pc_ext_gpu_ids() -> Vec<str> {
+    ["NVIDIA L40", "NVIDIA RTX A6000", "NVIDIA RTX PRO 5000 Blackwell", "NVIDIA A100 80GB PCIe", "NVIDIA A100-SXM4-80GB", "NVIDIA H100 PCIe", "NVIDIA H100 80GB HBM3", "NVIDIA H100 NVL", "NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA H200", "NVIDIA L4", "NVIDIA RTX PRO 4000 Blackwell"].to_vec()
+}
+
+priv fn pc_stocked_gpus_in_dc(all_gpus: [PodGpuInfo], dc_id: str) -> Vec<PodGpuInfo> {
+    let found: Vec<PodGpuInfo> = Vec.new()
+    for g in all_gpus {
+        if g.id.is_empty() || g.price.secure <= 0.0 { continue }
+        if !g.availability.is_empty() && g.availability == "NONE" { continue }
+        let in_dc = false
+        for dca in g.dataCenters {
+            if dca.id == dc_id && dca.availability != "NONE" { in_dc = true }
+        }
+        if !in_dc { continue }
+        found.push(g.clone())
+    }
+    let sorted: Vec<PodGpuInfo> = Vec.new()
+    for item in found {
+        let insert_at = sorted.len()
+        for j in 0..sorted.len() {
+            if item.price.secure < sorted[j].price.secure { insert_at = j }
+        }
+        sorted.push(item.clone())
+        let k = sorted.len() - 1
+        while k > insert_at {
+            let tmp = sorted[k - 1].clone()
+            sorted[k] = tmp
+            k -= 1
+        }
+        sorted[insert_at] = item.clone()
+    }
+    sorted
+}
+
+priv fn pc_no_gpu_msg(dc_id: str, all_gpus: [PodGpuInfo], cap_str: str, min_cap_fmt: str) -> str {
+    let stocked = pc_stocked_gpus_in_dc(all_gpus, dc_id)
+    if stocked.is_empty() {
+        return "No Secure Cloud GPUs in stock in ${dc_id} right now (shared volume is locked to ${dc_id}). Switch/create a volume in a region with stock in Pod Studio, use Select Pod to select an existing pod manually, or retry later."
+    }
+    let tops: Vec<str> = Vec.new()
+    for i in 0..stocked.len() {
+        if i >= 3 { break }
+        let g = stocked[i]
+        let usd = g.price.secure
+        let usd_s = "${usd}"
+        let short_id = g.id.replace("NVIDIA ", "")
+        tops.push("${short_id} (USD ${usd_s}/hr)")
+    }
+    "No GPU capacity in ${dc_id} within hourly cap ${cap_str}. In stock in ${dc_id} now: ${std.text.join(tops, ", ")}. Raise Max GPU hourly cap to at least ${min_cap_fmt} (Pod Studio limits / GPU Offers tab), or use a volume in another DC / Select Pod manually."
+}
+
 pub fn pod_gpu_fallback_order(preferred: str, gpus: [PodGpuInfo], max_hour_cents: i64) -> Vec<str> {
     let cap_usd = if max_hour_cents <= 0 { 1.20 } else { max_hour_cents.to_f64() / 100.0 }
     let pool: Vec<PodGpuInfo> = Vec.new()
     for g in gpus {
         if g.id.is_empty() || g.price.secure <= 0.0 || g.price.secure > cap_usd + 0.000001 { continue }
+        if !g.availability.is_empty() && g.availability == "NONE" { continue }
         if g.id.contains("A100") || g.id.contains("H100") || g.id.contains("H200") || g.id.contains("B200") { continue }
         if pc_known_curated(g.id) || (!preferred.is_empty() && g.id == preferred) {
             pool.push(g.clone())
@@ -372,6 +422,15 @@ pub fn pod_gpu_fallback_order(preferred: str, gpus: [PodGpuInfo], max_hour_cents
     }
     let out_rest: Vec<PodGpuInfo> = pc_sort_gpu_pool(rest)
     for g in out_rest { out.push(g.id.clone()) }
+    for egid in pc_ext_gpu_ids() {
+        if out.contains(egid.clone()) { continue }
+        for g in gpus {
+            if g.id != egid || g.price.secure <= 0.0 || g.price.secure > cap_usd + 0.000001 { continue }
+            if !g.availability.is_empty() && g.availability == "NONE" { continue }
+            out.push(egid.clone())
+            break
+        }
+    }
     out
 }
 
@@ -879,11 +938,8 @@ priv fn pc_check_ltx_license_gate() -> () needs { sql.Db } fails { ApiError } {
 }
 
 priv fn pc_check_model_terms(model: str) -> () needs { sql.Db } fails { ApiError } {
-    // h3-pod-still renders through the H3 fl2va video diffusion/VAE weights, so H3 video terms apply.
-    if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "h3-pod-still" || model == "h3-pod-ref-video" {
+    if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "h3-pod-ref-video" {
         pc_check_h3_video_terms()?
-    } else if model == "h3-pod-image" || model == "h3-pod-image-edit" {
-        pc_check_h3_image_terms()?
     } else if model.starts_with("podwf_") {
         let w_opt = get_pod_workflow_by_model_id(model)?
         let .Some(w) = w_opt else {
@@ -915,21 +971,6 @@ priv fn pc_check_pod_model_gates(model: str) -> () needs { sql.Db } fails { ApiE
 }
 
 pub fn pod_model_required_files(model: str) -> Vec<str> {
-    if model == "h3-pod-image" {
-        return [
-            "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
-            "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
-            "vae/minimax_h3_image_vae_fp16.safetensors",
-        ].to_vec()
-    }
-    if model == "h3-pod-image-edit" {
-        return [
-            "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
-            "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
-            "vae/minimax_h3_image_vae_fp16.safetensors",
-            "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
-        ].to_vec()
-    }
     if model == "ltx-pod-video" {
         return [
             "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
@@ -961,12 +1002,6 @@ pub fn pod_model_required_files(model: str) -> Vec<str> {
 }
 
 pub fn pod_model_fetch_ids(model: str) -> Vec<str> {
-    if model == "h3-pod-image" {
-        return ["h3image", "h3image_vae", "text_encoder"].to_vec()
-    }
-    if model == "h3-pod-image-edit" {
-        return ["h3image_edit"].to_vec()
-    }
     if model == "ltx-pod-video" {
         return ["ltx25_unet", "ltx25_te", "ltx25_vvae", "ltx25_avae", "ltx25_upscaler"].to_vec()
     }
@@ -1273,7 +1308,7 @@ priv fn pc_has_running_prompt_jobs() -> i64 needs { sql.Db } fails { ApiError } 
 }
 
 priv fn pc_pending_video_job_count() -> i64 needs { sql.Db } fails { ApiError } {
-    let r = q_all<CountRow>(sql"SELECT count(*) AS n FROM generations WHERE provider = 'runpod_pod' AND status IN ('queued', 'running') AND (model = 'h3-pod-video' OR model = 'h3-pod-video-fast' OR model = 'h3-pod-ref-video' OR model = 'h3-pod-still')")?
+    let r = q_all<CountRow>(sql"SELECT count(*) AS n FROM generations WHERE provider = 'runpod_pod' AND status IN ('queued', 'running') AND (model = 'h3-pod-video' OR model = 'h3-pod-video-fast' OR model = 'h3-pod-ref-video')")?
     r[0].n
 }
 
@@ -1282,10 +1317,6 @@ priv fn pc_choose_setup_profile(keys: GenKeys) -> str needs { sql.Db } fails { A
     if keys.runpod_pod_setup_profile == "video" {
         if !get_kv("h3_video_terms_version")?.is_empty() { return "video" }
         if pc_pending_video_job_count()? > 0 { return "video" }
-        if h3_image_terms_accepted()? {
-            // Image-only jobs pending (or prewarm) and video terms not accepted: use slim image_only profile.
-            return "image_only"
-        }
         if pc_pending_pod_job_count()? == 0 { return "image_only" }
     }
     keys.runpod_pod_setup_profile.clone()
@@ -1622,13 +1653,6 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
             }
             let rem_jobs = pc_pending_pod_job_count()?
             if rem_jobs == 0 && now_wall >= pc.prewarm_until_ns { return }
-            let prof = pc_choose_setup_profile(keys)?
-            if prof == "image_only" && !(h3_image_terms_accepted()?) {
-                let msg = "Accept current H3 Image terms (or H3 Video terms for video setup) before pre-warming an image-only pod"
-                let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${msg}, error = ${msg} WHERE id = 'default'")?
-                if pending_jobs > 0 { pc_fail_pod_jobs_for_model("h3-pod-image", false, msg)? }
-                return
-            }
             let fails = std.num.parse_i64(get_kv("pod_error_failures")?) ?? 0
             if fails >= 2 && pc_max_pending_created_mono()? <= (std.num.parse_i64(get_kv("pod_error_mono_ns")?) ?? 0) {
                 let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Previous pod attempts failed — click Create or Wake to try again' WHERE id = 'default'")?
@@ -1714,7 +1738,12 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
         let idx = std.num.parse_i64(get_kv("pod_create_candidate_idx")?) ?? 0
         if idx < 0 || idx >= order.len().to_i64() {
             let cap_str = format_money_for_server(keys.runpod_pod_max_hour_cents * 10_000)?
-            let msg = "No GPU capacity in ${vol.data_center} within hourly price cap ${cap_str} — raise cap in Settings or try later"
+            let stk = pc_stocked_gpus_in_dc(all_gpus.view_of(), vol.data_center)
+            let min_usd_v = 0.0
+            if !stk.is_empty() { min_usd_v = stk[0].price.secure }
+            let min_cents = (min_usd_v * 100.0 + 0.99).to_i64()
+            let min_cap_fmt = format_money_for_server(min_cents * 10_000)?
+            let msg = pc_no_gpu_msg(vol.data_center, all_gpus.view_of(), cap_str, min_cap_fmt)
             pc_fail_waiting_pod_jobs(msg)?
             pc_enter_error(msg, 0, false, now_wall)?
             return
@@ -2510,68 +2539,7 @@ priv fn pc_queue_empty(gate_url: str, token: str) -> bool needs { http.Client } 
     pc_queue_len_field(txt, "queue_running") == 0 && pc_queue_len_field(txt, "queue_pending") == 0
 }
 
-@derive(std.Json)
-priv struct H3EditPromptTexts {
-    pub system_template: str = "",
-    pub json_instruction: str = "",
-}
-
-priv fn pc_load_h3_edit_prompts() -> H3EditPromptTexts needs { std.sys.Fs } {
-    for path in ["server/h3_edit_prompts.json", "h3_edit_prompts.json"] {
-        if std.sys.Fs.exists(path) ?? false {
-            let txt = std.sys.Fs.read_text(path) catch { _ => "" }
-            if !txt.is_empty() {
-                let parsed = jdec<H3EditPromptTexts>(txt) catch { _ => H3EditPromptTexts {} }
-                if !parsed.system_template.is_empty() { return parsed }
-            }
-        }
-    }
-    H3EditPromptTexts { system_template: "{input text}", json_instruction: "" }
-}
-
-priv fn pc_h3_ov_f64(c: std.json.Cursor, key: str, def: f64) -> f64 {
-    match (c.get_field(key) catch { _ => .None }) {
-        .Some(fc) => {
-            let k = fc.kind() catch { _ => .Null }
-            if k == .Number { return fc.as_f64() catch { _ => def } }
-            if k == .Str {
-                let s = fc.as_str() catch { _ => "" }
-                if s.trim().is_empty() { return def }
-                return std.num.parse_f64(s.trim()) ?? def
-            }
-            def
-        },
-        .None => def,
-    }
-}
-
-priv fn pc_h3_edit_opts(p: StageItemIn, seed: i64) -> H3PodEditParams {
-    let raw = p.param_overrides_json.trim()
-    let pbuf = std.bytes.of_str(if raw.is_empty() { "{}" } else { raw })
-    let root = std.json.Cursor.new(pbuf.view_of())
-    let st0 = if p.steps > 0 { p.steps } else { root.i64_or("steps", 6) catch { _ => 6 } }
-    let cfg0 = pc_h3_ov_f64(root, "cfg", 1.0)
-    let mp0 = pc_h3_ov_f64(root, "megapixels", 4.0)
-    let expand_b = root.bool_or("expand_prompt", true) catch { _ => true }
-    let sm = root.str_or("size_mode", "follow_reference") catch { _ => "follow_reference" }
-    H3PodEditParams {
-        prompt: "",
-        width: 2048,
-        height: 2048,
-        seed: seed,
-        steps: core.clamp_i64(st0, 1, 32),
-        cfg: if cfg0 < 0.5 { 1.0 } else if cfg0 > 20.0 { 20.0 } else { cfg0 },
-        expand_prompt: expand_b,
-        megapixels: if mp0 < 1.0 { 4.0 } else if mp0 > 16.0 { 16.0 } else { mp0 },
-        follow_ref_size: sm != "custom",
-        sys_template: "",
-        sys_instr: "",
-        trigger_suffix: "",
-    }
-}
-
 priv fn pc_job_family(m: str) -> str {
-    if m == "h3-pod-image" || m == "h3-pod-image-edit" { return "h3_image" }
     if m == "ltx-pod-video" { return "ltx25" }
     if m == "h3-pod-ref-video" { return "h3_ref2va" }
     if m == "h3-pod-video" || m == "h3-pod-video-fast" { return "h3_fl2va" }
@@ -2580,7 +2548,6 @@ priv fn pc_job_family(m: str) -> str {
 }
 
 priv fn pc_expected_lora_family(m: str) -> str {
-    if m == "h3-pod-image" || m == "h3-pod-image-edit" { return "h3image" }
     if m == "ltx-pod-video" { return "ltx" }
     "h3"
 }
@@ -3607,11 +3574,6 @@ priv fn pcv_check_ltx_frame_pair(first_disk: str, end_disk: str) -> () fails { A
     }
 }
 
-priv fn pcv_h3_image_dims(g: GenRow, p: StageItemIn) -> (i64, i64) needs { sql.Db } fails { ApiError } {
-    let aspect = pcv_aspect_for(g, p)?
-    h3_image_dims_4mp(aspect)
-}
-
 priv fn perf_ref_slot_kind(sr: StageRefIn) -> str {
     if sr.kind == "image" { return "image" }
     if sr.kind == "video" { return "video" }
@@ -4006,68 +3968,15 @@ priv fn pc_pod_wait_submit(g: GenRow, p: StageItemIn, m: str) -> () needs { sql.
         return
     }
 
-    let seed = core.clamp_i64(if g.seed >= 0 { g.seed } else { 12345 }, 0, 9007199254740991)
     let plor: Vec<PodGraphLora> = Vec.new()
     for l in loras {
         let ln = if !l.loader_name.is_empty() { l.loader_name.clone() } else { l.rel_path.clone() }
         plor.push(PodGraphLora { loader_name: ln, strength: l.strength })
     }
 
-    let built: PcvBuiltGraph = if m == "h3-pod-image" {
-        let refs = resolve_refs_for_gen(g)?
-        let ref_names: Vec<str> = Vec.new()
-        let roles: Vec<str> = Vec.new()
-        let labels: Vec<str> = Vec.new()
-        for r in refs {
-            if ref_names.len() >= 16 { break }
-            if pcv_is_audio_name(r.path) || !(std.sys.Fs.exists(r.path) ?? false) { continue }
-            let tag = "podimg_${g.id}_${ref_names.len()}"
-            let up_name = pc_upload_gate_image_px(gate, pc.pod_token, r.path, tag, 2048)?
-            ref_names.push(up_name)
-            roles.push(r.role.clone())
-            labels.push(r.label.clone())
-        }
-        let base_prompt = if is_three_panel_sheet(p) { three_panel_h3_prompt(g.prompt, roles.view_of(), p) } else { h3_prompt_with_legend_labels(g.prompt, roles.view_of(), labels.view_of(), p.edit_mode) }
-        let prompt_final = append_lora_triggers(base_prompt, loras.view_of())
-        let wh = pcv_h3_image_dims(g, p)?
-        let graph = build_h3_pod_image_graph(prompt_final, wh.0, wh.1, seed, ref_names.view_of(), plor.view_of())
-        PcvBuiltGraph { graph, prompt_final, length: 0, steps: 6, tier: "image", action: "image", manifest: Vec.new() }
-    } else if m == "h3-pod-image-edit" {
-        let refs = resolve_refs_for_gen(g)?
-        let ref_names: Vec<str> = Vec.new()
-        for r in refs {
-            if ref_names.len() >= 16 { break }
-            if pcv_is_audio_name(r.path) || !(std.sys.Fs.exists(r.path) ?? false) { continue }
-            let tag = "podedit_${g.id}_${ref_names.len()}"
-            ref_names.push(pc_upload_gate_image_px(gate, pc.pod_token, r.path, tag, 2048)?)
-        }
-        let raw_p0 = g.prompt.trim()
-        let clean_p = if !raw_p0.is_empty() { raw_p0.clone() } else { "Refine the reference image naturally while keeping identity and composition." }
-        let texts = pc_load_h3_edit_prompts()
-        let wh = pcv_h3_image_dims(g, p)?
-        let hp = pc_h3_edit_opts(p, seed)
-        hp.prompt = clean_p.clone()
-        hp.width = wh.0
-        hp.height = wh.1
-        hp.sys_template = texts.system_template.clone()
-        hp.sys_instr = texts.json_instruction.clone()
-        hp.trigger_suffix = append_lora_triggers("", loras.view_of())
-        let steps_rec = hp.steps
-        let graph = build_h3_pod_image_edit_graph(hp, ref_names.view_of(), plor.view_of())
-        PcvBuiltGraph { graph, prompt_final: clean_p, length: 0, steps: steps_rec, tier: "image", action: "image", manifest: Vec.new() }
-    } else if m == "h3-pod-still" {
-        let prompt_final = append_lora_triggers(g.prompt, loras.view_of())
-        let aspect = pcv_aspect_for(g, p)?
-        let (w, h) = h3_dims_mp32(aspect, 0.6)
-        let steps = if p.steps > 0 { core.clamp_i64(p.steps, 1, 32) } else { 8 }
-        let graph = build_h3_pod_still_graph(prompt_final, w, h, seed, plor.view_of(), steps)
-        PcvBuiltGraph { graph, prompt_final, length: 22, steps, tier: "standard", action: "frame_still", manifest: Vec.new() }
-    } else {
-        let prompt_with_triggers = append_lora_triggers(g.prompt, loras.view_of())
-        let vb_opt = pcv_build_video_job_graph(g, p, m, gate, pc.pod_token, pc.pod_id, prompt_with_triggers, plor.view_of())?
-        let .Some(vb) = vb_opt else { return }
-        vb
-    }
+    let prompt_with_triggers = append_lora_triggers(g.prompt, loras.view_of())
+    let vb_opt = pcv_build_video_job_graph(g, p, m, gate, pc.pod_token, pc.pod_id, prompt_with_triggers, plor.view_of())?
+    let .Some(built) = vb_opt else { return }
 
     let oi_json = pc_object_info_cached(gate, pc.pod_token, pc.pod_id)?
     if oi_json.is_empty() {
@@ -4810,7 +4719,7 @@ pub fn step_runpod_pod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.s
 
 priv fn step_runpod_pod_gen_inner(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let m = g.model.clone()
-    let is_builtin = m == "h3-pod-video" || m == "h3-pod-video-fast" || m == "h3-pod-ref-video" || m == "h3-pod-still" || m == "h3-pod-image" || m == "h3-pod-image-edit" || m == "ltx-pod-video"
+    let is_builtin = m == "h3-pod-video" || m == "h3-pod-video-fast" || m == "h3-pod-ref-video" || m == "ltx-pod-video"
     if !is_builtin {
         if !m.starts_with("podwf_") {
             fail api_err(400, "unknown_pod_model", "Unknown runpod_pod model '${m}'")

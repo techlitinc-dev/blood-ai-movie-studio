@@ -593,38 +593,49 @@ class GateCivitaiTests(unittest.TestCase):
         self.assertFalse(auth_present(cdn_again))
 
 
-class H3EditReferenceWorkflowTests(unittest.TestCase):
-    def test_reference_workflow_analyzes_with_core_classes_and_exact_weights(self):
-        wf_path = HERE.parent.parent / "workflows" / "image_minimax_h3_image_edit.json"
-        if not wf_path.exists():
-            self.skipTest("reference workflow file not present")
-        import os, subprocess, sys, tempfile
+class KreaIdentityReferenceWorkflowTests(unittest.TestCase):
+    def test_reference_workflow_resolves_pack_and_weights_offline(self):
+        import subprocess
+        wf_path = REPO_ROOT / "workflows" / "krea-identity-edit.json"
+        self.assertTrue(wf_path.exists(), str(wf_path))
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             f.write(json.dumps({"graph_json": wf_path.read_text(encoding="utf-8")}))
             tmp = f.name
-        try:
-            proc = subprocess.run(
-                [sys.executable, str(HERE / "pod_graph_tool.py"), "analyze", tmp],
-                capture_output=True, text=True, timeout=60,
-            )
-        finally:
-            os.unlink(tmp)
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, FLK_CM_NO_NETWORK="1", FLK_CM_NODE_MAP_PATH=os.path.join(td, "no_cm_map.json"))
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(HERE / "pod_graph_tool.py"), "analyze", tmp],
+                    capture_output=True, text=True, timeout=60, env=env,
+                )
+            finally:
+                os.unlink(tmp)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         out = json.loads(proc.stdout)
         self.assertEqual(out.get("kind"), "frame")
-        self.assertEqual(out.get("missing_packs"), [])
         self.assertEqual(out.get("unmapped_classes"), [])
+        self.assertEqual(out.get("unknown_classes"), [])
+        packs = out.get("missing_packs") or []
+        self.assertEqual(len(packs), 1, packs)
+        self.assertEqual(packs[0]["git"], "https://github.com/lbouaraba/comfyui-krea2edit")
+        self.assertEqual(sorted(packs[0]["classes"]), ["Krea2EditGroundedEncode", "Krea2EditModelPatch"])
+        self.assertEqual(out.get("models_summary", {}).get("unresolved"), [])
         names = {m.get("name"): m for m in out.get("models", [])}
         for fn in (
-            "minimax_h3_image_pruned_int8_convrot.safetensors",
-            "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
-            "minimax_h3_image_vae_fp16.safetensors",
-            "qwen3.5_9b_w4a8_gptq.safetensors",
+            "krea2_turbo_fp8_scaled.safetensors",
+            "qwen3vl_4b_fp8_scaled.safetensors",
+            "qwen_image_vae.safetensors",
+            "Krea2/krea2_identity_edit_v1_2.safetensors",
         ):
             self.assertIn(fn, names)
             self.assertTrue(names[fn]["auto_download"], fn)
-            self.assertTrue(names[fn]["url"].startswith("https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/"), fn)
+            self.assertTrue(names[fn]["url"].startswith("https://huggingface.co/"), fn)
             self.assertTrue(names[fn]["size"] > 0 and len(names[fn]["sha256"]) == 64, fn)
+        self.assertEqual(names["krea2_turbo_fp8_scaled.safetensors"]["size"], 13141730784)
+        self.assertEqual(
+            names["krea2_turbo_fp8_scaled.safetensors"]["sha256"],
+            "eb4dd8c612cfd10f64f25b057e6e6bbcb5737c94a7372177e456dbf7579502f1",
+        )
 
 
 if __name__ == "__main__":

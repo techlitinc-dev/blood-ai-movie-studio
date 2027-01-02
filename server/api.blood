@@ -221,8 +221,6 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Delete, "/api/v1/styles/{id}", 454)?
         b.add(.Post, "/api/v1/projects/{id}/clear-style", 455)?
 
-        b.add(.Get, "/api/v1/h3-image/status", 456)?
-        b.add(.Post, "/api/v1/h3-image/terms", 457)?
 
         b.add(.Get, "/api/v1/skills", 460)?
         b.add(.Post, "/api/v1/prompts/refine", 461)?

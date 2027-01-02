@@ -218,21 +218,21 @@ def core_ids_for_profile(profile):
     """Setup profile -> manifest entry ids.
 
     "video" -> ids tagged video_core (fl2va, text_encoder, video_vae, audio_vae, dmad).
-    "image_only" -> text_encoder, h3image, h3image_vae.
+    "image_only" -> [] (image models are installed per workflow via /flk/prepare).
     """
     p = (profile or "video").strip().lower()
     if p in ("video", "full", "video_core", "h3_core"):
         return ids_by_tag("video_core")
     if p in ("image_only", "image"):
-        return ["text_encoder", "h3image", "h3image_vae"]
+        return []
     raise ValueError(f"unknown setup profile: {profile}")
 
 
 def resolve_model_ids(tokens, cloud=None):
     """Resolve manifest entry ids and/or group tags to ordered unique entry ids.
 
-    Group packs/tags win over single entry ids so 'h3image' selects both h3image and
-    h3image_vae, and 'ltx25' selects all five LTX files. Returns (resolved_ids, unknown).
+    Group packs/tags win over single entry ids so 'h3_core' selects the H3 video core set
+    and 'ltx25' selects all five LTX files. Returns (resolved_ids, unknown).
     """
     c = cloud if cloud is not None else load_cloud()
     models = c.get("models", [])

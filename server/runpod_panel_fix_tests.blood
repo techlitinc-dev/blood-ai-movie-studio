@@ -15,9 +15,3 @@ test "Panel run extras merge prefers non-empty body overrides and positive steps
     assert po3 == ""
     assert st3 == 0
 }
-
-test "H3 image 4MP dims are 32-grid multiples" {
-    let (w, h) = h3_image_dims_4mp("16:9")
-    assert w > 0 && h > 0
-    assert w % 32 == 0 && h % 32 == 0
-}

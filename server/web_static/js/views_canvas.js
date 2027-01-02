@@ -26,7 +26,7 @@ import { openSendToSceneModal, buildReusePayloadsFromNodes, saveTakeIdToProjectA
 import { openVideoPanelForNode, openVideoGenSettings, openVideoPromptModal, isVideoPanelOpen, closeVideoPanel, retryVideoGenNoAudio, openCompareForVariants, findAbcVariantGroup, estimateVideoUnitMicros } from './cv_video_panel.js';
 import { formatMoneyMicros } from './cv_image_studio.js';
 import { openOverlay } from './pod_common.js';
-import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensurePodTermsForModel } from './prompt_refine_ui.js';
 import { openSceneInStory, openSceneInStoryboard } from './scene_links.js';
 import {
   createImagePlaceholderAndOpenPanel, openSmartSettingsForNode, actionEditMerge, actionAdjustColor,
@@ -3590,9 +3590,6 @@ function openStagePromptModal(kind, sourceNode) {
       return;
     }
 
-    if (chosen.model === 'minimax-h3-image') {
-      if (!(await ensureH3ImageTermsAccepted())) return;
-    }
     if (!(await ensurePodTermsForModel(chosen.model))) return;
     closeModal();
     const t = sourceNode ? takeForNode(sourceNode) : null;

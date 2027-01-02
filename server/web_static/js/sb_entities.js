@@ -321,7 +321,7 @@ function bestSheetModel(hasRefs) {
   const all = (S.models || []).filter(m => m && m.kind === 'frame');
   if (hasRefs) {
     const editPool = all.filter(m => m.available && m.provider !== 'local' && Number(m.max_identity_refs || 0) >= 1 && !String(m.id).startsWith('podwf_'));
-    const pref = ['google-nano-banana-2-edit', 'nano-banana-pro-edit', 'seedream-v4-edit', 'qwen-image-edit-2511', 'minimax-h3-image', 'gpt-image-2.6-flare'];
+    const pref = ['google-nano-banana-2-edit', 'nano-banana-pro-edit', 'seedream-v4-edit', 'qwen-image-edit-2511', 'gpt-image-2.6-flare'];
     for (const id of pref) {
       const hit = editPool.find(m => m.id === id);
       if (hit) return { model: hit.id, provider: hit.provider };

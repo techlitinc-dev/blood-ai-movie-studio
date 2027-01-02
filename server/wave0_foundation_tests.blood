@@ -114,19 +114,15 @@ test "Wave0 catalog contains pod and OpenAI models with gating" {
         let cat1 = models_catalog()?
         let found_flare = false
         let found_sun = false
-        let found_pod_img = false
         let found_pod_vid = false
-        let found_pod_still = false
         let ltx_unavail_ok = false
         for m in cat1 {
             if m.id == "gpt-image-2.6-flare" { found_flare = m.provider == "openai" && m.pricing_mode == "token_image" && m.available && m.qualities == "low,medium,high,xhigh,max" && m.cost_usd_micros == 43470 && m.max_identity_refs == 16 && !m.supports_seed }
             if m.id == "gpt-image-2.6-sunburst" { found_sun = m.provider == "openai" && m.pricing_mode == "token_image" && m.available && m.eta_ms == 60000 }
-            if m.id == "h3-pod-image" { found_pod_img = m.provider == "runpod_pod" && m.pricing_mode == "hourly_pod" && m.available && m.supports_edit && m.max_identity_refs == 16 && m.est_job_gpu_seconds == 60 }
             if m.id == "h3-pod-video" { found_pod_vid = m.provider == "runpod_pod" && m.pricing_mode == "hourly_pod" && m.available && m.supports_start_frame && m.supports_end_frame }
-            if m.id == "h3-pod-still" { found_pod_still = m.provider == "runpod_pod" && m.available && m.max_identity_refs == 0 }
             if m.id == "ltx-pod-video" { ltx_unavail_ok = !m.available && m.provider == "runpod_pod" && m.supports_negative }
         }
-        assert found_flare && found_sun && found_pod_img && found_pod_vid && found_pod_still && ltx_unavail_ok
+        assert found_flare && found_sun && found_pod_vid && ltx_unavail_ok
 
         update_settings_patch(SettingsPatchBody { hf_token: "hf_tok_abc" })?
         let cat2 = models_catalog()?

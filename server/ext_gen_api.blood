@@ -255,7 +255,7 @@ fn resolve_quote_provider(it: StageItemIn, proj: ProjectRow, keys: GenKeys, cata
 
 fn default_model_quote(provider: str, kind: str) -> str {
     if provider == "runpod" { return if kind == "video" { "wan22-i2v" } else { "black-forest-labs-flux-1-schnell" } }
-    if provider == "runpod_pod" { return if kind == "video" { "h3-pod-video" } else { "h3-pod-image" } }
+    if provider == "runpod_pod" { return if kind == "video" { "h3-pod-video" } else { "podwf_krea_identity_edit" } }
     if provider == "openai" { return "gpt-image-2.6-flare" }
     if provider == "gemini" { return "gemini-2.5-flash-image" }
     if provider == "bfl" { return "bfl-flux-pro" }

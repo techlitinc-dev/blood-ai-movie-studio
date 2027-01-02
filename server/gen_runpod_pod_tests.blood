@@ -165,10 +165,10 @@ test "PodCore GPU fallback order respects price cap and VRAM" {
     let low_cap = pod_gpu_fallback_order("NVIDIA L40S", gpus.view_of(), 50)
     assert low_cap.len() == 0
 
-    assert pod_model_required_files("h3-pod-image").len() == 3
+    assert pod_model_required_files("h3-pod-ref-video").len() == 5
     assert pod_model_required_files("ltx-pod-video").len() == 5
     assert pod_model_required_files("h3-pod-video").len() == 5
-    assert pod_model_fetch_ids("h3-pod-image").contains("h3image")
+    assert pod_model_fetch_ids("h3-pod-ref-video").contains("ref2va")
     assert pod_model_fetch_ids("ltx-pod-video").len() == 5
 }
 
@@ -270,96 +270,118 @@ priv fn pc_t_insert_pod_job(gid: str, tid: str, pid: str, model: str, prompt: st
     let _ = q_exec(sql"INSERT INTO generations(id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns) VALUES(${gid}, ${pid}, '', '', '', ${kind}, 'runpod_pod', ${model}, 'queued', ${prompt}, '', ${params}, '[]', 42, 0, 0, '', ${tid}, '', 0, 1024, 1024, ${dur_ms}, ${now}, ${now})")?
 }
 
-test "PodCore H3 Image job submit serialization ingest cost and cancel" {
+test "PodCore Krea Identity Edit podwf prepare, submit, prune and ingest" {
     provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
         run_migrations()?
         http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
         let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_pod_img_test" })?
-        put_kv("h3_image_terms_version", h3_image_terms_current_version())?
+        ensure_krea_identity_workflow()?
 
         let proj = create_project_with_structure(CreateProjectBody { name: "Pod Core Unit Film", act_mode: "preset3" })?
         let gate = "https://podunit-8189.proxy.runpod.net"
         let now_w = std.time.wall_ns()
-        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'auto', status = 'ready', stage = 'ready', percent = 100, pod_id = 'podunit', pod_name = 'podunit', gate_url = ${gate}, pod_token = 'gate_tok_podunit', nodes_verified = 1, gpu_per_hour_micros = 1090000, owned_by_flick = 1, allow_auto_terminate = 1, auto_terminate = 1, last_family = 'h3_video', last_activity_ns = ${now_w}, pin_until_ns = ${now_w + 3600000000000} WHERE id = 'default'")?
+        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'auto', status = 'ready', stage = 'ready', percent = 100, pod_id = 'podunit', pod_name = 'podunit', gate_url = ${gate}, pod_token = 'gate_tok_podunit', nodes_verified = 1, gpu_per_hour_micros = 1090000, owned_by_flick = 1, allow_auto_terminate = 1, auto_terminate = 1, last_family = '', last_activity_ns = ${now_w}, pin_until_ns = ${now_w + 3600000000000} WHERE id = 'default'")?
 
-        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":{"diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors":20979314802,"text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors":14952506624,"vae/minimax_h3_image_vae_fp16.safetensors":1168505312}}"#)
-        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/fetch" }, 200, r#"{"state":"idle","percent":100,"error":""}"#)
-        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/object_info" }, 200, r#"{"UNETLoader":{},"CLIPLoader":{},"VAELoader":{},"MiniMaxH3ImageConditioning":{},"ConditioningZeroOut":{},"KSampler":{},"VAEDecode":{},"SaveImage":{}}"#)
+        let png_bytes = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAYklEQVR4nO3PQREAIBADMcC/Z1Bx5LMR0M7uu2btNftwRtc/KEArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0B7MlcCf2/t1vwAAAAASUVORK5CYII=")?
+        ensure_dir("data/tmp")?
+        let ref_disk = "data/tmp/krea_pod_ut_ref.png"
+        std.sys.Fs.write(ref_disk, png_bytes)?
+
+        let m = "podwf_krea_identity_edit"
+        let g1 = "pcg_krea_1"
+        let t1 = "pct_krea_1"
+        pc_t_insert_pod_job(g1, t1, proj.id, m, "Change her outfit to a blue jacket", "frame", 0)?
+        let st_in = StageItemIn {
+            kind: "frame", prompt: "Change her outfit to a blue jacket", model: m, provider: "runpod_pod",
+            refs: [StageRefIn { path: ref_disk.clone(), role: "base", kind: "image" }],
+            param_overrides_json: "{\"steps\":8,\"aspect_ratio\":\"16:9 (Widescreen)\"}",
+        }
+        let pj = jenc(st_in)
+        let _ = q_exec(sql"UPDATE generations SET params_json = ${pj} WHERE id = ${g1}")?
+
+        let oi_all = r#"{"UNETLoader":{},"CLIPLoader":{},"VAELoader":{},"LoraLoaderModelOnly":{},"Krea2EditModelPatch":{},"Krea2EditGroundedEncode":{},"LoadImage":{},"VAEEncode":{},"KSampler":{},"EmptySD3LatentImage":{},"ResolutionSelector":{},"VAEDecode":{},"SaveImage":{}}"#
+
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":{}}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/prepare" }, 200, r#"{"state":"idle","percent":0}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/prepare" }, 200, r#"{"state":"running","percent":5}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/health" }, 200, r#"{"gate":"ok","stage":"ready","percent":100}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/status" }, 200, r#"{"gate":"ok","stage":"ready","queue_busy":false,"fetch":{"state":"idle"},"lora_fetch":{"state":"idle"}}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/object_info" }, 200, oi_all)
         http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/queue" }, 200, r#"{"queue_running":[],"queue_pending":[]}"#)
-        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/free" }, 200, r#"{"ok":true}"#)
-        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/prompt" }, 200, r#"{"prompt_id":"p_img_1","number":1,"node_errors":{}}"#)
-        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/history/p_img_1" }, 200, r#"{"p_img_1":{"status":{"status_str":"success","completed":true,"messages":[["execution_start",{"prompt_id":"p_img_1","timestamp":1704067200000}],["execution_success",{"prompt_id":"p_img_1","timestamp":1704067272000}]]},"outputs":{"save_img":{"images":[{"filename":"out_1.png","subfolder":"flicklong","type":"output"}]}}}}"#)
-        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/interrupt" }, 200, r#"{}"#)
+
+        pc_t_step_tag(get_gen(g1)?, "prepare_wait")?
+        let g_wait = get_gen(g1)?
+        assert g_wait.status == "running" && g_wait.provider_job_id == "pod_wait"
+        let saw_prepare_post = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Post && rq.url == "${gate}/flk/prepare" {
+                saw_prepare_post = true
+                let rb = pc_t_req_body(rq)
+                assert rb.contains("comfyui-krea2edit")
+                assert rb.contains("https://github.com/lbouaraba/comfyui-krea2edit")
+                assert rb.contains("krea2_turbo_fp8_scaled.safetensors") && rb.contains("krea2_identity_edit_v1_2.safetensors")
+                assert rb.contains("loras/Krea2") && rb.contains("Krea2EditModelPatch")
+            }
+            assert rq.url != "${gate}/prompt"
+        }
+        assert saw_prepare_post
+
+        http.ClientStubCtrl.clear_routes()
+        put_kv("pod_files_cache_json", "")?
+        put_kv("pod_files_cache_ns", "0")?
+        let all_files = r#"{"files":{"diffusion_models/krea2_turbo_fp8_scaled.safetensors":13141730784,"text_encoders/qwen3vl_4b_fp8_scaled.safetensors":5242467968,"vae/qwen_image_vae.safetensors":253806246,"loras/Krea2/krea2_identity_edit_v1_2.safetensors":1828256432}}"#
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, all_files)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/prepare" }, 200, r#"{"state":"done","percent":100}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/flk/prepare" }, 200, r#"{"state":"running","percent":50}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/health" }, 200, r#"{"gate":"ok","stage":"ready","percent":100}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/status" }, 200, r#"{"gate":"ok","stage":"ready","queue_busy":false,"fetch":{"state":"idle"},"lora_fetch":{"state":"idle"}}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/object_info" }, 200, oi_all)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/queue" }, 200, r#"{"queue_running":[],"queue_pending":[]}"#)
         http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/queue" }, 200, r#"{"ok":true}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/free" }, 200, r#"{"ok":true}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/upload/image" }, 200, r#"{"name":"krea_ref.jpg","subfolder":"flicklong"}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "${gate}/prompt" }, 200, r#"{"prompt_id":"p_krea_1","number":1,"node_errors":{}}"#)
+        let hist = r#"{"p_krea_1":{"status":{"status_str":"success","completed":true,"messages":[["execution_start",{"prompt_id":"p_krea_1","timestamp":1704067200000}],["execution_success",{"prompt_id":"p_krea_1","timestamp":1704067272000}]]},"outputs":{"29":{"images":[{"filename":"out_krea.png","subfolder":"flicklong","type":"output"}]}}}}"#
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/history/p_krea_1" }, 200, hist)
+        let view_url = "${gate}/view?filename=out_krea.png&subfolder=flicklong&type=output"
+        http.ClientStubCtrl.on_bytes(.Get, .Url { url: view_url.clone() }, 200, png_bytes)
 
-        let png_bytes = b64_decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAYklEQVR4nO3PQREAIBADMcC/Z1Bx5LMR0M7uu2btNftwRtc/KEArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0B7MlcCf2/t1vwAAAAASUVORK5CYII=")?
-        let view_url = "${gate}/view?filename=out_1.png&subfolder=flicklong&type=output"
-        http.ClientStubCtrl.on_bytes(.Get, .Url { url: view_url.clone() }, 200, move png_bytes)
-
-        let g1 = "pcg_img_1"
-        let t1 = "pct_img_1"
-        let g2 = "pcg_img_2"
-        let t2 = "pct_img_2"
-        let g3 = "pcg_img_3"
-        let t3 = "pct_img_3"
-        
-        pc_t_insert_pod_job(g1, t1, proj.id, "h3-pod-image", "A lone lighthouse under neon rain", "frame", 0)?
-        pc_t_insert_pod_job(g2, t2, proj.id, "h3-pod-image", "A second lighthouse variant", "frame", 0)?
-
-        
+        pc_t_step_tag(get_gen(g1)?, "prepare_sync")?
         pc_t_step_tag(get_gen(g1)?, "submit_g1")?
-        let after_submit = get_gen(g1)?
-        assert after_submit.status == "running" && after_submit.provider_job_id == "prompt:p_img_1" && after_submit.progress == 50
+        let g_sub = get_gen(g1)?
+        assert g_sub.status == "running" && g_sub.provider_job_id == "prompt:p_krea_1"
 
-        
-        pc_t_step_tag(get_gen(g2)?, "submit_g2")?
-        let g2_wait = get_gen(g2)?
-        assert g2_wait.status == "running" && g2_wait.provider_job_id == "pod_wait"
+        let saw_prompt = false
+        for rq in http.ClientStubCtrl.requests() {
+            if rq.method == .Post && rq.url == "${gate}/prompt" {
+                saw_prompt = true
+                let rb = pc_t_req_body(rq)
+                assert rb.contains("krea2_turbo_fp8_scaled.safetensors")
+                assert rb.contains("Krea2/krea2_identity_edit_v1_2.safetensors")
+                assert rb.contains("Change her outfit to a blue jacket")
+                assert !rb.contains("image_b") && !rb.contains("source_image_b")
+                assert !rb.contains("__FLK_")
+                assert rb.contains("\"steps\":8") && rb.contains("16:9 (Widescreen)")
+                assert rb.contains("flicklong/krea_ref.jpg")
+            }
+        }
+        assert saw_prompt
 
-        
         pc_t_step_tag(get_gen(g1)?, "ingest_g1")?
-        let g1_done = get_gen(g1)?
-        assert g1_done.status == "succeeded"
-        let t1_done = get_take_by_id(t1)?
-        assert t1_done.status == "succeeded" && (t1_done.asset_path.starts_with("/media/pod_") || t1_done.asset_path.starts_with("/media/projects/"))
-        let cost_row = q_one<PcTestCostRow>(sql"SELECT cost_micros FROM take_extras WHERE take_id = ${t1}")?
-        assert cost_row.cost_micros > 0 && cost_row.cost_micros == 21800
-        let meta_row = q_one<PcTestMetaRow>(sql"SELECT meta_json FROM takes WHERE id = ${t1}")?
-        assert meta_row.meta_json.contains("pod_gpu_seconds_estimate")
-        let pc_after = get_pod_cloud_row()?
-        assert pc_after.status == "ready" && pc_after.pod_id == "podunit"
-
-        let disk_path = local_path_from_url(t1_done.asset_path)
+        let g_done = get_gen(g1)?
+        assert g_done.status == "succeeded"
+        let t_done = get_take_by_id(t1)?
+        assert t_done.status == "succeeded"
+        let disk_path = local_path_from_url(t_done.asset_path)
         assert std.sys.Fs.exists(disk_path) ?? false
-        let saved = std.sys.Fs.read(disk_path) ?? Vec.new()
-        assert saved.len() >= 8 && saved[0] == 137u8 && saved[1] == 80u8 && saved[2] == 78u8 && saved[3] == 71u8
+        assert get_kv("wf_avg_gpu_podwf_krea_identity_edit")? == "72000"
 
+        let _ = remove_quiet("data/tmp/krea_pod_ut_ref.png")
         let _ = remove_quiet("data/media/pod_${g1}.png")
         let _ = remove_quiet("data/media/pod_${g1}_thumb.jpg")
         let _ = remove_quiet("data/media/pod_${g1}.jpg")
         let _ = remove_quiet(disk_path.clone())
-        let _ = remove_quiet(local_path_from_url(t1_done.thumb_path))
-        assert !(std.sys.Fs.exists(disk_path) ?? false)
-
-        pc_t_insert_pod_job(g3, t3, proj.id, "h3-pod-image", "Cancel target prompt", "frame", 0)?
-        let _ = q_exec(sql"UPDATE generations SET status = 'cancelled' WHERE id = ${g2}")?
-        put_kv("pod_files_cache_ns", "0")?
-        pc_t_step_tag(get_gen(g3)?, "submit_g3")?
-        let g3_sub = get_gen(g3)?
-        assert g3_sub.provider_job_id.starts_with("prompt:")
-
-        cancel_runpod_pod_gen(g3_sub)?
-        let g3_can = get_gen(g3)?
-        assert g3_can.status == "cancelled"
-        let pc_end = get_pod_cloud_row()?
-        assert pc_end.status == "ready" && pc_end.pod_id == "podunit"
-
-        let saw_interrupt = false
-        for rq in http.ClientStubCtrl.requests() {
-            assert !rq.url.contains("DELETE") && rq.method != .Delete
-            if rq.url == "${gate}/interrupt" { saw_interrupt = true }
-        }
-        assert saw_interrupt
-
+        let _ = remove_quiet(local_path_from_url(t_done.thumb_path))
     }
 }

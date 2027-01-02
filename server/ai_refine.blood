@@ -308,14 +308,14 @@ priv fn model_max_refs_for(model: str, kind: str) -> i64 needs { sql.Db } fails 
 }
 
 priv fn refine_model_supports_negative(model: str) -> bool {
-    if model == "minimax-h3-image" || model.starts_with("h3-pod") || model.starts_with("gpt-image") { return false }
+    if model.starts_with("h3-pod") || model.starts_with("gpt-image") { return false }
     if is_public_image_slug(model) { return public_model_supports_negative(model) }
     true
 }
 
 priv fn model_grammar_rules(model: str, kind: str, edit_mode: str) -> str {
     if kind == "video" {
-        let extra = if model == "minimax-h3-image" || model.contains("h3") {
+        let extra = if model.contains("h3") {
             "Include positive, concrete sound cues (ambient room tone, footsteps, wind or object sound) in the motion prompt because H3 generates synchronized sound; phrase sound positively."
         } else if model == "studio_animatic" {
             "This target is Studio Motion Clip (local Ken-Burns MP4 from one still frame): describe the local camera move honestly (slow pan, push-in/zoom or lateral drift on one frame) and never promise full character re-animation."
@@ -323,14 +323,6 @@ priv fn model_grammar_rules(model: str, kind: str, edit_mode: str) -> str {
             "Keep motion physically plausible for a single short clip; sound cues optional and concise."
         }
         return "VIDEO MOTION PROMPT RULES: Write EXACTLY 3 sentences (total 45–90 words): sentence 1 = subject's specific physical action and pace words (e.g. unhurried, deliberate, sudden, slow, continuous); sentence 2 = ONE camera move only (or explicit locked static camera) with its reason; sentence 3 = what stays unchanged (identity, wardrobe, composition, lighting direction). Do NOT write long action lists, multiple sequential cuts or scene montages. ${extra}"
-    }
-    if model == "minimax-h3-image" {
-        let edit_note = if !edit_mode.trim().is_empty() {
-            "Edit mode is active: <Picture 1> is the base/edit target image. State explicitly what changes and preserve <Picture 1>'s composition, framing and unmentioned elements (e.g. \"<Picture 1>'s composition and pose are preserved\")."
-        } else {
-            "When references are present, <Picture 1> is the primary reference and later tags <Picture 2>, <Picture 3>... map in exact reference order; bind each tag to a clear subject, style or detail role and state what is preserved (face identity, outfit, composition, palette)."
-        }
-        return "MODEL RULES — MiniMax H3 Image: Write a finished plain-English description of the final picture (not meta commentary or tags list): one clear focal point, concrete materials, surface textures and directional lighting. Reference tokens MUST use exact angle-bracket form <Picture 1>, <Picture 2>, etc. ${edit_note} NEVER output a negative prompt: negative_prompt MUST be the empty string \"\". Phrase exclusions positively (\"clean uncluttered background\", \"clear smooth sky\") and never write \"no X\" negative strings."
     }
     let m = core.low(model)
     if m.contains("flux") {
@@ -588,30 +580,9 @@ priv fn assemble_prompt_ctx(body: PromptRefineBody) -> PromptCtx needs { sql.Db 
     }
 }
 
-priv fn h3_ref_appendix(refs: [RefCtxItem], edit_mode: str) -> str {
-    if refs.len() == 0 { return "" }
-    let parts: Vec<str> = Vec.new()
-    for i in 0..refs.len() {
-        let r = refs[i]
-        let n = i.to_i64() + 1
-        let tag = "<Picture ${n}>"
-        let tn = if r.title.is_empty() { "reference ${n}" } else { r.title.clone() }
-        let desc = if r.role.trim().is_empty() { tn } else { "${r.role.trim()} of ${tn}" }
-        if i == 0 && !edit_mode.trim().is_empty() {
-            parts.push("${tag} is the base edit target (${desc}); <Picture 1>'s composition, pose and unmentioned details are preserved.")
-        } else if i == 0 {
-            parts.push("${tag} provides the primary ${desc} anchor.")
-        } else {
-            parts.push("${tag} supplies the ${desc} reference, integrated consistently with its role.")
-        }
-    }
-    "Reference mapping: ${std.text.join(parts, " ")}"
-}
-
 priv fn refine_prompt_ai(body: PromptRefineBody, ctx: PromptCtx, keys: GenKeys) -> PromptRefineOut needs { http.Client } fails { ApiError } {
-    let is_h3 = body.model == "minimax-h3-image"
     let grammar = model_grammar_rules(body.model, body.kind, body.edit_mode)
-    let sys_prompt = "You are FLICKLONG's visual prompt refinement agent for an AI film studio. Improve the user's generation prompt using project style canon, scene context, character canon and attached references. Never change the user's core creative intent; remove contradictions, add concrete visible detail, and obey the target model's prompt grammar strictly.\n\n${grammar}\n\nReturn ONLY a JSON object (no markdown fences unless needed) of shape {\"prompt\":\"...\",\"negative_prompt\":\"...\",\"changes\":[\"short bullet explaining a concrete change\",...]} . For video kind, keep negative_prompt short or empty and always format prompt as 3 motion sentences. For minimax-h3-image always return negative_prompt as \"\"."
+    let sys_prompt = "You are FLICKLONG's visual prompt refinement agent for an AI film studio. Improve the user's generation prompt using project style canon, scene context, character canon and attached references. Never change the user's core creative intent; remove contradictions, add concrete visible detail, and obey the target model's prompt grammar strictly.\n\n${grammar}\n\nReturn ONLY a JSON object (no markdown fences unless needed) of shape {\"prompt\":\"...\",\"negative_prompt\":\"...\",\"changes\":[\"short bullet explaining a concrete change\",...]} . For video kind, keep negative_prompt short or empty and always format prompt as 3 motion sentences."
     let user_prompt = "Target kind: ${body.kind}\nTarget model: ${body.model}\nEdit mode: ${body.edit_mode}\nAspect ratio: ${body.aspect_ratio}\nUser creativity preference: ${body.creativity}\n\n--- Studio context ---\n${ctx.context_block}\n\n--- Current prompt ---\n${body.prompt}\n\n--- Current negative prompt ---\n${body.negative_prompt}\n\n--- Task ---\nRefine the prompt for this exact model. Return the JSON object now."
     let content = call_refine_llm(sys_prompt, user_prompt, body.creativity, keys)?
     let obj_str = extract_json_obj(content)
@@ -647,13 +618,7 @@ priv fn refine_prompt_ai(body: PromptRefineBody, ctx: PromptCtx, keys: GenKeys) 
     if ctx.used_characters.len() > 0 && !body.prompt.contains("THREE SEPARATE PANELS") && !prompt_out.contains("THREE SEPARATE PANELS") {
         prompt_out = ensure_canon_blocks_in_prompt(prompt_out, ctx.canon_blocks.view_of(), ctx.costume_text.clone())
     }
-    if is_h3 {
-        neg_out = ""
-        if ctx.refs.len() > 0 && !prompt_out.contains("<Picture 1>") {
-            prompt_out = "${prompt_out} ${h3_ref_appendix(ctx.refs.view_of(), body.edit_mode)}"
-            changes.push("Appended <Picture N> reference role legend required by H3")
-        }
-    } else if !refine_model_supports_negative(body.model) {
+    if !refine_model_supports_negative(body.model) {
         neg_out = ""
     }
     if changes.len() == 0 {
@@ -694,7 +659,6 @@ priv fn local_lighting_clause(tod: str, weather: str, mood: str) -> str {
 }
 
 priv fn refine_prompt_local(body: PromptRefineBody, ctx: PromptCtx) -> PromptRefineOut {
-    let is_h3 = body.model == "minimax-h3-image"
     let is_video = body.kind == "video"
     let core_raw = if body.prompt.trim().is_empty() { "Single dramatic subject in a readable cinematic frame" } else { body.prompt.trim() }
     let core_clean = if core_raw.ends_with(".") { core_raw[..core_raw.len() - 1].clone() } else { core_raw }
@@ -720,7 +684,7 @@ priv fn refine_prompt_local(body: PromptRefineBody, ctx: PromptCtx) -> PromptRef
         } else {
             "The camera executes ${cam_choice}".clone()
         }
-        let sound_tail = if body.model == "minimax-h3-image" || body.model.contains("h3") {
+        let sound_tail = if body.model.contains("h3") {
             ", with clear positive sound cues of soft room tone and natural physical action sound"
         } else {
             ""
@@ -748,16 +712,7 @@ priv fn refine_prompt_local(body: PromptRefineBody, ctx: PromptCtx) -> PromptRef
             let r = ctx.refs[i]
             let n = i.to_i64() + 1
             let tn = if r.title.is_empty() { "reference ${n}" } else { r.title.clone() }
-            if is_h3 {
-                let tag = "<Picture ${n}>"
-                if i == 0 && !body.edit_mode.trim().is_empty() {
-                    ref_clauses.push("${tag} is the base image — <Picture 1>'s composition and pose are preserved, applying only the requested edit; '${tn}'.")
-                } else {
-                    ref_clauses.push("${tag} supplies the ${r.role} reference ('${tn}') with faithful identity and defining features.")
-                }
-            } else {
-                ref_clauses.push("Reference ${n} (${r.role}, '${tn}'): preserve its defining ${r.role} characteristics faithfully.")
-            }
+            ref_clauses.push("Reference ${n} (${r.role}, '${tn}'): preserve its defining ${r.role} characteristics faithfully.")
             if !r.note_text.is_empty() {
                 ref_clauses.push("Reference note ${n}: ${r.note_text}")
             }
@@ -785,11 +740,7 @@ priv fn refine_prompt_local(body: PromptRefineBody, ctx: PromptCtx) -> PromptRef
         changes.push("Added scene-matched lighting layer (time=${ctx.time_of_day}, weather=${ctx.weather}, mood=${ctx.mood})".clone())
         changes.push("Added project palette harmony, material micro-textures and lens/grain finish")
         if ref_clauses.len() > 0 {
-            if is_h3 {
-                changes.push("Appended <Picture N> reference bindings with explicit preservation language")
-            } else {
-                changes.push("Appended ${ctx.refs.len().to_i64()} numbered reference role clause(s) and note text".clone())
-            }
+            changes.push("Appended ${ctx.refs.len().to_i64()} numbered reference role clause(s) and note text".clone())
         }
         if refine_model_supports_negative(body.model) && ctx.style_negative.trim().is_empty() == false {
             if neg_out.trim().is_empty() {

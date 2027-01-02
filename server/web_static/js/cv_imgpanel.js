@@ -7,7 +7,7 @@ import {
   genForNode, ASPECT_LIST, runBatch, isCanvasSurfaceTab, takeForNode, shotIdForNode,
 } from './cv_util.js';
 import { scheduleNoteSave } from './cv_nodes.js';
-import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensurePodTermsForModel } from './prompt_refine_ui.js';
 import {
   modelOptionsHtmlRich, modelCostRangeLabel, estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, openaiSizeDimsJs,
   openRefPicker, openExploreStylesModal,
@@ -98,23 +98,6 @@ function isPodWfModel(id = P.model) {
   return String(id || '').startsWith('podwf_');
 }
 
-function isH3PodImageEditModel(id = P.model) {
-  return String(id || '') === 'h3-pod-image-edit';
-}
-
-function h3PodEditDefaults() {
-  return { steps: 6, cfg: 1, megapixels: 4, size_mode: 'follow_reference', expand_prompt: true };
-}
-
-function h3PodEditParamSpecs() {
-  return [
-    { token: 'steps', label: 'Steps', kind: 'num', default_raw_json: '6', has_min: true, min: 1, has_max: true, max: 32 },
-    { token: 'cfg', label: 'CFG', kind: 'num', default_raw_json: '1', has_min: true, min: 0.5, has_max: true, max: 20 },
-    { token: 'megapixels', label: 'Max MP (ref & canvas)', kind: 'num', default_raw_json: '4', has_min: true, min: 1, has_max: true, max: 16 },
-    { token: 'size_mode', label: 'Output size mode', kind: 'combo', default_raw_json: '"follow_reference"', options_json: '["follow_reference","custom"]', option_labels: { follow_reference: 'Follow ref 1 aspect/size', custom: 'Custom aspect ratio' } },
-    { token: 'expand_prompt', label: 'LLM prompt expand (9B)', kind: 'bool', default_raw_json: 'true' },
-  ];
-}
 
 async function refreshPanelModels(doRender = true) {
   try {
@@ -145,8 +128,6 @@ async function openWorkflowLibraryForPanel() {
 }
 
 function podLoraFamilyFor(id = P.model) {
-  if (id === 'h3-pod-image') return 'h3image';
-  if (id === 'h3-pod-image-edit') return 'h3image';
   if (id === 'ltx-pod-video') return 'ltx';
   return 'h3';
 }
@@ -615,31 +596,6 @@ function isOpenAiPanel() {
 }
 
 function workflowParamsHtml(m) {
-  if (isH3PodImageEditModel()) {
-    const merged = Object.assign({}, h3PodEditDefaults(), P.paramOverrides || {});
-    const rows = h3PodEditParamSpecs().map(p => {
-      const tok = String(p.token);
-      const val = merged[tok];
-      const lbl = esc(p.label);
-      let ctrl = '';
-      if (p.kind === 'num') {
-        const mn = p.has_min ? ` min="${esc(p.min)}"` : '';
-        const mx = p.has_max ? ` max="${esc(p.max)}"` : '';
-        ctrl = `<input type="number" class="cs-ig-inp" step="any"${mn}${mx} value="${esc(val)}" data-ig-wf-param="${esc(tok)}" style="width:100%" />`;
-      } else if (p.kind === 'bool') {
-        ctrl = `<input type="checkbox" data-ig-wf-param="${esc(tok)}" ${(val === true || val === 'true') ? 'checked' : ''} />`;
-      } else if (p.kind === 'combo') {
-        const opts = JSON.parse(p.options_json || '[]');
-        ctrl = `<select class="cs-ig-sel" data-ig-wf-param="${esc(tok)}" style="width:100%">${opts.map(o => `<option value="${esc(o)}" ${String(val) === String(o) ? 'selected' : ''}>${esc((p.option_labels && p.option_labels[o]) || o)}</option>`).join('')}</select>`;
-      }
-      return `<label style="display:flex;flex-direction:column;gap:3px;font-size:10.5px;font-weight:600;color:#374151;min-width:0">${lbl}${ctrl}</label>`;
-    }).join('');
-    return `<details open style="margin:6px 0;padding:7px 8px;background:#f7f8fb;border:1px solid #e3e7f0;border-radius:8px">
-      <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:#374151">MiniMax H3 Image Edit parameters</summary>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-top:7px">${rows}</div>
-      <div style="font-size:10px;color:#6b7280;margin-top:6px;line-height:1.4">Multiple refs: <b>Image 1</b> is the image edited (<code>&lt;Picture 1&gt;</code>), further refs map to <code>&lt;Picture 2&gt;</code>… Use tags like <code>&lt;Picture 1&gt;</code> in your edit prompt. LLM expand ON uses Qwen3.5 9B inside ComfyUI (lazy switch skips LLM when OFF). In Follow ref 1 mode output aspect/size follow scaled Image 1 (up to Max MP).</div>
-    </details>`;
-  }
   const specs = parseWfExtraParams(m);
   if (!isPodWfModel() || !specs.length) return '';
   const rows = specs.map(p => {
@@ -671,8 +627,10 @@ function workflowParamsHtml(m) {
     return `<label style="display:flex;flex-direction:column;gap:3px;font-size:10.5px;font-weight:600;color:#374151;min-width:0">${label}${ctrl}</label>`;
   }).join('');
   return `<details open style="margin:6px 0;padding:7px 8px;background:#f7f8fb;border:1px solid #e3e7f0;border-radius:8px">
-    <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:#374151">Workflow parameters</summary>
+    <summary style="cursor:pointer;font-size:11.5px;font-weight:600;color:#374151">${m && m.id === 'podwf_krea_identity_edit' ? 'Krea 2 Identity Edit parameters' : (m && m.id === 'podwf_k2_unsensored' ? 'Krea2 Uncensored 4-step parameters' : 'Workflow parameters')}</summary>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-top:7px">${rows}</div>
+    ${m && m.id === 'podwf_krea_identity_edit' ? '<div style="font-size:10.5px;color:#6b7280;margin-top:6px;line-height:1.45">Attach <b>1–2 reference images</b>: <b>Image 1</b> is the base/scene image to edit, optional <b>Image 2</b> is the subject/person photo. Default 10 steps · CFG 1 · Krea2 Identity Edit v1.2 LoRA — no LLM prompt expansion. Keep ≤2 MP for best identity. First run downloads ~20.5 GB FP8 weights once.</div>' : ''}
+    ${m && m.id === 'podwf_k2_unsensored' ? '<div style="font-size:10.5px;color:#6b7280;margin-top:6px;line-height:1.45">Pure <b>text-to-image</b> workflow (no reference images needed) built only with standard ComfyUI nodes. Default <b>4 steps</b> · CFG 1 with 4 chained LoRAs (turbo, snofs, real, nice) whose strengths you can tune above. First run downloads weights (~20.4 GB) to the network volume once; Civitai downloads use your saved Civitai API key.</div>' : ''}
   </details>`;
 }
 
@@ -682,7 +640,7 @@ function computeRunState() {
   const chainInfo = getGeneratorChainInfo(P.anchorNodeId);
   const chainActive = !!(chainInfo && chainInfo.active);
   const promptOk = promptless || chainActive || !!effectivePromptText().trim();
-  const paramCheck = isPodWfModel() ? validateWfParamOverrides(parseWfExtraParams(m), P.paramOverrides) : (isH3PodImageEditModel() ? validateWfParamOverrides(h3PodEditParamSpecs(), Object.assign({}, h3PodEditDefaults(), P.paramOverrides || {})) : { ok: true });
+  const paramCheck = isPodWfModel() ? validateWfParamOverrides(parseWfExtraParams(m), P.paramOverrides) : { ok: true };
   const hasBase = !!(P.sourceNodeId || P.anchorNodeId);
   const baseRefCount = (P.fixedBase && P.sourceNodeId) ? 1 : 0;
   const effRefs = P.refs.length + baseRefCount;
@@ -1015,9 +973,9 @@ export function renderImagePanel(opts = {}) {
         </label>
         <span style="font-size:10px;color:#6b7280;line-height:1.35;max-width:210px">Planning effort — no separate fee for complexity. Low recommended for simple edits. Token billing: final charge uses OpenAI usage.</span>
       </div>` : ''}
-      ${isPodModel ? `<div style="margin:6px 0;padding:7px 8px;background:#f7f8fb;border:1px solid #e3e7f0;border-radius:8px">
+      ${isPodModel && !String(P.model || '').startsWith('podwf_') ? `<div style="margin:6px 0;padding:7px 8px;background:#f7f8fb;border:1px solid #e3e7f0;border-radius:8px">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-          <span style="font-size:11.5px;font-weight:600;color:#374151">LoRA stack <span style="font-weight:400;color:#6b7280">(${P.loras.length}/${(P.model === 'h3-pod-image' || P.model === 'h3-pod-image-edit') ? 4 : 3})</span></span>
+          <span style="font-size:11.5px;font-weight:600;color:#374151">LoRA stack <span style="font-weight:400;color:#6b7280">(${P.loras.length}/3)</span></span>
           <div style="display:flex;gap:5px">
             <button type="button" class="cs-ig-pill-btn" data-ig-act="open-lora-studio" style="font-size:10.5px">LoRA Studio</button>
             <button type="button" class="cs-ig-pill-btn" data-ig-act="add-lora" style="font-size:11px;font-weight:600">+ Add LoRA</button>
@@ -1414,9 +1372,6 @@ async function runPanelGenerate(opts = {}) {
   const rs = computeRunState();
   if (rs.disabled) { toast(rs.reason || 'Generation unavailable', true, 4200); return; }
   const m = rs.m;
-  if (P.model === 'minimax-h3-image' || (m && m.id === 'minimax-h3-image')) {
-    if (!(await ensureH3ImageTermsAccepted())) return;
-  }
   if (!(await ensurePodTermsForModel(P.model))) return;
   const negForRun = (m && m.supports_negative === false) ? '' : (P.negativePrompt || '');
   const fmtForRun = P.background === 'transparent' ? 'png' : P.format;
@@ -1435,11 +1390,6 @@ async function runPanelGenerate(opts = {}) {
     if (Object.keys(chk.value).length) extraParams.param_overrides_json = JSON.stringify(chk.value);
     const st = Number(P.paramOverrides && P.paramOverrides.steps);
     if (Number.isFinite(st) && st > 0) extraParams.steps = st;
-  } else if (isH3PodImageEditModel()) {
-    const chk = validateWfParamOverrides(h3PodEditParamSpecs(), Object.assign({}, h3PodEditDefaults(), P.paramOverrides || {}));
-    if (!chk.ok) { toast(chk.error, true, 4200); return; }
-    extraParams.param_overrides_json = JSON.stringify(chk.value);
-    extraParams.steps = Math.round(Number(chk.value.steps) || 6);
   }
   P.running = true;
   P.inlineError = null;
@@ -1532,7 +1482,6 @@ async function runPanelGenerate(opts = {}) {
       if (m.provider === 'local') toast('Rendering locally on this machine…');
       else if (m.provider === 'openai') toast('Running on OpenAI GPT Image 2.6…');
       else if (m.provider === 'runpod_pod') toast('Queued on RunPod Pod — auto-starts pod and stops when idle (hourly GPU billing)…', false, 5200);
-      else if (P.model === 'minimax-h3-image') toast('Running MiniMax H3 Image on RunPod…');
       else toast('Running on RunPod Public Endpoints…');
     }
     await refreshCanvasAfterRun();
@@ -1541,17 +1490,7 @@ async function runPanelGenerate(opts = {}) {
   } catch (e) {
     const code = (e && e.code) || '';
     const errText = String(`${code} ${(e && e.message) || ''}`.trim() || e || '');
-    if (errText.includes('h3_image_terms_required') || errText.includes('h3_terms_required')) {
-      P.inlineBar = null;
-      P.inlineError = null;
-      const accepted = await ensureH3ImageTermsAccepted();
-      if (accepted) {
-        toast('H3 image terms accepted — click Run again', false, 4200);
-        P.inlineBar = { mode: 'warn', text: 'H3 image terms accepted — click Generate Image to run again.' };
-      } else {
-        P.inlineError = { code: code || 'h3_image_terms_required', message: 'MiniMax H3 image terms must be accepted before running.' };
-      }
-    } else if (errText.includes('ltx_license_not_accepted') || errText.includes('hf_token_missing') || errText.includes('ltx_hf')) {
+    if (errText.includes('ltx_license_not_accepted') || errText.includes('hf_token_missing') || errText.includes('ltx_hf')) {
       const msg = 'LTX/HF license or token needed — accept in Settings / Pod Studio and run again';
       P.inlineError = { code: code || 'ltx_hf', message: `${msg} (${(e && e.message) || ''})`.trim() };
       P.inlineBar = { mode: 'warn', text: msg };
@@ -1611,7 +1550,7 @@ export function openImagePanel(opts = {}) {
   const rawLoras = Array.isArray(opts.loras) ? opts.loras : (Array.isArray(params.loras) ? params.loras : []);
   P.loras = isPodWfModel() ? [] : rawLoras.map(l => ({ lora_id: String(l.lora_id || l.id || ''), strength: Number(l.strength !== undefined ? l.strength : 1), name: l.name || '', family: l.family || '' })).filter(l => l.lora_id);
   const priorPo = params.param_overrides_json ? (() => { try { const v = JSON.parse(params.param_overrides_json); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch { return {}; } })() : {};
-  P.paramOverrides = isH3PodImageEditModel() ? Object.assign({}, h3PodEditDefaults(), opts.paramOverrides || {}, priorPo) : (isPodWfModel() ? Object.assign({}, opts.paramOverrides || {}, priorPo) : {});
+  P.paramOverrides = isPodWfModel() ? Object.assign({}, opts.paramOverrides || {}, priorPo) : {};
   if (P.loras.length && P.loras.some(l => !l.name)) {
     const curLoras = P.loras;
     api('/api/v1/runpod-pod/loras').then(rows => {
@@ -1852,7 +1791,7 @@ export function initImageStudioPanel() {
     const panel = document.getElementById('cv-imgpanel');
     if (!panel || !panel.contains(t)) return;
     if (t.dataset.igWfParam !== undefined) {
-      const specs = isH3PodImageEditModel() ? h3PodEditParamSpecs() : parseWfExtraParams(modelInfo(P.model));
+      const specs = parseWfExtraParams(modelInfo(P.model));
       const spec = specs.find(p => String(p.token) === t.dataset.igWfParam);
       if (spec) P.paramOverrides[spec.token] = spec.kind === 'bool' ? !!t.checked : t.value;
       updateRunAndLintOnly();
@@ -1906,7 +1845,7 @@ export function initImageStudioPanel() {
     const panel = document.getElementById('cv-imgpanel');
     if (!panel || !panel.contains(t)) return;
     if (t.dataset.igWfParam !== undefined) {
-      const specs = isH3PodImageEditModel() ? h3PodEditParamSpecs() : parseWfExtraParams(modelInfo(P.model));
+      const specs = parseWfExtraParams(modelInfo(P.model));
       const spec = specs.find(p => String(p.token) === t.dataset.igWfParam);
       if (spec && spec.kind !== 'bool') P.paramOverrides[spec.token] = t.value;
       updateRunAndLintOnly();

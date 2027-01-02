@@ -139,7 +139,7 @@ test "PodFiles core model list cross-checks cloud.json and pure validators rejec
         let ctext = try { std.sys.Fs.read_text("server/pod_cloud/cloud.json")? } catch { _ => std.sys.Fs.read_text("pod_cloud/cloud.json") ?? "" }
         assert ctext.len() > 100
         let cm: PfTCloudManifest = jdec<PfTCloudManifest>(ctext)?
-        assert cm.models.len() == 17
+        assert cm.models.len() == 13
         for m in cm.models {
             let full = "models/${m.folder}/${m.match_name}"
             assert is_core_model_relpath(full)
@@ -238,9 +238,9 @@ test "PodFiles upload-begin S3 auto selection rename resume and error guards" {
         assert http.ClientStubCtrl.request_count() == 0
         assert pf_t_upload_count()? == 2
 
-        let core_name = "minimax_h3_image_pruned_int8_convrot.safetensors"
+        let core_name = "minimax_h3_video_vae_int8_convrot.safetensors"
         let core_b = FileUploadBeginBody {
-            target_dir: "models/diffusion_models", file_name: core_name, size_bytes: 100,
+            target_dir: "models/vae", file_name: core_name, size_bytes: 100,
             overwrite: true, allow_core_overwrite: false,
         }
         let e_core = try {
@@ -574,7 +574,7 @@ test "PodFiles gate browser list upload commit delete guards and import-lora rid
 
         let gen_id = "gen_tfiles_inuse_1"
         let gparams = r#"{"lora_id":"loragarly01"}"#
-        let _ = q_exec(sql"INSERT INTO generations(id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns) VALUES(${gen_id}, 'p1', 's1', 'sh1', 'n1', 'frame', 'runpod_pod', 'h3-pod-image', 'running', '', '', ${gparams}, '[]', 1, 0, 0, '', '', '', 0, 0, 0, 0, ${now_wall}, ${now_wall})")?
+        let _ = q_exec(sql"INSERT INTO generations(id, project_id, scene_id, shot_id, node_id, kind, provider, model, status, prompt, negative_prompt, params_json, ref_paths_json, seed, est_cost_cents, cost_cents, provider_job_id, take_id, error, progress, width, height, duration_ms, created_ns, updated_ns) VALUES(${gen_id}, 'p1', 's1', 'sh1', 'n1', 'frame', 'runpod_pod', 'h3-pod-video', 'running', '', '', ${gparams}, '[]', 1, 0, 0, '', '', '', 0, 0, 0, 0, ${now_wall}, ${now_wall})")?
         let d_inuse = FileDeleteBody { path: "models/loras/custom/my_style.safetensors", confirm_name: "my_style.safetensors" }
         let e_inuse = try {
             let _ = pf_t_call(507, mut pf_t_req(.Post, "/api/v1/runpod-pod/files/delete", jenc(d_inuse)))?

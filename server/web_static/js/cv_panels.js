@@ -10,7 +10,7 @@ import {
 } from './cv_util.js';
 import { estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, videoDurationsFor, videoDurationLabel } from './cv_image_studio.js';
 import { scheduleNoteSave } from './cv_nodes.js';
-import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
+import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensurePodTermsForModel } from './prompt_refine_ui.js';
 import { readGuideParams, getGuideDef, guideTextForJs } from './guide_nodes_ui.js';
 function escAttr(v) { return esc(v); }
 
@@ -1028,9 +1028,6 @@ function bindGpEventsOnce(panel) {
       const m = modelInfo(CV.genPanel.model);
       const useModel = m && m.available ? m : null;
       const effModelId = useModel ? useModel.id : ctx.targetGen.model;
-      if (effModelId === 'minimax-h3-image') {
-        if (!(await ensureH3ImageTermsAccepted())) return;
-      }
       if (!(await ensurePodTermsForModel(effModelId))) return;
       if (ctx.targetGen.status === 'staged' && (useModel || (CV.genPanel.kind === 'video'))) {
         try { await api(`/api/v1/generations/${encodeURIComponent(ctx.targetGen.id)}`, 'PATCH', { ...(useModel ? { model: useModel.id, provider: useModel.provider } : {}), prompt: ctx.note ? ctx.note.body : CV.genPanel.promptDraft, ...(CV.genPanel.kind === 'video' ? { duration_s: CV.genPanel.durationS || 5 } : {}) }); } catch {}
@@ -1054,9 +1051,6 @@ async function runGenPanelGenerate() {
     return;
   }
   const chosen = pickModel(gp.kind, gp.model, gp.provider);
-  if (chosen.model === 'minimax-h3-image' || gp.model === 'minimax-h3-image') {
-    if (!(await ensureH3ImageTermsAccepted())) return;
-  }
   if (!(await ensurePodTermsForModel(chosen.model || gp.model))) return;
   const taInit = document.getElementById('cv-gp-prompt');
   let prompt = (taInit && taInit.value.trim()) || (ctx.note ? (ctx.note.body || '').trim() : (gp.promptDraft || '').trim());

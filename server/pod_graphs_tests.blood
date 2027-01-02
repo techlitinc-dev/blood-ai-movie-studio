@@ -87,14 +87,6 @@ test "PodGraph dimension helpers match exact documented tables" {
     assert custom.1 % 32 == 0
     assert custom.0 > custom.1
 
-    assert h3_image_dims_4mp("16:9") == (2720, 1536)
-    assert h3_image_dims_4mp("9:16") == (1536, 2720)
-    assert h3_image_dims_4mp("1:1") == (2048, 2048)
-    assert h3_image_dims_4mp("4:3") == (2368, 1760)
-    assert h3_image_dims_4mp("3:4") == (1760, 2368)
-    assert h3_image_dims_4mp("21:9") == (3136, 1344)
-    assert h3_image_dims_4mp("bad") == (2720, 1536)
-
     for preset in ["preview", "take", "finish"] {
         assert ltx_dims_mp32("16:9", preset) == (672, 384)
         assert ltx_dims_mp32("9:16", preset) == (384, 672)
@@ -108,101 +100,6 @@ test "PodGraph dimension helpers match exact documented tables" {
     assert std_dims.0 % 32 == 0 && std_dims.1 % 32 == 0
     assert std_dims.0 * std_dims.1 > 450000 && std_dims.0 * std_dims.1 < 600000
     assert std_dims.0 * std_dims.1 > 672 * 384
-}
-
-test "PodGraph H3 Image graph T2I refs LoRAs and prompt escaping" {
-    let empty_l: Vec<PodGraphLora> = Vec.new()
-    let empty_r: Vec<str> = Vec.new()
-    let g0 = build_h3_pod_image_graph("A quiet lighthouse at dusk", 2720, 1536, 77, empty_r.view_of(), empty_l.view_of())
-    assert std.json.format_pretty(g0)?.len() > 0
-    assert pgt_class_count(g0, "LoadImage") == 0
-    assert pgt_class_count(g0, "LoraLoaderModelOnly") == 0
-    assert !g0.contains("images.image_")
-    assert !g0.contains("LoraLoaderModelOnly")
-    assert !g0.contains("DMAD")
-    assert !g0.contains("minimax_h3_video_vae")
-    assert g0.contains("minimax_h3_image_pruned_int8_convrot.safetensors")
-    assert g0.contains("qwen3vl_32b_minimax_h3_int4_convrot.safetensors")
-    assert g0.contains("\"type\":\"minimax\",\"device\":\"default\"")
-    assert g0.contains("minimax_h3_image_vae_fp16.safetensors")
-    assert pgt_node(g0, "cond").contains("\"width\":2720,\"height\":1536")
-    assert pgt_node(g0, "ks").contains("\"model\":[\"unet\",0],\"seed\":77,\"steps\":6,\"cfg\":1.0,\"sampler_name\":\"euler\",\"scheduler\":\"simple\",\"denoise\":1.0")
-    assert pgt_node(g0, "neg").contains("\"conditioning\":[\"cond\",0]")
-    assert pgt_node(g0, "save").contains("\"filename_prefix\":\"flicklong/podimg\"")
-
-    let refs2 = ["flicklong/a.png", "flicklong/sub/b.png"].to_vec()
-    let g2 = build_h3_pod_image_graph("Merge <Picture 1> and <Picture 2>", 2048, 2048, 9, refs2.view_of(), pgt_two_loras().view_of())
-    assert std.json.format_pretty(g2)?.len() > 0
-    assert pgt_class_count(g2, "LoadImage") == 2
-    assert pgt_class_count(g2, "ImageScaleToTotalPixels") == 2
-    assert pgt_node(g2, "cond").contains("\"images.image_1\":[\"scale1\",0]")
-    assert pgt_node(g2, "cond").contains("\"images.image_2\":[\"scale2\",0]")
-    assert !g2.contains("images.image_3")
-    assert g2.contains("\"image\":\"flicklong/sub/b.png\"")
-    assert pgt_node(g2, "scale1").contains("\"upscale_method\":\"area\",\"megapixels\":4,\"resolution_steps\":32")
-    assert pgt_class_count(g2, "LoraLoaderModelOnly") == 2
-    assert pgt_node(g2, "lora1").contains("\"model\":[\"unet\",0]")
-    assert pgt_node(g2, "lora1").contains("\"lora_name\":\"flick/a_char.safetensors\",\"strength_model\":0.8")
-    assert pgt_node(g2, "lora2").contains("\"model\":[\"lora1\",0]")
-    assert pgt_node(g2, "lora2").contains("\"lora_name\":\"b/style LoRA.safetensors\",\"strength_model\":1.25")
-    assert pgt_node(g2, "ks").contains("\"model\":[\"lora2\",0]")
-
-    let many: Vec<str> = Vec.new()
-    for i in 0..18 {
-        many.push("flicklong/ref_${i}.jpg")
-    }
-    let g18 = build_h3_pod_image_graph("18 refs", 2048, 2048, 5, many.view_of(), empty_l.view_of())
-    assert std.json.format_pretty(g18)?.len() > 0
-    assert pgt_class_count(g18, "LoadImage") == 16
-    assert g18.contains("\"images.image_16\":[\"scale16\",0]")
-    assert !g18.contains("images.image_17")
-
-    let evil = "a\"}]} , \"x\":\" \n \\ 😈 curly {brace} \t end"
-    let gev = build_h3_pod_image_graph(evil, 1024, 1024, 1, empty_r.view_of(), empty_l.view_of())
-    assert std.json.format_pretty(gev)?.len() > 0
-    assert gev.contains("\"prompt\":${std.json.encode(evil)}")
-    assert pgt_node(gev, "cond").contains("\"prompt\":${std.json.encode(evil)}")
-}
-
-test "PodGraph H3 still graph LoRA chain and exact topology" {
-    let empty_l: Vec<PodGraphLora> = Vec.new()
-    let g0 = build_h3_pod_still_graph("A ferry at night", 1024, 1024, 42, empty_l.view_of(), 8)
-    assert std.json.format_pretty(g0)?.len() > 0
-    assert pgt_class_count(g0, "LoraLoaderModelOnly") == 1
-    assert pgt_node(g0, "lora").contains("\"lora_name\":\"MiniMax H3/Turbo/minimax_h3_DMAD_4step_full_lora_avg_rank_39_bf16.safetensors\"")
-    assert pgt_node(g0, "lora").contains("\"model\":[\"unet\",0],\"lora_name\":")
-    assert pgt_node(g0, "lora").contains("\"strength_model\":1.0")
-    assert pgt_node(g0, "guider").contains("\"model\":[\"lora\",0],\"conditioning\":[\"cond\",0]")
-    assert pgt_node(g0, "unet").contains("\"unet_name\":\"Minimax H3/minimax_h3_fl2va_pruned_int8_convrot.safetensors\",\"weight_dtype\":\"default\"")
-    assert pgt_node(g0, "clip").contains("\"type\":\"minimax\"")
-    assert g0.contains("minimax_h3_video_vae_int8_convrot.safetensors")
-    assert !g0.contains("minimax_h3_image_vae")
-    assert pgt_node(g0, "cond").contains("\"length\":22")
-    assert pgt_node(g0, "sampler").contains("\"sampler_name\":\"er_sde\"")
-    assert pgt_node(g0, "sched").contains("\"model\":[\"lora\",0],\"scheduler\":\"beta\",\"steps\":8,\"denoise\":1.0")
-    assert pgt_node(g0, "noise").contains("\"noise_seed\":42")
-    assert pgt_node(g0, "samp").contains("\"sigmas\":[\"sched\",0],\"latent_image\":[\"cond\",1]")
-    assert pgt_node(g0, "split").contains("\"av_latent\":[\"samp\",0]")
-    assert pgt_node(g0, "decode").contains("\"samples\":[\"split\",0],\"vae\":[\"vae\",0]")
-    assert pgt_node(g0, "frame").contains("\"image\":[\"decode\",0],\"batch_index\":11,\"length\":1")
-    assert pgt_node(g0, "save").contains("\"images\":[\"frame\",0]")
-    assert !g0.contains("VHS_VideoCombine")
-    assert !g0.contains("\"negative\"")
-
-    let g2 = build_h3_pod_still_graph("LoRA test", 1024, 1024, 43, pgt_two_loras().view_of(), 8)
-    assert std.json.format_pretty(g2)?.len() > 0
-    assert pgt_class_count(g2, "LoraLoaderModelOnly") == 3
-    assert pgt_node(g2, "lora1").contains("\"model\":[\"lora\",0]")
-    assert pgt_node(g2, "lora1").contains("\"strength_model\":0.8")
-    assert pgt_node(g2, "lora2").contains("\"model\":[\"lora1\",0]")
-    assert pgt_node(g2, "lora2").contains("\"strength_model\":1.25")
-    assert pgt_node(g2, "guider").contains("\"model\":[\"lora2\",0]")
-    assert pgt_node(g2, "sched").contains("\"model\":[\"lora2\",0]")
-
-    let g12 = build_h3_pod_still_graph("Steps wired", 1024, 1024, 44, empty_l.view_of(), 12)
-    assert pgt_node(g12, "sched").contains("\"steps\":12,\"denoise\":1.0")
-    assert pgt_node(g12, "cond").contains("\"length\":22")
-    assert pgt_node(g12, "frame").contains("\"batch_index\":11")
 }
 
 test "PodGraph H3 video graph T2V I2V and FLF2V wiring" {
@@ -314,13 +211,7 @@ test "PodGraph LTX 2.5 finish pass upscaler and refine topology" {
 
 test "PodGraph all graph builders emit only links that resolve to existing nodes" {
     let empty_l: Vec<PodGraphLora> = Vec.new()
-    let empty_r: Vec<str> = Vec.new()
-    let r2 = ["flicklong/1.png", "flicklong/2.png"].to_vec()
-    let checks: [str; 10] = [
-        build_h3_pod_image_graph("p", 2048, 2048, 1, empty_r.view_of(), empty_l.view_of()),
-        build_h3_pod_image_graph("p", 2048, 2048, 1, r2.view_of(), pgt_two_loras().view_of()),
-        build_h3_pod_still_graph("p", 1024, 1024, 1, empty_l.view_of(), 8),
-        build_h3_pod_still_graph("p", 1024, 1024, 1, pgt_two_loras().view_of(), 8),
+    let checks: [str; 6] = [
         build_h3_pod_video_graph("p", 864, 480, 124, 1, "", "", empty_l.view_of()),
         build_h3_pod_video_graph("p", 864, 480, 124, 1, "flicklong/s.png", "flicklong/e.png", pgt_two_loras().view_of()),
         build_ltx25_video_graph("p", "n", 672, 384, 121, 1, "", "", empty_l.view_of(), false, 8),
@@ -411,6 +302,4 @@ test "PodGraph LTX ManualSigmas follow steps while default 8 stays exact" {
     assert std.json.format_pretty(g4)?.len() > 0
     assert std.json.format_pretty(g12)?.len() > 0
 
-    assert h3_image_dims_4mp("2.39:1") == (3088, 1280)
-    assert h3_image_dims_4mp("2.35:1") == (3072, 1312)
 }
