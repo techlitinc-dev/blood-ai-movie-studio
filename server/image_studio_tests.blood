@@ -40,7 +40,12 @@ test "RunPod cloud image catalog has public endpoints plus MiniMax H3 Image with
                 }
             }
         }
-        assert mut_frame_cnt == 20
+        assert mut_frame_cnt == 21
+        let pod_edit_ok = false
+        for m3 in cat {
+            if m3.id == "h3-pod-image-edit" { pod_edit_ok = m3.provider == "runpod_pod" && m3.max_identity_refs == 16 && m3.supports_edit && !m3.supports_negative }
+        }
+        assert pod_edit_ok
 
         let mut_nbp = 0
         for m2 in cat {

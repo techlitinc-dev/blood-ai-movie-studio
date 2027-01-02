@@ -472,7 +472,7 @@ function findUniqueMentionTokens(items) {
 
 // ---------------- Pod boot / queue progress labels (shared with cv_nodes.js) ----------------
 
-const podCache = { status: '', stage: '', detail: '', percent: 0, label: '', at: 0 };
+const podCache = { status: '', stage: '', detail: '', percent: 0, label: '', at: 0, mode: '', wfPrepActive: false, wfPrepDetail: '', wfPrepPct: 0, wfPrepBytesDone: 0, wfPrepBytesTotal: 0 };
 let podPollTimer = null;
 let podPollStopTimer = null;
 const promptSeenAt = new Map();
@@ -511,15 +511,26 @@ export function podProgressInfo(g) {
     const stt = String(podCache.status || '').toLowerCase();
     const dl = String(podCache.detail || '').toLowerCase();
     let label = 'Waking GPU pod…';
-    if (!podCache.at) label = 'Waking GPU pod…';
-    else if (dl.includes('install') || st.includes('install') || st === 'sidecar' || dl.includes('pip ')) label = 'Installing ComfyUI & dependencies (first run takes a while)…';
+    let pct = Number(g.progress) || 0;
+    let det = podCache.detail && podCache.detail.toLowerCase() !== 'ready' ? String(podCache.detail).slice(0, 140) : '';
+    if (!podCache.at) label = podCache.mode === 'manual' ? 'Selected manual pod is stopped — start it to render' : 'Waking GPU pod…';
+    else if (podCache.wfPrepActive) {
+      label = 'Installing workflow node packs & model weights on pod…';
+      const bd = podCache.wfPrepBytesDone, bt = podCache.wfPrepBytesTotal;
+      const gb = (b) => (b / 1073741824).toFixed(2);
+      det = podCache.wfPrepDetail ? String(podCache.wfPrepDetail).slice(0, 140) : `Preparing (${Math.round(podCache.wfPrepPct)}%)`;
+      if (bd > 0) det += ` · ${bd >= 1073741824 ? gb(bd) + ' GB' : Math.round(bd / 1048576) + ' MB'}${bt > 0 ? ' / ' + gb(bt) + ' GB' : ''}`;
+      pct = Math.max(pct, Math.min(42, Math.round(5 + Math.max(0, Math.min(100, podCache.wfPrepPct)) * 37 / 100)));
+    } else if (podCache.mode === 'manual' && stt === 'idle') {
+      label = 'Manual pod is stopped — start it in Pod Studio or Workflow setup to continue';
+      if (!det) det = 'Your jobs stay queued on the selected pod (Flick never starts or replaces a manual pod silently).';
+    } else if (dl.includes('install') || st.includes('install') || st === 'sidecar' || dl.includes('pip ')) label = 'Installing ComfyUI & dependencies (first run takes a while)…';
     else if (st === 'models' || st === 'fetch' || st === 'downloading' || dl.includes('download') || dl.includes('weights')) label = 'Downloading model weights to volume (once per volume)…';
     else if (st === 'volume' || stt === 'volume') label = 'Preparing shared model volume…';
     else if (st === 'creating' || stt === 'creating') label = `Creating GPU pod on RunPod…${podCache.percent > 0 ? ` ${Math.round(podCache.percent)}%` : ''}`;
     else if (st === 'booting' || stt === 'booting' || st === 'starting') label = `Setting up GPU pod…${podCache.percent > 0 ? ` ${Math.round(podCache.percent)}%` : ''}`;
     else if (stt === 'ready' || st === 'ready') label = 'Preparing inputs on GPU pod…';
-    const det = podCache.detail && podCache.detail.toLowerCase() !== 'ready' ? String(podCache.detail).slice(0, 120) : '';
-    return { kind: 'pod_wait', label, sub: det, pct: Number(g.progress) || 0 };
+    return { kind: 'pod_wait', label, sub: det, pct };
   }
   if (String(g.provider_job_id || '').startsWith('prompt:')) {
     if (!promptSeenAt.has(g.id)) promptSeenAt.set(g.id, now);
@@ -552,6 +563,12 @@ async function pollPodOnce() {
       podCache.detail = pc.detail || '';
       podCache.percent = Number(pc.percent) || 0;
       podCache.at = Date.now();
+      podCache.mode = pc.mode || '';
+      podCache.wfPrepActive = !!ov.wf_prep_active;
+      podCache.wfPrepDetail = ov.wf_prep_detail || '';
+      podCache.wfPrepPct = Number(ov.wf_prep_percent) || 0;
+      podCache.wfPrepBytesDone = Number(ov.wf_prep_bytes_done) || 0;
+      podCache.wfPrepBytesTotal = Number(ov.wf_prep_bytes_total) || 0;
       podCache.label = pc.status === 'ready' ? 'Ready' : podWaitLabel(pc.stage, pc.detail, pc.percent, pc.status);
       if (ov.gpu_per_hour_micros || pc.gpu_per_hour_micros) S.podHourlyRateMicros = Number(ov.gpu_per_hour_micros || pc.gpu_per_hour_micros) || S.podHourlyRateMicros;
       const podWaitActive = (CV.gensList || []).some(g => g && g.provider_job_id === 'pod_wait');
@@ -3253,7 +3270,7 @@ async function runPanelInstance(inst) {
         ph = await api('/api/v1/generations/placeholder', 'POST', phBody);
       } catch (err) {
         const loc = modelInfo('studio_animatic');
-        if (loc && m.id !== 'studio_animatic' && /unavailable|model_/i.test(err && (err.code || '') + ' ' + (err.message || ''))) {
+        if (loc && m.id !== 'studio_animatic' && m.provider !== 'runpod_pod' && /unavailable|model_/i.test(err && (err.code || '') + ' ' + (err.message || ''))) {
           phBody = Object.assign({}, phBody, { model: 'studio_animatic', provider: 'local', resolution: 'preview' });
           ph = await api('/api/v1/generations/placeholder', 'POST', phBody);
         } else throw err;

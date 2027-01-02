@@ -489,6 +489,15 @@ pub fn models_catalog() -> Vec<ModelInfoView> needs { sql.Db } fails { ApiError 
         eta_ms: 90000, cost_usd_micros: 30000, price_detail: "Hourly pod GPU (auto-start/stop)",
         supports_t2i: true, supports_edit: true, formats: "png,jpeg", pricing_mode: "hourly_pod", est_job_gpu_seconds: 60,
     })
+    out_list.push(ModelInfoView {
+        id: "h3-pod-image-edit", label: "MiniMax H3 Image Edit · LLM expand (RunPod Pod)", provider: "runpod_pod", kind: "frame",
+        est_cost_cents: 4, max_identity_refs: 16, supports_start_frame: false, supports_end_frame: false,
+        supports_negative: false, supports_seed: true, available: k.runpod_key.len() > 0 && k.runpod_pod_enabled,
+        note: "MiniMax H3 Image edit workflow from your reference JSON on RunPod Pod: 1-16 ordered reference images (<Picture 1> = edited image), optional Qwen3.5 9B LLM prompt expansion (ComfyUI lazy switch skips LLM when off), steps/CFG/megapixels and follow-reference or custom output size. First run downloads ~56.6 GB weights once (H3 Image INT8 UNET 21 GB + Qwen3-VL 32B INT8 text encoder 27.1 GB + image VAE 1.2 GB + Qwen3.5 9B W4A8 GPTQ 7.3 GB). 48 GB+ GPU VRAM recommended. H3 Image terms required.",
+        eta_ms: 150000, cost_usd_micros: 45000, price_detail: "Hourly pod GPU (auto-stop after 10 min idle)",
+        supports_t2i: true, supports_edit: true, formats: "png,jpeg", pricing_mode: "hourly_pod", est_job_gpu_seconds: 90,
+        pod_hourly_rate_micros: 1090000, ref_token_style: "h3_typed",
+    })
     let ltx_prev_d = ltx_dims_mp32("16:9", "preview")
     let ltx_vid_mic = pod_est_cost_micros("ltx-pod-video", ltx_prev_d.0, ltx_prev_d.1, 5000)
     out_list.push(ModelInfoView {

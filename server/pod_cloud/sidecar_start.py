@@ -27,7 +27,7 @@ SIDECAR_YAML = Path("/tmp/flk_sidecar_models.yaml")
 SIDECAR_INFO = Path("/tmp/flk-sidecar.json")
 SIDECAR_PIDFILE = Path("/tmp/flk-sidecar.pid")
 BUNDLE_FILES = (
-    "sidecar_start.py", "gate.py", "model_downloader.py",
+    "sidecar_start.py", "gate.py", "idle_watchdog.py", "model_downloader.py",
     "cloud.json", "extra_model_paths.yaml", "model_registry.json",
 )
 
@@ -265,9 +265,9 @@ def main():
         gate.set_status("ready", "Flick sidecar gate ready (adopted manual ComfyUI left untouched)", percent=100)
     else:
         gs.set_status(
-            "error",
+            "starting",
             f"Gate sidecar running, but loopback ComfyUI on {gs.comfy_upstream} is unreachable ({probe_detail}) — model downloads still work",
-            percent=0,
+            percent=10,
         )
         gs.touch_last_seen()
 

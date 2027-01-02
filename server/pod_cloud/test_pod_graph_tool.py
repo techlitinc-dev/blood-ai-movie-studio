@@ -593,5 +593,39 @@ class GateCivitaiTests(unittest.TestCase):
         self.assertFalse(auth_present(cdn_again))
 
 
+class H3EditReferenceWorkflowTests(unittest.TestCase):
+    def test_reference_workflow_analyzes_with_core_classes_and_exact_weights(self):
+        wf_path = HERE.parent.parent / "workflows" / "image_minimax_h3_image_edit.json"
+        if not wf_path.exists():
+            self.skipTest("reference workflow file not present")
+        import os, subprocess, sys, tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write(json.dumps({"graph_json": wf_path.read_text(encoding="utf-8")}))
+            tmp = f.name
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "pod_graph_tool.py"), "analyze", tmp],
+                capture_output=True, text=True, timeout=60,
+            )
+        finally:
+            os.unlink(tmp)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out.get("kind"), "frame")
+        self.assertEqual(out.get("missing_packs"), [])
+        self.assertEqual(out.get("unmapped_classes"), [])
+        names = {m.get("name"): m for m in out.get("models", [])}
+        for fn in (
+            "minimax_h3_image_pruned_int8_convrot.safetensors",
+            "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+            "minimax_h3_image_vae_fp16.safetensors",
+            "qwen3.5_9b_w4a8_gptq.safetensors",
+        ):
+            self.assertIn(fn, names)
+            self.assertTrue(names[fn]["auto_download"], fn)
+            self.assertTrue(names[fn]["url"].startswith("https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/"), fn)
+            self.assertTrue(names[fn]["size"] > 0 and len(names[fn]["sha256"]) == 64, fn)
+
+
 if __name__ == "__main__":
     unittest.main()

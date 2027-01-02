@@ -333,6 +333,8 @@ pub fn is_core_model_relpath(relpath: str) -> bool {
         "models/vae/ltx-2.5-video-vae-bf16.safetensors",
         "models/vae/ltx-2.5-audio-vae-bf16.safetensors",
         "models/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        "models/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "models/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
     ] {
         if p == core_p { return true }
     }

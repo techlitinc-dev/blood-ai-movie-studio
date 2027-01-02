@@ -298,7 +298,7 @@ function showH3ImagePodTermsModal(zIndex = 1200) {
 
 export async function ensurePodTermsForModel(model) {
   if (!model) return true;
-  if (model === 'h3-pod-image') {
+  if (model === 'h3-pod-image' || model === 'h3-pod-image-edit') {
     try {
       const st = await api('/api/v1/runpod-pod/terms');
       if (st && st.h3_image_accepted) return true;

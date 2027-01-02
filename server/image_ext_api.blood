@@ -785,7 +785,7 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
     let fmt = if !b.format.is_empty() { b.format.clone() } else { p0.format.clone() }
     let dims_p = public_dims_for_aspect(ar, res)
     let wh_pn = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims_p }
-    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_pn.0, wh_pn.1) } else if model == "h3-pod-image" && p0.sheet_preset != "three_panel_ghost" { h3_image_dims_4mp(ar) } else { wh_pn }
+    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_pn.0, wh_pn.1) } else if (model == "h3-pod-image" || model == "h3-pod-image-edit") && p0.sheet_preset != "three_panel_ghost" { h3_image_dims_4mp(ar) } else { wh_pn }
     let neg = if !model_supports_negative(cat.view_of(), model) { "" } else if !b.negative_prompt.is_empty() { b.negative_prompt.clone() } else { p0.negative_prompt.clone() }
     if chain_info.active && !chain_info.negative_prompt.is_empty() && model_supports_negative(cat.view_of(), model) {
         neg = chain_info.negative_prompt.clone()
@@ -962,7 +962,7 @@ pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std
     let ar = if !b.aspect_ratio.is_empty() { b.aspect_ratio.clone() } else { get_project(pid)?.aspect_ratio }
     let dims = public_dims_for_aspect(ar, b.resolution)
     let wh_se = if b.width > 0 && b.height > 0 { (b.width, b.height) } else { dims }
-    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_se.0, wh_se.1) } else if model == "h3-pod-image" { h3_image_dims_4mp(ar) } else { wh_se }
+    let (w, h) = if model == "minimax-h3-image" { h3_dims_for(ar, wh_se.0, wh_se.1) } else if model == "h3-pod-image" || model == "h3-pod-image-edit" { h3_image_dims_4mp(ar) } else { wh_se }
     refs_out = apply_ref_cap_priority(refs_out, max_ref_cap)
 
     let item = StageItemIn {

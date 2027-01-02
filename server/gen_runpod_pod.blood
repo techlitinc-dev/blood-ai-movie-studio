@@ -60,7 +60,7 @@ pub fn get_pod_cloud_row() -> PodCloudRow needs { sql.Db } fails { ApiError } {
 }
 
 pub fn pod_est_cost_micros(model: str, width: i64, height: i64, duration_ms: i64) -> i64 {
-    let base_seconds: i64 = if model == "h3-pod-image" || model == "h3-pod-still" {
+    let base_seconds: i64 = if model == "h3-pod-image" || model == "h3-pod-still" || model == "h3-pod-image-edit" {
         60
     } else if model.starts_with("podwf_") {
         60
@@ -294,7 +294,7 @@ priv fn pc_bundle_b64() -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Proces
     let uniq = pc_hex16(now_ns().to_u64() ^ std.time.wall_ns().to_u64())
     let tgz = "data/tmp/flk_bundle_${uniq}.tgz"
     let args: Vec<str> = Vec.new()
-    for a in ["tar", "-czf", tgz.clone(), "-C", "server/pod_cloud", "pod_boot.py", "gate.py", "sidecar_start.py", "model_downloader.py", "cloud.json", "extra_model_paths.yaml"] {
+    for a in ["tar", "-czf", tgz.clone(), "-C", "server/pod_cloud", "pod_boot.py", "gate.py", "sidecar_start.py", "idle_watchdog.py", "model_downloader.py", "model_registry.json", "cloud.json", "extra_model_paths.yaml"] {
         args.push(a.clone())
     }
     try {
@@ -882,7 +882,7 @@ priv fn pc_check_model_terms(model: str) -> () needs { sql.Db } fails { ApiError
     // h3-pod-still renders through the H3 fl2va video diffusion/VAE weights, so H3 video terms apply.
     if model == "h3-pod-video" || model == "h3-pod-video-fast" || model == "h3-pod-still" || model == "h3-pod-ref-video" {
         pc_check_h3_video_terms()?
-    } else if model == "h3-pod-image" {
+    } else if model == "h3-pod-image" || model == "h3-pod-image-edit" {
         pc_check_h3_image_terms()?
     } else if model.starts_with("podwf_") {
         let w_opt = get_pod_workflow_by_model_id(model)?
@@ -922,6 +922,14 @@ pub fn pod_model_required_files(model: str) -> Vec<str> {
             "vae/minimax_h3_image_vae_fp16.safetensors",
         ].to_vec()
     }
+    if model == "h3-pod-image-edit" {
+        return [
+            "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors",
+            "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+            "vae/minimax_h3_image_vae_fp16.safetensors",
+            "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+        ].to_vec()
+    }
     if model == "ltx-pod-video" {
         return [
             "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
@@ -955,6 +963,9 @@ pub fn pod_model_required_files(model: str) -> Vec<str> {
 pub fn pod_model_fetch_ids(model: str) -> Vec<str> {
     if model == "h3-pod-image" {
         return ["h3image", "h3image_vae", "text_encoder"].to_vec()
+    }
+    if model == "h3-pod-image-edit" {
+        return ["h3image_edit"].to_vec()
     }
     if model == "ltx-pod-video" {
         return ["ltx25_unet", "ltx25_te", "ltx25_vvae", "ltx25_avae", "ltx25_upscaler"].to_vec()
@@ -1328,21 +1339,41 @@ priv fn pc_mark_adopted_pod(p: RunPodPod, hour_micros: i64, now_wall: i64) -> ()
     put_kv("pod_create_candidate_idx", "0")?
 }
 
+priv fn pc_manual_idle_seconds() -> i64 { 600 }
+
+priv fn pc_manual_stop_target_iso(now_wall: i64, pin_until_ns: i64) -> str {
+    let target_ns = now_wall + pc_manual_idle_seconds() * PC_SEC_NS
+    let eff_ns = if pin_until_ns > target_ns { pin_until_ns + 60 * PC_SEC_NS } else { target_ns }
+    pod_wall_iso(eff_ns)
+}
+
+priv fn pc_manual_start_action_body(now_wall: i64, pin_until_ns: i64) -> (str, str) {
+    let iso = pc_manual_stop_target_iso(now_wall, pin_until_ns)
+    ("{\"action\":\"start\",\"stopAt\":\"${iso}\"}", iso)
+}
+
 priv fn pc_hb_and_lease(pc: PodCloudRow, now_wall: i64) -> () needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
     if !pc.pod_id.is_empty() && !pc.gate_url.is_empty() && now_wall >= pc.next_hb_ns {
         let _ = (try { pc_gate_json(.Post, pc.gate_url, "/flk/heartbeat", pc.pod_token, "{}", false, 15_000)? } catch { _ => (0u16, "") })
         let next_hb = now_wall + 60 * PC_SEC_NS
         let _ = q_exec(sql"UPDATE pod_cloud SET next_hb_ns = ${next_hb} WHERE id = 'default'")?
     }
+    if pc.mode == "manual" {
+        if !pc.pod_id.is_empty() && now_wall >= pc.next_lease_extend_ns {
+            let iso = pc_manual_stop_target_iso(now_wall, pc.pin_until_ns)
+            let ok = pc_patch_pod_stop_at(pc.pod_id, iso) catch { _ => false }
+            let interval_s: i64 = if ok { 120 } else { 30 }
+            let next_l = now_wall + interval_s * PC_SEC_NS
+            let _ = q_exec(sql"UPDATE pod_cloud SET next_lease_extend_ns = ${next_l} WHERE id = 'default'")?
+            if ok {
+                let _ = q_exec(sql"UPDATE pod_cloud SET stop_at_iso = ${iso} WHERE id = 'default'")?
+            }
+        }
+        return
+    }
     let keys = load_gen_keys()?
     let horizon_s = pc_lease_horizon_s(keys)
     let want_lease = pc.owned_by_flick == 1 || pc.auto_terminate == 1 || pc.allow_auto_terminate == 1
-    if !want_lease && pc.mode == "manual" && !pc.pod_id.is_empty() && !pc.stop_at_iso.is_empty() {
-        let (cst, _) = pc_patch_pod_raw(pc.pod_id, "{\"stopAt\":null}") catch { _ => (0u16, "") }
-        if cst >= 200u16 && cst < 300u16 {
-            let _ = q_exec(sql"UPDATE pod_cloud SET stop_at_iso = '' WHERE id = 'default'")?
-        }
-    }
     if want_lease && !pc.pod_id.is_empty() && now_wall >= pc.next_lease_extend_ns {
         let iso = pod_wall_iso(now_wall + horizon_s * PC_SEC_NS)
         let ok = pc_patch_pod_stop_at(pc.pod_id, iso) catch { _ => false }
@@ -1374,10 +1405,45 @@ priv fn pc_wake_req_edge(now_wall: i64) -> () needs { sql.Db, std.sys.Clock } fa
     if !wake_req.is_empty() && wake_req != get_kv("pod_wake_consumed_ns")? {
         put_kv("pod_wake_consumed_ns", wake_req)?
         let row = get_pod_cloud_row()?
-        let new_pw = now_wall + 15 * 60 * PC_SEC_NS
-        let pw = if row.prewarm_until_ns > new_pw { row.prewarm_until_ns } else { new_pw }
-        let _ = q_exec(sql"UPDATE pod_cloud SET prewarm_until_ns = ${pw}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
+        if row.mode == "manual" {
+            let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${now_wall} WHERE id = 'default'")?
+        } else {
+            let new_pw = now_wall + 15 * 60 * PC_SEC_NS
+            let pw = if row.prewarm_until_ns > new_pw { row.prewarm_until_ns } else { new_pw }
+            let _ = q_exec(sql"UPDATE pod_cloud SET prewarm_until_ns = ${pw}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
+        }
     }
+}
+
+priv fn pc_schedule_sidecar_launch_step() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    let now_wall = std.time.wall_ns()
+    let cached_b64 = get_kv("pod_adopt_bundle_b64")?
+    let b64 = if !cached_b64.is_empty() { cached_b64 } else { pc_bundle_b64()? }
+    if get_kv("pod_adopt_bundle_b64")?.is_empty() { put_kv("pod_adopt_bundle_b64", b64)? }
+    let blen = b64.len()
+    let total_chunks: i64 = ((blen + 2799) / 2800).to_i64()
+    let pc_pid = get_pod_cloud_row()?.pod_id
+    if get_kv("pod_launched_blen_${pc_pid}")? != "${blen}" {
+        pc_schedule_sidecar_full_upload()?
+        return
+    }
+    put_kv("pod_adopt_step_idx", "${total_chunks + 2}")?
+    put_kv("pod_adopt_auto", "1")?
+    put_kv("pod_adopt_exec_fails", "0")?
+    put_kv("pod_adopt_launch_fallback", "0")?
+    put_kv("pod_adopt_wait_start_ns", "${now_wall}")?
+    let next_p = now_wall + 3 * PC_SEC_NS
+    let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', detail = 'Starting Flick helper on pod — launching sidecar gate', next_poll_ns = ${next_p}, updated_ns = ${now_wall} WHERE id = 'default'")?
+}
+
+priv fn pc_schedule_sidecar_full_upload() -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now_wall = std.time.wall_ns()
+    put_kv("pod_adopt_step_idx", "0")?
+    put_kv("pod_adopt_auto", "1")?
+    put_kv("pod_adopt_exec_fails", "0")?
+    put_kv("pod_adopt_launch_fallback", "0")?
+    let next_p = now_wall + 3 * PC_SEC_NS
+    let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', detail = 'Installing Flick helper bundle on pod…', next_poll_ns = ${next_p}, updated_ns = ${now_wall} WHERE id = 'default'")?
 }
 
 priv fn pc_max_pending_created_mono() -> i64 needs { sql.Db } fails { ApiError } {
@@ -1473,6 +1539,7 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
     if pc.status == "idle" {
         if pc.mode == "manual" {
             if pc.selected == 1 && !pc.pod_id.is_empty() {
+                pc_hb_and_lease(pc, now_wall)?
                 if now_wall < pc.next_reconcile_ns { return }
                 let next_rec = now_wall + 15 * PC_SEC_NS
                 let _ = q_exec(sql"UPDATE pod_cloud SET next_reconcile_ns = ${next_rec} WHERE id = 'default'")?
@@ -1483,20 +1550,20 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
                 }
                 if st != 200u16 { return }
                 if p.status == "EXITED" {
+                    let _ = q_exec(sql"UPDATE pod_cloud SET stop_at_iso = '' WHERE id = 'default'")?
                     let ok_flag = get_kv("pod_manual_start_ok")?
                     if ok_flag == pc.pod_id || ok_flag == "1" {
-                        let (body, stop_iso) = pc_start_action_body(pc.owned_by_flick, pc.allow_auto_terminate, pc.auto_terminate, now_wall, pc_lease_horizon_s(keys))
+                        let (body, stop_iso) = pc_manual_start_action_body(now_wall, pc.pin_until_ns)
                         let (pst, ptxt) = pc_rp_call(.Post, "/pods/${pc.pod_id}/action", body, 30_000)?
                         if (pst >= 200u16 && pst < 300u16) || pst == 409u16 {
-                            if stop_iso.is_empty() { pc_clear_remote_stop_at(pc.pod_id)? }
-                            let next_l = now_wall + pc_lease_refresh_ok_s(pc_lease_horizon_s(keys)) * PC_SEC_NS
-                            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', detail = 'Starting selected manual pod on RunPod', stop_at_iso = ${stop_iso}, next_poll_ns = 0, next_lease_extend_ns = ${next_l}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
+                            let next_l = now_wall + 30 * PC_SEC_NS
+                            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', detail = 'Starting selected manual pod on RunPod', stop_at_iso = ${stop_iso}, prewarm_until_ns = 0, run_started_ns = ${now_wall}, next_poll_ns = 0, next_lease_extend_ns = ${next_l}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
                         } else {
                             let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${pc_err_detail(ptxt, "RunPod could not start pod")} WHERE id = 'default'")?
                         }
                         return
                     }
-                    let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Selected pod is stopped (EXITED) — click Wake with start permission to resume' WHERE id = 'default'")?
+                    let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Selected pod is stopped (EXITED) — click Start pod to run it (stops compute after 10 min idle)' WHERE id = 'default'")?
                     return
                 }
                 let gate = if pc.gate_url.is_empty() { pc_pod_gate_url(p.id) } else { pc.gate_url.clone() }
@@ -1511,14 +1578,23 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
                         if verified {
                             let owned = (pc_is_flick_owned_id(p.id)?) || pc.owned_by_flick == 1
                             let owned_i: i64 = if owned { 1 } else { 0 }
-                            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', stage = 'ready', detail = 'Ready', percent = 100, nodes_verified = 1, owned_by_flick = ${owned_i}, last_activity_ns = ${now_wall}, next_hb_ns = ${now_wall}, next_lease_extend_ns = ${now_wall}, error = '' WHERE id = 'default'")?
+                            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', stage = 'ready', detail = 'Ready', percent = 100, nodes_verified = 1, owned_by_flick = ${owned_i}, last_activity_ns = ${now_wall}, next_hb_ns = ${now_wall}, next_lease_extend_ns = ${now_wall}, prewarm_until_ns = 0, error = '' WHERE id = 'default'")?
+                            put_kv("pod_relaunch_cnt_${pc.pod_id}", "0")?
                             return
                         }
                     }
                     let det = if h.detail.is_empty() { "Gate stage: ${h.stage}" } else { h.detail.clone() }
                     let _ = q_exec(sql"UPDATE pod_cloud SET stage = ${h.stage}, percent = ${h.percent}, detail = ${det} WHERE id = 'default'")?
                 } else {
-                    let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Selected pod gate on 8189 not reachable yet — run Set up Flick helper (adopt-setup) if not installed' WHERE id = 'default'")?
+                    let rc = std.num.parse_i64(get_kv("pod_relaunch_cnt_${pc.pod_id}")?) ?? 0
+                    let last_try = std.num.parse_i64(get_kv("pod_relaunch_last_try_ns")?) ?? 0
+                    if rc < 3 && (last_try <= 0 || now_wall - last_try >= 45 * PC_SEC_NS) {
+                        put_kv("pod_relaunch_cnt_${pc.pod_id}", "${rc + 1}")?
+                        put_kv("pod_relaunch_last_try_ns", "${now_wall}")?
+                        pc_schedule_sidecar_launch_step()?
+                    } else {
+                        let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Selected pod gate on 8189 not reachable — click Set up Flick helper to install or repair it' WHERE id = 'default'")?
+                    }
                 }
             }
             return
@@ -1734,12 +1810,17 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
                     let last_try = std.num.parse_i64(get_kv("pod_exit_start_last_ns")?) ?? 0
                     if now_wall - last_try >= 30 * PC_SEC_NS || last_try <= 0 {
                         put_kv("pod_exit_start_last_ns", "${now_wall}")?
-                        let (sbody, siso) = pc_start_action_body(pc.owned_by_flick, pc.allow_auto_terminate, pc.auto_terminate, now_wall, pc_lease_horizon_s(keys))
+                        let (sbody, siso) = if pc.mode == "manual" {
+                            pc_manual_start_action_body(now_wall, pc.pin_until_ns)
+                        } else {
+                            pc_start_action_body(pc.owned_by_flick, pc.allow_auto_terminate, pc.auto_terminate, now_wall, pc_lease_horizon_s(keys))
+                        }
                         let (pst2, ptxt2) = pc_rp_call(.Post, "/pods/${pc.pod_id}/action", sbody, 30_000) catch { _ => (0u16, "") }
                         if (pst2 >= 200u16 && pst2 < 300u16) || pst2 == 409u16 {
-                            if siso.is_empty() { pc_clear_remote_stop_at(pc.pod_id)? }
-                            let next_l = now_wall + pc_lease_refresh_ok_s(pc_lease_horizon_s(keys)) * PC_SEC_NS
-                            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', detail = 'Pod was stopped (EXITED) — start action accepted, waiting for runtime', stop_at_iso = ${siso}, next_poll_ns = ${now_wall + 5 * PC_SEC_NS}, next_lease_extend_ns = ${next_l}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
+                            if siso.is_empty() && pc.mode != "manual" { pc_clear_remote_stop_at(pc.pod_id)? }
+                            let next_l = now_wall + (if pc.mode == "manual" { 30 } else { pc_lease_refresh_ok_s(pc_lease_horizon_s(keys)) }) * PC_SEC_NS
+                            let pw_sql = if pc.mode == "manual" { 0 } else { pc.prewarm_until_ns }
+                            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', detail = 'Pod was stopped (EXITED) — start action accepted, waiting for runtime', stop_at_iso = ${siso}, prewarm_until_ns = ${pw_sql}, next_poll_ns = ${now_wall + 5 * PC_SEC_NS}, next_lease_extend_ns = ${next_l}, last_activity_ns = ${now_wall} WHERE id = 'default'")?
                         } else {
                             let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${"Pod is stopped (EXITED) — RunPod start retry: ${pc_err_detail(ptxt2, "HTTP error")}"} WHERE id = 'default'")?
                         }
@@ -1747,7 +1828,7 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
                         let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Pod is stopped (EXITED) — waiting before next start retry' WHERE id = 'default'")?
                     }
                 } else {
-                    let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', detail = 'Selected pod is stopped (EXITED) — click Wake with start permission to resume', next_poll_ns = ${now_wall + 30 * PC_SEC_NS} WHERE id = 'default'")?
+                    let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', detail = 'Selected pod is stopped (EXITED) — click Start pod to run it', stop_at_iso = '', next_poll_ns = ${now_wall + 30 * PC_SEC_NS} WHERE id = 'default'")?
                 }
                 return
             }
@@ -1760,22 +1841,37 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
                 let h = jdec<PcHealth>(htxt) catch { _ => PcHealth {} }
                 if h.stage == "ready" {
                     if pc_verify_nodes(pc.gate_url, pc.pod_token) {
-                        let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', stage = 'ready', detail = 'Ready', percent = 100, nodes_verified = 1, last_activity_ns = ${now_wall}, pending_pod_name = '', error = '', error_pod_delete_at_ns = 0, updated_ns = ${now_wall} WHERE id = 'default'")?
+                        let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', stage = 'ready', detail = 'Ready', percent = 100, nodes_verified = 1, last_activity_ns = ${now_wall}, next_lease_extend_ns = ${now_wall}, pending_pod_name = '', error = '', error_pod_delete_at_ns = 0, prewarm_until_ns = CASE WHEN mode = 'manual' THEN 0 ELSE prewarm_until_ns END, updated_ns = ${now_wall} WHERE id = 'default'")?
                         put_kv("pod_error_failures", "0")?
                         put_kv("pod_manual_start_ok", "")?
+                        put_kv("pod_relaunch_cnt_${pc.pod_id}", "0")?
                     } else {
                         let _ = q_exec(sql"UPDATE pod_cloud SET stage = 'ready', detail = 'Gate ready — verifying required ComfyUI node classes', percent = 95 WHERE id = 'default'")?
                     }
                 } else if h.stage == "error" {
-                    let em = if h.detail.is_empty() { "Pod setup reported an error on the gate" } else { h.detail.clone() }
-                    pc_fail_waiting_pod_jobs(em)?
-                    pc_enter_error(em, now_wall + 60 * PC_SEC_NS, false, now_wall)?
+                    if pc.mode == "manual" {
+                        let em = if h.detail.is_empty() { "Pod helper reported an error on gate — retrying / manual repair" } else { h.detail.clone() }
+                        let _ = q_exec(sql"UPDATE pod_cloud SET detail = ${pc_snip(em, 300)}, error = '', error_pod_delete_at_ns = 0 WHERE id = 'default'")?
+                    } else {
+                        let em = if h.detail.is_empty() { "Pod setup reported an error on the gate" } else { h.detail.clone() }
+                        pc_fail_waiting_pod_jobs(em)?
+                        pc_enter_error(em, now_wall + 60 * PC_SEC_NS, false, now_wall)?
+                    }
                 } else {
                     let det = if h.detail.is_empty() { "Pod setup stage: ${h.stage}" } else { h.detail.clone() }
                     let _ = q_exec(sql"UPDATE pod_cloud SET stage = ${h.stage}, detail = ${det}, percent = ${h.percent} WHERE id = 'default'")?
                     if h.percent > 0 {
                         let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${now_wall} WHERE id = 'default'")?
                     }
+                }
+            } else if pc.mode == "manual" {
+                let rc = std.num.parse_i64(get_kv("pod_relaunch_cnt_${pc.pod_id}")?) ?? 0
+                let last_try = std.num.parse_i64(get_kv("pod_relaunch_last_try_ns")?) ?? 0
+                let booted_for = now_wall - pc.run_started_ns
+                if rc < 3 && (last_try <= 0 || now_wall - last_try >= 45 * PC_SEC_NS) && (pc.run_started_ns <= 0 || booted_for >= 25 * PC_SEC_NS) {
+                    put_kv("pod_relaunch_cnt_${pc.pod_id}", "${rc + 1}")?
+                    put_kv("pod_relaunch_last_try_ns", "${now_wall}")?
+                    pc_schedule_sidecar_launch_step()?
                 }
             }
         }
@@ -1828,10 +1924,12 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
             return
         }
 
-        if pc.owned_by_flick == 1 {
-            if pc.allow_auto_terminate != 1 { return }
-        } else if pc.auto_terminate != 1 && pc.allow_auto_terminate != 1 {
-            return
+        if pc.mode != "manual" {
+            if pc.owned_by_flick == 1 {
+                if pc.allow_auto_terminate != 1 { return }
+            } else if pc.auto_terminate != 1 && pc.allow_auto_terminate != 1 {
+                return
+            }
         }
         if now_wall < pc.pin_until_ns || now_wall < pc.prewarm_until_ns { return }
         let last_act = if pc.last_activity_ns <= 0 { now_wall } else { pc.last_activity_ns }
@@ -1839,12 +1937,17 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
             let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${last_act} WHERE id = 'default'")?
             return
         }
-        let idle_ns = keys.runpod_pod_idle_seconds * PC_SEC_NS
+        let eff_idle_s: i64 = if pc.mode == "manual" {
+            if keys.runpod_pod_idle_seconds < pc_manual_idle_seconds() { keys.runpod_pod_idle_seconds } else { pc_manual_idle_seconds() }
+        } else {
+            keys.runpod_pod_idle_seconds
+        }
+        let idle_ns = eff_idle_s * PC_SEC_NS
         if now_wall - last_act >= idle_ns {
-            if pc.owned_by_flick != 1 {
+            if pc.owned_by_flick != 1 || pc.mode == "manual" {
                 let (sst, stxt) = pc_post_pod_action(pc.pod_id, "stop") catch { _ => (0u16, "") }
                 if (sst >= 200u16 && sst < 300u16) || sst == 409u16 {
-                    pc_clear_remote_stop_at(pc.pod_id)?
+                    if pc.mode != "manual" { pc_clear_remote_stop_at(pc.pod_id)? }
                     let next_poll = now_wall + 15 * PC_SEC_NS
                     let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', detail = 'Stopped pod compute (pod kept)', last_activity_ns = ${now_wall}, next_poll_ns = ${next_poll}, prewarm_until_ns = 0, pin_until_ns = 0, stop_at_iso = '', updated_ns = ${now_wall} WHERE id = 'default'")?
                 } else if sst == 404u16 {
@@ -1866,8 +1969,20 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
             pc_clear_deleted_pod(now_wall)?
             return
         }
+        if pc.mode == "manual" && get_kv("pod_explicit_terminate_${pc.pod_id}")? != "1" {
+            let (sst, _) = pc_post_pod_action(pc.pod_id, "stop") catch { _ => (0u16, "") }
+            if (sst >= 200u16 && sst < 300u16) || sst == 409u16 {
+                let next_p = now_wall + 15 * PC_SEC_NS
+                let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', detail = 'Stopped pod compute (pod kept)', stop_at_iso = '', pin_until_ns = 0, prewarm_until_ns = 0, next_poll_ns = ${next_p} WHERE id = 'default'")?
+            } else {
+                let next_p = now_wall + 30 * PC_SEC_NS
+                let _ = q_exec(sql"UPDATE pod_cloud SET next_poll_ns = ${next_p} WHERE id = 'default'")?
+            }
+            return
+        }
         let confirmed = pc_throttled_delete_confirm(pc.pod_id, now_wall) catch { _ => false }
         if confirmed {
+            pc_del_kv("pod_explicit_terminate_${pc.pod_id}")?
             pc_clear_deleted_pod(now_wall)?
         } else {
             let next_p = now_wall + 15 * PC_SEC_NS
@@ -1887,7 +2002,7 @@ priv fn pc_advance_inner() -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.
             let _ = q_exec(sql"UPDATE pod_cloud SET error = '', error_pod_delete_at_ns = 0, nodes_verified = 0, status = CASE WHEN mode = 'manual' THEN 'idle' WHEN pod_id != '' THEN 'booting' ELSE 'volume' END, next_poll_ns = 0, next_reconcile_ns = 0, detail = 'Retrying after error', updated_ns = ${now_wall} WHERE id = 'default'")?
             return
         }
-        if pc.error_pod_delete_at_ns > 0 && now_wall >= pc.error_pod_delete_at_ns && !pc.pod_id.is_empty() {
+        if pc.mode != "manual" && pc.error_pod_delete_at_ns > 0 && now_wall >= pc.error_pod_delete_at_ns && !pc.pod_id.is_empty() {
             let _ = q_exec(sql"UPDATE pod_cloud SET status = 'deleting', error_pod_delete_at_ns = 0, next_poll_ns = 0, updated_ns = ${now_wall} WHERE id = 'default'")?
         }
         return
@@ -2395,8 +2510,68 @@ priv fn pc_queue_empty(gate_url: str, token: str) -> bool needs { http.Client } 
     pc_queue_len_field(txt, "queue_running") == 0 && pc_queue_len_field(txt, "queue_pending") == 0
 }
 
+@derive(std.Json)
+priv struct H3EditPromptTexts {
+    pub system_template: str = "",
+    pub json_instruction: str = "",
+}
+
+priv fn pc_load_h3_edit_prompts() -> H3EditPromptTexts needs { std.sys.Fs } {
+    for path in ["server/h3_edit_prompts.json", "h3_edit_prompts.json"] {
+        if std.sys.Fs.exists(path) ?? false {
+            let txt = std.sys.Fs.read_text(path) catch { _ => "" }
+            if !txt.is_empty() {
+                let parsed = jdec<H3EditPromptTexts>(txt) catch { _ => H3EditPromptTexts {} }
+                if !parsed.system_template.is_empty() { return parsed }
+            }
+        }
+    }
+    H3EditPromptTexts { system_template: "{input text}", json_instruction: "" }
+}
+
+priv fn pc_h3_ov_f64(c: std.json.Cursor, key: str, def: f64) -> f64 {
+    match (c.get_field(key) catch { _ => .None }) {
+        .Some(fc) => {
+            let k = fc.kind() catch { _ => .Null }
+            if k == .Number { return fc.as_f64() catch { _ => def } }
+            if k == .Str {
+                let s = fc.as_str() catch { _ => "" }
+                if s.trim().is_empty() { return def }
+                return std.num.parse_f64(s.trim()) ?? def
+            }
+            def
+        },
+        .None => def,
+    }
+}
+
+priv fn pc_h3_edit_opts(p: StageItemIn, seed: i64) -> H3PodEditParams {
+    let raw = p.param_overrides_json.trim()
+    let pbuf = std.bytes.of_str(if raw.is_empty() { "{}" } else { raw })
+    let root = std.json.Cursor.new(pbuf.view_of())
+    let st0 = if p.steps > 0 { p.steps } else { root.i64_or("steps", 6) catch { _ => 6 } }
+    let cfg0 = pc_h3_ov_f64(root, "cfg", 1.0)
+    let mp0 = pc_h3_ov_f64(root, "megapixels", 4.0)
+    let expand_b = root.bool_or("expand_prompt", true) catch { _ => true }
+    let sm = root.str_or("size_mode", "follow_reference") catch { _ => "follow_reference" }
+    H3PodEditParams {
+        prompt: "",
+        width: 2048,
+        height: 2048,
+        seed: seed,
+        steps: core.clamp_i64(st0, 1, 32),
+        cfg: if cfg0 < 0.5 { 1.0 } else if cfg0 > 20.0 { 20.0 } else { cfg0 },
+        expand_prompt: expand_b,
+        megapixels: if mp0 < 1.0 { 4.0 } else if mp0 > 16.0 { 16.0 } else { mp0 },
+        follow_ref_size: sm != "custom",
+        sys_template: "",
+        sys_instr: "",
+        trigger_suffix: "",
+    }
+}
+
 priv fn pc_job_family(m: str) -> str {
-    if m == "h3-pod-image" { return "h3_image" }
+    if m == "h3-pod-image" || m == "h3-pod-image-edit" { return "h3_image" }
     if m == "ltx-pod-video" { return "ltx25" }
     if m == "h3-pod-ref-video" { return "h3_ref2va" }
     if m == "h3-pod-video" || m == "h3-pod-video-fast" { return "h3_fl2va" }
@@ -2405,7 +2580,7 @@ priv fn pc_job_family(m: str) -> str {
 }
 
 priv fn pc_expected_lora_family(m: str) -> str {
-    if m == "h3-pod-image" { return "h3image" }
+    if m == "h3-pod-image" || m == "h3-pod-image-edit" { return "h3image" }
     if m == "ltx-pod-video" { return "ltx" }
     "h3"
 }
@@ -2499,6 +2674,8 @@ priv struct PcvWfPrepareState {
     pub percent: i64 = 0,
     pub detail: str = "",
     pub error: str = "",
+    pub bytes_done: i64 = 0,
+    pub bytes_total: i64 = 0,
 }
 
 priv struct PcvWfPlan {
@@ -2827,6 +3004,7 @@ priv fn pcv_podwf_prepare_ready(g: GenRow, w: PodWorkflowRow, plan: PcvWfPlan, g
         if st_name == "running" || st_name == "installing" || st_name == "downloading" || st_name == "restarting_comfy" || st_name == "restarting" {
             if cur_mark != run_mark { put_kv(mark_key, run_mark)? }
             let prog = core.clamp_i64(5 + core.clamp_i64(ps.percent, 0, 100) * 35 / 100, 5, 40)
+            put_kv("wf_live_prep_json", jenc(PcWfLivePrep { state: "preparing", percent: ps.percent, detail: ps.detail.clone(), bytes_done: ps.bytes_done, bytes_total: ps.bytes_total, updated_ns: now_ns() }))?
             pc_set_progress_if_changed(g.id, g.progress, prog)?
             let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${std.time.wall_ns()} WHERE id = 'default'")?
             return false
@@ -2859,6 +3037,7 @@ priv fn pcv_podwf_prepare_ready(g: GenRow, w: PodWorkflowRow, plan: PcvWfPlan, g
                 },
             }
             put_kv(mark_key, done_mark)?
+            put_kv("wf_live_prep_json", "")?
             return pcv_podwf_health_ready(g, gate, token)?
         }
     }
@@ -2887,7 +3066,28 @@ priv fn pcv_podwf_prepare_ready(g: GenRow, w: PodWorkflowRow, plan: PcvWfPlan, g
 }
 
 
+@derive(std.Json)
+priv struct PcWfLivePrep {
+    pub state: str = "",
+    pub percent: i64 = 0,
+    pub detail: str = "",
+    pub bytes_done: i64 = 0,
+    pub bytes_total: i64 = 0,
+    pub updated_ns: i64 = 0,
+}
+
 priv fn pwf_shared_preflight_step(w: PodWorkflowRow) -> WfPreflightOut needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    let pf = pwf_shared_preflight_inner(w)?
+    if pf.state == "preparing" {
+        put_kv("wf_live_prep_json", jenc(PcWfLivePrep { state: pf.state.clone(), percent: pf.percent, detail: pf.detail.clone(), bytes_done: pf.bytes_done, bytes_total: pf.bytes_total, updated_ns: now_ns() }))?
+        let _ = q_exec(sql"UPDATE pod_cloud SET last_activity_ns = ${std.time.wall_ns()} WHERE id = 'default'")?
+    } else {
+        put_kv("wf_live_prep_json", "")?
+    }
+    pf
+}
+
+priv fn pwf_shared_preflight_inner(w: PodWorkflowRow) -> WfPreflightOut needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
     let pc = get_pod_cloud_row()?
     if pc.status != "ready" || pc.gate_url.is_empty() {
         return WfPreflightOut {
@@ -2971,7 +3171,7 @@ priv fn pwf_shared_preflight_step(w: PodWorkflowRow) -> WfPreflightOut needs { s
             if cur_mark != run_mark { put_kv(mark_key, run_mark)? }
             let gpct = core.clamp_i64(ps.percent, 0, 100)
             let detail = if !ps.detail.is_empty() { ps.detail.clone() } else if !ps.stage.is_empty() { "Preparing workflow: ${ps.stage}" } else { "Preparing workflow node packs and model weights" }
-            return WfPreflightOut { state: "preparing", percent: gpct, detail, unresolved_models: [], ready: false }
+            return WfPreflightOut { state: "preparing", percent: gpct, detail, unresolved_models: [], ready: false, bytes_done: ps.bytes_done, bytes_total: ps.bytes_total }
         }
         if st_name == "manual_restart_required" && cur_mark == run_mark {
             pc_del_kv(mark_key)?
@@ -3024,7 +3224,154 @@ priv fn pwf_shared_preflight_step(w: PodWorkflowRow) -> WfPreflightOut needs { s
     let ps = jdec<PcvWfPrepareState>(ptxt) catch { _ => PcvWfPrepareState {} }
     let ppct = core.clamp_i64(ps.percent, 0, 99)
     let pdetail = if !ps.detail.is_empty() { ps.detail.clone() } else { "Preparing workflow node packs and model weights on pod" }
-    WfPreflightOut { state: "preparing", percent: ppct, detail: pdetail, unresolved_models: [], ready: false }
+    WfPreflightOut { state: "preparing", percent: ppct, detail: pdetail, unresolved_models: [], ready: false, bytes_done: ps.bytes_done, bytes_total: ps.bytes_total }
+}
+
+priv fn pc_ensure_volume_in_dc(want_dc: str, min_gb: i64) -> (PodVolumeRow, bool) needs { sql.Db, std.sys.Clock, http.Client } fails { ApiError } {
+    ensure_pod_volume_row()?
+    let keys = load_gen_keys()?
+    let dcs: Vec<DataCenterInfo> = try { pc_list_datacenters()? } catch { _ => Vec.new() }
+    let vols = pc_all_volumes_live()?
+    let cur = get_pod_volume_row()?
+    for v in vols {
+        if !cur.volume_id.is_empty() && v.id == cur.volume_id && (want_dc.is_empty() || v.dataCenter == want_dc) {
+            pc_save_volume_nv(v.clone(), dcs.view_of())?
+            return (get_pod_volume_row()?, false)
+        }
+    }
+    for v in vols {
+        if v.name == "flick-models" && !v.id.is_empty() && (want_dc.is_empty() || v.dataCenter == want_dc) {
+            pc_save_volume_nv(v.clone(), dcs.view_of())?
+            return (get_pod_volume_row()?, false)
+        }
+    }
+    let dc_pick = if !want_dc.is_empty() {
+        (want_dc.clone(), true)
+    } else if !cur.data_center.is_empty() {
+        (cur.data_center.clone(), true)
+    } else {
+        let gpus: Vec<PodGpuInfo> = try { pc_list_gpus()? } catch { _ => Vec.new() }
+        pc_pick_volume_dc(dcs.view_of(), keys.clone(), gpus.view_of(), "")
+    }
+    let mut_std_ok = dc_pick.1
+    for dc in dcs {
+        if dc.id == dc_pick.0 { mut_std_ok = dc.networkVolumeTypes.contains("STANDARD") }
+    }
+    let base_sz = if keys.runpod_pod_volume_gb > min_gb { keys.runpod_pod_volume_gb } else { min_gb }
+    let size_gb = core.clamp_i64(base_sz, 50, 4096)
+    let (_st, nv) = pc_create_volume_req("flick-models", size_gb, dc_pick.0, mut_std_ok)?
+    if nv.id.is_empty() { fail api_err(502, "volume_create_no_id", "RunPod volume create did not return an id") }
+    pc_save_volume_nv(nv, dcs.view_of())?
+    put_kv("pod_preferred_dc", "")?
+    (get_pod_volume_row()?, true)
+}
+
+priv fn wf_setup_out_from_pf(state: str, detail: str, pct: i64, ready: bool, pc: PodCloudRow, p: RunPodPod, vol: PodVolumeRow, v_created: bool, mp: str, unresolved: Vec<str>, bd: i64, bt: i64) -> WfSetupOut {
+    WfSetupOut {
+        state: state.clone(),
+        percent: pct,
+        detail: detail.clone(),
+        ready: ready,
+        pod_status: pc.status.clone(),
+        pod_id: pc.pod_id.clone(),
+        volume_id: vol.volume_id.clone(),
+        volume_created: v_created,
+        volume_data_center: vol.data_center.clone(),
+        pod_data_center: pc_os(p.dataCenterId),
+        mount_path: mp.clone(),
+        pod_name: p.name.clone(),
+        unresolved_models: unresolved.clone(),
+        bytes_done: bd,
+        bytes_total: bt,
+    }
+}
+priv fn wf_workflow_setup_step(w: PodWorkflowRow, b: WfSetupBody) -> WfSetupOut needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    pc_check_pod_model_gates("podwf_${w.id}")?
+    let pc0 = get_pod_cloud_row()?
+    if pc0.pod_id.is_empty() {
+        return WfSetupOut { state: "no_pod_selected", detail: "Select a pod in Pod Studio first — Flick never auto-creates a pod for manual workflows", pod_status: pc0.status }
+    }
+    let (pst, p) = pc_get_pod_rest(pc0.pod_id)?
+    if pst == 404u16 || pst == 410u16 {
+        return WfSetupOut { state: "no_pod_selected", detail: "The selected pod no longer exists on RunPod — select another pod", pod_status: pc0.status, pod_id: pc0.pod_id }
+    }
+    if pst != 200u16 {
+        return WfSetupOut { state: "error", detail: "Could not read selected pod from RunPod (HTTP ${pst})", pod_status: pc0.status, pod_id: pc0.pod_id }
+    }
+    let pod_dc = pc_os(p.dataCenterId)
+    let (vol, v_created) = pc_ensure_volume_in_dc(pod_dc, 120)?
+    let vol0_msg = if v_created { "Created network volume ${vol.volume_name} (${vol.size_gb} GB) in ${vol.data_center}" } else { "Using network volume ${vol.volume_name} (${vol.size_gb} GB)" }
+    let mounted_path = pc_vol_mount_path(p, vol.volume_id)
+    let has_port = p.ports.contains("8189/http")
+    let mp_req = if !mounted_path.is_empty() { mounted_path.clone() } else { pc_default_mount_path(p, vol, pc0, "") }
+    if mounted_path.is_empty() || !has_port {
+        if !b.confirm_mount || b.confirm_pod_name != p.name {
+            let cdetail = "${vol0_msg} — setup needs volume attached at ${mp_req} and port 8189/http on pod '${p.name}' (${p.id}). RunPod updates mounts/ports by resetting the container — files outside network volumes are erased, models on the volume stay safe."
+            return wf_setup_out_from_pf("need_mount_confirm", cdetail, 5, false, pc0, p, vol, v_created, mp_req, [], 0, 0)
+        }
+        let (net_list, eff_mp) = pc_network_mounts_with_flick(p, vol.volume_id, mp_req)
+        let body_json = if mounted_path.is_empty() {
+            jenc(PcPatchMountsPorts { mounts: PcPatchMounts { network: net_list }, ports: pc_pod_ports_with_8189(p) })
+        } else {
+            jenc(PcPortsOnly { ports: pc_pod_ports_with_8189(p) })
+        }
+        let (pst2, ptxt2) = pc_patch_pod_raw(p.id, body_json)?
+        if pst2 < 200 || pst2 >= 300 {
+            return wf_setup_out_from_pf("error", "RunPod rejected volume/port update: ${pc_err_detail(ptxt2, "HTTP error")}", 0, false, pc0, p, vol, v_created, eff_mp, [], 0, 0)
+        }
+        put_kv("pod_manual_start_ok", pc0.pod_id)?
+        let gurl2 = if pc0.gate_url.is_empty() { pc_pod_gate_url(p.id) } else { pc0.gate_url.clone() }
+        let now2 = std.time.wall_ns()
+        let _ = q_exec(sql"UPDATE pod_cloud SET volume_mount_path = ${eff_mp}, gate_url = ${gurl2}, status = 'booting', stage = 'booting', detail = 'Volume/port update applied — restarting container to mount volume', nodes_verified = 0, next_poll_ns = ${now2}, next_reconcile_ns = ${now2}, updated_ns = ${now2} WHERE id = 'default'")?
+        if p.status == "EXITED" {
+            let (sbody, _) = pc_manual_start_action_body(now2, 0)
+            let _ = (try { pc_rp_call(.Post, "/pods/${p.id}/action", sbody, 30_000)? } catch { _ => (0u16, "") })
+        }
+        return wf_setup_out_from_pf("volume_mounting", "Attaching volume in ${vol.data_center} — pod restarting so /workspace mount and port 8189 load", 10, false, pc0, p, vol, v_created, eff_mp, [], 0, 0)
+    }
+    let pc = get_pod_cloud_row()?
+    if mounted_path != pc.volume_mount_path && !mounted_path.is_empty() {
+        let _ = q_exec(sql"UPDATE pod_cloud SET volume_mount_path = ${mounted_path} WHERE id = 'default'")?
+    }
+    if p.status != "RUNNING" {
+        if p.status == "EXITED" {
+            return wf_setup_out_from_pf("pod_stopped", "Selected pod is stopped — click Start pod to run helper setup and downloads (auto-stops after 10 min idle)", 5, false, pc, p, vol, v_created, mounted_path, [], 0, 0)
+        }
+        return wf_setup_out_from_pf("volume_mounting", "Pod is starting (${p.status}) — waiting for runtime", 10, false, pc, p, vol, v_created, mounted_path, [], 0, 0)
+    }
+    let pc2 = get_pod_cloud_row()?
+    if pc2.status != "ready" {
+        let gurl = if pc2.gate_url.is_empty() { pc_pod_gate_url(pc2.pod_id) } else { pc2.gate_url.clone() }
+        let (hst, htxt) = pc_gate_json(.Get, gurl, "/flk/health", "", "", true, 8_000) catch { _ => (0u16, "") }
+        if hst >= 200u16 && hst < 300u16 {
+            let h = jdec<PcHealth>(htxt) catch { _ => PcHealth {} }
+            if h.stage == "ready" && pc_verify_nodes(gurl, pc2.pod_token) {
+                let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', stage = 'ready', detail = 'Ready', percent = 100, nodes_verified = 1, gate_url = ${gurl}, last_activity_ns = ${std.time.wall_ns()}, next_lease_extend_ns = ${std.time.wall_ns()}, prewarm_until_ns = 0 WHERE id = 'default'")?
+            }
+        }
+        let pc3 = get_pod_cloud_row()?
+        if pc3.status != "ready" {
+            if get_kv("pod_adopt_auto")? != "1" {
+                pc_schedule_sidecar_launch_step()?
+                return wf_setup_out_from_pf("helper_setup", "Installing / launching Flick helper on pod — uploading helper bundle", 15, false, pc3, p, vol, v_created, mounted_path, [], 0, 0)
+            }
+            let hpct = 15 + core.clamp_i64(pc3.percent, 0, 100) * 35 / 100
+            let hdet = if pc3.detail.is_empty() { "Setting up Flick helper on pod…" } else { pc3.detail.clone() }
+            return wf_setup_out_from_pf("helper_setup", hdet, hpct, false, pc3, p, vol, v_created, mounted_path, [], 0, 0)
+        }
+    }
+    let pc4 = get_pod_cloud_row()?
+    let pf = pwf_shared_preflight_step(w)?
+    if pf.state == "ready" {
+        return wf_setup_out_from_pf("ready", pf.detail.clone(), 100, true, pc4, p, vol, v_created, mounted_path, [], pf.bytes_done, pf.bytes_total)
+    }
+    if pf.state == "preparing" {
+        return wf_setup_out_from_pf("preparing", pf.detail.clone(), pf.percent, false, pc4, p, vol, v_created, mounted_path, [], pf.bytes_done, pf.bytes_total)
+    }
+    if pf.state == "pod_not_ready" {
+        return wf_setup_out_from_pf("helper_setup", pf.detail.clone(), 10, false, pc4, p, vol, v_created, mounted_path, [], 0, 0)
+    }
+    return wf_setup_out_from_pf("error", pf.detail.clone(), pf.percent, false, pc4, p, vol, v_created, mounted_path, pf.unresolved_models.clone(), pf.bytes_done, pf.bytes_total)
 }
 
 priv fn pcv_check_podwf_no_loras(p: StageItemIn) -> () fails { ApiError } {
@@ -3685,6 +4032,29 @@ priv fn pc_pod_wait_submit(g: GenRow, p: StageItemIn, m: str) -> () needs { sql.
         let wh = pcv_h3_image_dims(g, p)?
         let graph = build_h3_pod_image_graph(prompt_final, wh.0, wh.1, seed, ref_names.view_of(), plor.view_of())
         PcvBuiltGraph { graph, prompt_final, length: 0, steps: 6, tier: "image", action: "image", manifest: Vec.new() }
+    } else if m == "h3-pod-image-edit" {
+        let refs = resolve_refs_for_gen(g)?
+        let ref_names: Vec<str> = Vec.new()
+        for r in refs {
+            if ref_names.len() >= 16 { break }
+            if pcv_is_audio_name(r.path) || !(std.sys.Fs.exists(r.path) ?? false) { continue }
+            let tag = "podedit_${g.id}_${ref_names.len()}"
+            ref_names.push(pc_upload_gate_image_px(gate, pc.pod_token, r.path, tag, 2048)?)
+        }
+        let raw_p0 = g.prompt.trim()
+        let clean_p = if !raw_p0.is_empty() { raw_p0.clone() } else { "Refine the reference image naturally while keeping identity and composition." }
+        let texts = pc_load_h3_edit_prompts()
+        let wh = pcv_h3_image_dims(g, p)?
+        let hp = pc_h3_edit_opts(p, seed)
+        hp.prompt = clean_p.clone()
+        hp.width = wh.0
+        hp.height = wh.1
+        hp.sys_template = texts.system_template.clone()
+        hp.sys_instr = texts.json_instruction.clone()
+        hp.trigger_suffix = append_lora_triggers("", loras.view_of())
+        let steps_rec = hp.steps
+        let graph = build_h3_pod_image_edit_graph(hp, ref_names.view_of(), plor.view_of())
+        PcvBuiltGraph { graph, prompt_final: clean_p, length: 0, steps: steps_rec, tier: "image", action: "image", manifest: Vec.new() }
     } else if m == "h3-pod-still" {
         let prompt_final = append_lora_triggers(g.prompt, loras.view_of())
         let aspect = pcv_aspect_for(g, p)?
@@ -4440,7 +4810,7 @@ pub fn step_runpod_pod_gen(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.s
 
 priv fn step_runpod_pod_gen_inner(g: GenRow) -> () needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
     let m = g.model.clone()
-    let is_builtin = m == "h3-pod-video" || m == "h3-pod-video-fast" || m == "h3-pod-ref-video" || m == "h3-pod-still" || m == "h3-pod-image" || m == "ltx-pod-video"
+    let is_builtin = m == "h3-pod-video" || m == "h3-pod-video-fast" || m == "h3-pod-ref-video" || m == "h3-pod-still" || m == "h3-pod-image" || m == "h3-pod-image-edit" || m == "ltx-pod-video"
     if !is_builtin {
         if !m.starts_with("podwf_") {
             fail api_err(400, "unknown_pod_model", "Unknown runpod_pod model '${m}'")
@@ -4509,6 +4879,12 @@ priv struct PcExecEnv {
     pub volume_mount: str = "/workspace",
     @std.Json(rename: "FLK_GATE_PORT")
     pub flk_gate_port: str = "8189",
+    @std.Json(rename: "FLK_IDLE_SECONDS", omit_empty: true)
+    pub flk_idle_seconds: str = "",
+    @std.Json(rename: "FLK_IDLE_WATCHDOG", omit_empty: true)
+    pub flk_idle_watchdog: str = "",
+    @std.Json(rename: "RUNPOD_API_KEY", omit_empty: true)
+    pub runpod_api_key: str = "",
 }
 
 @derive(std.Json)
@@ -4622,14 +4998,27 @@ priv fn pc_adopt_progress_step(pc: PodCloudRow, from_auto: bool, now_wall: i64) 
     }
 
     if eff_step == total_chunks + 2 {
-        let env = PcExecEnv { flk_token: token, volume_mount: if pc.volume_mount_path.is_empty() { "/workspace" } else { pc.volume_mount_path.clone() }, flk_gate_port: "8189" }
-        let cmd: Vec<str> = ["sh", "-c", "cd /opt/flick && nohup setsid python3 /opt/flick/sidecar_start.py >/tmp/flk-sidecar.log 2>&1 </dev/null & echo started"].to_vec()
+        let keys_e = load_gen_keys()?
+        let env = PcExecEnv {
+            flk_token: token,
+            volume_mount: if pc.volume_mount_path.is_empty() { "/workspace" } else { pc.volume_mount_path.clone() },
+            flk_gate_port: "8189",
+            flk_idle_seconds: "${pc_manual_idle_seconds()}",
+            flk_idle_watchdog: "1",
+            runpod_api_key: keys_e.runpod_key,
+        }
+        let cmd: Vec<str> = ["sh", "-c", "if [ ! -f /opt/flick/sidecar_start.py ]; then echo missing_bundle; exit 3; fi; cd /opt/flick && nohup setsid python3 /opt/flick/sidecar_start.py >/tmp/flk-sidecar.log 2>&1 </dev/null & echo started"].to_vec()
         let (st, r) = pc_pod_exec(pc.pod_id, cmd, .Some(env), 20)?
         if pc_exec_success(st, r) {
             put_kv("pod_adopt_step_idx", "${eff_step + 1}")?
             put_kv("pod_adopt_exec_fails", "0")?
+            put_kv("pod_adopt_launch_fallback", "0")?
+            put_kv("pod_launched_blen_${pc.pod_id}", "${blen}")?
             put_kv("pod_adopt_wait_start_ns", "${now_wall}")?
             let _ = q_exec(sql"UPDATE pod_cloud SET detail = 'Sidecar gate launched — waiting for port 8189 health', next_poll_ns = ${now_wall + 5 * PC_SEC_NS} WHERE id = 'default'")?
+        } else if get_kv("pod_adopt_launch_fallback")? != "1" {
+            put_kv("pod_adopt_launch_fallback", "1")?
+            pc_schedule_sidecar_full_upload()?
         } else {
             pc_adopt_fail_note(pc.pod_id, st, r.stderr, from_auto, now_wall)?
         }
@@ -4779,6 +5168,12 @@ priv struct PcOverviewResp {
     pub has_balance_scope: bool,
     pub volume_s3_supported: bool,
     pub auto_terminate_warning: str = "",
+    pub manual_idle_seconds: i64 = 600,
+    pub wf_prep_active: bool = false,
+    pub wf_prep_percent: i64 = 0,
+    pub wf_prep_detail: str = "",
+    pub wf_prep_bytes_done: i64 = 0,
+    pub wf_prep_bytes_total: i64 = 0,
 }
 
 priv fn pc_pod_list_cache_only() -> Vec<RunPodPod> needs { sql.Db } fails { ApiError } {
@@ -4811,7 +5206,14 @@ priv fn pc_overview() -> PcOverviewResp needs { sql.Db, std.sys.Clock, http.Clie
     let fx = get_fx_inr_milli()?
     let fx_t = fx_source_time()?
     let ltx_ok = !get_kv("ltx_hf_license_confirmed")?.is_empty()
-    let warn = if pc.mode == "manual" && pc.status == "ready" && pc.owned_by_flick == 0 && pc.auto_terminate == 0 && pc.allow_auto_terminate == 0 { "Manual pod — auto-stop OFF (Flick keeps pod running until you stop or unassign it)" } else if pc.mode == "manual" && pc.owned_by_flick == 0 { "Manual pod — idle timeout stops compute only (pod kept)" } else { "" }
+    let warn = if pc.mode == "manual" { "Manual pod — stops compute after 10 min idle (pod & volume kept; works even if Flick is closed)" } else { "" }
+    let lp_raw = get_kv("wf_live_prep_json")?
+    let lp = jdec<PcWfLivePrep>(lp_raw) catch { _ => PcWfLivePrep {} }
+    let lp_active = lp.state == "preparing" && lp.updated_ns > 0 && now_ns() - lp.updated_ns < 90 * 1000000000
+    let lp_pct = lp.percent
+    let lp_det = lp.detail.clone()
+    let lp_bd = lp.bytes_done
+    let lp_bt = lp.bytes_total
     PcOverviewResp {
         pod_volume: vol,
         pod_cloud: pc_out,
@@ -4835,6 +5237,12 @@ priv fn pc_overview() -> PcOverviewResp needs { sql.Db, std.sys.Clock, http.Clie
         has_balance_scope: has_bal,
         volume_s3_supported: s3_is_supported_dc(vol.data_center),
         auto_terminate_warning: warn,
+        manual_idle_seconds: pc_manual_idle_seconds(),
+        wf_prep_active: lp_active,
+        wf_prep_percent: lp_pct,
+        wf_prep_detail: lp_det,
+        wf_prep_bytes_done: lp_bd,
+        wf_prep_bytes_total: lp_bt,
     }
 }
 
@@ -5266,19 +5674,16 @@ priv fn pc_select_api(b: PcSelectBody) -> PodCloudRow needs { sql.Db, std.sys.Cl
         fail api_err(400, "invalid_mount_path", "Volume mount path must be an absolute path without '..'")
     }
 
-    if !vol.volume_id.is_empty() {
-        if !pdc.is_empty() && pdc != vol.data_center {
-            fail api_err(400, "pod_wrong_dc", "Pod is in data center ${pdc} but shared network volume is in ${vol.data_center} — choose a pod in ${vol.data_center}")
-        }
-    } else if !pdc.is_empty() {
+    if vol.volume_id.is_empty() && !pdc.is_empty() {
         put_kv("pod_preferred_dc", pdc)?
     }
+    let cross_dc = !vol.volume_id.is_empty() && !pdc.is_empty() && vol.data_center != pdc
 
     let same_pod = !pc.pod_id.is_empty() && pc.pod_id == b.pod_id
-    let vol_mounted = !vol.volume_id.is_empty() && !pc_vol_mount_path(p, vol.volume_id).is_empty()
+    let vol_mounted = !vol.volume_id.is_empty() && !cross_dc && !pc_vol_mount_path(p, vol.volume_id).is_empty()
     let has_port = p.ports.contains("8189/http")
-    let mut_detail = "Selected manual pod — checking gate health on port 8189"
-    if !same_pod && ((!vol_mounted && !vol.volume_id.is_empty()) || !has_port) {
+    let mut_detail = if cross_dc { "Selected manual pod in ${pdc} — workflow setup will attach a volume in this data center" } else { "Selected manual pod — checking gate health on port 8189" }
+    if !same_pod && !cross_dc && ((!vol_mounted && !vol.volume_id.is_empty()) || !has_port) {
         if b.confirm_reset_name.is_empty() || b.confirm_reset_name != p.name {
             fail api_err(409, "reset_confirmation_required", "Mounting the shared volume or adding port 8189/http requires PATCHing pod '${p.name}' (${p.id}), which resets its container and erases non-volume container disk data. Mount path: ${mount_path}. Gate port 8189/http added: ${!has_port}. Confirm by re-submitting with confirm_reset_name = '${p.name}'.")
         }
@@ -5296,7 +5701,7 @@ priv fn pc_select_api(b: PcSelectBody) -> PodCloudRow needs { sql.Db, std.sys.Cl
         if pst < 200 || pst >= 300 {
             fail api_err(if pst == 400 || pst == 422 { pst } else { 502 }, "pod_mount_patch_failed", "RunPod rejected mount/port update: ${pc_err_detail(ptxt, "HTTP error")}")
         }
-        mut_detail = "Pod updated and restarting with volume/port 8189 — after restart run Set up Flick helper if gate is not running"
+        mut_detail = "Pod updated and restarting with volume/port 8189 — Flick helper starts automatically once pod is running"
     }
 
     let owned = (pc_is_flick_owned_id(p.id)?) || (pc.pod_id == p.id && pc.owned_by_flick == 1)
@@ -5347,12 +5752,14 @@ priv struct PcCreateInBody {
 priv struct PcWakeInBody {
     pub gpu_id: str = "",
     pub allow_manual_start: bool = false,
+    pub pod_id: str = "",
 }
 
 @derive(std.Json)
 priv struct PcShutdownInBody {
     pub force: bool = false,
     pub action: str = "terminate",
+    pub pod_id: str = "",
 }
 
 @derive(std.Json)
@@ -5441,6 +5848,12 @@ priv fn pc_wake_api(b: PcWakeInBody) -> PodCloudRow needs { sql.Db, std.sys.Cloc
     if !b.gpu_id.trim().is_empty() {
         let _ = update_settings_patch(SettingsPatchBody { runpod_pod_gpu: b.gpu_id.trim().clone() })?
     }
+    if !b.pod_id.trim().is_empty() {
+        let cur0 = get_pod_cloud_row()?
+        if b.pod_id.trim() != cur0.pod_id {
+            let _ = pc_select_api(PcSelectBody { pod_id: b.pod_id.trim().clone() })?
+        }
+    }
     let pc = get_pod_cloud_row()?
     let now = std.time.wall_ns()
     put_kv("pod_wake_request_ns", "${now}")?
@@ -5451,24 +5864,23 @@ priv fn pc_wake_api(b: PcWakeInBody) -> PodCloudRow needs { sql.Db, std.sys.Cloc
     if pc.mode == "manual" && !pc.pod_id.is_empty() {
         if b.allow_manual_start {
             put_kv("pod_manual_start_ok", pc.pod_id)?
-            let keys_w = load_gen_keys()?
-            let horizon_s = pc_lease_horizon_s(keys_w)
-            let (body, stop_iso) = pc_start_action_body(pc.owned_by_flick, pc.allow_auto_terminate, pc.auto_terminate, now, horizon_s)
+            put_kv("pod_relaunch_cnt_${pc.pod_id}", "0")?
+            put_kv("pod_relaunch_last_try_ns", "0")?
+            let (body, stop_iso) = pc_manual_start_action_body(now, pc.pin_until_ns)
             let (st, txt) = pc_rp_call(.Post, "/pods/${pc.pod_id}/action", body, 30_000)?
             if (st >= 200u16 && st < 300u16) || st == 409u16 {
-                if stop_iso.is_empty() { pc_clear_remote_stop_at(pc.pod_id)? }
-                let next_l = now + pc_lease_refresh_ok_s(horizon_s) * PC_SEC_NS
-                let det = if st == 409u16 { "Pod already starting — monitoring gate" } else { "Start action accepted by RunPod — booting" }
-                let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', prewarm_until_ns = ${now + 15 * 60 * PC_SEC_NS}, error = '', error_pod_delete_at_ns = 0, detail = ${det}, stop_at_iso = ${stop_iso}, next_poll_ns = 0, next_lease_extend_ns = ${next_l}, updated_ns = ${now} WHERE id = 'default'")?
+                let patched = pc_patch_pod_stop_at(pc.pod_id, stop_iso) catch { _ => false }
+                let next_l = now + (if patched { 120 } else { 30 }) * PC_SEC_NS
+                let det = if st == 409u16 { "Pod already starting — 10-min auto-stop lease active" } else { "Start accepted by RunPod — auto-stops compute after 10 min idle" }
+                let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', prewarm_until_ns = 0, run_started_ns = ${now}, last_activity_ns = ${now}, error = '', error_pod_delete_at_ns = 0, detail = ${det}, stop_at_iso = ${stop_iso}, next_poll_ns = 0, next_lease_extend_ns = ${next_l}, updated_ns = ${now} WHERE id = 'default'")?
             } else {
                 fail api_err(502, "pod_start_failed", "RunPod could not start manual pod: ${pc_err_detail(txt, "HTTP error")}")
             }
         } else {
-            let _ = q_exec(sql"UPDATE pod_cloud SET prewarm_until_ns = ${now + 15 * 60 * PC_SEC_NS}, error = '', error_pod_delete_at_ns = 0, detail = 'Wake requested — manual pod starts only when start permission is confirmed' WHERE id = 'default'")?
+            let _ = q_exec(sql"UPDATE pod_cloud SET error = '', error_pod_delete_at_ns = 0, detail = 'Wake requested — manual pod starts only when Start is confirmed', updated_ns = ${now} WHERE id = 'default'")?
         }
         return get_pod_cloud_row()?
     }
-
     let _ = q_exec(sql"UPDATE pod_cloud SET prewarm_until_ns = ${now + 15 * 60 * PC_SEC_NS}, error = '', error_pod_delete_at_ns = 0, detail = 'Wake / pre-warm requested', updated_ns = ${now} WHERE id = 'default'")?
     if pc.status == "error" {
         let _ = q_exec(sql"UPDATE pod_cloud SET status = 'volume', next_poll_ns = 0 WHERE id = 'default'")?
@@ -5483,24 +5895,38 @@ priv fn pc_shutdown_api(b: PcShutdownInBody) -> PodCloudRow needs { sql.Db, std.
     if action != "terminate" && action != "stop" && action != "restart" {
         fail api_err(400, "bad_pod_action", "Pod action must be terminate, stop or restart (got '${b.action}')")
     }
-    let prompts_running = pc_has_running_prompt_jobs()?
-    if prompts_running > 0 && !b.force {
-        fail api_err(409, "pod_busy", "Pod is rendering on GPU right now — confirm force action to ${action} it anyway")
+    let target_pid = if b.pod_id.trim().is_empty() { pc.pod_id.clone() } else { b.pod_id.trim().clone() }
+    let is_selected = target_pid == pc.pod_id
+    if is_selected {
+        let prompts_running = pc_has_running_prompt_jobs()?
+        if prompts_running > 0 && !b.force {
+            fail api_err(409, "pod_busy", "Pod is rendering on GPU right now — confirm force action to ${action} it anyway")
+        }
     }
     let now = std.time.wall_ns()
     let mono = now_ns()
+    if !is_selected && !target_pid.is_empty() {
+        if action == "stop" || action == "restart" {
+            let (st, txt) = pc_post_pod_action(target_pid, action)?
+            if (st >= 200 && st < 300) || st == 409u16 {
+                pc_invalidate_pod_caches()?
+                return pc
+            }
+            fail api_err(502, "pod_action_failed", "RunPod could not ${action} pod ${target_pid}: ${pc_err_detail(txt, "HTTP error")}")
+        }
+    }
     put_kv("pod_shutdown_mono", "${mono}")?
     put_kv("pod_wake_consumed_ns", get_kv("pod_wake_request_ns")?)?
     put_kv("pod_manual_start_ok", "")?
     put_kv("pod_adopt_auto", "0")?
-    if pc.pod_id.is_empty() {
+    if target_pid.is_empty() {
         let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', pin_until_ns = 0, prewarm_until_ns = 0, next_poll_ns = 0, updated_ns = ${now} WHERE id = 'default'")?
         return get_pod_cloud_row()?
     }
     if action == "stop" {
-        let (sst, stxt) = pc_post_pod_action(pc.pod_id, "stop") catch { _ => (0u16, "") }
-        if (sst >= 200u16 && sst < 300u16) || sst == 409u16 {
-            if pc.mode == "manual" { pc_clear_remote_stop_at(pc.pod_id)? }
+        let (sst, stxt) = pc_post_pod_action(target_pid, "stop") catch { _ => (0u16, "") }
+        if (sst >= 200 && sst < 300) || sst == 409u16 {
+            if pc.mode == "manual" { pc_clear_remote_stop_at(target_pid)? }
             let next_poll = now + 15 * PC_SEC_NS
             let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle', detail = 'Stopped pod compute (pod kept)', stop_at_iso = '', pin_until_ns = 0, prewarm_until_ns = 0, next_poll_ns = ${next_poll}, updated_ns = ${now} WHERE id = 'default'")?
             return get_pod_cloud_row()?
@@ -5508,16 +5934,19 @@ priv fn pc_shutdown_api(b: PcShutdownInBody) -> PodCloudRow needs { sql.Db, std.
         fail api_err(502, "pod_stop_failed", "RunPod could not stop pod compute: ${pc_err_detail(stxt, "HTTP error")}")
     }
     if action == "restart" {
-        let (rst, rtxt) = pc_post_pod_action(pc.pod_id, "restart") catch { _ => (0u16, "") }
-        if (rst >= 200u16 && rst < 300u16) || rst == 409u16 {
-            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', stage = 'booting', detail = 'Restart action accepted by RunPod — booting', nodes_verified = 0, pin_until_ns = 0, prewarm_until_ns = ${now + 15 * 60 * PC_SEC_NS}, next_poll_ns = 0, next_reconcile_ns = ${now}, updated_ns = ${now} WHERE id = 'default'")?
+        let (rst, rtxt) = pc_post_pod_action(target_pid, "restart") catch { _ => (0u16, "") }
+        if (rst >= 200 && rst < 300) || rst == 409u16 {
+            let pw_next = if pc.mode == "manual" { 0 } else { now + 15 * 60 * PC_SEC_NS }
+            let _ = q_exec(sql"UPDATE pod_cloud SET status = 'booting', stage = 'booting', detail = 'Restart action accepted by RunPod — booting', nodes_verified = 0, pin_until_ns = 0, prewarm_until_ns = ${pw_next}, next_poll_ns = 0, next_reconcile_ns = ${now}, next_lease_extend_ns = ${now}, updated_ns = ${now} WHERE id = 'default'")?
             pc_invalidate_pod_caches()?
             return get_pod_cloud_row()?
         }
         fail api_err(502, "pod_restart_failed", "RunPod could not restart pod: ${pc_err_detail(rtxt, "HTTP error")}")
     }
-    let (st, _) = pc_delete_pod_rest(pc.pod_id) catch { _ => (0u16, "") }
+    put_kv("pod_explicit_terminate_${target_pid}", "1")?
+    let (st, _) = pc_delete_pod_rest(target_pid) catch { _ => (0u16, "") }
     if (st >= 200 && st < 300) || st == 404u16 {
+        pc_del_kv("pod_explicit_terminate_${target_pid}")?
         pc_clear_deleted_pod(now)?
     } else {
         let _ = q_exec(sql"UPDATE pod_cloud SET status = 'deleting', pin_until_ns = 0, prewarm_until_ns = 0, next_poll_ns = 0, updated_ns = ${now} WHERE id = 'default'")?

@@ -14,6 +14,7 @@ const CAP_OPTIONS = [
 ];
 const CAP_VALUES = new Set(CAP_OPTIONS.map(c => c[0]));
 const RESERVED_TOKENS = new Set(['prompt', 'negative', 'seed', 'width', 'height', 'length', 'generate_audio']);
+const MODEL_CATEGORY_ROOTS = new Set(['loras', 'diffusion_models', 'unet', 'checkpoints', 'text_encoders', 'clip', 'vae', 'latent_upscale_models', 'upscale_models', 'controlnet', 'clip_vision', 'embeddings', 'vae_approx', 'audio_encoders', 'model_patches']);
 
 function validGitPackUrl(url) {
   const s = String(url || '').trim();
@@ -264,6 +265,7 @@ export function openWorkflowLibraryModal(opts = {}) {
       </div>
       <div class="pc-row" style="margin-top:9px;gap:6px">
         <button type="button" class="pc-btn sm ${capOpen ? 'teal' : ''}" data-wf-toggle-models="${esc(id)}">Resolve models</button>
+        <button type="button" class="pc-btn sm teal" data-wf-open-setup="${esc(id)}" title="Auto-create/attach volume, install helper, node packs and models on your selected pod">Setup &amp; install</button>
         <button type="button" class="pc-btn sm" data-wf-preflight="${esc(id)}" ${pfBusy ? 'disabled' : ''}>${pfBusy ? 'Preflight running…' : 'Preflight'}</button>
         <button type="button" class="pc-btn primary sm" data-wf-edit-bindings="${esc(id)}">Edit bindings &amp; params…</button>
         <button type="button" class="pc-btn sm" data-wf-toggle-edit="${esc(id)}">${editOpen ? 'Close details' : 'Edit details'}</button>
@@ -440,6 +442,21 @@ export function openWorkflowLibraryModal(opts = {}) {
           if (typeof opts.onSaved === 'function') { try { await opts.onSaved(row); } catch {} }
         },
       });
+      return;
+    }
+    const setupWfBtn = t.closest('[data-wf-open-setup]');
+    if (setupWfBtn) {
+      const wid = setupWfBtn.getAttribute('data-wf-open-setup');
+      const row = state.rows.find(r => String(r.id) === String(wid));
+      if (row) {
+        openWorkflowSetupModal({
+          workflow: row,
+          projectId: opts.projectId,
+          zIndex: libZ + 75,
+          beforeUse: () => { try { ov.close('used-in-gen'); } catch {} },
+          onSaved: opts.onSaved,
+        });
+      }
       return;
     }
     const openPodBtn = t.closest('[data-wf-open-pod]');
@@ -632,6 +649,10 @@ export function openWorkflowLibraryModal(opts = {}) {
         return;
       }
       if (!folder || folder.split('/').some(seg => !seg || seg === '.' || seg === '..') || folder.startsWith('/') || folder.includes('\\')) {
+      if (!MODEL_CATEGORY_ROOTS.has(folder.split('/')[0])) {
+        toast('Folder must start with a ComfyUI model category (loras, diffusion_models, checkpoints, text_encoders, vae, controlnet, …)', true, 6000);
+        return;
+      }
         toast('Folder must be a relative category folder under models/ (e.g. diffusion_models, loras, vae)', true, 5000);
         return;
       }
@@ -646,7 +667,7 @@ export function openWorkflowLibraryModal(opts = {}) {
       urlSave.disabled = true;
       try {
         const updated = await jfetch(`/api/v1/pod/workflows/${encodeURIComponent(id)}/resolve-model`, {
-          filename: mn, mode: 'url', target: '', url, folder, sha256, size: Number(m && m.size) || 0,
+          filename: mn, mode: 'url', target: '', url, folder, sha256, size: 0,
         }, 'POST');
         replaceRow(updated);
         await refreshModels();
@@ -1301,8 +1322,9 @@ export function openImportWorkflowModal(opts = {}) {
 
       ${W.saveError ? `<div class="pc-note err" role="alert">${esc(W.saveError)}</div>` : ''}
       <div class="pwf-wizard-foot">
-        <span class="pc-muted" style="margin-right:auto;font-size:11.5px">Saves into studio-wide model catalog as <code>podwf_…</code> · enabled immediately</span>
+        <span class="pc-muted" style="margin-right:auto;font-size:11.5px">Saves as <code>podwf_…</code> and can auto-create volume, helper, packs &amp; models on your pod</span>
         <button type="button" class="pc-btn" id="pwf-back2" ${W.saving ? 'disabled' : ''}>← Back to bindings</button>
+        <button type="button" class="pc-btn teal" id="pwf-save-setup" ${W.saving || (needAck && !W.ackUnknown) ? 'disabled' : ''}>Save &amp; set up on my pod</button>
         <button type="button" class="pc-btn primary" id="pwf-save" ${W.saving || (needAck && !W.ackUnknown) ? 'disabled' : ''}>${W.saving ? 'Saving workflow…' : 'Save workflow'}</button>
       </div>
     `;
@@ -1502,7 +1524,7 @@ export function openImportWorkflowModal(opts = {}) {
     await runAnalyze(true);
   }
 
-  async function saveWorkflow() {
+  async function saveWorkflow(mode = 'default') {
     if (W.saving) return;
     W.saveError = '';
     const name = String(W.name || '').trim();
@@ -1570,7 +1592,18 @@ export function openImportWorkflowModal(opts = {}) {
       toast(isEdit ? 'Workflow updated — model catalog refreshed' : 'Workflow added to model dropdowns');
       await refreshModels();
       if (typeof opts.onSaved === 'function') { try { await opts.onSaved(row); } catch {} }
-      ov.close('saved');
+      if (mode === 'setup') {
+        W.saving = false;
+        ov.close('setup-open');
+        openWorkflowSetupModal({
+          workflow: row,
+          projectId: W.projectId,
+          zIndex: (opts.zIndex || 1180) + 40,
+          onUseWorkflow: opts.onUseWorkflow,
+          onSaved: opts.onSaved,
+        });
+        return row;
+      }
       if (!isEdit && opts.openLibraryOnSave !== false) {
         openWorkflowLibraryModal({ highlightId: row && row.id, openModelsFor: row && row.id, onSaved: opts.onSaved });
       }
@@ -1735,6 +1768,10 @@ export function openImportWorkflowModal(opts = {}) {
         return;
       }
       if (!folder || folder.split('/').some(seg => !seg || seg === '.' || seg === '..') || folder.startsWith('/') || folder.includes('\\')) {
+      if (!MODEL_CATEGORY_ROOTS.has(folder.split('/')[0])) {
+        toast('Folder must start with a ComfyUI model category (loras, diffusion_models, checkpoints, text_encoders, vae, controlnet, …)', true, 6000);
+        return;
+      }
         toast('Folder must be a relative category folder under models/ (e.g. diffusion_models, loras, vae)', true, 5000);
         return;
       }
@@ -1757,7 +1794,7 @@ export function openImportWorkflowModal(opts = {}) {
         name: bare,
         auto_download: true,
         sha256: sha256 || m.sha256 || '',
-        size: Number(m.size) || 0,
+        size: 0,
       };
       W.modelsList[idx] = updated;
       renderWizard();
@@ -1801,6 +1838,10 @@ export function openImportWorkflowModal(opts = {}) {
       return;
     }
 
+    if (t.closest('#pwf-save-setup')) {
+      await saveWorkflow('setup');
+      return;
+    }
     if (t.closest('#pwf-save')) {
       await saveWorkflow();
     }
@@ -1881,8 +1922,9 @@ export function openImportWorkflowModal(opts = {}) {
     }
     if (t.id === 'pwf-ack-unknown') {
       W.ackUnknown = !!t.checked;
-      const sb = ov.body.querySelector('#pwf-save');
-      if (sb) sb.disabled = W.saving || (needAckRequired() && !W.ackUnknown);
+      ov.body.querySelectorAll('#pwf-save, #pwf-save-setup').forEach(sb => {
+        sb.disabled = W.saving || (needAckRequired() && !W.ackUnknown);
+      });
       return;
     }
     if (t.dataset && t.dataset.epField !== undefined && t.dataset.epI !== undefined) {
@@ -1931,8 +1973,9 @@ export function openImportWorkflowModal(opts = {}) {
     if (t.dataset && t.dataset.packClasses !== undefined) {
       const p = W.customPacks[Number(t.dataset.packClasses)];
       if (p) p._classes = t.value.split(',').map(s => s.trim()).filter(Boolean);
-      const sb = ov.body.querySelector('#pwf-save');
-      if (sb) sb.disabled = W.saving || (needAckRequired() && !W.ackUnknown);
+      ov.body.querySelectorAll('#pwf-save, #pwf-save-setup').forEach(sb => {
+        sb.disabled = W.saving || (needAckRequired() && !W.ackUnknown);
+      });
       return;
     }
     if (t.dataset && t.dataset.pwfSlotLabel !== undefined) {
@@ -1959,4 +2002,285 @@ export function openImportWorkflowModal(opts = {}) {
   }
 
   return { root: ov.root, body: ov.body, close: ov.close, state: W, analyze: runAnalyze };
+}
+
+
+async function useWorkflowInGenerator(row, opts = {}, ov = null) {
+  const modelId = 'podwf_' + row.id;
+  if (typeof opts.beforeUse === 'function') { try { opts.beforeUse(); } catch {} }
+  if (typeof opts.onUseWorkflow === 'function') {
+    try { if (ov) ov.close('launched'); await opts.onUseWorkflow(row); return; }
+    catch (e) { toast(e.message || 'Could not open generator', true); return; }
+  }
+  try {
+    await refreshModels();
+    if (window.__appActions && typeof window.__appActions.switchTab === 'function' && S.tab !== 'canvas' && !S.designBoardCtx) {
+    }
+    if (window.__appActions && typeof window.__appActions.switchTab === 'function' && S.tab !== 'canvas' && !S.designBoardCtx) {
+      await window.__appActions.switchTab('canvas');
+    }
+    if (row.kind === 'video') {
+      const ph = await api('/api/v1/generations/placeholder', 'POST', {
+        project_id: S.projectId || '', kind: 'video', model: modelId, provider: 'runpod_pod',
+        title: row.name || 'Workflow video', prompt: '', duration_s: 5, generate_audio: true, shot_id: '',
+      });
+      window.dispatchEvent(new CustomEvent('flick:refresh-canvas'));
+      window.dispatchEvent(new CustomEvent('flick:locate-node', { detail: { nodeId: ph.node_id } }));
+      const { CV } = await import('./cv_util.js');
+      if (CV.hooks && CV.hooks.loadCanvasData) await CV.hooks.loadCanvasData({ quiet: true });
+      const m = await import('./cv_video_panel.js');
+      await m.openVideoPanelForNode(ph.node_id, { gen: ph.gen || undefined, genId: ph.gen_id || '' });
+      if (ov) ov.close('launched');
+      toast('Video workflow selected in generator — review prompt/refs and click Generate');
+    } else {
+      const { createImagePlaceholder } = await import('./cv_imgactions.js');
+      const out = await createImagePlaceholder({ model: modelId, title: row.name || 'Workflow image' });
+      if (ov) ov.close('launched');
+      const m = await import('./cv_imgpanel.js');
+      m.openImagePanel({ nodeId: out.node_id, model: modelId });
+      toast('Workflow model selected in Image generator — review prompt/refs and click Run');
+    }
+  } catch (e) {
+    toast((e && e.message) || 'Could not open generator with this workflow', true, 6000);
+  }
+}
+
+export function openWorkflowSetupModal(opts = {}) {
+  const row = opts.workflow || null;
+  if (!row || !row.id) { toast('Save workflow first before setting it up on a pod', true); return null; }
+  const suZ = opts.zIndex || 1190;
+  const SU = {
+    out: null, error: '', busy: false, actionBusy: false, timer: null, closed: false,
+    confirmName: '', showPicker: false, pods: [], podsLoading: false,
+  };
+  const ov = openOverlay({
+    title: `Setup on pod · ${row.name || row.id}`,
+    subtitle: `podwf_${row.id} · auto volume, Flick helper, node packs & model downloads`,
+    zIndex: suZ,
+    width: 'min(860px, 95vw)',
+    closeOnBackdrop: false,
+    onClose: () => { SU.closed = true; if (SU.timer) clearTimeout(SU.timer); },
+  });
+
+  function stageFlags() {
+    const st = (SU.out && SU.out.state) || '';
+    const volDone = ['helper_setup', 'preparing', 'ready'].includes(st) || (st === 'pod_stopped' && !!(SU.out && SU.out.mount_path));
+    const helpDone = ['preparing', 'ready'].includes(st);
+    return { volDone, helpDone, modelsDone: st === 'ready' };
+  }
+
+  function pickerHtml() {
+    const optsHtml = SU.pods.map(p => {
+      const id = String(p.id || '');
+      const label = `${p.name || id} · ${p.gpu_id || ''} · ${p.status || ''} · ${p.data_center || ''}`;
+      return `<option value="${esc(id)}">${esc(label)}</option>`;
+    }).join('');
+    return `<div class="pc-card" style="margin-top:10px;background:#f8fafc">
+      <div class="pc-between" style="margin-bottom:6px"><b>Select a manual pod from your RunPod account</b><button type="button" class="pc-btn sm" data-su-load-pods ${SU.podsLoading ? 'disabled' : ''}>${SU.podsLoading ? 'Fetching…' : 'Refresh list'}</button></div>
+      ${SU.pods.length ? `<div class="pc-row" style="flex-wrap:nowrap"><select class="pc-sel" id="su-pod-select" style="flex:1">${optsHtml}</select><button type="button" class="pc-btn primary" data-su-select-pod>Select pod</button></div>` : `<div class="pc-muted">${SU.podsLoading ? 'Loading account pods…' : 'Click Refresh list to fetch your RunPod pods.'}</div>`}
+    </div>`;
+  }
+
+  function statePanelHtml() {
+    const o = SU.out;
+    if (!o) return `<div class="pc-note">Checking pod, network volume and workflow requirements…</div>`;
+    const st = o.state || 'idle';
+    const pct = Math.max(0, Math.min(100, Number(o.percent) || 0));
+    if (st === 'no_pod_selected') {
+      return `<div class="pc-note warn"><b>No pod selected yet.</b> ${esc(o.detail || '')}</div>${pickerHtml()}`;
+    }
+    if (st === 'need_mount_confirm') {
+      const wrongName = SU.confirmName && SU.confirmName !== (o.pod_name || '');
+      return `<div class="pc-card" style="border-color:#f2c98a;background:#fffbeb">
+        <div style="font-weight:700;margin-bottom:6px">Confirm volume &amp; port attachment (container reset)</div>
+        <div class="pc-muted" style="margin-bottom:10px">${esc(o.detail || '')}</div>
+        <label class="pc-lbl">Type exact pod name to confirm: <code>${esc(o.pod_name || '')}</code></label>
+        <div class="pc-row" style="flex-wrap:nowrap">
+          <input class="pc-inp" id="su-mount-name" style="flex:1" value="${esc(SU.confirmName)}" placeholder="Exact pod name" />
+          <button type="button" class="pc-btn primary" data-su-confirm-mount ${SU.busy ? 'disabled' : ''}>Confirm &amp; attach</button>
+        </div>
+        ${wrongName ? '<div class="pc-note err" style="margin-top:6px">Entered name does not match pod name above.</div>' : ''}
+      </div>`;
+    }
+    if (st === 'pod_stopped') {
+      return `<div class="pc-card" style="border-color:#c7d7fe;background:#f5f8ff">
+        <div style="font-weight:700;margin-bottom:6px">Selected pod is stopped (compute billing is off)</div>
+        <div class="pc-muted" style="margin-bottom:12px">${esc(o.detail || '')}</div>
+        <div class="pc-row">
+          <button type="button" class="pc-btn primary" data-su-start-pod ${SU.actionBusy ? 'disabled' : ''}>${SU.actionBusy ? 'Starting pod…' : 'Start selected pod'}</button>
+          <span class="pc-hint">Flick never auto-starts a manual pod for you. Once started, it auto-stops compute after 10 min idle.</span>
+        </div>
+      </div>`;
+    }
+    if (st === 'volume_mounting' || st === 'helper_setup' || st === 'preparing') {
+      const bd = Number(o.bytes_done) || 0, bt = Number(o.bytes_total) || 0;
+      const bTxt = bd > 0 ? `<div class="pc-muted" style="margin-top:4px">Downloaded: ${sizeLabelBytes(bd)}${bt > 0 ? ' of ' + sizeLabelBytes(bt) : ''}</div>` : '';
+      return `<div class="pc-card">
+        <div class="pc-between"><b>${st === 'volume_mounting' ? 'Attaching network volume & restarting pod…' : (st === 'helper_setup' ? 'Setting up Flick helper on pod…' : 'Installing workflow node packs & model weights…')}</b><span class="pc-pill info">${pct}%</span></div>
+        <div class="pc-prog" style="margin-top:8px"><i style="width:${pct}%"></i></div>
+        <div class="pc-muted" style="margin-top:6px">${esc(o.detail || 'Working…')}</div>
+        ${bTxt}
+      </div>`;
+    }
+    if (st === 'ready') {
+      const isVid = row.kind === 'video';
+      return `<div class="pc-card" style="border-color:#86d9a8;background:#f2fcf6">
+        <div style="font-weight:700;color:#166534;margin-bottom:6px">Workflow is ready on your pod</div>
+        <div class="pc-muted" style="margin-bottom:12px">${esc(o.detail || 'Weights and node classes verified.')}</div>
+        <button type="button" class="pc-btn primary" data-su-use-gen>${isVid ? 'Open in Video Generator' : 'Open in Image Generator'}</button>
+        <div class="pc-hint" style="margin-top:8px">Also saved in your model dropdowns under “My ComfyUI workflows (RunPod Pod)” as <code>podwf_${esc(row.id)}</code>.</div>
+      </div>`;
+    }
+    return `<div class="pc-note err"><b>Setup stopped:</b> ${esc(o.detail || 'Unknown setup error')}
+      ${asArray(o.unresolved_models).length ? `<div style="margin-top:6px">Items: <code>${esc(asArray(o.unresolved_models).join(', '))}</code></div>` : ''}
+    </div>`;
+  }
+
+  function render() {
+    if (SU.closed || !ov.isOpen()) return;
+    const o = SU.out || {};
+    const st = o.state || '';
+    if (st === 'no_pod_selected' && !SU.podListInit) { SU.showPicker = true; SU.podListInit = true; loadPodsList(); }
+    const f = stageFlags();
+    const dot = ok => `<span class="pc-pill ${ok ? 'ok' : ''}" style="font-size:11px">${ok ? '✓' : '…'}</span>`;
+    const podTxt = o.pod_name ? `${o.pod_name} (${o.pod_id || ''})` : (o.pod_id || 'No pod selected');
+    ov.body.innerHTML = `
+      <div class="pc-card">
+        <div class="pc-between">
+          <div><b style="font-size:14px">${esc(row.name || row.id)}</b><div class="pc-muted" style="font-size:11.5px">Model ID: <code>podwf_${esc(row.id)}</code> · ${row.kind === 'video' ? 'Video' : 'Image'} workflow</div></div>
+          <button type="button" class="pc-btn sm" data-su-toggle-picker>${SU.showPicker ? 'Hide pod picker' : 'Choose / change pod'}</button>
+        </div>
+        <div class="pc-row" style="margin-top:8px;font-size:12px;gap:14px">
+          <span>Pod: <b>${esc(podTxt)}</b></span>
+          ${o.volume_id ? `<span>Volume: <code>${esc(o.volume_id)}</code> (${esc(o.volume_data_center || '')}) ${o.volume_created ? '<span class="pc-pill ok">Newly created</span>' : ''}</span>` : ''}
+        </div>
+      </div>
+      ${SU.showPicker ? pickerHtml() : ''}
+      <div class="pc-card" style="margin-top:10px;padding:8px 12px">
+        <div class="pc-row" style="gap:12px;flex-wrap:wrap;font-size:12px">
+          <span>${dot(f.volDone)} 1. Volume</span>
+          <span>${dot(f.helpDone)} 2. Flick helper</span>
+          <span>${dot(f.modelsDone)} 3. Packs &amp; models</span>
+          <span>${dot(st === 'ready')} 4. Ready in generator</span></div>
+      </div>
+      <div style="margin-top:10px">${statePanelHtml()}</div>
+      ${st === 'error' ? `<div class="mt" style="margin-top:10px;display:flex;gap:8px"><button type="button" class="pc-btn primary" data-su-refresh>Retry setup</button><button type="button" class="pc-btn" data-su-open-lib>Open Resolve models / Library</button></div>` : ''}
+      <div class="pc-row" style="margin-top:10px;border-top:1px solid #eef0f3;padding-top:10px">
+        <button type="button" class="pc-btn sm" data-su-open-pod>Open Pod &amp; Pod Studio</button>
+        <button type="button" class="pc-btn sm" data-su-refresh ${SU.busy || SU.actionBusy ? 'disabled' : ''}>${SU.busy ? 'Checking…' : 'Refresh status'}</button>
+        <button type="button" class="pc-btn sm" data-su-close style="margin-left:auto">Close</button>
+      </div>`;
+  }
+
+  async function tick() {
+    if (SU.closed || SU.busy) return;
+    SU.busy = true;
+    try {
+      const res = await jfetch(`/api/v1/pod/workflows/${encodeURIComponent(row.id)}/setup`, {
+        confirm_mount: !!SU.confirmName,
+        confirm_pod_name: SU.confirmName,
+      }, 'POST');
+      SU.out = res || { state: 'error', detail: 'Empty response from setup' };
+      if (SU.out.state !== 'need_mount_confirm') SU.confirmName = SU.confirmName && ['volume_mounting', 'helper_setup', 'preparing', 'ready'].includes(SU.out.state) ? SU.confirmName : '';
+    } catch (e) {
+      SU.out = { state: 'error', detail: (e && e.message) || 'Setup request failed', unresolved_models: [] };
+    } finally {
+      SU.busy = false;
+    }
+    const ae = document.activeElement;
+    const typing = ae && ov.body.contains(ae) && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName);
+    if (!typing) render();
+    const st = (SU.out && SU.out.state) || '';
+    if (SU.closed) return;
+    if (['volume_mounting', 'helper_setup', 'preparing'].includes(st)) {
+      SU.timer = setTimeout(tick, 2500);
+    } else if (st === 'pod_stopped') {
+      SU.timer = setTimeout(tick, 5000);
+    }
+  }
+
+  async function loadPodsList() {
+    if (SU.podsLoading || SU.closed) return;
+    SU.podsLoading = true;
+    try {
+      const r = await jfetch('/api/v1/runpod-pod/pods', null, 'GET');
+      SU.pods = asArray(r && r.items);
+    } catch (e) { toast(e.message || 'Could not list RunPod pods', true, 5000); }
+    SU.podsLoading = false;
+    if (!SU.closed) render();
+  }
+
+  ov.root.addEventListener('click', async (e) => {
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if (t.closest('[data-su-close]')) { ov.close('closed'); return; }
+    if (t.closest('[data-su-refresh]')) { if (SU.timer) clearTimeout(SU.timer); tick(); return; }
+    if (t.closest('[data-su-toggle-picker]')) { SU.showPicker = !SU.showPicker; render(); if (SU.showPicker) loadPodsList(); return; }
+    if (t.closest('[data-su-load-pods]')) { loadPodsList(); return; }
+    if (t.closest('[data-su-open-pod]')) {
+      try {
+        const m = await import('./pod_studio.js');
+        m.openPodStudio({ tab: 'select', zIndex: suZ + 60 });
+      } catch (err) { toast(err.message || 'Could not open Pod Studio', true); }
+      return;
+    }
+    if (t.closest('[data-su-confirm-mount]')) {
+      const inp = ov.body.querySelector('#su-mount-name');
+      SU.confirmName = ((inp && inp.value) || '').trim();
+      if (!SU.confirmName) { toast('Type the exact pod name to confirm container reset', true); return; }
+      if (SU.timer) clearTimeout(SU.timer);
+      tick();
+      return;
+    }
+    if (t.closest('[data-su-start-pod]')) {
+      SU.actionBusy = true;
+      render();
+      try {
+        await jfetch('/api/v1/runpod-pod/wake', { allow_manual_start: true, pod_id: (SU.out && SU.out.pod_id) || '' });
+        toast('Start sent to RunPod — pod and helper setup will continue automatically');
+      } catch (err) { toast(err.message || 'Could not start pod', true, 6000); }
+      SU.actionBusy = false;
+      render();
+      if (SU.timer) clearTimeout(SU.timer);
+      tick();
+      return;
+    }
+    if (t.closest('[data-su-select-pod]')) {
+      const sel = ov.body.querySelector('#su-pod-select');
+      const pid = ((sel && sel.value) || '').trim();
+      if (!pid) return;
+      try {
+        await jfetch('/api/v1/runpod-pod/select', { pod_id: pid }, 'POST');
+      } catch (err) {
+        if (err && err.code === 'reset_confirmation_required' || (err && err.status === 409)) {
+          const p = SU.pods.find(x => String(x.id) === String(pid)) || {};
+          const ok = await confirmOverlay({
+            title: `Attach volume / port 8189 to ${p.name || pid}?`,
+            html: `${esc(err.message || 'Container update required')}<br/><br/><b>This resets non-volume files on ${esc(p.name || pid)}.</b>`,
+            okText: 'Confirm & select pod',
+          });
+          if (!ok) return;
+          await jfetch('/api/v1/runpod-pod/select', { pod_id: pid, confirm_reset_name: (p && p.name) || '' }, 'POST');
+        } else { toast(err.message || 'Could not select pod', true, 6000); return; }
+      }
+      SU.out = null;
+      SU.showPicker = false;
+      SU.confirmName = '';
+      if (SU.timer) clearTimeout(SU.timer);
+      render();
+      tick();
+      return;
+    }
+    if (t.closest('[data-su-use-gen]')) {
+      await useWorkflowInGenerator(row, opts, ov);
+      return;
+    }
+    if (t.closest('[data-su-open-lib]')) {
+      openWorkflowLibraryModal({ highlightId: row.id, openModelsFor: row.id, zIndex: suZ + 40 });
+      return;
+    }
+  });
+
+  tick();
+  return { close: ov.close, root: ov.root };
 }

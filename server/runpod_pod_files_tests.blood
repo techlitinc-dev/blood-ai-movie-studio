@@ -139,7 +139,7 @@ test "PodFiles core model list cross-checks cloud.json and pure validators rejec
         let ctext = try { std.sys.Fs.read_text("server/pod_cloud/cloud.json")? } catch { _ => std.sys.Fs.read_text("pod_cloud/cloud.json") ?? "" }
         assert ctext.len() > 100
         let cm: PfTCloudManifest = jdec<PfTCloudManifest>(ctext)?
-        assert cm.models.len() == 15
+        assert cm.models.len() == 17
         for m in cm.models {
             let full = "models/${m.folder}/${m.match_name}"
             assert is_core_model_relpath(full)

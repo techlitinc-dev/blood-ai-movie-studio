@@ -295,6 +295,7 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Delete, "/api/v1/pod/workflows/{id}", 514)?
         b.add(.Post, "/api/v1/pod/workflows/{id}/resolve-model", 515)?
         b.add(.Post, "/api/v1/pod/workflows/{id}/preflight", 516)?
+        b.add(.Post, "/api/v1/pod/workflows/{id}/setup", 517)?
         b.add(.Get, "/api/v1/projects/{id}/stage-scenes", 520)?
         b.add(.Post, "/api/v1/projects/{id}/stage-scenes", 521)?
         b.add(.Get, "/api/v1/stage-scenes/{id}", 522)?

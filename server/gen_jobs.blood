@@ -1048,7 +1048,7 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
             let hv = if it.height > 0 { it.height } else { rdims.1 }
             (wv, hv)
         }
-        let (w, h) = if model == "minimax-h3-image" { h3_dims_for(it.aspect_ratio, wh_base.0, wh_base.1) } else if model == "h3-pod-image" { h3_image_dims_4mp(ar_eff) } else { wh_base }
+        let (w, h) = if model == "minimax-h3-image" { h3_dims_for(it.aspect_ratio, wh_base.0, wh_base.1) } else if model == "h3-pod-image" || model == "h3-pod-image-edit" { h3_image_dims_4mp(ar_eff) } else { wh_base }
         let is_podwf_frame = it.kind != "video" && model.starts_with("podwf_")
         let prompt = if it.kind == "video" {
             let s_opt: Option<ShotRow> = if !it.shot_id.is_empty() { .Some(get_shot(it.shot_id)?) } else { .None }
@@ -1085,7 +1085,7 @@ pub fn stage_items_full(project_id: str, items: [StageItemIn], chat_id: str) -> 
         if it_store.quality.is_empty() { it_store.quality = "medium" }
         if it_store.complexity.is_empty() { it_store.complexity = "medium" }
         if it_store.background.is_empty() { it_store.background = "auto" }
-        if model == "minimax-h3-image" || model == "h3-pod-image" {
+        if model == "minimax-h3-image" || model == "h3-pod-image" || model == "h3-pod-image-edit" {
             if it_store.refs.len() > 16 { it_store.refs = it_store.refs.slice(0, 16) }
         }
         if it.kind == "video" {

@@ -1,0 +1,167 @@
+namespace server
+
+priv fn pmf_req_body(rq: http.ClientRequest) -> str {
+    match rq.body.clone() {
+        http.ClientBody.Json { data } => data,
+        http.ClientBody.Text { data } => data,
+        _ => "",
+    }
+}
+
+priv fn pmf_base_pod_row(pid: str, gate: str) -> () needs { sql.Db, std.sys.Clock } fails { ApiError } {
+    let now = std.time.wall_ns()
+    let _ = q_exec(sql"UPDATE pod_cloud SET pod_id = ${pid}, pod_name = ${pid}, gate_url = ${gate}, pod_token = 'tok_lane', mode = 'manual', selected = 1, status = 'ready', stage = 'ready', percent = 100, nodes_verified = 1, owned_by_flick = 0, gpu_per_hour_micros = 1090000, last_activity_ns = ${now} WHERE id = 'default'")?
+}
+
+test "ManualFlow lease target math and start body always carries stopAt with pin override" {
+    let now_w: i64 = 1700000000 * 1000000000
+    let iso0 = pc_manual_stop_target_iso(now_w, 0)
+    assert iso0 == pod_wall_iso(now_w + 600 * PC_SEC_NS)
+    let fut_pin = now_w + 30 * 60 * PC_SEC_NS
+    let iso_pin = pc_manual_stop_target_iso(now_w, fut_pin)
+    assert iso_pin == pod_wall_iso(fut_pin + 60 * PC_SEC_NS)
+    let (body, siso) = pc_manual_start_action_body(now_w, 0)
+    assert body.contains("\"action\":\"start\"") && body.contains("\"stopAt\"") && siso == iso0
+}
+
+test "ManualFlow explicit wake arms stopAt sets 10m lease and never clears stopAt" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_manual_wake" })?
+        let gate = "https://pmwake1-8189.proxy.runpod.net"
+        pmf_base_pod_row("pmwake1", gate)?
+        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'manual', status = 'idle', owned_by_flick = 0, allow_auto_terminate = 0, auto_terminate = 0, prewarm_until_ns = 0 WHERE id = 'default'")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.io/v2/pods/pmwake1/action" }, 200, r#"{"id":"pmwake1","status":"RUNNING"}"#)
+        http.ClientStubCtrl.on(.Patch, .Url { url: "https://api.runpod.io/v2/pods/pmwake1" }, 200, r#"{"id":"pmwake1","status":"RUNNING"}"#)
+        let row = pc_wake_api(PcWakeInBody { allow_manual_start: true })?
+        assert row.status == "booting" && row.prewarm_until_ns == 0
+        assert !row.stop_at_iso.is_empty() && row.stop_at_iso.ends_with("Z")
+        assert get_kv("pod_manual_start_ok")? == "pmwake1"
+        let reqs = http.ClientStubCtrl.requests()
+        let saw_start_lease = false
+        for rq in reqs {
+            let b = pmf_req_body(rq)
+            assert !(rq.method == .Patch && b.contains("\"stopAt\":null"))
+            if rq.method == .Post && b.contains("\"action\":\"start\"") && b.contains("\"stopAt\"") { saw_start_lease = true }
+        }
+        assert saw_start_lease
+    }
+}
+
+test "ManualFlow manual ready idle stops compute with flags off" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_manual_stop" })?
+        let gate = "https://pmstop1-8189.proxy.runpod.net"
+        pmf_base_pod_row("pmstop1", gate)?
+        let now_w = std.time.wall_ns()
+        let old_act = now_w - 700 * PC_SEC_NS
+        let fut = now_w + 600 * PC_SEC_NS
+        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'manual', owned_by_flick = 0, allow_auto_terminate = 0, auto_terminate = 0, last_activity_ns = ${old_act}, pin_until_ns = 0, prewarm_until_ns = 0, next_hb_ns = ${fut}, next_lease_extend_ns = ${fut}, next_reconcile_ns = ${fut}, next_poll_ns = ${fut}, status = 'ready' WHERE id = 'default'")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/status" }, 200, r#"{"stage":"ready","queue_busy":false,"uploads_active":0,"fetch":{"state":"idle"},"lora_fetch":{"state":"idle"}}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.io/v2/pods/pmstop1/action" }, 200, r#"{"id":"pmstop1","status":"EXITED"}"#)
+        http.ClientStubCtrl.on(.Delete, .Url { url: "https://api.runpod.io/v2/pods/pmstop1" }, 200, "{}")
+        advance_runpod_pod()?
+        assert get_pod_cloud_row()?.status == "idle"
+        for rq in http.ClientStubCtrl.requests() {
+            assert rq.method != .Delete
+        }
+    }
+}
+
+test "ManualFlow manual deleting guard stops compute unless explicit terminate KV set" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_manual_del_guard" })?
+        let gate = "https://pmdel1-8189.proxy.runpod.net"
+        pmf_base_pod_row("pmdel1", gate)?
+        let fut_past = std.time.wall_ns() - 10 * PC_SEC_NS
+        let _ = q_exec(sql"UPDATE pod_cloud SET mode = 'manual', owned_by_flick = 0, status = 'deleting', next_poll_ns = ${fut_past} WHERE id = 'default'")?
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.io/v2/pods/pmdel1/action" }, 200, r#"{"id":"pmdel1","status":"EXITED"}"#)
+        http.ClientStubCtrl.on(.Delete, .Url { url: "https://api.runpod.io/v2/pods/pmdel1" }, 200, "{}")
+        advance_runpod_pod()?
+        assert get_pod_cloud_row()?.status == "idle"
+        for rq in http.ClientStubCtrl.requests() {
+            assert rq.method != .Delete
+        }
+    }
+}
+
+test "ManualFlow setup no pod selected and pod stopped manual never auto-starts" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_setup_base" })?
+        let w = rpf_wf_row("wset0", "frame", "{\"1\":{\"class_type\":\"UNETLoader\"}}", "[]", "[]", "literal")
+        insert_pod_workflow_row(w)?
+        let o0 = wf_workflow_setup_step(w, WfSetupBody {})?
+        assert o0.state == "no_pod_selected" && !o0.ready
+
+        let gate = "https://pmstop2-8189.proxy.runpod.net"
+        pmf_base_pod_row("pmstop2", gate)?
+        let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle' WHERE id = 'default'")?
+        http.ClientStubCtrl.clear_routes()
+        let pod_json = "{\"id\":\"pmstop2\",\"name\":\"MyManualPod\",\"status\":\"EXITED\",\"cloud\":\"SECURE\",\"dataCenterId\":\"US-TX-3\",\"ports\":[\"8189/http\"],\"mounts\":{\"network\":[{\"volumeId\":\"volhave\",\"path\":\"/workspace\"}]}}"
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/pods/pmstop2" }, 200, pod_json)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/network-volumes" }, 200, r#"{"networkVolumes":[{"id":"volhave","name":"flick-models","size":200,"dataCenter":"US-TX-3","type":"STANDARD"}]}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.io/v2/pods/pmstop2/action" }, 200, "{}")
+        let o1 = wf_workflow_setup_step(w, WfSetupBody {})?
+        assert o1.state == "pod_stopped" && !o1.ready
+        for rq in http.ClientStubCtrl.requests() {
+            assert !(rq.method == .Post && rq.url.contains("/action"))
+        }
+    }
+}
+
+test "ManualFlow setup creates volume in pod DC and asks mount confirm with exact pod name" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_setup_vol" })?
+        let w = rpf_wf_row("wset1", "frame", "{\"1\":{\"class_type\":\"UNETLoader\"}}", "[]", "[]", "literal")
+        insert_pod_workflow_row(w)?
+        let gate = "https://psetup1-8189.proxy.runpod.net"
+        pmf_base_pod_row("psetup1", gate)?
+        let _ = q_exec(sql"UPDATE pod_cloud SET status = 'idle' WHERE id = 'default'")?
+        http.ClientStubCtrl.clear_routes()
+        let pod_json = "{\"id\":\"psetup1\",\"name\":\"ExactVolPod\",\"status\":\"RUNNING\",\"cloud\":\"SECURE\",\"dataCenterId\":\"US-CA-2\",\"ports\":[\"8189/http\"],\"mounts\":{\"network\":[]}}"
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/pods/psetup1" }, 200, pod_json)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/network-volumes" }, 200, r#"{"networkVolumes":[]}"#)
+        http.ClientStubCtrl.on(.Post, .Url { url: "https://api.runpod.io/v2/network-volumes" }, 201, r#"{"id":"volca2","name":"flick-models","size":150,"dataCenter":"US-CA-2","type":"STANDARD"}"#)
+        http.ClientStubCtrl.on(.Patch, .Url { url: "https://api.runpod.io/v2/pods/psetup1" }, 200, r#"{"id":"psetup1"}"#)
+
+        let a = wf_workflow_setup_step(w, WfSetupBody {})?
+        assert a.state == "need_mount_confirm" && a.volume_created
+        assert a.volume_id == "volca2" && a.volume_data_center == "US-CA-2" && a.pod_name == "ExactVolPod"
+        assert get_pod_volume_row()?.volume_id == "volca2"
+
+        let wrong = wf_workflow_setup_step(w, WfSetupBody { confirm_mount: true, confirm_pod_name: "wrong" })?
+        assert wrong.state == "need_mount_confirm"
+        let b = wf_workflow_setup_step(w, WfSetupBody { confirm_mount: true, confirm_pod_name: "ExactVolPod" })?
+        assert b.state == "volume_mounting"
+        let pc_after = get_pod_cloud_row()?
+        assert pc_after.volume_mount_path == "/workspace" && pc_after.status == "booting"
+    }
+}
+
+test "ManualFlow setup runs preflight to ready when volume mounted and gate ready" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        run_migrations()?
+        let _ = update_settings_patch(SettingsPatchBody { runpod_key: "rk_setup_rdy" })?
+        let w = rpf_wf_row("wset2", "frame", "{\"1\":{\"class_type\":\"UNETLoader\"}}", "[]", "[]", "literal")
+        insert_pod_workflow_row(w)?
+        let gate = "https://psetup2-8189.proxy.runpod.net"
+        pmf_base_pod_row("psetup2", gate)?
+        let _ = q_exec(sql"UPDATE pod_cloud SET status = 'ready', volume_mount_path = '/workspace' WHERE id = 'default'")?
+        http.ClientStubCtrl.clear_routes()
+        let pod_json = "{\"id\":\"psetup2\",\"name\":\"ReadyPod\",\"status\":\"RUNNING\",\"cloud\":\"SECURE\",\"dataCenterId\":\"US-TX-3\",\"ports\":[\"8189/http\",\"8189/http\"],\"mounts\":{\"network\":[{\"volumeId\":\"volrdy\",\"path\":\"/workspace\"}]}}"
+        let pj2 = pod_json.replace("\"8189/http\",\"8189/http\"", "\"8189/http\"")
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/pods/psetup2" }, 200, pj2)
+        http.ClientStubCtrl.on(.Get, .Url { url: "https://api.runpod.io/v2/network-volumes" }, 200, r#"{"networkVolumes":[{"id":"volrdy","name":"flick-models","size":200,"dataCenter":"US-TX-3","type":"STANDARD"}]}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/flk/files" }, 200, r#"{"files":[]}"#)
+        http.ClientStubCtrl.on(.Get, .Url { url: "${gate}/object_info" }, 200, r#"{"UNETLoader":{}}"#)
+        let r = wf_workflow_setup_step(w, WfSetupBody {})?
+        assert r.state == "ready" && r.ready && r.percent == 100
+    }
+}

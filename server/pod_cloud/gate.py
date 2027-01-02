@@ -6,9 +6,11 @@ Two clocks:
   - idle clock `last_seen`: real work only (never /flk/health, never X-FLK-Peek, never peek routes).
   - controller lease clock `last_controller_seen`: updated ONLY by POST /flk/heartbeat.
 
-This module never terminates the host pod itself: in FLK_MODE=boot pod_boot.py runs this app in a
-daemon thread in its own process and supervises idle/lease clocks; in sidecar/standalone mode it
-simply serves and reports ages. Never uses shutil.rmtree on user paths (os.rmdir only for dirs).
+In FLK_MODE=boot pod_boot.py runs this app in a daemon thread and supervises idle/lease clocks.
+In sidecar mode the gate process never exits PID 1 or kills ComfyUI; only when FLK_IDLE_WATCHDOG=1
+and RUNPOD_API_KEY + RUNPOD_POD_ID are set does its opt-in watchdog stop pod compute via the RunPod
+API after FLK_IDLE_SECONDS idle (or extend RunPod stopAt while busy). Never uses shutil.rmtree on
+user paths (os.rmdir only for dirs).
 """
 import asyncio
 import errno
@@ -255,7 +257,7 @@ class GateState:
         self.commits = {}
         self.prepare = {
             "state": "idle", "percent": 0, "stage": "", "detail": "", "error": "", "restarted": False,
-            "fingerprint": "", "code": "",
+            "fingerprint": "", "code": "", "bytes_done": 0, "bytes_total": 0,
         }
         self.prepare_task = None
         self._sidecar_link_at = 0.0
@@ -1187,6 +1189,8 @@ def _prepare_models_sync(models, hf_token, civitai_token=""):
     count = len(models)
     all_sized = total_size > 0 and all(int(x.get("size") or 0) > 0 for x in models)
     completed_size = 0
+    done_bytes_acc = [0]
+    STATE.touch_progress()
 
     for idx, m in enumerate(models):
         folder_path = models_root / m["folder"]
@@ -1206,11 +1210,17 @@ def _prepare_models_sync(models, hf_token, civitai_token=""):
             tok = None
         esize = int(m.get("size") or 0)
         base_completed = completed_size
+        base_bytes = done_bytes_acc[0]
+        file_max_got = [0]
 
-        def cb(ev, _m=m, _idx=idx, _esize=esize, _base=base_completed):
+        def cb(ev, _m=m, _idx=idx, _esize=esize, _base=base_completed, _bbase=base_bytes):
             ev_state = str(ev.get("state") or "downloading")
             got = int(ev.get("file_got") or 0)
             fsize = int(ev.get("file_size") or _esize or 0)
+            file_max_got[0] = max(file_max_got[0], got)
+            if fsize > file_max_got[0] and ev_state in ("done", "skipped"):
+                file_max_got[0] = fsize
+            bdone = _bbase + (min(got, _esize) if _esize > 0 else got)
             if all_sized and _esize > 0:
                 frac = min(1.0, (min(got, _esize) + _base) / float(total_size))
             else:
@@ -1224,6 +1234,8 @@ def _prepare_models_sync(models, hf_token, civitai_token=""):
                     "stage": "models",
                     "detail": f"{_m['match']} ({_idx + 1} of {count})",
                     "error": "",
+                    "bytes_done": int(max(0, bdone)),
+                    "bytes_total": int(max(0, total_size)),
                 })
             if ev_state in ("downloading", "checking", "waiting_lock") or got:
                 STATE.touch_progress()
@@ -1231,6 +1243,8 @@ def _prepare_models_sync(models, hf_token, civitai_token=""):
         model_downloader.download_file(
             m, str(models_root), token=tok, progress=cb, volume_mount=STATE.volume_mount,
         )
+        done_acc_val = max(esize, file_max_got[0])
+        done_bytes_acc[0] += done_acc_val
         completed_size += esize
         frac_done = (completed_size / float(total_size)) if all_sized else ((idx + 1) / float(max(1, count)))
         with STATE.lock:
@@ -1538,7 +1552,8 @@ async def _run_prepare_async(packs, models, hf_token, check_classes=None, finger
     try:
         STATE.touch_last_seen()
         if models:
-            _set_prepare(stage="models", percent=0, detail="Downloading model weights…", error="")
+            _set_prepare(stage="models", percent=0, detail="Downloading model weights…", error="",
+                         bytes_done=0, bytes_total=sum(int(m.get("size") or 0) for m in models))
             await asyncio.to_thread(_prepare_models_sync, models, hf_token, civitai_token)
             if is_sidecar_mode():
                 await asyncio.to_thread(_maybe_sync_sidecar_models, True)
@@ -1598,6 +1613,58 @@ async def _run_prepare_async(packs, models, hf_token, check_classes=None, finger
         STATE.touch_progress()
 
 
+import idle_watchdog as _iwd
+
+
+def _runpod_watchdog_http(api_key, pod_id, method, path, payload=None, timeout=20):
+    url = f"https://api.runpod.io/v2/pods/{pod_id}{path}"
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {api_key}")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp.read()
+        return int(resp.status)
+
+
+def _idle_watchdog_loop(state, stop_event, idle_limit, api_key, pod_id):
+    now = time.time()
+    active_ts = max(float(state.started_at or now), now)
+    last_extend_ts = 0.0
+
+    def http_fn(method, path, payload):
+        return _runpod_watchdog_http(api_key, pod_id, method, path, payload)
+
+    while not stop_event.is_set():
+        try:
+            qbusy = state.queue_busy(force=True, timeout=3.0)
+            with state.lock:
+                ls = float(state.last_seen or state.started_at or now)
+                f_run = state.fetch.get("state") == "running"
+                l_run = str(state.lora_fetch.get("state") or "") in ("running", "downloading")
+                p_run = state.prepare.get("state") == "running"
+                ops = int(state._ops)
+            now = time.time()
+            action, active_ts, last_extend_ts = _iwd.idle_watchdog_decide(
+                now, ls, qbusy, f_run, l_run, p_run, ops, idle_limit, active_ts, last_extend_ts,
+            )
+            if action in ("extend", "stop"):
+                try:
+                    _iwd.watchdog_apply_action(action, now, idle_limit, http_fn)
+                    if action == "stop":
+                        print(f"[flk-watchdog] pod idle >= {int(idle_limit)}s — compute stop sent (pod kept)", flush=True)
+                except Exception as e:
+                    print(f"[flk-watchdog] {action} request failed: {str(e)[:160]}", flush=True)
+        except Exception as e:
+            print(f"[flk-watchdog] tick error: {str(e)[:160]}", flush=True)
+        stop_event.wait(_iwd.IDLE_WATCHDOG_TICK_SECONDS)
+
+
+def idle_watchdog_should_start():
+    return _iwd.idle_watchdog_should_start(os.environ)
+
+
 def create_app(state=None):
     global STATE
     if state is not None:
@@ -1621,7 +1688,29 @@ def create_app(state=None):
         if s is not None:
             await s.close()
 
+    async def start_idle_watchdog(app_):
+        if not idle_watchdog_should_start():
+            return
+        stop_event = threading.Event()
+        app_["idle_watchdog_stop"] = stop_event
+        limit = float(os.environ.get("FLK_IDLE_SECONDS", "600") or 600)
+        t = threading.Thread(
+            target=_idle_watchdog_loop,
+            args=(STATE, stop_event, limit, os.environ.get("RUNPOD_API_KEY", ""), os.environ.get("RUNPOD_POD_ID", "")),
+            name="flk-idle-watchdog",
+            daemon=True,
+        )
+        app_["idle_watchdog_thread"] = t
+        t.start()
+
+    async def stop_idle_watchdog(app_):
+        ev = app_.pop("idle_watchdog_stop", None)
+        if ev is not None:
+            ev.set()
+
     app.on_startup.append(start_session)
+    app.on_startup.append(start_idle_watchdog)
+    app.on_cleanup.append(stop_idle_watchdog)
     app.on_cleanup.append(close_session)
 
     # --- gate routes ---
@@ -2478,6 +2567,8 @@ def create_app(state=None):
                 "state": "running", "percent": 0, "stage": "starting",
                 "detail": "queued", "error": "", "code": "", "restarted": False,
                 "fingerprint": fp,
+                "bytes_done": 0,
+                "bytes_total": sum(int(m.get("size") or 0) for m in models),
             })
         STATE.touch_last_seen()
         task = asyncio.create_task(_run_prepare_async(packs, models, hf_token, check_classes, fp, civitai_token=civitai_token))

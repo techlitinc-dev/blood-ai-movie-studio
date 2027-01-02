@@ -182,13 +182,15 @@ export function openPodStudio(opts = {}) {
     if (Number(ov.running_pod_jobs || 0) > 0 || Number(ov.rendering_pod_jobs || 0) > 0 || Number(ov.lora_jobs_active || 0) > 0) {
       return 'Active work — staying awake (render or LoRA download running)';
     }
-    const idleSec = Number(V.settings.runpod_pod_idle_seconds) || 1200;
+    const rawIdle = Number(V.settings.runpod_pod_idle_seconds) || 1200;
+    const manualLimit = Number(ov.manual_idle_seconds) || 600;
+    const idleSec = pc.mode !== 'auto' ? Math.min(rawIdle, manualLimit) : rawIdle;
     const lastActMs = Number(pc.last_activity_ns) > 0 ? Number(pc.last_activity_ns) / 1e6 : nowMs;
     const remSec = Math.max(0, Math.floor((lastActMs + idleSec * 1000 - nowMs) / 1000));
     const mm = String(Math.floor(remSec / 60)).padStart(2, '0');
     const ss = String(remSec % 60).padStart(2, '0');
-    if (pc.mode !== 'auto' && !isTrue(pc.auto_terminate)) {
-      return `Idle ${mm}:${ss} · Auto-stop is OFF on this manual pod`;
+    if (pc.mode !== 'auto') {
+      return `Auto-stops compute in ${mm}:${ss} if idle · 10-min RunPod lease + pod watchdog keep this active even if Flick is closed`;
     }
     return `Auto-stops compute in ${mm}:${ss} (if idle; pod kept, volume kept)`;
   }
@@ -387,11 +389,11 @@ export function openPodStudio(opts = {}) {
 
       ${pc.pod_id ? `
         <div class="pc-row" style="margin-bottom:10px;font-size:12px;background:#f6f7f9;border:1px solid #e6e9ee;border-radius:8px;padding:8px 10px">
-          <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+          ${isAuto ? `<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
             <input type="checkbox" data-pod-autoterm ${autoTerm ? 'checked' : ''} /> Auto-stop on idle
-          </label>
+          </label>` : '<span><b>Auto-stop compute after 10 min idle: Always ON</b></span>'}
           <span class="pc-muted">${!isAuto
-            ? (autoTerm ? 'ON — manual pod stops compute on idle (keeps pod & volume)' : 'OFF — manual pod keeps billing compute until you Stop compute')
+            ? 'Stops compute only — pod & network volume are kept. RunPod stopAt + pod watchdog enforce it even when Flick is closed. Use Keep awake above to pin longer.'
             : (autoTerm ? 'ON — owned Flick pod stops when idle (PID 1 20-min controller lease also protects owned pods)' : 'OFF — controller lease still bounds owned pod lifetime')}</span>
         </div>` : ''}
 
@@ -402,6 +404,7 @@ export function openPodStudio(opts = {}) {
         <button type="button" class="pc-btn primary" data-pod-create>Create pod automatically</button>
         <button type="button" class="pc-btn" data-pod-fetch-pods>Fetch available pods</button>
         <button type="button" class="pc-btn" data-pod-browse-files>Browse volume files</button>
+        <button type="button" class="pc-btn teal" data-pod-import-wf>Import ComfyUI workflow…</button>
       </div>
       <div class="pc-row">
         <button type="button" class="pc-btn" data-pod-wake>Wake / Pre-warm</button>
@@ -740,6 +743,18 @@ export function openPodStudio(opts = {}) {
     if (fpBtn) fpBtn.onclick = () => switchTab('select');
     const bfBtn = main.querySelector('[data-pod-browse-files]');
     if (bfBtn) bfBtn.onclick = () => switchTab('files');
+    const iwBtn = main.querySelector('[data-pod-import-wf]');
+    if (iwBtn) iwBtn.onclick = async () => {
+      try {
+        const m = await import('./pod_workflows_ui.js');
+        m.openImportWorkflowModal({
+          projectId: S.projectId || '',
+          zIndex: studioZ + 60,
+          openLibraryOnSave: true,
+          onSaved: async () => { try { await refreshOverview(true); } catch {} },
+        });
+      } catch (e) { toast(e.message || 'Could not open workflow import', true, 5000); }
+    };
 
     const wakeBtn = main.querySelector('[data-pod-wake]');
     if (wakeBtn) wakeBtn.onclick = async () => {

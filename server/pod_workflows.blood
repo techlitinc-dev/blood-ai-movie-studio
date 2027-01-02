@@ -52,6 +52,33 @@ pub struct WfPreflightOut {
     pub detail: str = "",
     pub unresolved_models: Vec<str> = [],
     pub ready: bool = false,
+    pub bytes_done: i64 = 0,
+    pub bytes_total: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct WfSetupBody {
+    pub confirm_mount: bool = false,
+    pub confirm_pod_name: str = "",
+}
+
+@derive(std.Json)
+pub struct WfSetupOut {
+    pub state: str = "idle",
+    pub percent: i64 = 0,
+    pub detail: str = "",
+    pub ready: bool = false,
+    pub pod_status: str = "",
+    pub pod_id: str = "",
+    pub volume_id: str = "",
+    pub volume_created: bool = false,
+    pub volume_data_center: str = "",
+    pub pod_data_center: str = "",
+    pub mount_path: str = "",
+    pub pod_name: str = "",
+    pub unresolved_models: Vec<str> = [],
+    pub bytes_done: i64 = 0,
+    pub bytes_total: i64 = 0,
 }
 
 @derive(std.Json)
@@ -1242,6 +1269,18 @@ priv fn pwf_checksum(s: str) -> str {
     s3_hex_lower(std.crypto.sha256(std.bytes.of_str(s)))
 }
 
+priv fn pwf_valid_model_category_root(folder: str) -> bool {
+    let f = folder.trim()
+    if f.is_empty() { return false }
+    let parts = f.split("/")
+    if parts.is_empty() { return false }
+    let first = parts[0]
+    for cat in ["loras", "diffusion_models", "unet", "checkpoints", "text_encoders", "clip", "vae", "latent_upscale_models", "upscale_models", "controlnet", "clip_vision", "embeddings", "vae_approx", "audio_encoders", "model_patches"] {
+        if first == cat { return true }
+    }
+    false
+}
+
 priv fn pwf_resolve_model(w: PodWorkflowRow, b: PwfResolveBody) -> PodWorkflowRow needs { sql.Db, std.sys.Clock } fails { ApiError } {
     pwf_safe_filename(b.filename, true)?
     let fn_clean = b.filename.trim()
@@ -1279,6 +1318,9 @@ priv fn pwf_resolve_model(w: PodWorkflowRow, b: PwfResolveBody) -> PodWorkflowRo
         }
         if folder_raw.contains("..") || folder_raw.starts_with("/") || folder_raw.contains("\\") {
             fail api_err(400, "bad_model_path", "Model folder must be a relative folder under models/")
+        }
+        if !pwf_valid_model_category_root(folder_raw) {
+            fail api_err(400, "bad_model_folder", "Model folder must start with a ComfyUI model category (loras, diffusion_models, unet, checkpoints, text_encoders, clip, vae, upscale_models, controlnet, clip_vision, etc.)")
         }
         let (dl_folder, bare_name) = pcv_model_dl_target(folder_raw, pcv_rel_model_path(fn_clean))
         if !bare_name.ends_with(".safetensors") && !bare_name.ends_with(".gguf") {
@@ -1644,6 +1686,14 @@ pub fn pod_workflows_api(rid: i64, mut req: http.Request) -> http.Response needs
         let id = param_or(req, 0)
         let w = pwf_get_row_or_404(id)?
         let out = pwf_preflight(w)?
+        return ok_json(out)
+    }
+    if rid == 517 {
+        let id = param_or(req, 0)
+        let w = pwf_get_row_or_404(id)?
+        let raw = body_text(req)
+        let b: WfSetupBody = if raw.trim().is_empty() { WfSetupBody {} } else { jdec<WfSetupBody>(raw)? }
+        let out = wf_workflow_setup_step(w, b)?
         return ok_json(out)
     }
     fail api_err(404, "route_not_found", "Unknown pod workflows route ${rid}")
