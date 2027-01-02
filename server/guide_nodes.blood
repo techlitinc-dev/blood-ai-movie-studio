@@ -1,0 +1,467 @@
+namespace server
+
+@derive(std.Json)
+pub struct GdGroup {
+    pub key: str = "",
+    pub label: str = "",
+    pub color: str = "",
+    pub desc: str = "",
+}
+
+@derive(std.Json)
+pub struct GdDef {
+    pub subtype: str = "",
+    pub group: str = "",
+    pub label: str = "",
+    pub text: str = "",
+    pub variants: Vec<str> = [],
+    pub neg: str = "",
+    pub color: str = "",
+    pub special: str = "",
+    pub expr: str = "",
+    pub use_media: bool = true,
+}
+
+@derive(std.Json)
+pub struct GdCatalog {
+    pub groups: Vec<GdGroup> = [],
+    pub defs: Vec<GdDef> = [],
+}
+
+@derive(std.Json)
+pub struct GdParams {
+    pub subtype: str = "",
+    pub variant: str = "",
+    pub custom: str = "",
+    pub strength: i64 = 100,
+    pub bypassed: bool = false,
+    pub expr: str = "",
+    pub use_media: bool = true,
+}
+
+priv struct GdMemo {
+    pub texts: Vec<str> = [],
+    pub negs: Vec<str> = [],
+    pub gnm_media_ids: Vec<str> = [],
+    pub nodes_used: i64 = 0,
+}
+
+priv struct GdChainOut {
+    pub active: bool = false,
+    pub prompt: str = "",
+    pub neg: str = "",
+    pub refs: Vec<StageRefIn> = [],
+    pub nodes_used: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct GdPreviewReq {
+    pub anchor_id: str = "",
+    pub node_id: str = "",
+    pub model: str = "",
+    pub kind: str = "frame",
+    pub base_prompt: str = "",
+    pub base_neg: str = "",
+    pub max_img_refs: i64 = 9,
+    pub supports_neg: bool = true,
+}
+
+@derive(std.Json)
+pub struct GdPreviewResp {
+    pub ok: bool = true,
+    pub node_prompt: str = "",
+    pub node_neg: str = "",
+    pub chain_prompt: str = "",
+    pub chain_neg: str = "",
+    pub merged_prompt: str = "",
+    pub merged_neg: str = "",
+    pub refs: Vec<StageRefIn> = [],
+    pub nodes_used: i64 = 0,
+    pub active: bool = false,
+}
+
+priv fn gd_expr_phrase(expr: str) -> str {
+    let k = core.low(expr.trim())
+    if k == "neutral" { return "neutral calm face with relaxed brows and lips" }
+    if k == "happy" { return "warm happy Duchenne smile with lifted cheeks and crinkled lower eyelids" }
+    if k == "laugh" { return "joyful open-mouth laughter with raised cheeks and squinted eyes" }
+    if k == "surprised" { return "wide-eyed surprise with high brows and dropped O-shaped jaw" }
+    if k == "sad" { return "sad grief expression with inner brows raised, glossy eyes and downturned lips" }
+    if k == "angry" { return "angry scowl with brows pulled down and together, intense stare and clenched jaw" }
+    if k == "scared" { return "fearful alarm with raised pinched brows, wide eyes and tense stretched lips" }
+    if k == "disgusted" { return "disgusted expression with wrinkled nose and raised curled upper lip" }
+    if k == "doubt" { return "skeptical doubtful look with one raised eyebrow and crooked half-smirk" }
+    if k == "kiss" { return "pursed puckered kiss lips pushed forward" }
+    if k == "wink" { return "playful single-eye wink with lifted cheek and crooked smile" }
+    if k == "sleepy" { return "sleepy drowsy half-closed heavy eyelids and slack facial muscles" }
+    if k.is_empty() || k == "from_video" { return "matching the exact GNM facial expression shown in the connected reference" }
+    "${expr.trim()} facial expression matching the connected GNM reference"
+}
+
+priv fn guide_strength_phrase(group: str, strength: i64) -> str {
+    let s = core.clamp_i64(strength, 0, 200)
+    let acting_or_pose = group == "Acting" || group == "Pose"
+    if acting_or_pose {
+        if s >= 150 { return " (very intense, exaggerated)" }
+        if s >= 120 { return " (strong, pronounced)" }
+        if s < 40 { return " (barely perceptible micro-expression)" }
+        if s < 75 { return " (subtle, restrained)" }
+        return ""
+    }
+    if s < 75 { return " (subtle, understated)" }
+    if s >= 140 { return " (pronounced, strong emphasis)" }
+    ""
+}
+
+priv fn guide_text_for(def: GdDef, p: GdParams) -> str {
+    let base = def.text.trim().clone()
+    let out = if base.is_empty() { def.label.trim().clone() } else { base }
+    let v = p.variant.trim().clone()
+    let with_v = if v.is_empty() { out } else { "${out}, ${v}" }
+    let sp = guide_strength_phrase(def.group.clone(), p.strength)
+    let with_s = if sp.is_empty() { with_v } else { "${with_v}${sp}" }
+    let ex = p.expr.trim().clone()
+    let with_e = if !def.special.is_empty() && !ex.is_empty() && core.low(ex) != "from_video" {
+        "${with_s}, ${gd_expr_phrase(ex)}"
+    } else { with_s }
+    let c = p.custom.trim().clone()
+    if c.is_empty() { with_e } else { "${with_e}, ${c}" }
+}
+
+priv fn guide_neg_for(def: GdDef) -> str {
+    def.neg.trim().clone()
+}
+
+priv fn guide_params_from_body(body: str, fallback_subtype: str) -> GdParams {
+    jdec<GdParams>(body) catch { _ => GdParams { subtype: fallback_subtype.clone() } }
+}
+
+priv fn load_guide_catalog() -> GdCatalog needs { std.sys.Fs } fails { ApiError } {
+    let raw = try { std.sys.Fs.read_text("server/guide_catalog.json")? } catch { _ => "" }
+    if raw.is_empty() { fail api_err(500, "guide_catalog_missing", "server/guide_catalog.json could not be read") }
+    jdec<GdCatalog>(raw)?
+}
+
+priv fn gd_def_in(defs: [GdDef], subtype: str) -> Option<GdDef> {
+    for d in defs {
+        if d.subtype == subtype { return .Some(d.clone()) }
+    }
+    .None
+}
+
+priv fn gd_node_in(nodes: [NodeRow], id: str) -> Option<NodeRow> {
+    for n in nodes {
+        if n.id == id { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn push_unique(out: Vec<str>, val: str) -> Vec<str> {
+    let v = out.clone()
+    let s = val.trim().clone()
+    if !s.is_empty() && !v.contains(s.clone()) { v.push(s) }
+    v
+}
+
+priv fn guide_merge_text(base: str, extra: str) -> str {
+    let b = base.trim().clone()
+    let e = extra.trim().clone()
+    if e.is_empty() { return b }
+    if b.is_empty() { return e }
+    if b.contains(e) { return b }
+    "${b}\n\n${e}"
+}
+
+priv fn guide_ref_is_dup(existing: [StageRefIn], added: [StageRefIn], node_id: str, path: str) -> bool {
+    for r in existing {
+        if !node_id.is_empty() && !r.node_id.is_empty() && r.node_id == node_id { return true }
+        if !path.is_empty() && !r.path.is_empty() && r.path == path { return true }
+    }
+    for r in added {
+        if !node_id.is_empty() && !r.node_id.is_empty() && r.node_id == node_id { return true }
+        if !path.is_empty() && !r.path.is_empty() && r.path == path { return true }
+    }
+    false
+}
+
+priv fn compile_guide_chain_for_target(defs: [GdDef], anchor_id: str, model: str, kind: str, max_img_refs: i64, supports_neg: bool, existing_refs: [StageRefIn]) -> GdChainOut needs { sql.Db } fails { ApiError } {
+    if anchor_id.is_empty() { return GdChainOut {} }
+    let an_opt = node_row_by_id_sql(anchor_id)?
+    let an = match an_opt {
+        .Some(a) => a,
+        .None => return GdChainOut {},
+    }
+    let cv_id = an.canvas_id.clone()
+    let nodes = list_canvas_nodes(cv_id)?
+    let edges = q_all<EdgeRow>(sql"SELECT id, canvas_id, src_id, dst_id, role, label FROM canvas_edges WHERE canvas_id = ${cv_id} ORDER BY id ASC")?
+
+    let reach_ids: Vec<str> = [anchor_id.clone()].to_vec()
+    let reach_change = true
+    let reach_pass: i64 = 0
+    while reach_change && reach_pass < 64 {
+        reach_change = false
+        reach_pass += 1
+        for e in edges {
+            if e.role != "prompt" { continue }
+            if reach_ids.contains(e.dst_id.clone()) && !reach_ids.contains(e.src_id.clone()) {
+                reach_ids.push(e.src_id.clone())
+                reach_change = true
+            }
+        }
+    }
+
+    let has_guide = false
+    for e in edges {
+        if e.dst_id == anchor_id && e.role == "prompt" {
+            match gd_node_in(nodes, e.src_id) {
+                .Some(sn) => { if sn.kind == "guide_node" { has_guide = true } },
+                .None => (),
+            }
+        }
+    }
+    if !has_guide {
+        for src_id in reach_ids {
+            if src_id == anchor_id { continue }
+            match gd_node_in(nodes, src_id) {
+                .Some(sn) => { if sn.kind == "guide_node" { has_guide = true } },
+                .None => (),
+            }
+        }
+    }
+    if !has_guide { return GdChainOut {} }
+
+    let order_ids: Vec<str> = Vec.new()
+    let emitted_ids: Vec<str> = Vec.new()
+    let tp_progress = true
+    while tp_progress {
+        tp_progress = false
+        for nid in reach_ids {
+            if emitted_ids.contains(nid.clone()) { continue }
+            let ready_ok = true
+            for e in edges {
+                if e.dst_id != nid || e.role != "prompt" { continue }
+                if reach_ids.contains(e.src_id.clone()) && !emitted_ids.contains(e.src_id.clone()) { ready_ok = false }
+            }
+            if ready_ok {
+                order_ids.push(nid.clone())
+                emitted_ids.push(nid.clone())
+                tp_progress = true
+            }
+        }
+    }
+    for nid in reach_ids {
+        if !emitted_ids.contains(nid.clone()) {
+            order_ids.push(nid.clone())
+            emitted_ids.push(nid.clone())
+        }
+    }
+
+    let memo_ids: Vec<str> = Vec.new()
+    let memo_rows: Vec<GdMemo> = Vec.new()
+    for nid in order_ids {
+        if nid == anchor_id { continue }
+        let texts: Vec<str> = Vec.new()
+        let negs: Vec<str> = Vec.new()
+        let gnm_ids: Vec<str> = Vec.new()
+        let used: i64 = 0
+        for e in edges {
+            if e.dst_id != nid || e.role != "prompt" { continue }
+            for mi in 0..memo_ids.len() {
+                if memo_ids[mi] == e.src_id {
+                    let sm = memo_rows[mi]
+                    for t in sm.texts { texts = push_unique(texts, t) }
+                    for ng in sm.negs { negs = push_unique(negs, ng) }
+                    for gid_s in sm.gnm_media_ids { gnm_ids = push_unique(gnm_ids, gid_s) }
+                    used += sm.nodes_used
+                }
+            }
+        }
+        match gd_node_in(nodes, nid) {
+            .Some(nrow) => if nrow.kind == "guide_node" {
+                let p = guide_params_from_body(nrow.body.clone(), nrow.ref_id.clone())
+                let sub = if p.subtype.trim().is_empty() { nrow.ref_id.clone() } else { p.subtype.trim().clone() }
+                if !p.bypassed {
+                    match gd_def_in(defs, sub) {
+                        .Some(d) => {
+                        texts = push_unique(texts, guide_text_for(d, p))
+                        if supports_neg { negs = push_unique(negs, guide_neg_for(d)) }
+                        used += 1
+                        if !d.special.is_empty() && p.use_media { gnm_ids = push_unique(gnm_ids, nrow.id.clone()) }
+                        },
+                        .None => (),
+                    }
+                }
+            } else {
+                let src_txt = pe_node_source_prompt_text(nrow)?
+                texts = push_unique(texts, src_txt)
+            },
+            .None => (),
+        }
+        memo_ids.push(nid.clone())
+        memo_rows.push(GdMemo { texts: texts, negs: negs, gnm_media_ids: gnm_ids, nodes_used: used })
+    }
+
+    let chain_texts: Vec<str> = Vec.new()
+    let chain_negs: Vec<str> = Vec.new()
+    let chain_gnm_ids: Vec<str> = Vec.new()
+    let nodes_used: i64 = 0
+    for e in edges {
+        if e.dst_id != anchor_id || e.role != "prompt" { continue }
+        for mi in 0..memo_ids.len() {
+            if memo_ids[mi] == e.src_id {
+                let sm = memo_rows[mi]
+                for t in sm.texts { chain_texts = push_unique(chain_texts, t) }
+                for ng in sm.negs { chain_negs = push_unique(chain_negs, ng) }
+                for gid_s in sm.gnm_media_ids { chain_gnm_ids = push_unique(chain_gnm_ids, gid_s) }
+                nodes_used += sm.nodes_used
+            }
+        }
+    }
+
+    let is_h3_video_ref = model == "h3-pod-ref-video"
+    let is_h3_img = is_h3_video_ref || model == "h3-pod-image" || model == "minimax-h3-image"
+    let out_refs: Vec<StageRefIn> = Vec.new()
+    let tag_parts: Vec<str> = Vec.new()
+    let base_vid: i64 = 0
+    let base_img: i64 = 0
+    for sr in existing_refs {
+        if sr.kind == "video" || sr.role == "motion_ref" { base_vid += 1 } else if sr.kind != "audio" && sr.role != "audio_ref" { base_img += 1 }
+    }
+    let added_vid: i64 = 0
+    let added_img: i64 = 0
+    let max_img_cap: i64 = if max_img_refs < 0 { 0 } else { max_img_refs }
+
+    for gid_node in chain_gnm_ids {
+        let gn_opt = gd_node_in(nodes, gid_node)
+        if gn_opt.is_none() { continue }
+        let gn = match gn_opt {
+            .Some(g) => g,
+            .None => { continue },
+        }
+        let gp = guide_params_from_body(gn.body.clone(), gn.ref_id.clone())
+        if gp.bypassed || !gp.use_media { continue }
+        let media_count: i64 = 0
+        for e in edges {
+            if e.dst_id != gn.id || e.role == "prompt" || media_count >= 3 { continue }
+            let mn_opt = gd_node_in(nodes, e.src_id)
+            if mn_opt.is_none() { continue }
+            let mn = match mn_opt {
+                .Some(m) => m,
+                .None => { continue },
+            }
+            if mn.kind == "section" || mn.kind == "guide_node" || mn.kind == "prompt_enh" { continue }
+            let info = stage_ref_info_sql(StageRefIn { node_id: mn.id.clone(), role: "reference" })?
+            let mk = info.0
+            let murl = info.1
+            if murl.is_empty() || mk == "audio" { continue }
+            media_count += 1
+            if mk == "video" {
+                if is_h3_video_ref && base_vid + added_vid < 3 && !guide_ref_is_dup(existing_refs, out_refs, mn.id.clone(), murl.clone()) {
+                    out_refs.push(StageRefIn { node_id: mn.id.clone(), path: murl.clone(), role: "motion_ref", kind: "video" })
+                    added_vid += 1
+                    let vnum = base_vid + added_vid
+                    tag_parts = push_unique(tag_parts, "transfer the exact facial expressions, brow and eyelid motion, mouth articulation and head performance timing from the GNM face guide in <Video ${vnum}> (ignore its grey 3D head geometry and apply expressions to the real character)")
+                } else {
+                    tag_parts = push_unique(tag_parts, "match the facial expressions and lip articulation shown in the connected GNM head performance reference")
+                }
+            } else {
+                if kind != "video" && max_img_cap > 0 {
+                    let cur_img = base_img + added_img
+                    if cur_img >= max_img_cap { continue }
+                }
+                if is_h3_video_ref || (kind != "video" && max_img_cap > 0) {
+                    if !guide_ref_is_dup(existing_refs, out_refs, mn.id.clone(), murl.clone()) {
+                        out_refs.push(StageRefIn { node_id: mn.id.clone(), path: murl.clone(), role: "composition", kind: "image" })
+                        added_img += 1
+                        if is_h3_img {
+                            let pnum = base_img + added_img
+                            tag_parts = push_unique(tag_parts, "match the facial expression, eye squint and mouth shape shown in the GNM expression reference <Picture ${pnum}>")
+                        } else {
+                            tag_parts = push_unique(tag_parts, "match the facial expression and head pose shown in the attached GNM face reference image")
+                        }
+                    }
+                } else {
+                    tag_parts = push_unique(tag_parts, "match the facial expression and head pose shown in the attached GNM face reference image")
+                }
+            }
+        }
+    }
+    for tp_s in tag_parts { chain_texts = push_unique(chain_texts, tp_s) }
+
+    GdChainOut {
+        active: nodes_used > 0,
+        prompt: std.text.join(chain_texts, "; "),
+        neg: std.text.join(chain_negs, "; "),
+        refs: out_refs,
+        nodes_used: nodes_used,
+    }
+}
+
+priv fn guide_chain_for_anchor(anchor_id: str, model: str, kind: str, max_img_refs: i64, supports_neg: bool, existing_refs: [StageRefIn]) -> GdChainOut needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    if anchor_id.is_empty() { return GdChainOut {} }
+    let cat = try { load_guide_catalog()? } catch { _ => return GdChainOut {} }
+    compile_guide_chain_for_target(cat.defs.view_of(), anchor_id, model, kind, max_img_refs, supports_neg, existing_refs)?
+}
+
+priv fn guide_merge_refs_into(dst: [StageRefIn], add: [StageRefIn], max_img_cap: i64, video_cap: i64) -> Vec<StageRefIn> {
+    let out: Vec<StageRefIn> = Vec.new()
+    for r in dst { out.push(r.clone()) }
+    for r in add {
+        if guide_ref_is_dup(dst, out, r.node_id.clone(), r.path.clone()) { continue }
+        if r.kind == "video" {
+            let vc: i64 = 0
+            for x in out { if x.kind == "video" { vc += 1 } }
+            if video_cap >= 0 && vc >= video_cap { continue }
+        } else if r.kind != "audio" {
+            let ic: i64 = 0
+            for x in out { if x.kind != "video" && x.kind != "audio" { ic += 1 } }
+            if max_img_cap >= 0 && ic >= max_img_cap { continue }
+        }
+        out.push(r.clone())
+    }
+    out
+}
+
+pub fn dispatch_guide_nodes_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Fs } fails { ApiError } {
+    if rid == 597 {
+        let cat = load_guide_catalog()?
+        return ok_json(cat)
+    }
+    if rid == 598 {
+        let b = req_json<GdPreviewReq>(req)?
+        let out = GdPreviewResp {}
+        if !b.node_id.is_empty() {
+            match node_row_by_id_sql(b.node_id)? {
+                .Some(nn) => {
+                if nn.kind == "guide_node" {
+                    let cat = load_guide_catalog()?
+                    let p = guide_params_from_body(nn.body.clone(), nn.ref_id.clone())
+                    let sub = if p.subtype.trim().is_empty() { nn.ref_id.clone() } else { p.subtype.trim().clone() }
+                    match gd_def_in(cat.defs.view_of(), sub) {
+                        .Some(d) => {
+                        if !p.bypassed {
+                            out.node_prompt = guide_text_for(d, p)
+                            if b.supports_neg { out.node_neg = guide_neg_for(d) }
+                        }
+                        },
+                        .None => (),
+                    }
+                }
+                },
+                .None => (),
+            }
+        }
+        if !b.anchor_id.is_empty() {
+            let gout = guide_chain_for_anchor(b.anchor_id.clone(), b.model.clone(), b.kind.clone(), b.max_img_refs, b.supports_neg, [])?
+            out.active = gout.active
+            out.nodes_used = gout.nodes_used
+            out.chain_prompt = gout.prompt.clone()
+            out.chain_neg = gout.neg.clone()
+            out.merged_prompt = guide_merge_text(b.base_prompt.clone(), gout.prompt)
+            out.merged_neg = guide_merge_text(b.base_neg.clone(), gout.neg)
+            out.refs = gout.refs
+        }
+        return ok_json(out)
+    }
+    fail api_err(404, "not_found", "Unknown guide-nodes route")
+}

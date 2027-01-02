@@ -487,6 +487,7 @@ export function openGnmStudio(opts = {}) {
       <button type="button" class="gnm-mtab btn" data-gnm-mode="head">GNM Head 3D Lab</button>
       <button type="button" class="gnm-mtab btn ghost" data-gnm-mode="body">GNM Body 3D Lab</button>
       <button type="button" class="gnm-mtab btn ghost" data-gnm-mode="sheets">Expression Sheets (AI Ref Tiles)</button>
+      <button type="button" class="gnm-mtab btn ghost" id="gnm-mode-live-acting" style="background:#eff6ff;color:#1d4ed8;border-color:#bfdbfe">GNM Studio — change acting → H3</button>
       <span style="flex:1"></span>
       <span style="font-size:11.5px;color:#526077;padding-right:8px;font-weight:600">Real-time WebGL · per-character rig auto-save · Apache-2.0</span>
     </div>
@@ -527,6 +528,10 @@ export function openGnmStudio(opts = {}) {
     onSyncSheetsChar: (cid) => { const s = body.querySelector('#gnm-char-sel'); if (s) s.value = cid; },
   });
   body.querySelectorAll('[data-gnm-mode]').forEach(b => { b.onclick = () => setStudioMode(b.dataset.gnmMode); });
+  const laBtn = body.querySelector('#gnm-mode-live-acting');
+  if (laBtn) laBtn.onclick = () => {
+    import('./gnm_studio_acting.js').then(m => m.openGnmActingEditor({ characterId: charId })).catch(e => toast(e.message || 'Could not open GNM Studio', true, 5000));
+  };
 
   function bindIdentityInputs() {
     const setVal = (id, v) => { const el = body.querySelector('#' + id); if (el) el.value = String(v); };

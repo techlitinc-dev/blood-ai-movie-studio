@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Phone Camera — Flick Studio</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f4f6fb; color: #0f172a; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif; padding: 14px 14px 32px; }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 21px; margin: 4px 0 4px; font-weight: 800; }
+  .sub { font-size: 13.5px; color: #475569; margin-bottom: 12px; line-height: 1.4; }
+  .banner { border-radius: 10px; padding: 11px 13px; font-size: 13.5px; font-weight: 600; background: #e0e7ff; color: #3730a3; border: 1px solid #c7d2fe; margin-bottom: 12px; }
+  .banner.ok { background: #dcfce7; color: #166534; border-color: #86efac; }
+  .banner.err { background: #fee2e2; color: #b91c1c; border-color: #fca5a5; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 15px; margin-bottom: 13px; box-shadow: 0 2px 10px rgba(15,23,42,0.04); }
+  .card h2 { margin: 0 0 5px; font-size: 16px; font-weight: 700; }
+  .card p { margin: 0 0 11px; font-size: 13px; color: #475569; line-height: 1.42; }
+  .btn { display: block; width: 100%; border: 1px solid #cbd5e1; background: #fff; color: #1e293b; font-weight: 700; font-size: 15px; border-radius: 11px; padding: 13px 12px; cursor: pointer; font-family: inherit; text-align: center; }
+  .btn.primary { background: #2563eb; border-color: #1d4ed8; color: #fff; font-size: 16px; padding: 15px 12px; }
+  .btn.danger { background: #dc2626; border-color: #b91c1c; color: #fff; }
+  .btn:disabled { opacity: 0.55; pointer-events: none; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .seg { display: flex; background: #f1f5f9; border-radius: 10px; padding: 3px; margin-bottom: 11px; gap: 3px; }
+  .seg button { flex: 1; border: none; background: transparent; border-radius: 8px; padding: 9px 6px; font-size: 13px; font-weight: 700; color: #475569; cursor: pointer; font-family: inherit; }
+  .seg button.on { background: #fff; color: #1d4ed8; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+  .linkbtn { background: none; border: none; color: #2563eb; font-size: 13px; font-weight: 600; padding: 10px 2px 0; text-decoration: underline; cursor: pointer; font-family: inherit; }
+  video { width: 100%; max-height: 320px; background: #0f172a; border-radius: 10px; margin-bottom: 10px; display: block; }
+  .timer { font-size: 20px; font-weight: 800; color: #dc2626; font-variant-numeric: tabular-nums; margin-left: auto; }
+  .bar-wrap { height: 12px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin: 9px 0 6px; }
+  .bar { height: 100%; width: 0%; background: #2563eb; transition: width 0.15s ease; }
+  .muted { font-size: 12px; color: #64748b; line-height: 1.4; }
+  .ok-box { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 10px; padding: 10px 12px; margin-top: 10px; font-size: 13.5px; color: #166534; font-weight: 600; display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Phone Camera</h1>
+  <div class="sub">Record your acting on this phone and it transfers straight to your Flick Studio session on the computer. Keep each clip under <b>14 seconds</b>.</div>
+  <div class="banner" id="conn-status">Connecting to computer session…</div>
+
+  <div class="card">
+    <h2>1 · Record with native phone camera (recommended)</h2>
+    <p>Opens your phone's own camera app. Works over regular Wi-Fi even without HTTPS.</p>
+    <div class="seg">
+      <button type="button" id="cam-front" class="on">Selfie front camera</button>
+      <button type="button" id="cam-rear">Rear camera</button>
+    </div>
+    <button type="button" class="btn primary" id="open-native-cam">Open Phone Camera to Record</button>
+    <input type="file" id="native-file" accept="video/*" capture="user" style="display:none">
+    <button type="button" class="linkbtn" id="pick-existing-btn">Or pick an existing video from this phone…</button>
+    <input type="file" id="pick-file" accept="video/*" style="display:none">
+  </div>
+
+  <div class="card">
+    <h2>2 · In-page live camera preview</h2>
+    <p id="live-note">Live preview works when this page is opened over HTTPS or localhost. Over plain HTTP Wi-Fi use button 1 above.</p>
+    <video id="live-vid" autoplay playsinline muted style="display:none"></video>
+    <div class="row" style="margin-bottom:8px"><button type="button" class="btn" id="start-live-btn" style="flex:1">Start live camera</button><span class="timer" id="rec-timer" style="display:none">0.0s</span></div>
+    <div class="row" id="rec-btns" style="display:none;gap:8px">
+      <button type="button" class="btn danger" id="rec-start-btn" style="flex:1">● Record</button>
+      <button type="button" class="btn" id="rec-stop-btn" style="flex:1" disabled>■ Stop &amp; send</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Transfer to computer</h2>
+    <div class="bar-wrap"><div class="bar" id="up-bar"></div></div>
+    <div class="muted" id="up-label">Nothing uploading right now.</div>
+    <div class="ok-box" id="ok-box"></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const token = params.get('t') || '';
+  const $ = id => document.getElementById(id);
+  const conn = $('conn-status');
+  let kind = 'performance';
+  let facing = 'user';
+  let liveStream = null;
+  let mediaRec = null;
+  let recChunks = [];
+  let recTimerInt = null;
+  let recStartMs = 0;
+  let lastDurationMs = 0;
+  let uploadingCount = 0;
+
+  function setConn(text, cls) {
+    conn.textContent = text;
+    conn.className = 'banner' + (cls ? ' ' + cls : '');
+  }
+
+  async function checkSession() {
+    if (!token) { setConn('Missing session token — scan the QR code shown on your computer.', 'err'); disableAll(); return; }
+    try {
+      const r = await fetch('/api/v1/phone-cam/session/' + encodeURIComponent(token));
+      const j = await r.json();
+      if (!r.ok || !j.token) { setConn('Session not found or expired (' + (j.detail || r.status) + ') — rescan QR on computer.', 'err'); disableAll(); return; }
+      kind = j.kind || 'performance';
+      const kLabel = kind === 'gnm_acting' ? 'GNM Acting Studio' : 'Webcam Performance Capture';
+      setConn('Connected ✓ to ' + kLabel + (j.upload_seq > 0 ? ' · ' + j.upload_seq + ' clip(s) already received' : ''), 'ok');
+    } catch (e) {
+      setConn('Could not reach computer — check phone is on same Wi-Fi and retry.', 'err');
+    }
+  }
+
+  function disableAll() {
+    $('open-native-cam').disabled = true;
+    $('start-live-btn').disabled = true;
+  }
+
+  $('cam-front').onclick = () => {
+    facing = 'user';
+    $('cam-front').classList.add('on'); $('cam-rear').classList.remove('on');
+    $('native-file').setAttribute('capture', 'user');
+  };
+  $('cam-rear').onclick = () => {
+    facing = 'environment';
+    $('cam-rear').classList.add('on'); $('cam-front').classList.remove('on');
+    $('native-file').setAttribute('capture', 'environment');
+  };
+
+  $('open-native-cam').onclick = () => { $('native-file').value = ''; $('native-file').click(); };
+  $('pick-existing-btn').onclick = () => { $('pick-file').value = ''; $('pick-file').click(); };
+  $('native-file').onchange = e => handlePickedFile(e.target.files && e.target.files[0]);
+  $('pick-file').onchange = e => handlePickedFile(e.target.files && e.target.files[0]);
+
+  async function probeDurationMs(blob) {
+    return new Promise(resolve => {
+      let done = false;
+      const u = URL.createObjectURL(blob);
+      const v = document.createElement('video');
+      v.preload = 'metadata';
+      const finish = ms => { if (!done) { done = true; URL.revokeObjectURL(u); resolve(ms || 0); } };
+      const timer = setTimeout(() => finish(0), 5000);
+      v.onloadedmetadata = () => { clearTimeout(timer); const d = isFinite(v.duration) ? v.duration * 1000 : 0; finish(d); };
+      v.onerror = () => { clearTimeout(timer); finish(0); };
+      v.src = u;
+    });
+  }
+
+  async function handlePickedFile(f) {
+    if (!f || f.size < 100) return;
+    let dur = await probeDurationMs(f);
+    uploadBlob(f, f.name || 'phone_camera.mp4', dur);
+  }
+
+  function blobToB64(blob) {
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => {
+        const s = String(fr.result || '');
+        const i = s.indexOf(',');
+        resolve(i >= 0 ? s.slice(i + 1) : s);
+      };
+      fr.onerror = () => reject(new Error('Could not read video file on phone'));
+      fr.readAsDataURL(blob);
+    });
+  }
+
+  function uploadBlob(blob, filename, durMs) {
+    $('up-label').textContent = 'Preparing video…';
+    $('up-bar').style.width = '4%';
+    blobToB64(blob).then(b64 => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/v1/phone-cam/upload');
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.upload.onprogress = ev => {
+        if (ev.lengthComputable) {
+          const pct = Math.max(4, Math.round(ev.loaded * 100 / ev.total));
+          $('up-bar').style.width = pct + '%';
+          $('up-label').textContent = 'Uploading to computer… ' + pct + '% (' + (blob.size / 1048576).toFixed(1) + ' MB)';
+        }
+      };
+      xhr.onload = () => {
+        let j = {}; try { j = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+        if (xhr.status >= 200 && xhr.status < 300 && j.ok) {
+          uploadingCount += 1;
+          $('up-bar').style.width = '100%';
+          $('up-label').textContent = 'Transfer complete ✓ — computer is importing your clip.';
+          const box = $('ok-box');
+          box.style.display = 'block';
+          box.textContent = 'Sent clip #' + uploadingCount + ' ✓ (' + ((j.upload_seq || uploadingCount) + ' on computer').toString() + ') — you can record another take now.';
+          setConn('Connected ✓ — last clip delivered to computer', 'ok');
+        } else {
+          $('up-label').textContent = 'Upload failed: ' + (j.detail || ('HTTP ' + xhr.status));
+          $('up-bar').style.width = '0%';
+        }
+      };
+      xhr.onerror = () => { $('up-label').textContent = 'Network error during upload — check Wi-Fi and try again.'; $('up-bar').style.width = '0%'; };
+      xhr.send(JSON.stringify({ token: token, filename: filename || 'phone.mp4', data_b64: b64, duration_ms: Math.round(durMs || 0) }));
+    }).catch(err => { $('up-label').textContent = err.message || 'Failed to prepare video'; });
+  }
+
+  $('start-live-btn').onclick = async () => {
+    if (liveStream) {
+      liveStream.getTracks().forEach(t => t.stop());
+      liveStream = null;
+      $('live-vid').style.display = 'none';
+      $('rec-btns').style.display = 'none';
+      $('start-live-btn').textContent = 'Start live camera';
+      return;
+    }
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      $('live-note').textContent = 'This phone browser blocks web-page camera over plain HTTP Wi-Fi. Use Button 1 "Open Phone Camera to Record" above — it works without HTTPS.';
+      return;
+    }
+    try {
+      let st = null;
+      try { st = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: true }); }
+      catch (_) { st = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing }, audio: false }); }
+      liveStream = st;
+      $('live-vid').srcObject = st;
+      $('live-vid').style.display = 'block';
+      $('rec-btns').style.display = 'flex';
+      $('rec-start-btn').disabled = false;
+      $('rec-stop-btn').disabled = true;
+      $('start-live-btn').textContent = 'Stop live camera';
+    } catch (err) {
+      $('live-note').textContent = 'Could not start in-page camera: ' + ((err && err.message) || err) + ' — use Button 1 above instead.';
+    }
+  };
+
+  $('rec-start-btn').onclick = () => {
+    if (!liveStream) return;
+    recChunks = [];
+    let mime = '';
+    if (typeof MediaRecorder !== 'undefined') {
+      const cands = ['video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+      for (const m of cands) { if (MediaRecorder.isTypeSupported(m)) { mime = m; break; } }
+      try { mediaRec = new MediaRecorder(liveStream, mime ? { mimeType: mime } : undefined); }
+      catch (_) { try { mediaRec = new MediaRecorder(liveStream); } catch (e) { $('live-note').textContent = 'Recording not supported in this browser — use Button 1.'; return; } }
+    } else { $('live-note').textContent = 'MediaRecorder not supported — use Button 1.'; return; }
+    mediaRec.ondataavailable = ev => { if (ev.data && ev.data.size > 0) recChunks.push(ev.data); };
+    mediaRec.onstop = () => {
+      if (recTimerInt) { clearInterval(recTimerInt); recTimerInt = null; }
+      $('rec-timer').style.display = 'none';
+      $('rec-start-btn').disabled = false;
+      $('rec-stop-btn').disabled = true;
+      const outMime = (mediaRec.mimeType || mime || 'video/webm').split(';')[0];
+      const blob = new Blob(recChunks, { type: outMime });
+      const ext = outMime.includes('mp4') ? 'mp4' : 'webm';
+      uploadBlob(blob, 'phone_live_' + Date.now() + '.' + ext, lastDurationMs);
+    };
+    recStartMs = Date.now();
+    lastDurationMs = 0;
+    $('rec-timer').style.display = 'inline';
+    $('rec-timer').textContent = '0.0s';
+    $('rec-start-btn').disabled = true;
+    $('rec-stop-btn').disabled = false;
+    mediaRec.start(200);
+    recTimerInt = setInterval(() => {
+      lastDurationMs = Date.now() - recStartMs;
+      $('rec-timer').textContent = (lastDurationMs / 1000).toFixed(1) + 's';
+      if (lastDurationMs >= 14000 && mediaRec && mediaRec.state === 'recording') mediaRec.stop();
+    }, 100);
+  };
+
+  $('rec-stop-btn').onclick = () => {
+    if (mediaRec && mediaRec.state === 'recording') {
+      lastDurationMs = Date.now() - recStartMs;
+      mediaRec.stop();
+    }
+  };
+
+  checkSession();
+})();
+</script>
+</body>
+</html>

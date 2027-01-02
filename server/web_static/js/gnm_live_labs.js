@@ -282,6 +282,157 @@ function buildObj(md) {
   return lines.join('\n');
 }
 
+
+const HEAD_EX_ITEMS = [
+  { index: 0, label: 'L Eye PC 1 (Open +)', min: -3, max: 3 },
+  { index: 1, label: 'L Eye PC 2 (Squint +)', min: -3, max: 3, partner: 5 },
+  { index: 2, label: 'L Eye PC 3', min: -3, max: 3, partner: 6 },
+  { index: 3, label: 'L Eye PC 4', min: -3, max: 3, partner: 7 },
+  { index: 4, label: 'L Eye PC 5', min: -3, max: 3, partner: 8 },
+  { index: 5, label: 'R Eye PC 1 (Wide +)', min: -3, max: 3, partner: 0 },
+  { index: 6, label: 'R Eye PC 2 (Squint +)', min: -3, max: 3, partner: 1 },
+  { index: 7, label: 'R Eye PC 3', min: -3, max: 3, partner: 2 },
+  { index: 8, label: 'R Eye PC 4', min: -3, max: 3, partner: 3 },
+  { index: 9, label: 'R Eye PC 5', min: -3, max: 3, partner: 4 },
+  { index: 10, label: 'Lip Press / Chin Up (− = Jaw Open)', min: -3, max: 3 },
+  { index: 11, label: 'Mouth Open Vertical (+)', min: -3, max: 3 },
+  { index: 12, label: 'Lower Face PC 3', min: -3, max: 3 },
+  { index: 13, label: 'Lower Face PC 4 (Chin Up)', min: -3, max: 3 },
+  { index: 14, label: 'Mouth Width Pull (− widens)', min: -3, max: 3 },
+  { index: 15, label: 'Tongue Mean (Comp 0)', min: -0.5, max: 1.5 },
+  { index: 16, label: 'Tongue Protrude (PC 1)', min: -3, max: 3 },
+  { index: 17, label: 'Tongue PC 2', min: -3, max: 3 },
+  { index: 18, label: 'Tongue PC 3', min: -3, max: 3 },
+  { index: 19, label: 'Tongue PC 4', min: -3, max: 3 },
+  { index: 20, label: 'Pupil Dilation', min: -3, max: 3 },
+];
+const HEAD_POSE_ITEMS = [
+  { index: 0, label: 'Neck Pitch', min: -25, max: 25, step: 0.5 },
+  { index: 1, label: 'Neck Yaw', min: -35, max: 35, step: 0.5 },
+  { index: 2, label: 'Neck Roll', min: -20, max: 20, step: 0.5 },
+  { index: 3, label: 'Head Pitch (nod)', min: -30, max: 30, step: 0.5 },
+  { index: 4, label: 'Head Yaw (turn)', min: -45, max: 45, step: 0.5 },
+  { index: 5, label: 'Head Roll (tilt)', min: -25, max: 25, step: 0.5 },
+  { index: 6, label: 'Left Eye Pitch', min: -25, max: 25, step: 0.5, partner: 8 },
+  { index: 7, label: 'Left Eye Yaw', min: -35, max: 35, step: 0.5, partner: 9 },
+  { index: 8, label: 'Right Eye Pitch', min: -25, max: 25, step: 0.5, partner: 6 },
+  { index: 9, label: 'Right Eye Yaw', min: -35, max: 35, step: 0.5, partner: 7 },
+];
+const HEAD_ID_ITEMS = [
+  { index: 0, label: 'Head Shape PC 1', min: -3, max: 3 }, { index: 1, label: 'Head Shape PC 2', min: -3, max: 3 },
+  { index: 2, label: 'Head Shape PC 3', min: -3, max: 3 }, { index: 3, label: 'Head Shape PC 4', min: -3, max: 3 },
+  { index: 4, label: 'Head Shape PC 5', min: -3, max: 3 }, { index: 5, label: 'Teeth PC 1', min: -3, max: 3 },
+  { index: 6, label: 'Teeth PC 2', min: -3, max: 3 }, { index: 7, label: 'Teeth PC 3', min: -3, max: 3 },
+  { index: 8, label: 'Eye Shape PC 1', min: -3, max: 3 }, { index: 9, label: 'Eye Shape PC 2', min: -3, max: 3 },
+];
+
+function exVec(pairs) {
+  const a = new Array(21).fill(0);
+  for (const [k, v] of pairs) a[k] = v;
+  return a;
+}
+
+function headPresetGroups() {
+  const sec3 = (typeof window !== 'undefined' && window.GNM_DATA && window.GNM_DATA.sec3Preset && Array.isArray(window.GNM_DATA.sec3Preset.expression))
+    ? window.GNM_DATA.sec3Preset.expression.slice() : exVec([[11, 1.6]]);
+  const exPresets = [
+    ['Neutral Reset', []],
+    ['Jaw Drop Open', [[10, -2.1]]],
+    ['Lip Press Pucker', [[10, 1.4], [11, -1.3]]],
+    ['Wide Mouth Pull', [[14, -2.0]]],
+    ['Mouth Narrow Tense', [[11, 1.8], [14, 1.4]]],
+    ['L Eye Squint', [[1, 1.9]]],
+    ['R Eye Squint', [[6, 2.1]]],
+    ['Both Eyes Squint', [[1, 1.9], [6, 2.1]]],
+    ['Wide Alert Eyes', [[1, -1.4], [5, 1.6], [20, 1.0]]],
+    ['Left Wink', [[1, 2.5]]],
+    ['Right Wink', [[6, 2.6]]],
+    ['Surprise Mix', [[1, -1.5], [5, 0.9], [10, -1.4]]],
+    ['Squint + Pucker', [[1, 1.5], [6, 1.6], [10, 1.2], [11, -1.0]]],
+    ['Dilated Pupils', [[20, 2.3]]],
+    ['Pinpoint Pupils', [[20, -2.3]]],
+    ['Official sec3 Tongue', sec3],
+  ].map(([label, pairs]) => ({ label, ex: Array.isArray(pairs) && pairs.length === 21 && typeof pairs[0] === 'number' ? pairs.slice() : exVec(pairs) }));
+
+  const posePresets = [
+    ['Neutral Pose', {}],
+    ['Pitch Down +20°', { 3: 20, 0: 8 }],
+    ['Pitch Up −20°', { 3: -20, 0: -6 }],
+    ['Turn Yaw +30°', { 4: 30, 1: 10 }],
+    ['Turn Yaw −30°', { 4: -30, 1: -10 }],
+    ['Tilt Roll +20°', { 5: 20, 2: 6 }],
+    ['Tilt Roll −20°', { 5: -20, 2: -6 }],
+    ['Gaze Yaw +24°', { 7: 24, 9: 24 }],
+    ['Gaze Yaw −24°', { 7: -24, 9: -24 }],
+    ['Gaze Pitch +16°', { 6: 16, 8: 16 }],
+    ['Gaze Pitch −16°', { 6: -16, 8: -16 }],
+    ['Head Turn + Pose', { 4: 24, 5: 10, 3: -8 }],
+  ].map(([label, map]) => {
+    const a = new Array(10).fill(0);
+    for (const k of Object.keys(map)) a[Number(k)] = map[k];
+    return { label, pose: a };
+  });
+
+  const idPresets = [
+    ['Identity 0 (Neutral)', [0, 0, 0, 0, 0]],
+    ['Head Shape A', [1.4, -0.8, 0.5, 0, 0]],
+    ['Head Shape B', [-1.3, 0.9, -0.4, 0.5, 0]],
+    ['Head Shape C', [0.6, 1.3, -0.9, -0.6, 0.4]],
+    ['Head Shape D', [-0.8, -1.2, 1.1, 0.3, -0.5]],
+    ['Eyes & Teeth Mix', [0.4, 0.3, -0.5, 0.2, 0]],
+  ].map(([label, arr]) => ({ label, id: arr }));
+  return { exPresets, posePresets, idPresets };
+}
+
+const BODY_XPRESETS = [
+  ['A-Pose Neutral', {}],
+  ['Hands Hips', { l_arm_lift: 22, r_arm_lift: 22, l_arm_fwd: 38, r_arm_fwd: 38, l_elbow: 96, r_elbow: 96 }],
+  ['Arms Crossed', { l_arm_fwd: 62, r_arm_fwd: 62, l_elbow: 112, r_elbow: 112, l_arm_lift: 12, r_arm_lift: 12, l_forearm_tw: 45, r_forearm_tw: -45 }],
+  ['Boxing Guard', { spine_yaw: 18, l_arm_fwd: 55, l_elbow: 105, l_arm_lift: 35, r_arm_fwd: 48, r_elbow: 112, r_arm_lift: 28, l_hip: 10, r_hip: -10, l_knee: 22, r_knee: 24, l_grip: 55, r_grip: 55 }],
+  ['Sitting Chair', { spine_pitch: -8, l_hip: 72, r_hip: 72, l_knee: 88, r_knee: 88, l_arm_fwd: 35, r_arm_fwd: 35, l_elbow: 45, r_elbow: 45 }],
+  ['Deep Squat', { spine_pitch: 28, l_hip: 68, r_hip: 68, l_knee: 105, r_knee: 105, l_arm_fwd: 52, r_arm_fwd: 52, l_elbow: 35, r_elbow: 35 }],
+  ['Running Sprint', { spine_pitch: 14, l_arm_lift: -10, l_arm_fwd: -18, l_elbow: 95, r_arm_fwd: 52, r_elbow: 88, l_hip: -22, l_knee: 18, r_hip: 48, r_knee: 62, l_grip: 35, r_grip: 35 }],
+  ['Reach High', { l_arm_lift: 92, l_arm_fwd: 20, l_elbow: 14, r_arm_lift: 88, r_arm_fwd: 15, r_elbow: 18, head_pitch: -18, spine_pitch: -8 }],
+  ['Double Wave', { spine_yaw: 8, head_roll: 12, l_arm_lift: 76, l_arm_fwd: 18, l_elbow: 88, l_forearm_tw: 40, r_arm_lift: 74, r_arm_fwd: 14, r_elbow: 86, r_forearm_tw: -35 }],
+  ['Thinker Chin', { head_pitch: 18, head_roll: -12, spine_pitch: 14, r_arm_fwd: 48, r_elbow: 118, r_forearm_tw: -30, l_arm_fwd: 35, l_elbow: 88 }],
+  ['Walk Mid-Stride', { l_hip: 28, l_knee: 32, r_hip: -20, r_knee: 38, l_arm_fwd: -22, l_elbow: 28, r_arm_fwd: 28, r_elbow: 36, spine_yaw: 8 }],
+  ['Lean Relaxed', { spine_yaw: -10, spine_pitch: 6, head_yaw: 14, l_arm_lift: 16, l_elbow: 40, r_arm_lift: -18, r_arm_fwd: 25, r_elbow: 72, r_hip: -12, r_knee: 20 }],
+];
+
+const BODY_POSE_ITEMS = [
+  ['spine_yaw', 'Torso Twist', -45, 45], ['spine_pitch', 'Torso Bend', -25, 35], ['head_yaw', 'Head Yaw', -60, 60],
+  ['head_pitch', 'Head Pitch', -35, 35], ['head_roll', 'Head Tilt', -30, 30],
+  ['l_arm_lift', 'L Arm Raise', -45, 95], ['l_arm_fwd', 'L Arm Forward', -35, 85], ['l_elbow', 'L Elbow Flex', 0, 130], ['l_forearm_tw', 'L Forearm Twist', -85, 85],
+  ['r_arm_lift', 'R Arm Raise', -45, 95], ['r_arm_fwd', 'R Arm Forward', -35, 85], ['r_elbow', 'R Elbow Flex', 0, 130], ['r_forearm_tw', 'R Forearm Twist', -85, 85],
+  ['l_grip', 'L Finger Curl', -10, 75], ['r_grip', 'R Finger Curl', -10, 75],
+  ['l_hip', 'L Hip Flex', -30, 75], ['l_knee', 'L Knee Flex', 0, 115], ['r_hip', 'R Hip Flex', -30, 75], ['r_knee', 'R Knee Flex', 0, 115],
+];
+
+function ensureExtraPanelCss() {
+  if (document.getElementById('gnm-xpanel-css')) return;
+  const st = document.createElement('style');
+  st.id = 'gnm-xpanel-css';
+  st.textContent = `
+    .gnm-xpanel { border-top: 1px dashed #e2e8f0; padding: 6px 12px 7px; background: #fbfcff; }
+    .gnm-x-tabs { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-bottom: 5px; }
+    .gnm-x-tabs button { font-size: 11px; padding: 3px 9px; border-radius: 6px; border: 1px solid #dbe2ea; background: #fff; color: #334155; cursor: pointer; font-weight: 600; }
+    .gnm-x-tabs button.is-on { background: #eff6ff; border-color: #93c5fd; color: #1d4ed8; }
+    .gnm-x-chips { display: flex; flex-wrap: wrap; gap: 4px; max-height: 58px; overflow-y: auto; }
+    .gnm-x-chip { font-size: 10.5px; font-weight: 600; padding: 3px 8px; border-radius: 999px; border: 1px solid #dbeafe; background: #ffffff; color: #1e40af; cursor: pointer; font-family: inherit; }
+    .gnm-x-chip:hover { background: #eff6ff; border-color: #93c5fd; }
+    .gnm-x-chip.is-picked { background: #dbeafe; border-color: #60a5fa; color: #1e3a8a; }
+    .gnm-x-sliders { margin-top: 7px; max-height: 208px; overflow-y: auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 7px 8px; }
+    .gnm-x-sec-t { font-size: 10.5px; font-weight: 800; color: #475569; text-transform: uppercase; letter-spacing: 0.03em; margin: 6px 0 4px; }
+    .gnm-x-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(205px, 1fr)); gap: 3px 12px; }
+    .gnm-x-srow { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: #1e293b; min-width: 0; padding: 1px 2px; border-radius: 4px; }
+    .gnm-x-srow:hover { background: #f8fafc; }
+    .gnm-x-slbl { width: 112px; flex-shrink: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; font-weight: 500; }
+    .gnm-x-srow input[type="range"] { flex: 1 1 auto; min-width: 40px; height: 12px; accent-color: #3b82f6; cursor: pointer; }
+    .gnm-x-sval { width: 36px; text-align: right; font-weight: 700; color: #1d4ed8; font-size: 10px; flex-shrink: 0; }
+  `;
+  document.head.appendChild(st);
+}
+
 export function createGnmLiveLabs(hooks) {
   ensureCss();
   let headHandle = null, bodyHandle = null;
@@ -349,6 +500,26 @@ export function createGnmLiveLabs(hooks) {
       if (!st) continue;
       const s = JSON.stringify(st);
       if (s !== lastSavedJson[v] && !dirtyAt[v]) dirtyAt[v] = Date.now();
+    }
+    for (const v of ['head', 'body']) {
+      const host = v === 'head' ? headHost : bodyHost;
+      const box = host && host.querySelector(`[data-gnm-xpanel="${v}"] [data-gnm-x-sliders]`);
+      if (!box || box.style.display === 'none') continue;
+      const st = safeGetState(v) || {};
+      box.querySelectorAll('[data-gnm-xs]').forEach(inp => {
+        if (document.activeElement === inp) return;
+        const [kindK, idxK] = (inp.dataset.gnmXs || '').split(':');
+        let val = 0;
+        if (kindK === 'pd') val = (st.poseDeg || [])[Number(idxK)] || 0;
+        else if (kindK === 'ex') val = (st.expression || [])[Number(idxK)] || 0;
+        else if (kindK === 'id') val = (st.identity || [])[Number(idxK)] || 0;
+        else if (kindK === 'pv') val = (st.poseVals || {})[idxK] || 0;
+        if (Math.abs(Number(inp.value) - Number(val)) > 1e-6) {
+          inp.value = val;
+          const sv = box.querySelector(`[data-gnm-xsv="${CSS.escape(inp.dataset.gnmXs)}"]`);
+          if (sv) sv.textContent = Number(val).toFixed(kindK === 'pd' ? 1 : (kindK === 'pv' ? 0 : 2));
+        }
+      });
     }
     const now = Date.now();
     if (((dirtyAt.head && now - dirtyAt.head > 800) || (dirtyAt.body && now - dirtyAt.body > 800)) && !saveInFlight) {
@@ -658,6 +829,7 @@ export function createGnmLiveLabs(hooks) {
           <span style="font-size:11.5px;color:#64748b">Double-click any slider to reset to 0 · drag model to orbit · scroll to zoom</span>
         </div>
         <div class="gnm-lab-row">${chips}</div>
+        ${extraPanelHtml(variant)}
         <div class="gnm-lab-row">
           <span class="gnm-lab-lbl">Export &amp; Flow</span>
           <button type="button" class="btn sm primary" data-gnm-act="capture">Capture to Character Refs</button>
@@ -672,6 +844,196 @@ export function createGnmLiveLabs(hooks) {
       </div>
       <div class="gnm-live-mount" style="height:min(660px, calc(100vh - 350px)); min-height:500px" data-gnm-mount="${variant}"></div>
       <div class="gnm-tray" data-gnm-tray="${variant}"></div>`;
+  }
+
+  function extraPanelHtml(variant) {
+    const isHead = variant === 'head';
+    return `<div class="gnm-xpanel" data-gnm-xpanel="${variant}">
+      <div class="gnm-x-tabs">
+        <span class="gnm-lab-lbl" style="font-size:11px;color:#475569;font-weight:700">More presets:</span>
+        ${isHead ? `<button type="button" class="is-on" data-gnm-xtab="ex">Expressions (16)</button>
+        <button type="button" data-gnm-xtab="gaze">Gaze &amp; Head (12)</button>
+        <button type="button" data-gnm-xtab="build">Identity Shape (6)</button>` : `<button type="button" class="is-on" data-gnm-xtab="pose">Body Pose Recipes (12)</button>`}
+        <button type="button" data-gnm-x-sliders-btn style="margin-left:auto;background:#f0f9ff;border-color:#bae6fd;color:#0369a1">Show Extra Sliders ▾</button>
+      </div>
+      <div class="gnm-x-chips" data-gnm-x-chips></div>
+      <div class="gnm-x-sliders" data-gnm-x-sliders style="display:none"></div>
+    </div>`;
+  }
+
+  function bindExtraPanel(variant, wrap) {
+    const host = wrap.querySelector(`[data-gnm-xpanel="${variant}"]`);
+    if (!host) return;
+    ensureExtraPanelCss();
+    const isHead = variant === 'head';
+    let tab = isHead ? 'ex' : 'pose';
+    let slidersOpen = false;
+    const groups = isHead ? headPresetGroups() : null;
+    const chipsHost = host.querySelector('[data-gnm-x-chips]');
+    const slidersHost = host.querySelector('[data-gnm-x-sliders]');
+    const slBtn = host.querySelector('[data-gnm-x-sliders-btn]');
+
+    const handle = () => (isHead ? headHandle : bodyHandle);
+    const markDirty = () => { dirtyAt[variant] = Date.now() - 1000; };
+
+    function renderChips() {
+      let items = [];
+      if (isHead) {
+        items = tab === 'ex' ? groups.exPresets : (tab === 'gaze' ? groups.posePresets : groups.idPresets);
+      } else {
+        items = BODY_XPRESETS.map(([label, map]) => ({ label, poseMap: map }));
+      }
+      chipsHost.innerHTML = items.map((it, i) => `<button type="button" class="gnm-x-chip" data-gnm-xchip="${i}" title="Apply preset: ${esc(it.label)}">${esc(it.label)}</button>`).join('');
+      chipsHost.querySelectorAll('[data-gnm-xchip]').forEach(btn => {
+        btn.onclick = () => {
+          const h = handle();
+          if (!h) return;
+          const it = items[Number(btn.dataset.gnmXchip)];
+          if (!it) return;
+          if (isHead) {
+            const st = h.getState();
+            if (it.ex) {
+              // Expression presets set their expression vector; wink/asymmetric presets need mirror off so one eye stays open
+              const asym = it.label === 'Left Wink' || it.label === 'Right Wink' || it.label === 'Surprise Mix';
+              const patch = { expression: it.ex.slice() };
+              if (asym) patch.mirrorEyes = false;
+              h.setState(patch);
+            } else if (it.pose) {
+              const pd = Array.from(st.poseDeg || [0,0,0,0,0,0,0,0,0,0]);
+              const isPureGaze = it.label.indexOf('Gaze ') === 0;
+              const nextPd = pd.slice();
+              if (isPureGaze) {
+                // Gaze preset only overwrites eye indices 6..9 so head pose stays
+                for (let k = 6; k < 10; k++) nextPd[k] = it.pose[k];
+              } else {
+                for (let k = 0; k < 10; k++) nextPd[k] = it.pose[k];
+              }
+              h.setState({ poseDeg: nextPd, coupleGaze: true });
+            } else if (it.id) {
+              const id = Array.from(st.identity || []);
+              for (let k = 0; k < it.id.length && k < 5; k++) id[k] = it.id[k];
+              h.setState({ identity: id });
+            }
+          } else if (it.poseMap) {
+            h.setState({ poseVals: Object.assign({}, it.poseMap) });
+          }
+          chipsHost.querySelectorAll('.gnm-x-chip').forEach(b => b.classList.remove('is-picked'));
+          btn.classList.add('is-picked');
+          if (h.renderNow) h.renderNow();
+          markDirty();
+        };
+      });
+    }
+
+    function sliderRowsFor(variantKey) {
+      const rows = [];
+      const pushRow = (key, label, min, max, step, val, title) => rows.push({ key, label, min, max, step, val, title: title || label });
+      if (variantKey === 'head') {
+        const st = (headHandle && headHandle.getState()) || {};
+        const ex = st.expression || new Array(21).fill(0);
+        const pd = st.poseDeg || new Array(10).fill(0);
+        const idn = st.identity || new Array(10).fill(0);
+        return [
+          { title: 'Head, Neck & Eye Gaze (degrees)', items: HEAD_POSE_ITEMS.map(it => ({ key: `pd:${it.index}`, label: it.label, min: it.min, max: it.max, step: it.step, val: pd[it.index] || 0 })) },
+          { title: 'Eye Region PCs', items: HEAD_EX_ITEMS.filter(x => x.index < 10).map(it => ({ key: `ex:${it.index}`, label: it.label, min: it.min, max: it.max, step: 0.05, val: ex[it.index] || 0 })) },
+          { title: 'Mouth, Jaw & Lower Face PCs', items: HEAD_EX_ITEMS.filter(x => x.index >= 10 && x.index < 15).map(it => ({ key: `ex:${it.index}`, label: it.label, min: it.min, max: it.max, step: 0.05, val: ex[it.index] || 0 })) },
+          { title: 'Tongue & Pupil PCs', items: HEAD_EX_ITEMS.filter(x => x.index >= 15).map(it => ({ key: `ex:${it.index}`, label: it.label, min: it.min, max: it.max, step: 0.05, val: ex[it.index] || 0 })) },
+          { title: 'Head / Teeth / Eye Identity PCs', items: HEAD_ID_ITEMS.map(it => ({ key: `id:${it.index}`, label: it.label, min: it.min, max: it.max, step: 0.05, val: idn[it.index] || 0 })) },
+        ];
+      }
+      const st = (bodyHandle && bodyHandle.getState()) || {};
+      const pv = st.poseVals || {};
+      const idb = st.identity || [];
+      const secs = [{ title: 'All 19 Pose Joint Sliders (one flat cross-group panel)', items: BODY_POSE_ITEMS.map(([key, label, min, max]) => ({ key: `pv:${key}`, label, min, max, step: 1, val: Number(pv[key]) || 0 })) }];
+      if (idb.length) {
+        const items = [];
+        for (let i = 0; i < Math.min(idb.length, 16); i++) items.push({ key: `id:${i}`, label: `Build Identity PC ${i + 1}`, min: -2, max: 2, step: 0.05, val: Number(idb[i]) || 0 });
+        if (items.length) secs.push({ title: 'Body Build Identity PCs', items });
+      }
+      return secs;
+    }
+
+    function renderSliders() {
+      if (!slidersOpen) { slidersHost.style.display = 'none'; return; }
+      slidersHost.style.display = 'block';
+      const secs = sliderRowsFor(variant);
+      slidersHost.innerHTML = secs.map(sec => `<div class="gnm-x-sec-t">${esc(sec.title)}</div><div class="gnm-x-grid">${sec.items.map(r => `
+        <div class="gnm-x-srow" title="${esc(r.title)} (double-click to reset)">
+          <span class="gnm-x-slbl" data-gnm-xreset="${esc(r.key)}">${esc(r.label)}</span>
+          <input type="range" min="${r.min}" max="${r.max}" step="${r.step}" value="${Number(r.val || 0).toFixed(2)}" data-gnm-xs="${esc(r.key)}">
+          <b class="gnm-x-sval" data-gnm-xsv="${esc(r.key)}">${(Number(r.val) || 0).toFixed(r.step < 0.1 ? 2 : (r.step < 1 ? 1 : 0))}</b>
+        </div>`).join('')}</div>`).join('');
+
+      const applyKey = (key, rawVal, silentInput) => {
+        const h = handle();
+        if (!h) return;
+        const val = Number(rawVal) || 0;
+        const [kindK, idxK] = key.split(':');
+        const st = h.getState();
+        const patch = {};
+        if (isHead) {
+          if (kindK === 'pd') {
+            const a = Array.from(st.poseDeg || []);
+            const idx = Number(idxK); a[idx] = val;
+            if (st.coupleGaze !== false && idx >= 6) {
+              const partnerMap = { 6: 8, 7: 9, 8: 6, 9: 7 };
+              a[partnerMap[idx]] = val;
+            }
+            patch.poseDeg = a;
+          } else if (kindK === 'ex') {
+            const a = Array.from(st.expression || []); const idx = Number(idxK); a[idx] = val;
+            if (st.mirrorEyes && idx < 10) {
+              const it = HEAD_EX_ITEMS[idx];
+              if (it && typeof it.partner === 'number') a[it.partner] = val;
+            }
+            patch.expression = a;
+          } else if (kindK === 'id') {
+            const a = Array.from(st.identity || []); a[Number(idxK)] = val; patch.identity = a;
+          }
+        } else {
+          if (kindK === 'pv') {
+            patch.poseVals = Object.assign({}, st.poseVals || {}, { [idxK]: val });
+          } else if (kindK === 'id') {
+            const a = Array.from(st.identity || []); a[Number(idxK)] = val; patch.identity = a;
+          }
+        }
+        h.setState(patch);
+        markDirty();
+        const svalEl = slidersHost.querySelector(`[data-gnm-xsv="${CSS.escape(key)}"]`);
+        if (svalEl) {
+          const step = key.startsWith('pd:') ? 0.5 : (key.startsWith('pv:') ? 1 : 0.05);
+          svalEl.textContent = val.toFixed(step < 0.1 ? 2 : (step < 1 ? 1 : 0));
+        }
+        if (silentInput) silentInput.value = val;
+      };
+
+      slidersHost.querySelectorAll('[data-gnm-xs]').forEach(inp => {
+        inp.addEventListener('input', () => applyKey(inp.dataset.gnmXs, inp.value, null));
+      });
+      slidersHost.querySelectorAll('[data-gnm-xreset]').forEach(lbl => {
+        lbl.ondblclick = () => {
+          const key = lbl.dataset.gnmXreset;
+          const inp = slidersHost.querySelector(`[data-gnm-xs="${CSS.escape(key)}"]`);
+          applyKey(key, 0, inp);
+          if (inp) inp.value = 0;
+        };
+      });
+    }
+
+    host.querySelectorAll('[data-gnm-xtab]').forEach(b => {
+      b.onclick = () => {
+        tab = b.dataset.gnmXtab;
+        host.querySelectorAll('[data-gnm-xtab]').forEach(x => x.classList.toggle('is-on', x === b));
+        renderChips();
+      };
+    });
+    slBtn.onclick = () => {
+      slidersOpen = !slidersOpen;
+      slBtn.textContent = slidersOpen ? 'Hide Extra Sliders ▴' : 'Show Extra Sliders ▾';
+      slBtn.classList.toggle('is-on', slidersOpen);
+      renderSliders();
+    };
+    renderChips();
   }
 
   function bindBar(variant, wrap) {
@@ -823,6 +1185,7 @@ export function createGnmLiveLabs(hooks) {
       bodyHandle = window.GNMBodyDemo.mount(mountEl, { THREE: window.THREE, modelData: window.GNM_BODY_DATA, edgeflowUrl: `${VENDOR}/edgeflow_body_4k.png` });
     }
     await applySavedToVariant(variant);
+    bindExtraPanel(variant, hostEl);
   }
 
   pollTimer = setInterval(tickAutosave, 900);

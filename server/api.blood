@@ -156,6 +156,18 @@ layer StudioApp.Root: http.App needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sy
         b.add(.Post, "/api/v1/performance/import", 582)?
         b.add(.Get, "/api/v1/performance/session", 583)?
         b.add(.Post, "/api/v1/performance/session", 584)?
+        b.add(.Post, "/api/v1/gnm-studio/ensure", 590)?
+        b.add(.Post, "/api/v1/gnm-studio/job/start", 591)?
+        b.add(.Post, "/api/v1/gnm-studio/job/status", 592)?
+        b.add(.Post, "/api/v1/gnm-studio/data", 593)?
+        b.add(.Post, "/api/v1/gnm-studio/script-llm", 594)?
+        b.add(.Post, "/api/v1/gnm-studio/motions", 595)?
+        b.add(.Post, "/api/v1/gnm-studio/upload", 596)?
+        b.add(.Get, "/api/v1/guide-nodes/catalog", 597)?
+        b.add(.Post, "/api/v1/guide-nodes/preview", 598)?
+        b.add(.Post, "/api/v1/phone-cam/session", 615)?
+        b.add(.Get, "/api/v1/phone-cam/session/{token}", 616)?
+        b.add(.Post, "/api/v1/phone-cam/upload", 617)?
 
         b.add(.Get, "/api/v1/projects/{id}/story-doc", 370)?
         b.add(.Post, "/api/v1/projects/{id}/story-blocks", 371)?

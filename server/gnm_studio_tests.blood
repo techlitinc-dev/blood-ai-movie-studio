@@ -1,0 +1,79 @@
+namespace server
+
+priv fn gs_t_body(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn gs_t_post(path: str, body_s: str) -> http.Response needs { http.App } {
+    http.call(.Post, path, "Content-Type: application/json", body_s)
+}
+
+test "gnm_studio_01 pure media path, fence strip, script prompt and sidecar spec helpers" {
+    assert gs_valid_id("gst_001a") == true
+    assert gs_valid_id("../bad") == false
+    assert gs_valid_id("has space") == false
+    assert gs_media_disk("/media/gnm_studio/renders/r1/gnm_head.mp4") == "data/media/gnm_studio/renders/r1/gnm_head.mp4"
+    assert gs_media_disk("https://x.example/a.mp4") == ""
+    assert gs_media_disk("/media/../keys.txt") == ""
+    assert gs_media_url("data/media/gnm_studio/renders/r1/gnm_head.mp4") == "/media/gnm_studio/renders/r1/gnm_head.mp4"
+    assert gs_strip_fences("```text\n0s neutral\n1s surprised\n```") == "0s neutral\n1s surprised"
+
+    let lp = gs_llm_script_prompt("She hears a noise then laughs", 4.5)
+    assert lp.contains("0s") == false || lp.contains("4.5")
+    assert lp.contains("laugh") && lp.contains("kiss")
+
+    let spec = gs_sidecar_spec_from(GsJobStartIn {
+        kind: "capture", src_video_url: "/media/gnm_studio/uploads/u.mp4", src_photo_url: "/media/uploads/face.jpg",
+        voice_wav_url: "/media/gnm_studio/audio/a.wav", seconds: 5.0, poses: "{\"blocks\":[]}",
+    })
+    assert spec.src_video == "data/media/gnm_studio/uploads/u.mp4"
+    assert spec.src_photo == "data/media/gnm_studio/uploads/face.jpg" || spec.src_photo == "data/media/uploads/face.jpg"
+    assert spec.voice_wav_disk == "data/media/gnm_studio/audio/a.wav"
+    assert spec.seconds == 5.0
+}
+
+test "gnm_studio_02 route validation guards and non-spawning ensure" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let ens = gs_t_post("/api/v1/gnm-studio/ensure", jenc(GsEnsureIn { start: false, install: false }))
+        assert ens.status == 200u16
+        let eo = jdec<GsEnsureOut>(gs_t_body(ens))?
+        assert eo.progress >= 0
+
+        // Capture without source rejected 400
+        let c0 = gs_t_post("/api/v1/gnm-studio/job/start", jenc(GsJobStartIn { kind: "capture" }))
+        assert c0.status == 400u16
+
+        // Non-/media/ source URL rejected 400 (no arbitrary file path read)
+        let c1 = gs_t_post("/api/v1/gnm-studio/job/start", jenc(GsJobStartIn { kind: "capture", src_video_url: "/etc/passwd" }))
+        assert c1.status == 400u16
+
+        // Traversal in media URL rejected 400
+        let c2 = gs_t_post("/api/v1/gnm-studio/job/start", jenc(GsJobStartIn { kind: "capture", src_video_url: "/media/../keys.txt" }))
+        assert c2.status == 400u16
+
+        // Bad kind rejected 400
+        let c3 = gs_t_post("/api/v1/gnm-studio/job/start", jenc(GsJobStartIn { kind: "delete_everything" }))
+        assert c3.status == 400u16
+
+        // Status bad job_id rejected 400
+        let s1 = gs_t_post("/api/v1/gnm-studio/job/status", jenc(GsJobStatusIn { job_id: "../x", cancel: false }))
+        assert s1.status == 400u16
+
+        // Bad data op rejected 400
+        let d1 = gs_t_post("/api/v1/gnm-studio/data", jenc(GsDataIn { op: "rm", text: "" }))
+        assert d1.status == 400u16
+
+        // Script LLM empty idea rejected 400 before any LLM call
+        let l1 = gs_t_post("/api/v1/gnm-studio/script-llm", jenc(GsScriptLlmIn { idea: "", seconds: 4.0, mode: "llm" }))
+        assert l1.status == 400u16
+
+        // Bad motion action rejected 400
+        let m1 = gs_t_post("/api/v1/gnm-studio/motions", jenc(GsMotionsIn { action: "nuke" }))
+        assert m1.status == 400u16
+
+        // Upload tiny invalid data rejected 400
+        let u1 = gs_t_post("/api/v1/gnm-studio/upload", jenc(GsUploadIn { filename: "x.bin", data_b64: "AAAA" }))
+        assert u1.status == 400u16
+    }
+}

@@ -138,6 +138,7 @@ priv fn auth_is_public_static_path(path: str) -> bool {
 
 fn auth_path_requires_session(path: str) -> bool {
     if path == "/healthz" || path == "/" || path == "/landing" || path == "/landing.html" || path == "/login" { return false }
+    if path == "/phone-cam.html" || path == "/api/v1/phone-cam" || path.starts_with("/api/v1/phone-cam/") { return false }
     if path.starts_with("/api/v1/auth/") { return false }
     if auth_is_public_static_path(path) { return false }
     true

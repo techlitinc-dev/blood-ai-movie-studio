@@ -613,7 +613,7 @@ export function isDraftTake(n, t, gen) {
 }
 
 export function nodePrompt(n) {
-  if (n && n.kind === 'prompt_enh') return '';
+  if (n && (n.kind === 'prompt_enh' || n.kind === 'guide_node')) return '';
   const t = takeForNode(n);
   const g = genForNode(n);
   if (t && t.prompt) return t.prompt;

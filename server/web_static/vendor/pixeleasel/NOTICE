@@ -1,0 +1,14 @@
+ComfyUI-PixelEasel
+Copyright 2026 PixelEasel
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+packs/gnm
+  Works with GNM Head and the GNM Landmark Regressor by Google (Apache License 2.0),
+  https://github.com/google/GNM. The model files are not part of this repository; they are
+  downloaded from https://huggingface.co/google on first use.
+  data/face_points_68.txt is Google's file gnm/shape/data/landmarks/head_sparse_68.txt, unchanged.
+  data/expressions.npz was calculated from Google's semantic expression sampler
+  (gnm/shape/data/semantic_sampler/expression_decoder_model.npz) and changed into surface offsets.
+
+See THIRD_PARTY_LICENSES.md for the full list.

@@ -523,7 +523,7 @@ function onWindowKeyDownCapture(e) {
   if (e.key !== '@' || e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing) return;
   if (!isCanvasSurfaceTab() || !S.projectId) return;
   if (!document.getElementById('canvas-shell')) return;
-  if (document.getElementById('flk-stage3d-overlay') || document.getElementById('flk-perf-studio-overlay') || document.getElementById('flk-sketch-overlay')) return;
+  if (document.getElementById('flk-stage3d-overlay') || document.getElementById('flk-perf-studio-overlay') || document.getElementById('flk-gnm-studio-overlay') || document.getElementById('flk-sketch-overlay')) return;
   if (document.querySelector('.modal-backdrop')) return;
 
   if (S.tab === 'inspirations' && !isNoteTa(e.target)) {

@@ -6,6 +6,7 @@ import {
   splitLongAudioDuration, applySilenceSnaps, snapInOutMs, computePeaks, findSilenceHints,
   buildActingPrompt, buildActingStageItem, renderSegmentTimeline, estimateSpeechMs, clampNum,
 } from './performance_timeline.js';
+import { createPhoneCamSessionWidget } from './phone_cam.js';
 
 const OVERLAY_ID = 'flk-perf-studio-overlay';
 const TRIM_LOCK_NOTE = 'Trim locked for restored take — record a new take or upload file to trim again';
@@ -242,6 +243,7 @@ export function openPerformanceStudio(opts = {}) {
             <button type="button" class="perf-mode-btn is-active" data-input-mode="webcam" id="perf-mode-webcam">Webcam acting</button>
             <button type="button" class="perf-mode-btn" data-input-mode="mic" id="perf-mode-mic">Mic dialogue only</button>
             <button type="button" class="perf-mode-btn" data-input-mode="mp3" id="perf-mode-mp3">Upload MP3 / file</button>
+            <button type="button" class="perf-mode-btn" data-input-mode="phone" id="perf-mode-phone">Phone camera (QR)</button>
           </div>
           <div class="perf-device-bar" id="perf-device-bar">
             <button type="button" class="perf-btn perf-btn-sm perf-btn-accent" id="perf-enable-cam">Enable camera &amp; mic</button>
@@ -276,6 +278,12 @@ export function openPerformanceStudio(opts = {}) {
                 <label title="Default off so MP3 never bleeds into your mic"><input type="checkbox" id="perf-mp3-speakers"> Play MP3 through speakers while recording (use headphones to avoid echo)</label>
               </div>
               <button type="button" class="perf-btn perf-btn-sm" id="perf-mp3-pick-inline">Choose MP3 / WAV file</button>
+            </div>
+
+            <div class="perf-phone-card is-hidden" id="perf-phone-card" style="position:relative;z-index:4;background:#f8fafc;color:#0f172a;border-radius:12px;padding:14px;max-width:660px;margin:0 auto;width:calc(100% - 24px)">
+              <div style="font-size:13.5px;font-weight:700;margin-bottom:8px;color:#0f172a">Phone camera acting — scan QR to record on your phone</div>
+              <div id="perf-phone-widget-mount"></div>
+              <div style="font-size:11.5px;color:#475569;margin-top:8px">Phone clips import straight into the selected segment with H.264 ref + silent ref + voice WAV, exactly like webcam takes. Earlier takes are kept.</div>
             </div>
 
             <div class="perf-permission-card" id="perf-permission-card">
@@ -454,7 +462,7 @@ export function openPerformanceStudio(opts = {}) {
   const $ = (id) => rootEl.querySelector('#' + id);
   const els = {
     liveVideo: $('perf-live-video'), reviewVideo: $('perf-review-video'), reviewAudio: $('perf-review-audio'),
-    micCard: $('perf-mic-card'), mp3Card: $('perf-mp3-card'), permCard: $('perf-permission-card'),
+    micCard: $('perf-mic-card'), mp3Card: $('perf-mp3-card'), permCard: $('perf-permission-card'), phoneCard: $('perf-phone-card'),
     guideLayer: $('perf-guide-layer'), prompter: $('perf-prompter-strip'), prompterText: $('perf-prompter-text'), prompterNext: $('perf-prompter-next'),
     countdown: $('perf-countdown'), recOverlay: $('perf-rec-overlay'), recIndicator: $('perf-rec-indicator'), recBar: $('perf-rec-bar-fill'),
     meterFill: $('perf-meter-fill'), meterClip: $('perf-meter-clip'),
@@ -467,6 +475,7 @@ export function openPerformanceStudio(opts = {}) {
     instruction: $('perf-instruction'), stepBannerText: $('perf-step-banner-text'), tlHost: $('perf-timeline-host'), tlTotals: $('perf-tl-totals'),
     stageAllBtn: $('perf-stage-all-btn'), savePill: $('perf-save-pill'),
   };
+  let phoneWidgetCtl = null;
 
   function makeObjectUrl(blob) {
     const u = URL.createObjectURL(blob);
@@ -914,6 +923,7 @@ export function openPerformanceStudio(opts = {}) {
       els.micCard.classList.remove('is-hidden');
       els.mp3Card.classList.add('is-hidden');
       els.permCard.classList.add('is-hidden');
+      els.phoneCard.classList.add('is-hidden');
     } else {
       if (!els.reviewVideo.classList.contains('is-hidden')) { try { els.reviewVideo.pause(); } catch (_) {} }
       if (!els.reviewAudio.classList.contains('is-hidden')) { try { els.reviewAudio.pause(); } catch (_) {} }
@@ -921,12 +931,15 @@ export function openPerformanceStudio(opts = {}) {
       els.reviewAudio.classList.add('is-hidden');
       els.liveVideo.classList.remove('is-hidden');
 
+      const isPhoneMode = state.inputMode === 'phone';
       const mp3ModePure = state.inputMode === 'mp3' && !state.takeModeVideoOnMp3;
-      const micVisualOnly = state.inputMode === 'mic' || (state.cameraOnlyNoMic && !state.stream);
+      const micVisualOnly = !isPhoneMode && (state.inputMode === 'mic' || (state.cameraOnlyNoMic && !state.stream));
       els.mp3Card.classList.toggle('is-hidden', !mp3ModePure);
       els.micCard.classList.toggle('is-hidden', !(state.inputMode === 'mic' || micVisualOnly));
+      els.phoneCard.classList.toggle('is-hidden', !isPhoneMode);
+      els.liveVideo.classList.toggle('is-hidden', isPhoneMode);
 
-      const needPerm = !state.stream && !(state.inputMode === 'mp3' && !state.takeModeVideoOnMp3);
+      const needPerm = !isPhoneMode && !state.stream && !(state.inputMode === 'mp3' && !state.takeModeVideoOnMp3);
       els.permCard.classList.toggle('is-hidden', !needPerm);
       if (state.inputMode === 'mic') {
         $('perf-perm-title').textContent = 'Microphone dialogue capture';
@@ -944,7 +957,7 @@ export function openPerformanceStudio(opts = {}) {
     $('perf-mp3-name').textContent = state.mp3Name ? `${state.mp3Name} (${fmtS(state.mp3DurationMs)}s)` : (state.segments.some(s => s.isMp3Slice) ? 'MP3 slices restored — re-upload MP3 to trim or re-slice' : 'Upload an MP3 or WAV dialogue file');
     $('perf-mp3-webcam').checked = !!state.takeModeVideoOnMp3;
     $('perf-mp3-speakers').checked = !!state.playMp3Speakers;
-    const overlayCardsShown = !els.mp3Card.classList.contains('is-hidden') || showReview || !els.micCard.classList.contains('is-hidden') || !els.permCard.classList.contains('is-hidden');
+    const overlayCardsShown = !els.mp3Card.classList.contains('is-hidden') || showReview || !els.micCard.classList.contains('is-hidden') || !els.permCard.classList.contains('is-hidden') || (state.inputMode === 'phone' && !els.phoneCard.classList.contains('is-hidden'));
     els.guideLayer.classList.toggle('is-hidden', overlayCardsShown);
     els.prompter.classList.toggle('is-hidden', overlayCardsShown);
     drawMp3Wave();
@@ -957,10 +970,64 @@ export function openPerformanceStudio(opts = {}) {
       ? (state.inputMode === 'mic' ? 'Mic on ✓ (restart)' : 'Camera & mic on ✓ (restart)')
       : (state.inputMode === 'mic' ? 'Enable microphone' : 'Enable camera & mic');
     $('perf-enable-cam-center').textContent = state.inputMode === 'mic' ? 'Enable microphone' : 'Enable camera & mic';
-    $('perf-device-bar').classList.toggle('is-hidden', state.inputMode === 'mp3' && !state.takeModeVideoOnMp3 && !state.stream);
+    $('perf-device-bar').classList.toggle('is-hidden', state.inputMode === 'phone' || (state.inputMode === 'mp3' && !state.takeModeVideoOnMp3 && !state.stream));
     $('perf-pause-btn').classList.toggle('is-active', state.paused);
     $('perf-pause-btn').title = state.paused ? 'Resume recording (R stops)' : 'Pause recording';
     els.snapThumbUpdate();
+    if (state.inputMode === 'phone' && !phoneWidgetCtl) ensurePhoneWidget();
+    else if (state.inputMode !== 'phone' && phoneWidgetCtl) { phoneWidgetCtl.dispose(); phoneWidgetCtl = null; }
+  }
+
+  function ensurePhoneWidget() {
+    const host = $('perf-phone-widget-mount');
+    if (!host || phoneWidgetCtl) return;
+    phoneWidgetCtl = createPhoneCamSessionWidget({
+      kind: 'performance',
+      mount: host,
+      onVideo: (url, info) => importPhoneVideoIntoSegment(url, info),
+    });
+  }
+
+  async function importPhoneVideoIntoSegment(url, info) {
+    try {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error('Could not fetch uploaded phone clip');
+      const blob = await r.blob();
+      let seg = getSelectedSegment();
+      if (!seg) seg = state.segments[0] || addSegment('');
+      if (!seg) throw new Error('No segment available — add a segment first');
+      let durMs = (info && info.duration_ms > 0) ? info.duration_ms : 0;
+      if (!durMs) { try { durMs = await probeBlobDurationMs(blob, false, 14000); } catch (_) { durMs = 12000; } }
+      if (state.destroyed || !seg) return;
+      const outMs = Math.min(Math.max(PERF_MIN_MS, Math.round(durMs)), PERF_MAX_MS);
+      const objUrl = makeObjectUrl(blob);
+      const take = {
+        localId: uid('tkl'),
+        label: 'Phone take ' + (seg.takes.length + 1),
+        takeId: '', videoUrl: '', silentVideoUrl: '', voiceWavUrl: '', posterUrl: '',
+        hasAudio: true, durationMs: Math.round(durMs || outMs), importedDurationMs: outMs,
+        importedInMs: 0, importedOutMs: outMs, status: 'importing', error: '',
+        isAudioOnly: false, isMp3Slice: false, sourceBlob: blob, objectUrl: objUrl,
+      };
+      seg.takes.push(take);
+      seg.selectedTakeId = take.localId;
+      seg.trimInMs = 0;
+      seg.trimOutMs = outMs;
+      seg.targetMs = outMs;
+      seg.trimmed = false;
+      seg.recorded = true;
+      seg.status = 'importing';
+      state.reviewOpen = true;
+      state.reviewLoadedKey = '';
+      setFocusStep(4, false);
+      recomputeSceneStarts();
+      refreshAll();
+      setInstruction(`${seg.label} ${take.label} received from phone (${fmtS(outMs, 2)}s) — server transcoding 24fps MP4 and voice WAV.`);
+      importTakeWindow(seg, take, 0, outMs);
+      scheduleSave();
+    } catch (e) {
+      toast('Phone video import failed: ' + ((e && e.message) || e), true, 5200);
+    }
   }
 
   els.snapThumbUpdate = () => {
@@ -1907,7 +1974,7 @@ export function openPerformanceStudio(opts = {}) {
     if (!obj || typeof obj !== 'object' || !Array.isArray(obj.segments)) return false;
     state.pairingMode = obj.pairingMode === 'paired' ? 'paired' : 'separate';
     state.voiceMode = obj.voiceMode === 'h3_native' ? 'h3_native' : 'original';
-    if (obj.inputMode === 'webcam' || obj.inputMode === 'mic' || obj.inputMode === 'mp3') state.inputMode = obj.inputMode;
+    if (obj.inputMode === 'webcam' || obj.inputMode === 'mic' || obj.inputMode === 'mp3' || obj.inputMode === 'phone') state.inputMode = obj.inputMode;
     state.scriptText = typeof obj.scriptText === 'string' ? obj.scriptText : state.scriptText;
     if (obj.splitBudgetMs) state.splitBudgetMs = Number(obj.splitBudgetMs) || 12000;
     if (obj.selectedCharId) state.selectedCharId = obj.selectedCharId;
@@ -2243,6 +2310,7 @@ export function openPerformanceStudio(opts = {}) {
 
   async function startRecording() {
     if (state.destroyed || state.stoppingBusy) return;
+    if (state.inputMode === 'phone') { toast('Phone camera mode — record on your phone screen or switch to Webcam acting', true, 4500); return; }
     if (state.recording) { stopRecording(false); return; }
     if (state.countdown > 0) return;
 
@@ -3012,6 +3080,7 @@ export function openPerformanceStudio(opts = {}) {
       try { saveSessionNow(false); } catch (_) {}
     }
     state.destroyed = true;
+    if (phoneWidgetCtl) { try { phoneWidgetCtl.dispose(); } catch (_) {} phoneWidgetCtl = null; }
     state.countdownToken += 1;
     state.recSessionToken = (state.recSessionToken || 0) + 1;
     state.discardCurrent = true;
@@ -3192,10 +3261,12 @@ export function openPerformanceStudio(opts = {}) {
       if (state.recording || state.countdown > 0) { toast('Stop recording before switching input mode', true); return; }
       state.inputMode = mode;
       state.reviewOpen = false;
+      if (mode === 'phone' && state.stream) stopCurrentStream();
       applyGuideVisibility();
       refreshAll();
       scheduleSave();
-      if (mode === 'mp3') setInstruction('Upload an MP3 line or dialogue track. Anything longer than 14s is split on the timeline into segments, each strictly under 15s.');
+      if (mode === 'phone') setInstruction('Scan the QR code on your phone to record there — phone clips transfer straight into the selected segment below.');
+      else if (mode === 'mp3') setInstruction('Upload an MP3 line or dialogue track. Anything longer than 14s is split on the timeline into segments, each strictly under 15s.');
       else if (mode === 'mic') setInstruction('Mic dialogue only — record audio takes with your microphone (no camera needed), or upload MP3.');
       else setInstruction('Choose camera and microphone. Sit facing a light source and keep your face inside the oval.');
     });

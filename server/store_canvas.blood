@@ -530,7 +530,7 @@ pub fn apply_canvas_batch(canvas_id: str, body: CanvasBatchBody) -> CanvasBatchR
                     skipped += 1
                 } else {
                     let dst_is_enh = match dst_node {
-                        .Some(dn) => dn.kind == "prompt_enh",
+                        .Some(dn) => dn.kind == "prompt_enh" || dn.kind == "guide_node",
                         .None => false,
                     }
                     if role == "prompt" && !dst_is_enh {

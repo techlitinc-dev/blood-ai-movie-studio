@@ -269,6 +269,7 @@ export async function openCharacterDetailModal(charId) {
           <button class="btn sm" id="cd-gen-expr">Expression sheet</button>
           <button class="btn sm" id="cd-gnm-expr">GNM 3D Head Lab</button>
           <button class="btn sm" id="cd-gnm-body">GNM 3D Body Lab</button>
+          <button class="btn sm primary" id="cd-gnm-act" title="Change the acting in a video with GNM Studio and transfer with one photo to MiniMax H3">GNM Acting Studio</button>
           <label class="btn sm ghost" style="cursor:pointer">Upload portrait<input type="file" id="cd-upload" accept="image/*" style="display:none"></label>
           <label class="btn sm ghost" style="cursor:pointer">Upload sheet<input type="file" id="cd-upload-sheet" accept="image/*" style="display:none"></label>
         </div>
@@ -400,6 +401,10 @@ export async function openCharacterDetailModal(charId) {
     if (gnmBtn) gnmBtn.onclick = () => gnmOpen('head');
     const gnmBodyBtn = document.getElementById('cd-gnm-body');
     if (gnmBodyBtn) gnmBodyBtn.onclick = () => gnmOpen('body');
+    const gnmActBtn = document.getElementById('cd-gnm-act');
+    if (gnmActBtn) gnmActBtn.onclick = () => {
+      import('./gnm_studio_acting.js').then(m => m.openGnmActingEditor({ characterId: charId, characterImageUrl: c.face_path || c.sheet_path || '' })).catch(e => toast(e.message || 'Could not open GNM Acting Studio', true));
+    };
     document.getElementById('cd-upload').onchange = async (e) => {
       const f = e.target.files[0];
       if (!f) return;

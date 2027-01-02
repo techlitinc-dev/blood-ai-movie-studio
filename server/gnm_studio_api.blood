@@ -1,0 +1,733 @@
+namespace server
+
+@derive(std.Json)
+priv struct GsPortFile {
+    pub port: i64 = 0,
+    pub pid: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct GsSidecarHealth {
+    pub ok: bool = false,
+    pub ready: bool = false,
+    pub error: str = "",
+    pub model_ready: bool = false,
+}
+
+@derive(std.Json)
+priv struct GsBootStatus {
+    pub state: str = "",
+    pub stage: str = "",
+    pub progress: i64 = 0,
+    pub error: str = "",
+}
+
+@derive(std.Json)
+priv struct GsEnsureIn {
+    pub start: bool = true,
+    pub install: bool = true,
+}
+
+@derive(std.Json)
+priv struct GsEnsureOut {
+    pub available: bool = false,
+    pub ready: bool = false,
+    pub bootstrapping: bool = false,
+    pub starting: bool = false,
+    pub sidecar_port: i64 = 0,
+    pub progress: i64 = 0,
+    pub stage: str = "",
+    pub error: str = "",
+}
+
+@derive(std.Json)
+priv struct GsSidecarSpec {
+    pub src_video: str = "",
+    pub src_photo: str = "",
+    pub use: str = "Video only",
+    pub start_at: f64 = 0.0,
+    pub seconds: f64 = 4.0,
+    pub video_fps: str = "Same as video",
+    pub fps: f64 = 24.0,
+    pub face_reading: str = "Fast",
+    pub smoothing: f64 = 1.0,
+    pub capture_side: i64 = 512,
+    pub base_key: str = "",
+    pub motion_npz: str = "",
+    pub target_photo: str = "",
+    pub script: str = "",
+    pub poses: str = "{}",
+    pub original_strength: f64 = 1.0,
+    pub natural_movement: bool = true,
+    pub face: str = "Neutral",
+    pub face_seed: i64 = 1,
+    pub style: str = "Grey",
+    pub background: str = "Dark",
+    pub framing: str = "Auto",
+    pub size: str = "Auto",
+    pub longest_side: i64 = 640,
+    pub width: i64 = 768,
+    pub height: i64 = 768,
+    pub quality: str = "Fast",
+    pub maps: Vec<str> = [],
+    pub voice_wav_disk: str = "",
+    pub behind_source: bool = false,
+}
+
+@derive(std.Json)
+priv struct GsJobStartIn {
+    pub kind: str = "capture",
+    pub src_video_url: str = "",
+    pub src_photo_url: str = "",
+    pub target_photo_url: str = "",
+    pub use: str = "Video only",
+    pub start_at: f64 = 0.0,
+    pub seconds: f64 = 4.0,
+    pub video_fps: str = "Same as video",
+    pub fps: f64 = 24.0,
+    pub face_reading: str = "Fast",
+    pub smoothing: f64 = 1.0,
+    pub capture_side: i64 = 512,
+    pub base_key: str = "",
+    pub motion_npz_url: str = "",
+    pub script: str = "",
+    pub poses: str = "{}",
+    pub original_strength: f64 = 1.0,
+    pub natural_movement: bool = true,
+    pub face: str = "Neutral",
+    pub face_seed: i64 = 1,
+    pub style: str = "Grey",
+    pub background: str = "Dark",
+    pub framing: str = "Auto",
+    pub size: str = "Auto",
+    pub longest_side: i64 = 640,
+    pub width: i64 = 768,
+    pub height: i64 = 768,
+    pub quality: str = "Fast",
+    pub maps: Vec<str> = [],
+    pub voice_wav_url: str = "",
+    pub behind_source: bool = false,
+    pub project_id: str = "",
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+    pub source_node_id: str = "",
+}
+
+@derive(std.Json)
+priv struct GsJobStartOut {
+    pub job_id: str = "",
+    pub state: str = "queued",
+}
+
+@derive(std.Json)
+priv struct GsSidecarJobBody {
+    pub job_id: str = "",
+    pub kind: str = "",
+    pub spec: GsSidecarSpec = GsSidecarSpec {},
+    pub job_dir: str = "",
+}
+
+@derive(std.Json)
+priv struct GsJobMeta {
+    pub job_id: str = "",
+    pub kind: str = "",
+    pub project_id: str = "",
+    pub canvas_id: str = "",
+    pub scene_id: str = "",
+    pub source_node_id: str = "",
+    pub source_video_url: str = "",
+}
+
+@derive(std.Json)
+priv struct GsStateFile {
+    pub state: str = "queued",
+    pub stage: str = "",
+    pub progress: i64 = 0,
+    pub error: str = "",
+}
+
+@derive(std.Json)
+priv struct GsJobStatusIn {
+    pub job_id: str = "",
+    pub cancel: bool = false,
+}
+
+@derive(std.Json)
+priv struct GsJobQueryBody {
+    pub job_id: str = "",
+}
+
+@derive(std.Json)
+priv struct GsJobStatusOut {
+    pub job_id: str = "",
+    pub kind: str = "",
+    pub state: str = "",
+    pub stage: str = "",
+    pub progress: i64 = 0,
+    pub error: str = "",
+    pub info_json: str = "{}",
+    pub ingested: bool = false,
+}
+
+@derive(std.Json)
+priv struct GsOutputItem {
+    pub kind: str = "",
+    pub label: str = "",
+    pub url: str = "",
+    pub review_url: str = "",
+    pub poster_url: str = "",
+    pub duration_ms: i64 = 0,
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+    pub frames: i64 = 0,
+    pub fps: f64 = 24.0,
+}
+
+@derive(std.Json)
+priv struct GsRenderInfoFile {
+    pub outputs: Vec<GsOutputItem> = [],
+}
+
+@derive(std.Json)
+priv struct GsTakeMeta {
+    pub source: str = "gnm_studio",
+    pub kind: str = "head",
+    pub job_id: str = "",
+    pub silent_url: str = "",
+}
+
+@derive(std.Json)
+priv struct GsDataIn {
+    pub op: str = "",
+    pub key: str = "",
+    pub seed: i64 = 1,
+    pub from: i64 = 0,
+    pub count: i64 = 24,
+    pub text: str = "",
+    pub seconds: f64 = 4.0,
+}
+
+@derive(std.Json)
+priv struct GsDataOut {
+    pub ok: bool = false,
+    pub url: str = "",
+    pub result_json: str = "",
+    pub script_text: str = "",
+    pub error: str = "",
+}
+
+@derive(std.Json)
+priv struct GsScriptLlmIn {
+    pub idea: str = "",
+    pub seconds: f64 = 4.0,
+    pub mode: str = "llm",
+}
+
+@derive(std.Json)
+priv struct GsMotionsIn {
+    pub action: str = "list",
+    pub name: str = "",
+    pub base_key: str = "",
+    pub spec_json: str = "{}",
+}
+
+@derive(std.Json)
+priv struct GsMotionsSidecarBody {
+    pub action: str = "",
+    pub name: str = "",
+    pub base_key: str = "",
+    pub spec: str = "{}",
+}
+
+@derive(std.Json)
+priv struct GsMotionsOut {
+    pub ok: bool = false,
+    pub result_json: str = "",
+    pub error: str = "",
+}
+
+@derive(std.Json)
+priv struct GsUploadIn {
+    pub filename: str = "",
+    pub data_b64: str = "",
+}
+
+@derive(std.Json)
+priv struct GsUploadOut {
+    pub url: str = "",
+    pub width: i64 = 0,
+    pub height: i64 = 0,
+    pub duration_ms: i64 = 0,
+}
+
+priv fn gs_valid_id(s: str) -> bool {
+    let t = s.trim()
+    if t.len() == 0 || t.len() > 80 { return false }
+    if t.contains("/") || t.contains("..") || t.contains(" ") { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let ok_a = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        let ok_n = b >= 48u8 && b <= 57u8
+        if !ok_a && !ok_n && b != 95u8 && b != 45u8 { return false }
+    }
+    true
+}
+
+priv fn gs_media_disk(url: str) -> str {
+    let u = url.trim()
+    if u.starts_with("/media/") && !u.contains("..") {
+        return "data/media/${u[7..].clone()}"
+    }
+    ""
+}
+
+priv fn gs_media_url(disk: str) -> str {
+    if disk.starts_with("data/media/") { return "/media/${disk[11..].clone()}" }
+    ""
+}
+
+priv fn gs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+priv fn gs_read_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+}
+
+priv fn gs_sidecar_port() -> i64 needs { std.sys.Fs } {
+    let t = gs_read_text("data/gnm_studio_runtime/sidecar.json")
+    if t.trim().is_empty() { return 0 }
+    let p = std.json.decode<GsPortFile>(t) catch { _ => GsPortFile {} }
+    p.port
+}
+
+priv fn gs_health(port: i64) -> GsSidecarHealth needs { http.Client } {
+    if port <= 0 { return GsSidecarHealth {} }
+    let to = http.ClientTimeout { connect_ms: 2_000u64, headers_ms: 2_000u64, total_ms: 2_500u64, idle_ms: 2_500u64 }
+    let r = http.ClientRequest.new(.Get, "http://127.0.0.1:${port}/health").with_timeout(to).with_max_response_bytes(65536)
+    let resp = try { http.Client.execute(r)? } catch { _ => return GsSidecarHealth {} }
+    if resp.status != 200u16 { return GsSidecarHealth {} }
+    let txt = try { resp.text()? } catch { _ => "" }
+    std.json.decode<GsSidecarHealth>(txt) catch { _ => GsSidecarHealth {} }
+}
+
+priv fn gs_post(port: i64, path: str, body: str, timeout_ms: i64) -> (u16, str) needs { http.Client } {
+    if port <= 0 { return (0u16, "") }
+    let t_eff = if timeout_ms < 1000 { 1000 } else { timeout_ms }
+    let t = t_eff.to_u64()
+    let to = http.ClientTimeout { connect_ms: 3_000u64, headers_ms: t, total_ms: t, idle_ms: t }
+    let r0 = http.ClientRequest.new(.Post, "http://127.0.0.1:${port}${path}").with_timeout(to).with_max_response_bytes(32 * 1024 * 1024)
+    let r = r0.with_json_body(body)
+    let resp = try { http.Client.execute(r)? } catch { _ => return (0u16, "") }
+    let txt = try { resp.text()? } catch { _ => "" }
+    (resp.status, txt)
+}
+
+priv fn gs_spawn_bash(script: str) -> () needs { std.sys.Process } fails { ApiError } {
+    let argv: Vec<str> = Vec.new()
+    argv.push("bash")
+    argv.push("-c")
+    argv.push(script.clone())
+    let c = std.sys.argv_command(argv)
+    try {
+        let _ = std.sys.Process.run(c)?
+    } catch {
+        _ => fail api_err(500, "gs_spawn_failed", "Could not start background GNM Studio process")
+    }
+}
+
+priv fn gs_prereqs_ok() -> bool needs { std.sys.Fs } {
+    let head_ok = gs_exists("data/gnm_models/pixel_easel/gnm_head_v4.npz")
+    let glr_ok = gs_exists("data/gnm_models/pixel_easel/glr_head_small/model.tflite")
+    let torch_ok = gs_exists("data/gnm_models/torch_cpu/torch/__init__.py")
+    let tflite_ok = gs_exists("data/gnm_models/act_pydeps/ai_edge_litert")
+    head_ok && glr_ok && torch_ok && tflite_ok
+}
+
+priv fn gs_sidecar_spec_from(b: GsJobStartIn) -> GsSidecarSpec {
+    let src_v = gs_media_disk(b.src_video_url)
+    let src_p = gs_media_disk(b.src_photo_url)
+    let tgt_p = if b.target_photo_url.trim().is_empty() { "" } else { gs_media_disk(b.target_photo_url) }
+    let mot_npz = if b.motion_npz_url.trim().is_empty() { "" } else { gs_media_disk(b.motion_npz_url) }
+    let sec = b.seconds
+    GsSidecarSpec {
+        src_video: src_v,
+        src_photo: src_p,
+        use: b.use.clone(),
+        start_at: b.start_at,
+        seconds: sec,
+        video_fps: b.video_fps.clone(),
+        fps: b.fps,
+        face_reading: b.face_reading.clone(),
+        smoothing: b.smoothing,
+        capture_side: b.capture_side,
+        base_key: b.base_key.clone(),
+        motion_npz: mot_npz,
+        target_photo: tgt_p,
+        script: b.script.clone(),
+        poses: b.poses.clone(),
+        original_strength: b.original_strength,
+        natural_movement: b.natural_movement,
+        face: b.face.clone(),
+        face_seed: b.face_seed,
+        style: b.style.clone(),
+        background: b.background.clone(),
+        framing: b.framing.clone(),
+        size: b.size.clone(),
+        longest_side: b.longest_side,
+        width: b.width,
+        height: b.height,
+        quality: b.quality.clone(),
+        maps: b.maps.clone(),
+        voice_wav_disk: gs_media_disk(b.voice_wav_url),
+        behind_source: b.behind_source,
+    }
+}
+
+priv fn gs_strip_fences(txt: str) -> str {
+    let trimmed = txt.trim()
+    let lines = trimmed.split("\n")
+    let acc: str = ""
+    for ln in lines {
+        let t = ln.trim()
+        if t.starts_with("```") { continue }
+        if acc.is_empty() { acc = t.clone() } else { acc = "${acc}\n${t}" }
+    }
+    acc
+}
+
+priv fn gs_llm_script_prompt(idea: str, seconds: f64) -> str {
+    let s = if seconds < 1.0 { 4.0 } else { seconds }
+    let last_t = if s - 0.6 > 0.0 { s - 0.6 } else { 0.0 }
+    "Write the acting for a 3D head in a ${s} second video.\n\nIdea: ${idea}\n\nRules:\n- One line for each pose: the time in seconds, then the pose in plain words. Example: \"1.5s surprised, looks up\"\n- Start at 0s. Leave at least 0.6 seconds between two lines. The last line starts before ${last_t} s.\n- Use only these words. Looks: happy, laugh, surprised, sad, angry, scared, disgusted, doubt, sleepy, neutral. Face: big smile, soft smile, open mouth, shout, oh, kiss, frown, show teeth, blow, cheeks in, mouth left, mouth right, tongue out, wide eyes, squint, brows up, brows down, worried, wrinkles nose, eyes closed, blinks, winks left, winks right. Head: turns left, turns right, tilts left, tilts right, head up, head down, nods, shakes head. Eyes: looks left, looks right, looks up, looks down.\n- You can add \"slightly\" or \"very\" before a word. Left and right are the left and right side of the picture.\n- Every line is a complete pose: what you don't repeat goes back to neutral.\n- Answer with the lines only. No title, no explanation, no markdown code fences."
+}
+
+priv fn gs_ingest_render_outputs(meta: GsJobMeta, items: Vec<GsOutputItem>) -> bool needs { sql.Db, std.sys.Clock } {
+    if meta.project_id.trim().is_empty() || meta.canvas_id.trim().is_empty() { return true }
+    let nodes = try { list_canvas_nodes(meta.canvas_id.clone())? } catch { _ => return false }
+    let v_found_src = false
+    let src_x: f64 = 160.0
+    let src_y: f64 = 160.0
+    let src_w: f64 = 360.0
+    for n in nodes {
+        if !meta.source_node_id.is_empty() && n.id == meta.source_node_id {
+            v_found_src = true
+            src_x = n.x
+            src_y = n.y
+            src_w = n.w
+        }
+    }
+    let v_ops: Vec<CanvasOpItem> = Vec.new()
+    let v_i: i64 = 0
+    for it in items {
+        if v_i >= 8 { break }
+        let tid = new_id("tk")
+        let nid = new_id("nd")
+        let lbl = if it.label.trim().is_empty() { "GNM Studio" } else { it.label.trim().clone() }
+        let asset = if it.kind == "head" && !it.review_url.trim().is_empty() { it.review_url.clone() } else { it.url.clone() }
+        if asset.trim().is_empty() { continue }
+        let mdl = if it.kind == "head" { "gnm_studio_head" } else { "gnm_studio_${it.kind}" }
+        let now = now_ns()
+        let dur = if it.duration_ms > 0 { it.duration_ms } else { 5000 }
+        let w = if it.width > 0 { it.width } else { 640 }
+        let h = if it.height > 0 { it.height } else { 640 }
+        let take = TakeRow {
+            id: tid.clone(), project_id: meta.project_id.clone(), shot_id: "", kind: "video", status: "succeeded",
+            label: lbl.clone(), asset_path: asset.clone(), thumb_path: it.poster_url.clone(), prompt: lbl.clone(), negative_prompt: "",
+            seed: -1, model: mdl, provider: "local", cost_cents: 0, duration_ms: dur, in_use: 0, error: "", created_ns: now,
+        }
+        let ok_db = try {
+            let _ = q_exec(take_insert_q(take))?
+            let _ = q_exec(sql"INSERT INTO take_extras(take_id, width, height) VALUES(${tid}, ${w}, ${h}) ON CONFLICT(take_id) DO UPDATE SET width = ${w}, height = ${h}")?
+            let mj = jenc(GsTakeMeta { source: "gnm_studio", kind: it.kind.clone(), job_id: meta.job_id.clone(), silent_url: it.url.clone() })
+            let _ = q_exec(sql"UPDATE takes SET meta_json = ${mj} WHERE id = ${tid}")?
+            true
+        } catch {
+            _ => false
+        }
+        if !ok_db { return false }
+
+        let col = v_i % 3
+        let row = v_i / 3
+        let ox: f64 = if v_found_src { src_x + src_w + 80.0 } else { 200.0 }
+        let oy: f64 = if v_found_src { src_y } else { 200.0 }
+        let x = ox + (col.to_f64()) * 410.0
+        let y = oy + (row.to_f64()) * 320.0
+        v_ops.push(CanvasOpItem {
+            op: "add", id: nid.clone(), kind: "gen_video", ref_id: .Some(tid.clone()),
+            title: .Some(lbl.clone()), body: .Some(""), x: .Some(x), y: .Some(y), w: .Some(390.0), h: .Some(290.0),
+        })
+        if v_found_src {
+            v_ops.push(CanvasOpItem { op: "edge_add", src_id: meta.source_node_id.clone(), dst_id: nid.clone(), role: "lineage" })
+        }
+        v_i += 1
+    }
+    if v_ops.len() == 0 { return true }
+    let ok_b = try { let _ = apply_canvas_batch(meta.canvas_id.clone(), CanvasBatchBody { base_rev: -1, ops: v_ops })?; true } catch { _ => false }
+    if !ok_b { return false }
+    true
+}
+
+pub fn dispatch_gnm_studio_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, http.Client } fails { ApiError } {
+    if rid == 590 {
+        let b = req_json<GsEnsureIn>(req)?
+        let port = gs_sidecar_port()
+        let h = gs_health(port)
+        if h.ok {
+            return ok_json(GsEnsureOut {
+                available: true, ready: h.ready, sidecar_port: port, progress: if h.ready { 100 } else { 60 },
+                stage: if h.ready { "GNM Studio engine ready ✓" } else { "Loading GNM v4 head & renderer…" }, error: h.error,
+            })
+        }
+
+        let bs_txt = gs_read_text("data/gnm_studio_runtime/bootstrap_status.json")
+        let bs = std.json.decode<GsBootStatus>(bs_txt) catch { _ => GsBootStatus {} }
+        let now_ns_v = now_ns()
+        let last_boot = std.num.parse_i64(get_kv("gs_boot_spawn_ns")?) ?? 0
+        if bs.state == "running" && (now_ns_v - last_boot < 1_200_000_000_000 || last_boot == 0) {
+            return ok_json(GsEnsureOut {
+                available: false, ready: false, bootstrapping: true, progress: bs.progress, stage: bs.stage, error: bs.error,
+            })
+        }
+
+        if gs_prereqs_ok() {
+            if b.start {
+                let last_spawn = std.num.parse_i64(get_kv("gs_sidecar_spawn_ns")?) ?? 0
+                if !(now_ns_v >= last_spawn && now_ns_v - last_spawn < 15_000_000_000) {
+                    put_kv("gs_sidecar_spawn_ns", "${now_ns_v}")?
+                    ensure_dir("data/gnm_studio_runtime")?
+                    let launch = "nohup setsid python3 'server/gnm_studio/service.py' --port-file 'data/gnm_studio_runtime/sidecar.json' >'data/gnm_studio_runtime/sidecar.log' 2>&1 < /dev/null &"
+                    gs_spawn_bash(launch)?
+                }
+                return ok_json(GsEnsureOut {
+                    available: true, ready: false, starting: true, progress: 88,
+                    stage: "Starting local GNM Studio engine…",
+                })
+            }
+            return ok_json(GsEnsureOut { available: true, ready: false, progress: 50, stage: "Runtime ready, sidecar not running" })
+        }
+
+        if !b.install {
+            return ok_json(GsEnsureOut { available: false, ready: false, error: "prerequisites_missing", stage: "GNM Studio runtime or model files not installed" })
+        }
+
+        if now_ns_v - last_boot > 60_000_000_000 || now_ns_v < last_boot {
+            put_kv("gs_boot_spawn_ns", "${now_ns_v}")?
+            write_file_text("data/gnm_studio_runtime/bootstrap_status.json", "{\"state\":\"running\",\"stage\":\"Starting one-time GNM Studio setup (CPU PyTorch + GNM v4 model)…\",\"progress\":3,\"error\":\"\"}")?
+            let launch = "nohup setsid bash 'server/gnm_studio/bootstrap_gs.sh' >'data/gnm_studio_runtime/bootstrap.log' 2>&1 < /dev/null &"
+            gs_spawn_bash(launch)?
+        }
+        ok_json(GsEnsureOut {
+            available: false, ready: false, bootstrapping: true, progress: 3,
+            stage: "One-time setup: installing CPU PyTorch + GNM v4 head + landmark tracker (~240 MB download into data/)…",
+        })
+    }
+
+    if rid == 591 {
+        let b = req_json<GsJobStartIn>(req)?
+        if b.kind != "capture" && b.kind != "render" { fail api_err(400u16, "bad_job_kind", "kind must be capture or render") }
+        for u in [b.src_video_url.clone(), b.src_photo_url.clone(), b.target_photo_url.clone(), b.motion_npz_url.clone(), b.voice_wav_url.clone()] {
+            if !u.trim().is_empty() && gs_media_disk(u).is_empty() {
+                fail api_err(400u16, "invalid_media_url", "Media references must be /media/... studio URLs")
+            }
+        }
+        if !b.src_video_url.trim().is_empty() && !gs_exists(gs_media_disk(b.src_video_url)) {
+            fail api_err(400u16, "source_video_missing", "Source video file not found in studio media")
+        }
+        if !b.src_photo_url.trim().is_empty() && !gs_exists(gs_media_disk(b.src_photo_url)) {
+            fail api_err(400u16, "source_photo_missing", "Source photo file not found in studio media")
+        }
+        if b.kind == "capture" && b.src_video_url.trim().is_empty() && b.src_photo_url.trim().is_empty() {
+            fail api_err(400u16, "capture_source_required", "Pick a video (or a photo) to read first")
+        }
+        if b.kind == "render" && !b.motion_npz_url.trim().is_empty() {
+            let mp = gs_media_disk(b.motion_npz_url)
+            if !mp.ends_with(".npz") || !gs_exists(mp) {
+                fail api_err(400u16, "bad_motion_file", "Saved motion file not found")
+            }
+        }
+
+        let v_b = b
+        if v_b.seconds < 0.4 { v_b.seconds = 0.4 }
+        if v_b.seconds > 14.0 { v_b.seconds = 14.0 }
+        if v_b.start_at < 0.0 { v_b.start_at = 0.0 }
+        if v_b.fps < 1.0 || v_b.fps > 60.0 { v_b.fps = 24.0 }
+        if v_b.longest_side < 64 || v_b.longest_side > 1280 { v_b.longest_side = 640 }
+        if v_b.capture_side < 256 || v_b.capture_side > 768 { v_b.capture_side = 512 }
+        if v_b.original_strength < 0.0 || v_b.original_strength > 2.0 { v_b.original_strength = 1.0 }
+        if v_b.smoothing < 0.0 || v_b.smoothing > 5.0 { v_b.smoothing = 1.0 }
+
+        let job_id = new_id("gst")
+        let job_dir = "data/gnm_studio_jobs/${job_id}"
+        ensure_dir(job_dir)?
+        let spec = gs_sidecar_spec_from(v_b)
+        write_file_text("${job_dir}/job_meta.json", jenc(GsJobMeta {
+            job_id: job_id.clone(), kind: v_b.kind.clone(), project_id: v_b.project_id.clone(),
+            canvas_id: v_b.canvas_id.clone(), scene_id: v_b.scene_id.clone(),
+            source_node_id: v_b.source_node_id.clone(), source_video_url: v_b.src_video_url.clone(),
+        }))?
+        write_file_text("${job_dir}/status.json", jenc(GsStateFile { state: "queued", stage: "queued", progress: 1, error: "" }))?
+
+        let port = gs_sidecar_port()
+        if port <= 0 { fail api_err(503u16, "gs_engine_offline", "GNM Studio engine is not running — call /gnm-studio/ensure first") }
+        let (st, txt) = gs_post(port, "/job/start", jenc(GsSidecarJobBody { job_id: job_id.clone(), kind: v_b.kind.clone(), spec, job_dir }), 20_000)
+        if st != 200u16 {
+            fail api_err(503u16, "gs_engine_offline", "Could not reach local GNM Studio engine — click Re-check in the studio")
+        }
+        return ok_json(GsJobStartOut { job_id: job_id, state: "queued" })
+    }
+
+    if rid == 592 {
+        let b = req_json<GsJobStatusIn>(req)?
+        if !gs_valid_id(b.job_id) { fail api_err(400u16, "bad_job_id", "Invalid job_id") }
+        let port = gs_sidecar_port()
+        if b.cancel {
+            if port > 0 {
+                let _ = gs_post(port, "/job/cancel", jenc(GsJobQueryBody { job_id: b.job_id.clone() }), 5_000)
+            }
+        }
+        let v_out = GsJobStatusOut { job_id: b.job_id.clone(), state: "queued" }
+        let v_ok_http = false
+        if port > 0 {
+            let (st, txt) = gs_post(port, "/job/status", jenc(GsJobQueryBody { job_id: b.job_id.clone() }), 15_000)
+            if st == 200u16 && !txt.trim().is_empty() {
+                let parsed = std.json.decode<GsJobStatusOut>(txt) catch { _ => GsJobStatusOut { job_id: b.job_id.clone(), state: "queued" } }
+                v_out = parsed
+                v_ok_http = true
+            }
+        }
+        if !v_ok_http {
+            let sf = std.json.decode<GsStateFile>(gs_read_text("data/gnm_studio_jobs/${b.job_id}/status.json")) catch { _ => GsStateFile {} }
+            let res_txt = gs_read_text("data/gnm_studio_jobs/${b.job_id}/result.json")
+            let res_f = std.json.decode<GsJobStatusOut>(res_txt) catch { _ => GsJobStatusOut {} }
+            v_out = GsJobStatusOut {
+                job_id: b.job_id.clone(),
+                kind: res_f.kind,
+                state: if res_txt.is_empty() { sf.state } else { res_f.state },
+                stage: if res_txt.is_empty() { sf.stage } else { res_f.stage },
+                progress: if res_txt.is_empty() { sf.progress } else { res_f.progress },
+                error: if res_txt.is_empty() { sf.error } else { res_f.error },
+                info_json: if res_f.info_json.is_empty() { "{}" } else { res_f.info_json },
+            }
+        }
+
+        if v_out.state == "done" && v_out.kind == "render" && gs_exists("data/gnm_studio_jobs/${b.job_id}/job_meta.json") {
+            let already = get_kv("gs_ing_${b.job_id}")?
+            if already != "1" {
+                let meta = std.json.decode<GsJobMeta>(gs_read_text("data/gnm_studio_jobs/${b.job_id}/job_meta.json")) catch { _ => GsJobMeta {} }
+                let rinfo = std.json.decode<GsRenderInfoFile>(v_out.info_json) catch { _ => GsRenderInfoFile {} }
+                if rinfo.outputs.len() > 0 {
+                    let ok_ing = gs_ingest_render_outputs(meta, rinfo.outputs)
+                    if ok_ing {
+                        put_kv("gs_ing_${b.job_id}", "1")?
+                        v_out.ingested = true
+                    }
+                }
+            } else {
+                v_out.ingested = true
+            }
+        }
+        return ok_json(v_out)
+    }
+
+    if rid == 593 {
+        let b = req_json<GsDataIn>(req)?
+        if b.op != "model" && b.op != "motion" && b.op != "face" && b.op != "script" {
+            fail api_err(400u16, "bad_data_op", "op must be model, motion, face or script")
+        }
+        let port = gs_sidecar_port()
+        if port <= 0 { fail api_err(503u16, "gs_engine_offline", "GNM Studio engine is not running — call /gnm-studio/ensure first") }
+        let (st, txt) = gs_post(port, "/data", jenc(b), 20_000)
+        let out = std.json.decode<GsDataOut>(txt) catch { _ => GsDataOut { ok: false, error: "decode failed" } }
+        if st != 200u16 {
+            fail api_err(if st == 400u16 { 400u16 } else { 503u16 }, "gs_data_error", if out.error.is_empty() { "GNM data request failed" } else { out.error.clone() })
+        }
+        return ok_json(out)
+    }
+
+    if rid == 594 {
+        let b = req_json<GsScriptLlmIn>(req)?
+        if b.idea.trim().is_empty() { fail api_err(400u16, "idea_required", "Describe the acting idea in words first") }
+        let sec = if b.seconds < 0.5 { 4.0 } else { b.seconds }
+        let port = gs_sidecar_port()
+        if b.mode == "local" {
+            if port <= 0 { fail api_err(503u16, "gs_engine_offline", "GNM Studio engine is not running — call /gnm-studio/ensure first") }
+            let (st, txt) = gs_post(port, "/data", jenc(GsDataIn { op: "script", key: "", seed: 1, from: 0, count: 24, text: b.idea.clone(), seconds: sec }), 15_000)
+            if st != 200u16 { fail api_err(503u16, "gs_parse_failed", "Could not parse acting words locally") }
+            let out_v = std.json.decode<GsDataOut>(txt) catch { _ => GsDataOut {} }
+            out_v.script_text = b.idea.clone()
+            return ok_json(out_v)
+        }
+
+        let keys = load_gen_keys()?
+        if keys.llm_key.trim().is_empty() {
+            fail api_err(400u16, "llm_key_missing", "No LLM key configured for AI script writing — use Local word-parse (works offline) or add an LLM key in Settings")
+        }
+        let raw_txt = call_refine_llm("You write concise timed acting lines for a 3D head rig. Output only the lines, no markdown fences.", gs_llm_script_prompt(b.idea, sec), 0.5, keys)?
+        let cleaned = gs_strip_fences(raw_txt)
+        if cleaned.trim().is_empty() { fail api_err(502u16, "llm_empty_script", "LLM returned an empty acting script — try Local word-parse") }
+        let out_v = GsDataOut { ok: true, script_text: cleaned.clone() }
+        if port > 0 {
+            let (st, txt) = gs_post(port, "/data", jenc(GsDataIn { op: "script", key: "", seed: 1, from: 0, count: 24, text: cleaned, seconds: sec }), 15_000)
+            if st == 200u16 {
+                let pout = std.json.decode<GsDataOut>(txt) catch { _ => GsDataOut {} }
+                out_v.result_json = pout.result_json
+            }
+        }
+        return ok_json(out_v)
+    }
+
+    if rid == 595 {
+        let b = req_json<GsMotionsIn>(req)?
+        if b.action != "list" && b.action != "load" && b.action != "save" {
+            fail api_err(400u16, "bad_motion_action", "action must be list, save or load")
+        }
+        let port = gs_sidecar_port()
+        if port <= 0 { fail api_err(503u16, "gs_engine_offline", "GNM Studio engine is not running — call /gnm-studio/ensure first") }
+        let (st, txt) = gs_post(port, "/motions", jenc(GsMotionsSidecarBody { action: b.action.clone(), name: b.name.clone(), base_key: b.base_key.clone(), spec: b.spec_json.clone() }), 20_000)
+        let out = std.json.decode<GsMotionsOut>(txt) catch { _ => GsMotionsOut { ok: false, error: "decode failed" } }
+        if st != 200u16 {
+            fail api_err(if st == 400u16 || st == 404u16 { 400u16 } else { 503u16 }, "gs_motion_error", if out.error.is_empty() { "Motion operation failed" } else { out.error.clone() })
+        }
+        return ok_json(out)
+    }
+
+    if rid == 596 {
+        let b = req_json<GsUploadIn>(req)?
+        let clean = strip_b64_prefix(b.data_b64.trim()).trim()
+        if clean.is_empty() { fail api_err(400u16, "upload_data_required", "File data required") }
+        if clean.len() > 140_000_000 { fail api_err(400u16, "upload_too_large", "File too large (max ~90 MB)") }
+        let bytes = b64_decode(clean)?
+        if bytes.len() < 24 { fail api_err(400u16, "upload_too_small", "File is empty or too small") }
+        if bytes.len().to_i64() > 95 * 1024 * 1024 { fail api_err(400u16, "upload_too_large", "File exceeds the 95 MB limit") }
+
+        let is_png = bytes[0] == 137u8 && bytes[1] == 80u8 && bytes[2] == 78u8 && bytes[3] == 71u8
+        let is_jpg = bytes[0] == 255u8 && bytes[1] == 216u8
+        let id = new_id("gsu")
+        ensure_dir("data/media/gnm_studio/uploads")?
+
+        if is_png || is_jpg {
+            let ext = if is_png { "png" } else { "jpg" }
+            let rel = "data/media/gnm_studio/uploads/${id}.${ext}"
+            write_file_bytes(rel, bytes)?
+            let probe = probe_media_info(rel.clone())
+            return ok_json(GsUploadOut { url: gs_media_url(rel), width: probe.0, height: probe.1, duration_ms: 0 })
+        }
+
+        // Treat as video: transcode to H.264 + AAC MP4 (keeps audio track for voice reference)
+        let raw_rel = "data/media/gnm_studio/uploads/raw_${id}.bin"
+        let mp4_rel = "data/media/gnm_studio/uploads/${id}.mp4"
+        write_file_bytes(raw_rel, bytes)?
+        let fargs: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_rel.clone(), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", mp4_rel.clone()] {
+            fargs.push(a.clone())
+        }
+        let ok_ff = try { run_cmd_args(fargs)?; true } catch { _ => false }
+        let _ = remove_quiet(raw_rel.clone())
+        if !ok_ff { fail api_err(400u16, "upload_bad_video", "Could not decode uploaded video — use MP4, MOV or WebM") }
+        let probe = probe_media_info(mp4_rel.clone())
+        return ok_json(GsUploadOut { url: gs_media_url(mp4_rel), width: probe.0, height: probe.1, duration_ms: probe.2 })
+    }
+
+    fail api_err(404u16, "no_route", "Unknown gnm-studio route")
+}

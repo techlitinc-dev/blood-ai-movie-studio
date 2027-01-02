@@ -859,7 +859,7 @@ window.__appActions = {
 
 // Global event wiring
 document.addEventListener('keydown', (e) => {
-  if (document.getElementById('flk-perf-studio-overlay')) return;
+  if (document.getElementById('flk-perf-studio-overlay') || document.getElementById('flk-gnm-studio-overlay')) return;
   if (e.code === 'Space' && !isInputFocused() && !document.querySelector('.modal-backdrop')) {
     window.__spaceDown = true;
     const c = document.getElementById('scene-canvas-el'); if (c) c.style.cursor = 'grab';

@@ -145,6 +145,7 @@ priv fn pe_is_media_url_str(s: str) -> bool {
 }
 
 priv fn pe_node_source_prompt_text(sn: NodeRow) -> str needs { sql.Db } fails { ApiError } {
+    if sn.kind == "guide_node" { return "" }
     let fallback: str = ""
     if !sn.ref_id.is_empty() {
         let tr = q_all<PePromptTextRow>(sql"SELECT prompt FROM takes WHERE id = ${sn.ref_id} LIMIT 1")?

@@ -1,0 +1,71 @@
+namespace server
+
+priv fn pc_t_body(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+test "phone_cam_01 auth public boundary for phone QR routes is exact" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        assert !auth_path_requires_session("/phone-cam.html")
+        assert !auth_path_requires_session("/api/v1/phone-cam/session")
+        assert !auth_path_requires_session("/api/v1/phone-cam/session/pc_12345678")
+        assert !auth_path_requires_session("/api/v1/phone-cam/upload")
+        assert auth_path_requires_session("/phone-cam.html.extra")
+        assert auth_path_requires_session("/api/v1/phone-cam-evil")
+        assert auth_path_requires_session("/api/v1/phone-camx")
+    }
+}
+
+test "phone_cam_02 session create unauthenticated poll upload transcode and upload_seq increment" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        put_kv("auth_gate_enabled", "1")?
+        ensure_dir("data/tmp")?
+        let in_mp4 = "data/tmp/pc_t_in_${now_ns()}.mp4"
+        run_cmd_args(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", in_mp4.clone()].to_vec())?
+        let bytes = std.sys.Fs.read(in_mp4)?
+        assert bytes.len() > 1000
+
+        // Desktop starts session (authenticated HTTP call via StudioApp routes internally; create via route)
+        let c1 = http.call(.Post, "/api/v1/phone-cam/session", "Content-Type: application/json", jenc(PhoneCamSessionReq { kind: "gnm_acting", origin: "http://127.0.0.1:8080" }))
+        assert c1.status == 200u16
+        let s1 = jdec<PhoneCamSessionOut>(pc_t_body(c1))?
+        assert s1.token.len() >= 8 && s1.status == "waiting" && s1.upload_seq == 0
+        assert s1.primary_url.contains("/phone-cam.html?t=") && s1.primary_url.contains(s1.token)
+
+        let bad_poll = http.call(.Get, "/api/v1/phone-cam/session/not_valid_tok", "", "")
+        assert bad_poll.status == 404u16
+
+        let b64 = b64_encode(bytes)
+        let up1 = http.call(.Post, "/api/v1/phone-cam/upload", "Content-Type: application/json", jenc(PhoneCamUploadReq { token: s1.token.clone(), filename: "phone_take_1.mp4", data_b64: b64.clone(), duration_ms: 1500 }))
+        assert up1.status == 200u16
+        let u1 = jdec<PhoneCamUploadOut>(pc_t_body(up1))?
+        assert u1.ok && u1.upload_seq == 1 && u1.video_url.starts_with("/media/phone_cam/")
+        assert u1.video_url.ends_with(".mp4")
+        let disk1 = "data/media/${u1.video_url[7..].clone()}"
+        assert std.sys.Fs.exists(disk1)?
+
+        let poll1 = http.call(.Get, "/api/v1/phone-cam/session/${s1.token}", "", "")
+        assert poll1.status == 200u16
+        let sp1 = jdec<PhoneCamSessionOut>(pc_t_body(poll1))?
+        assert sp1.status == "uploaded" && sp1.video_url == u1.video_url && sp1.upload_seq == 1
+        assert sp1.duration_ms >= 1200 && sp1.duration_ms <= 1800
+        assert sp1.filename == "phone_take_1.mp4"
+
+        let up2 = http.call(.Post, "/api/v1/phone-cam/upload", "Content-Type: application/json", jenc(PhoneCamUploadReq { token: s1.token.clone(), filename: "take2.mov", data_b64: b64.clone() }))
+        let u2 = jdec<PhoneCamUploadOut>(pc_t_body(up2))?
+        assert u2.upload_seq == 2 && u2.video_url != u1.video_url
+
+        let bad_up = http.call(.Post, "/api/v1/phone-cam/upload", "Content-Type: application/json", jenc(PhoneCamUploadReq { token: s1.token.clone(), data_b64: b64_encode([65u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8, 77u8, 78u8, 79u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 88u8, 89u8].to_vec()) }))
+        assert bad_up.status == 400u16
+
+        // Phone page HTML served without login while gate enabled
+        let page_r = http.call(.Get, "/phone-cam.html", "", "")
+        assert page_r.status == 200u16
+        assert pc_t_body(page_r).contains("Phone Camera")
+
+        let _ = remove_quiet(in_mp4)
+        let _ = remove_quiet(disk1)
+    }
+}

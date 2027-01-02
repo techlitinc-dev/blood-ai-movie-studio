@@ -11,7 +11,7 @@ import {
 import { estimateModelCostMicros, formatUsdMicros, formatMoneyMicros, videoDurationsFor, videoDurationLabel } from './cv_image_studio.js';
 import { scheduleNoteSave } from './cv_nodes.js';
 import { refinePromptModal, autoRefineImagePrompt, inlineRefineBarHtml, ensureH3ImageTermsAccepted, ensurePodTermsForModel } from './prompt_refine_ui.js';
-
+import { readGuideParams, getGuideDef, guideTextForJs } from './guide_nodes_ui.js';
 function escAttr(v) { return esc(v); }
 
 const COPY_IC = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
@@ -293,6 +293,22 @@ function promptTabHtml(n) {
         <button type="button" class="btn sm" data-insp-act="stage-shot-frame">Stage Frame</button>
         <button type="button" class="btn sm" data-insp-act="stage-shot-video">Stage Motion</button>
       </div>`;
+  }
+
+  if (n.kind === 'guide_node') {
+    const gp = readGuideParams(n);
+    const gd = getGuideDef(gp.subtype || n.ref_id);
+    const txt = gp.bypassed ? 'Bypassed — upstream prompt passes through unchanged' : guideTextForJs(gd, gp);
+    const outs = (CV.edges || []).filter(e => e.src_id === n.id && e.role === 'prompt').map(e => CV.nodes.get(e.dst_id)).filter(Boolean);
+    return `
+      <div class="cv-insp-row-btns" style="margin-bottom:8px"><button type="button" class="btn sm primary" data-ga-act="settings" data-nid="${esc(n.id)}">Guide Node Settings</button></div>
+      <div class="cv-insp-kv"><span>Guide group</span><b>${esc(gd ? gd.group : 'Guide')}</b></div>
+      <div class="cv-insp-kv"><span>Strength</span><b>${gp.strength}%</b></div>
+      <div class="cv-insp-kv"><span>Status</span><b>${gp.bypassed ? 'Bypassed' : 'Active ($0 local)'}</b></div>
+      <label class="cv-insp-label">Prompt contribution</label><div class="cv-prompt-box cv-light-pbox">${esc(txt)}</div>
+      <div class="cv-insp-kv" style="margin-top:8px"><span>Connected prompt outputs</span><b>${outs.length ? outs.map(o => esc(o.title || o.kind)).join(', ') : 'Not connected'}</b></div>
+      <div class="cv-insp-row-btns" style="margin-top:10px"><button type="button" class="btn sm" data-ga-act="gen-image" data-nid="${esc(n.id)}">Create wired Image Generator</button><button type="button" class="btn sm" data-ga-act="bypass" data-nid="${esc(n.id)}">${gp.bypassed ? 'Un-bypass' : 'Bypass'}</button></div>
+    `;
   }
 
   if (n.kind === 'prompt_enh') {

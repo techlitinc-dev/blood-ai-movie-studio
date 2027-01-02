@@ -11,6 +11,7 @@ import {
 import { formatMoneyMicros } from './cv_image_studio.js';
 import { podProgressInfo, podSigTag, findAbcVariantGroup } from './cv_video_panel.js';
 import { promptEnhCardHtml, enhNodePreviewSig, refreshEnhCardsDom } from './prompt_enh_ui.js';
+import { guideNodeCardHtml, guideNodeSig } from './guide_nodes_ui.js';
 
 const COPY_IC = svgIconRaw('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>', 12);
 const HEART_IC = svgIconRaw('<path d="M12 20s-7-4.3-7-9.5A3.5 3.5 0 0 1 12 8a3.5 3.5 0 0 1 7 2.5C19 15.7 12 20 12 20z"/>', 14);
@@ -523,6 +524,7 @@ function nodeSig(n) {
     sv ? [sv.row.status, sv.row.size, sv.row.description, sv.frame_asset, sv.sketch_asset, sv.row.lock_frame, sv.row.lock_video, succeededTakeCountForShot(n.ref_id)] : '',
     CV.expandedPrompts.has(n.id), CV.busyNodes.get(n.id) || '', pe ? pe.id : '',
     n.kind === 'prompt_enh' ? enhNodePreviewSig(n.id) + '|' + CV.edges.filter(e => e.dst_id === n.id && e.role === 'prompt').map(e => e.src_id).join(',') : '',
+    n.kind === 'guide_node' ? guideNodeSig(n) : '',
     stg ? [stg.rev, stg.thumb_path, stg.camera_count, stg.name] : '',
   ]);
 }
@@ -539,6 +541,7 @@ function ensureCardClass(el, n) {
   else if (n.kind === 'text_note') cls += ' cv-note';
   else if (n.kind === 'text_label') cls += ' cv-label';
   else if (n.kind === 'prompt_enh') cls += ' cv-card cv-prompt-enh';
+  else if (n.kind === 'guide_node') cls += ' cv-card cv-guide-node';
   else if (isAudioNodeKind(n, takeForNode(n))) cls += ' cv-audio';
   else if (isMediaNodeKind(n) || n.kind === 'shot_card' || entityInfo(n) || n.kind === 'stage_scene') cls += ' cv-card';
   else cls += ' cv-fallback';
@@ -649,6 +652,7 @@ export function syncNodesDom() {
       else if (entityInfo(n)) el.innerHTML = entityCardHtml(n);
       else if (n.kind === 'stage_scene') el.innerHTML = stageSceneCardHtml(n);
       else if (n.kind === 'prompt_enh') el.innerHTML = promptEnhCardHtml(n);
+      else if (n.kind === 'guide_node') el.innerHTML = guideNodeCardHtml(n);
       else el.innerHTML = fallbackCardHtml(n);
       el.dataset.sig = sig;
       if (focusInfo) {

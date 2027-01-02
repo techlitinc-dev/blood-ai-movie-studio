@@ -1,0 +1,231 @@
+namespace server
+
+priv fn gn_t_resp(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn gn_t_add(id_s: str, kind: str, ref_id: str, title: str, body: str) -> CanvasOpItem {
+    CanvasOpItem { op: "add", id: id_s.clone(), kind: kind.clone(), ref_id: .Some(ref_id.clone()), title: .Some(title.clone()), body: .Some(body.clone()), x: .Some(0.0), y: .Some(0.0) }
+}
+
+priv fn gn_t_edge(src: str, dst: str, role: str) -> CanvasOpItem {
+    CanvasOpItem { op: "edge_add", src_id: src.clone(), dst_id: dst.clone(), role: role.clone() }
+}
+
+priv fn gn_t_batch(cv_id: str, ops: Vec<CanvasOpItem>) -> CanvasBatchResult needs { http.App } fails { ApiError } {
+    let hr = http.call(.Post, "/api/v1/canvases/${cv_id}/batch", "Content-Type: application/json", jenc(CanvasBatchBody { base_rev: -1, ops: ops.clone() }))
+    assert hr.status == 200u16
+    jdec<CanvasBatchResult>(gn_t_resp(hr))?
+}
+
+priv fn gn_t_preview(b: GdPreviewReq) -> GdPreviewResp needs { http.App } fails { ApiError } {
+    let hr = http.call(.Post, "/api/v1/guide-nodes/preview", "Content-Type: application/json", jenc(b))
+    assert hr.status == 200u16
+    jdec<GdPreviewResp>(gn_t_resp(hr))?
+}
+
+test "guide_nodes_01 catalog has 423 unique nodes separated character gen/sheet and pure builder rules" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let cat = load_guide_catalog()?
+        assert cat.defs.len() == 423
+        assert cat.groups.len() == 13
+        let subs: Vec<str> = Vec.new()
+        let texts: Vec<str> = Vec.new()
+        let labels: Vec<str> = Vec.new()
+        let cgen: i64 = 0
+        let csheet: i64 = 0
+        let cshot: i64 = 0
+        let penh: i64 = 0
+        let nskin: i64 = 0
+        let neyes: i64 = 0
+        let nsfw: i64 = 0
+        let cine: i64 = 0
+        let cam: i64 = 0
+        let act: i64 = 0
+        for d in cat.defs {
+            assert !subs.contains(d.subtype.clone())
+            assert !texts.contains(d.text.clone())
+            assert !labels.contains(d.label.clone())
+            assert d.text.len() >= 40
+            subs.push(d.subtype.clone())
+            texts.push(d.text.clone())
+            labels.push(d.label.clone())
+            if d.group == "Character Generation" { cgen += 1 }
+            if d.group == "Character Sheet" { csheet += 1 }
+            if d.group == "Cinematic Shots" { cshot += 1 }
+            if d.group == "Prompt Enhancers" { penh += 1 }
+            if d.group == "Natural Skin" { nskin += 1 }
+            if d.group == "Natural Eyes" { neyes += 1 }
+            if d.group == "NSFW & Sensual" {
+                nsfw += 1
+                assert d.neg.contains("underage")
+            }
+            if d.group == "Cinematic" { cine += 1 }
+            if d.group == "Camera Angle" { cam += 1 }
+            if d.group == "Acting" { act += 1 }
+        }
+        assert cgen == 34 && csheet == 14
+        assert cshot == 30 && penh == 30
+        assert nskin == 15 && neyes == 15 && nsfw == 15
+        assert cine == 50 && cam == 40 && act == 51
+
+        let hr = http.call(.Get, "/api/v1/guide-nodes/catalog", "", "")
+        assert hr.status == 200u16
+        let http_cat = jdec<GdCatalog>(gn_t_resp(hr))?
+        assert http_cat.defs.len() == 423
+
+        let d0 = cat.defs[0]
+        let p1 = GdParams { subtype: d0.subtype.clone(), variant: "custom variant phrase", custom: "extra detail words", strength: 145 }
+        let t1 = guide_text_for(d0, p1)
+        assert t1.contains(d0.text) && t1.contains("custom variant phrase") && t1.contains("extra detail words")
+        assert t1.contains("(pronounced, strong emphasis)")
+
+        assert gd_expr_phrase("angry").contains("angry")
+        assert gd_expr_phrase("surprised").contains("surprise")
+        assert guide_merge_text("base prompt", "guide block") == "base prompt\n\nguide block"
+        assert guide_merge_text(guide_merge_text("base prompt", "guide block"), "guide block") == "base prompt\n\nguide block"
+    }
+}
+
+test "guide_nodes_02 multi-guide prompt chain preview bypass and offline run-panel merge" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "Guide Chain Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "EXT. RAIN STREET - NIGHT", time_of_day: "night", weather: "rain", mood: "tense" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let cat = load_guide_catalog()?
+        let d_char = gd_def_in(cat.defs.view_of(), "char_sheet_generator").clone() ?? GdDef {}
+        let d_env = gd_def_in(cat.defs.view_of(), "env_urban_rain_night").clone() ?? GdDef {}
+        assert d_char.subtype == "char_sheet_generator" && d_env.subtype == "env_urban_rain_night"
+
+        let bp_char = jenc(GdParams { subtype: "char_sheet_generator", strength: 100 })
+        let bp_env = jenc(GdParams { subtype: "env_urban_rain_night", custom: "puddle reflection neon", strength: 100 })
+        let bp_cam = jenc(GdParams { subtype: "ang_low_hero", strength: 100 })
+        let ops: Vec<CanvasOpItem> = [
+            gn_t_add("g_note", "text_note", "", "Note", "hero Mara in blue coat"),
+            gn_t_add("g_char", "guide_node", "char_sheet_generator", "Char", bp_char),
+            gn_t_add("g_env", "guide_node", "env_urban_rain_night", "Env", bp_env),
+            gn_t_add("g_cam", "guide_node", "ang_low_hero", "Cam", bp_cam),
+            gn_t_edge("g_note", "g_char", "prompt"),
+            gn_t_edge("g_char", "g_env", "prompt"),
+            gn_t_edge("g_env", "g_cam", "prompt"),
+        ]
+        let br = gn_t_batch(cv.id, ops)?
+        assert br.skipped == 0
+
+        let ph_r = http.call(.Post, "/api/v1/generations/placeholder", "Content-Type: application/json", jenc(PlaceholderBody { project_id: p.id.clone(), scene_id: sc.id.clone(), model: "studio_concept", title: "Guide Anchor", x: .Some(1400.0), y: .Some(100.0) }))
+        assert ph_r.status == 201u16
+        let ph = jdec<PlaceholderOut>(gn_t_resp(ph_r))?
+
+        // Multiple guides chained together into one prompt wire into anchor
+        let be = gn_t_batch(cv.id, [gn_t_edge("g_cam", ph.node_id.clone(), "prompt")].to_vec())?
+        assert be.skipped == 0
+        // A second guide wired directly into anchor (cardinality 1 replaces single chain wire)
+        let be2 = gn_t_batch(cv.id, [gn_t_edge("g_char", ph.node_id.clone(), "prompt")].to_vec())?
+        assert be2.skipped == 0
+        let prompt_into_gen: i64 = 0
+        for e in be2.edges {
+            if e.dst_id == ph.node_id && e.role == "prompt" { prompt_into_gen += 1 }
+        }
+        assert prompt_into_gen == 1
+
+        // Reconnect full chain cam -> anchor
+        let _ = gn_t_batch(cv.id, [gn_t_edge("g_cam", ph.node_id.clone(), "prompt")].to_vec())?
+
+        // Multi incoming into guide node itself: note + env both feed g_cam without cardinality wipe
+        let be3 = gn_t_batch(cv.id, [gn_t_edge("g_note", "g_cam", "prompt"), gn_t_edge("g_char", "g_cam", "prompt")].to_vec())?
+        assert be3.skipped == 0
+        let in_cam_count: i64 = 0
+        for e in be3.edges {
+            if e.dst_id == "g_cam" && e.role == "prompt" { in_cam_count += 1 }
+        }
+        assert in_cam_count >= 3
+
+        let pv = gn_t_preview(GdPreviewReq { anchor_id: ph.node_id.clone(), model: "studio_concept", kind: "frame" })?
+        assert pv.active && pv.nodes_used >= 2
+        assert pv.chain_prompt.contains(d_char.text) && pv.chain_prompt.contains("puddle reflection neon")
+        let pv2 = gn_t_preview(GdPreviewReq { anchor_id: ph.node_id.clone(), model: "studio_concept", kind: "frame", base_prompt: "BASE_TYPED_LINE", supports_neg: true })?
+        assert pv2.merged_prompt.contains("BASE_TYPED_LINE") && pv2.merged_prompt.contains("puddle reflection neon")
+
+        // pe_node_source_prompt_text never leaks guide JSON
+        let gn_row = q_one<NodeRow>(sql"SELECT id, canvas_id, scene_id, kind, ref_id, parent_id, x, y, w, h, locked, title, body, rev FROM canvas_nodes WHERE id = 'g_char'")?
+        assert pe_node_source_prompt_text(gn_row)? == ""
+
+        // Run-panel offline with local Studio Concept Art applies guide chain prompt
+        let rr = http.call(.Post, "/api/v1/generations/${ph.gen_id}/run-panel", "Content-Type: application/json", jenc(PanelRunBody { prompt: "local hero base line", model: "studio_concept", edit_mode: "generate" }))
+        assert rr.status == 200u16
+        let st_res = jdec<StageBatchResult>(gn_t_resp(rr))?
+        assert st_res.gen_ids.len() > 0
+        let cg = get_gen(st_res.gen_ids[0])?
+        assert cg.prompt.contains("local hero base line")
+        assert cg.prompt.contains("puddle reflection neon")
+        assert cg.prompt.contains(d_char.text) || cg.prompt.contains("turnaround") || cg.prompt.contains("full-body")
+        assert !cg.prompt.contains("{\"subtype\"")
+
+        // Bypass node stops contributing its own phrase while passing upstream note text
+        let bypass_body = jenc(GdParams { subtype: "env_urban_rain_night", bypassed: true })
+        let _ = gn_t_batch(cv.id, [CanvasOpItem { op: "update", id: "g_env", body: .Some(bypass_body) }].to_vec())?
+        let pv_b = gn_t_preview(GdPreviewReq { anchor_id: ph.node_id.clone(), model: "studio_concept", kind: "frame" })?
+        assert !pv_b.chain_prompt.contains("puddle reflection neon")
+        assert pv_b.chain_prompt.contains("hero Mara in blue coat")
+
+        // Direct /generations/stage also merges guides when place_anchor_id supplied
+        let stg_r = http.call(.Post, "/api/v1/generations/stage", "Content-Type: application/json", jenc(StageRouteBody { project_id: p.id.clone(), items: [StageItemIn { kind: "frame", scene_id: sc.id.clone(), model: "studio_concept", provider: "local", prompt: "direct stage line", place_anchor_id: ph.node_id.clone() }].to_vec(), chat_id: "" }))
+        assert stg_r.status == 200u16
+        let stg_res = jdec<StageBatchResult>(gn_t_resp(stg_r))?
+        assert stg_res.gen_ids.len() > 0
+        let sg = get_gen(stg_res.gen_ids[0])?
+        assert sg.prompt.contains("direct stage line") && sg.prompt.contains("hero Mara in blue coat")
+    }
+}
+
+test "guide_nodes_03 GNM face guide injects H3 motion ref video tag and bypasses cleanly" {
+    provide { std.sys.Host, sql.sqlite.Memory, http.Client.Stub(http.ClientStubConfig.empty()), StudioApp.Root } {
+        run_migrations()?
+        let p = create_project_with_structure(CreateProjectBody { name: "GNM Guide Film", act_mode: "preset3" })?
+        let acts = list_acts(p.id)?
+        let sc = create_scene_full(p.id, CreateSceneBody { act_id: acts[0].id.clone(), heading: "INT. STUDIO - DAY", time_of_day: "day", weather: "clear", mood: "calm" }, Vec.new())?
+        let cv = get_canvas_by_scene(sc.id)?
+
+        let gnm_params = GdParams { subtype: "gnm_face_guide", expr: "angry", use_media: true }
+        let ops: Vec<CanvasOpItem> = [
+            gn_t_add("vid_src_1", "gen_video", "", "GNM Head Video", "/media/gnm_studio/head_take.mp4"),
+            gn_t_add("g_gnm_face", "guide_node", "gnm_face_guide", "GNM Face", jenc(gnm_params)),
+            gn_t_edge("vid_src_1", "g_gnm_face", "motion_ref"),
+        ]
+        let br = gn_t_batch(cv.id, ops)?
+        assert br.skipped == 0
+
+        let ph_r = http.call(.Post, "/api/v1/generations/placeholder", "Content-Type: application/json", jenc(PlaceholderBody { project_id: p.id.clone(), scene_id: sc.id.clone(), kind: "video", model: "studio_animatic", title: "GNM Target Video", x: .Some(1200.0), y: .Some(100.0) }))
+        assert ph_r.status == 201u16
+        let ph = jdec<PlaceholderOut>(gn_t_resp(ph_r))?
+        let be = gn_t_batch(cv.id, [gn_t_edge("g_gnm_face", ph.node_id.clone(), "prompt")].to_vec())?
+        assert be.skipped == 0
+
+        let cat = load_guide_catalog()?
+        let ch_h3 = compile_guide_chain_for_target(cat.defs.view_of(), ph.node_id.clone(), "h3-pod-ref-video", "video", 9, false, [])?
+        assert ch_h3.active && ch_h3.nodes_used == 1
+        assert ch_h3.refs.len() == 1
+        assert ch_h3.refs[0].kind == "video" && ch_h3.refs[0].role == "motion_ref"
+        assert ch_h3.refs[0].path == "/media/gnm_studio/head_take.mp4"
+        assert ch_h3.prompt.contains("<Video 1>") && ch_h3.prompt.contains("angry")
+
+        // Non-H3 video model gets textual guidance without unsupported motion_ref ref
+        let ch_other = compile_guide_chain_for_target(cat.defs.view_of(), ph.node_id.clone(), "studio_animatic", "video", 0, false, [])?
+        assert ch_other.active && ch_other.refs.is_empty()
+
+        // Image model with refs cap 0 gets text only; with cap 1 gets image ref if image source wired
+        let ops2: Vec<CanvasOpItem> = [
+            gn_t_add("img_src_1", "image_ref", "/media/gnm/face.png", "GNM Face Image", "/media/gnm/face.png"),
+            gn_t_edge("img_src_1", "g_gnm_face", "composition"),
+        ]
+        assert gn_t_batch(cv.id, ops2)?.skipped == 0
+        let ch_img0 = compile_guide_chain_for_target(cat.defs.view_of(), ph.node_id.clone(), "studio_concept", "frame", 0, false, [])?
+        assert ch_img0.refs.is_empty()
+        let ch_img1 = compile_guide_chain_for_target(cat.defs.view_of(), ph.node_id.clone(), "studio_concept", "frame", 1, false, [])?
+        assert ch_img1.refs.len() == 1 && ch_img1.refs[0].kind == "image"
+    }
+}

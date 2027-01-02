@@ -539,7 +539,7 @@ priv fn model_wf_has_prompt(cat: [ModelInfoView], model: str) -> bool {
     true
 }
 
-fn run_video_panel_full(g0: GenRow, p0: StageItemIn, b: PanelRunBody) -> StageBatchResult needs { sql.Db, std.sys.Clock } fails { ApiError } {
+fn run_video_panel_full(g0: GenRow, p0: StageItemIn, b: PanelRunBody) -> StageBatchResult needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { ApiError } {
     let model = if !b.model.is_empty() { b.model.clone() } else { g0.model.clone() }
     let prov = catalog_provider_for(model, if !b.provider.is_empty() { b.provider.clone() } else { g0.provider.clone() })?
     if prov != "local" && prov != "runpod" && prov != "runpod_pod" {
@@ -611,6 +611,13 @@ fn run_video_panel_full(g0: GenRow, p0: StageItemIn, b: PanelRunBody) -> StageBa
                 img_count_v += 1
             }
         }
+    }
+    let g_supp_neg_v = model_supports_negative(cat.view_of(), model)
+    let gchain_v = guide_chain_for_anchor(place_anchor.clone(), model.clone(), "video", if max_img_refs_v > 0 { max_img_refs_v } else { 9 }, g_supp_neg_v, child_refs.view_of())?
+    if gchain_v.active {
+        if !gchain_v.prompt.trim().is_empty() { vprompt = guide_merge_text(vprompt.clone(), gchain_v.prompt.clone()) }
+        if !gchain_v.neg.trim().is_empty() && g_supp_neg_v { neg_v = guide_merge_text(neg_v.clone(), gchain_v.neg.clone()) }
+        if !gchain_v.refs.is_empty() { child_refs = guide_merge_refs_into(child_refs.view_of(), gchain_v.refs.view_of(), if max_img_refs_v > 0 { max_img_refs_v } else { 9 }, if model == "h3-pod-ref-video" { 3 } else { 0 }) }
     }
     let po_v = if !b.param_overrides_json.is_empty() { b.param_overrides_json.clone() } else { p0.param_overrides_json.clone() }
     let ris_v = if !b.ref_image_size.is_empty() { b.ref_image_size.clone() } else { p0.ref_image_size.clone() }
@@ -735,6 +742,18 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
     if chain_info.active && !chain_info.prompt.trim().is_empty() {
         user_p = chain_info.prompt.clone()
     }
+    let g_pre_refs: Vec<StageRefIn> = Vec.new()
+    for rb in b.refs { g_pre_refs.push(rb.clone()) }
+    for rw in wired_image_refs_for_node(place_anchor)? {
+        let dup_w = false
+        for gr in g_pre_refs { if !rw.node_id.is_empty() && gr.node_id == rw.node_id { dup_w = true } }
+        if !dup_w { g_pre_refs.push(rw.clone()) }
+    }
+    let g_supp_neg_early = model_supports_negative(cat.view_of(), req_model)
+    let gchain_p = guide_chain_for_anchor(place_anchor.clone(), req_model.clone(), "frame", pcat_max_refs(cat.view_of(), req_model), g_supp_neg_early, g_pre_refs.view_of())?
+    if gchain_p.active && !gchain_p.prompt.trim().is_empty() {
+        user_p = guide_merge_text(user_p.clone(), gchain_p.prompt.clone())
+    }
     if user_p.is_empty() && mode != "camera_angle" && mode != "remove_bg" && !promptless_wf {
         fail api_err(400, "empty_prompt", "Write a prompt first")
     }
@@ -771,6 +790,9 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
     if chain_info.active && !chain_info.negative_prompt.is_empty() && model_supports_negative(cat.view_of(), model) {
         neg = chain_info.negative_prompt.clone()
     }
+    if gchain_p.active && !gchain_p.neg.trim().is_empty() && model_supports_negative(cat.view_of(), model) {
+        neg = guide_merge_text(neg.clone(), gchain_p.neg.clone())
+    }
     let seed_v = b.seed ?? -1
 
     let child_refs: Vec<StageRefIn> = Vec.new()
@@ -801,6 +823,9 @@ pub fn run_panel_full(gid: str, b: PanelRunBody) -> StageBatchResult needs { sql
         if !has_wr { child_refs.push(wr.clone()) }
     }
     if !is_podwf_panel { child_refs = apply_ref_cap_priority(child_refs, max_ref_cap) }
+    if gchain_p.active && !gchain_p.refs.is_empty() {
+        child_refs = guide_merge_refs_into(child_refs.view_of(), gchain_p.refs.view_of(), if is_podwf_panel { -1 } else { max_ref_cap }, 0)
+    }
     let _ = child_src_node
 
     let q_panel = if !b.quality.is_empty() { b.quality.clone() } else { pcat_str_or(p0.quality, "medium") }
@@ -922,8 +947,14 @@ pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std
     }
 
     let se_promptless_wf = model_wf_has_prompt(cat.view_of(), model) == false
+    let se_anchor = if !b.anchor_node_id.is_empty() { b.anchor_node_id.clone() } else { b.source_node_id.clone() }
+    let se_gchain = guide_chain_for_anchor(se_anchor, model.clone(), "frame", max_ref_cap, model_supports_negative(cat.view_of(), model), refs_out.view_of())?
+    let se_prompt = guide_merge_text(b.prompt.trim(), se_gchain.prompt.clone())
+    if se_gchain.active && !se_gchain.refs.is_empty() {
+        refs_out = guide_merge_refs_into(refs_out.view_of(), se_gchain.refs.view_of(), max_ref_cap, 0)
+    }
     if mode != "camera_angle" && mode != "remove_bg" && mode != "character_ref" && !se_promptless_wf {
-        if b.prompt.trim().is_empty() && b.style_prompt_override.trim().is_empty() {
+        if se_prompt.is_empty() && b.style_prompt_override.trim().is_empty() {
             fail api_err(400, "empty_prompt", "Describe what to change first")
         }
     }
@@ -935,7 +966,7 @@ pub fn stage_edit_full(b: StageEditBody) -> StageBatchResult needs { sql.Db, std
     refs_out = apply_ref_cap_priority(refs_out, max_ref_cap)
 
     let item = StageItemIn {
-        kind: "frame", shot_id: shot_id_eff, scene_id: scene_id.clone(), prompt: b.prompt.trim(), model: model.clone(), provider: prov.clone(),
+        kind: "frame", shot_id: shot_id_eff, scene_id: scene_id.clone(), prompt: se_prompt, model: model.clone(), provider: prov.clone(),
         place_node: true, width: w, height: h, source_node_id: if mode == "character_ref" { "" } else { b.source_node_id.clone() },
         place_anchor_id: if !b.anchor_node_id.is_empty() { b.anchor_node_id.clone() } else { b.source_node_id.clone() },
         aspect_ratio: ar, resolution: b.resolution.clone(), format: b.format.clone(), count: b.count,

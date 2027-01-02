@@ -1,0 +1,190 @@
+namespace server
+
+@derive(std.Json)
+pub struct PhoneCamSessionReq {
+    pub token: str = "",
+    pub kind: str = "performance",
+    pub origin: str = "",
+}
+
+@derive(std.Json)
+pub struct PhoneCamSessionOut {
+    pub token: str = "",
+    pub kind: str = "performance",
+    pub status: str = "waiting",
+    pub video_url: str = "",
+    pub filename: str = "",
+    pub duration_ms: i64 = 0,
+    pub upload_seq: i64 = 0,
+    pub updated_ns: i64 = 0,
+    pub urls: Vec<str> = [],
+    pub primary_url: str = "",
+}
+
+@derive(std.Json)
+pub struct PhoneCamUploadReq {
+    pub token: str = "",
+    pub filename: str = "phone.mp4",
+    pub data_b64: str = "",
+    pub duration_ms: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct PhoneCamUploadOut {
+    pub ok: bool = true,
+    pub video_url: str = "",
+    pub upload_seq: i64 = 0,
+}
+
+@derive(std.Json)
+priv struct PhoneCamState {
+    pub token: str = "",
+    pub kind: str = "performance",
+    pub status: str = "waiting",
+    pub video_url: str = "",
+    pub filename: str = "",
+    pub duration_ms: i64 = 0,
+    pub upload_seq: i64 = 0,
+    pub created_ns: i64 = 0,
+    pub updated_ns: i64 = 0,
+}
+
+priv fn pc_valid_token(t: str) -> bool {
+    let s = t.trim()
+    if s.len() < 8 || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn pc_load_state(token: str) -> Option<PhoneCamState> needs { sql.Db, std.sys.Clock } {
+    if !pc_valid_token(token) { return .None }
+    let raw = get_kv("phone_cam_sess_${token}") catch { _ => "" }
+    if raw.is_empty() { return .None }
+    let st = jdec<PhoneCamState>(raw) catch { _ => return .None }
+    let now = now_ns()
+    if st.updated_ns <= 0 || now - st.updated_ns > 7_200_000_000_000 { return .None }
+    .Some(st)
+}
+
+priv fn pc_save_state(st: PhoneCamState) -> () needs { sql.Db } fails { ApiError } {
+    put_kv("phone_cam_sess_${st.token}", jenc(st))?
+}
+
+priv fn pc_build_urls(token: str, origin_in: str) -> Vec<str> needs { std.sys.Process } {
+    let origin = origin_in.trim().clone()
+    let mut_port = "8080"
+    if origin.contains(":") {
+        let parts = origin.split(":")
+        if parts.len() >= 3 {
+            let p = parts[parts.len() - 1].trim()
+            if !p.is_empty() { mut_port = p }
+        }
+    }
+    let path_q = "/phone-cam.html?t=${token}"
+    let out: Vec<str> = Vec.new()
+    let lower_o = core.low(origin)
+    let is_loop_origin = lower_o.contains("://127.0.0.1") || lower_o.contains("://localhost") || lower_o.contains("[::1]")
+    if !is_loop_origin && origin.starts_with("http") {
+        out.push("${origin}${path_q}")
+    }
+    let cmd = std.sys.command("hostname")
+    std.sys.arg(mut cmd, "-I")
+    let ips_res = std.sys.Process.run(cmd) catch { _ => return out }
+    for tok in ips_res.stdout.trim().split(" ") {
+        let ip = tok.trim()
+        if ip.is_empty() || ip.starts_with("127.") || ip.contains(":") { continue }
+        let u = "http://${ip}:${mut_port}${path_q}"
+        if !out.contains(u) { out.push(u) }
+    }
+    if is_loop_origin && origin.starts_with("http") {
+        let u2 = "${origin}${path_q}"
+        if !out.contains(u2) { out.push(u2) }
+    }
+    out
+}
+
+priv fn pc_session_out(st: PhoneCamState, origin: str) -> PhoneCamSessionOut needs { std.sys.Process } {
+    let urls = pc_build_urls(st.token.clone(), origin)
+    let primary = if urls.len() > 0 { urls[0].clone() } else { "" }
+    PhoneCamSessionOut {
+        token: st.token.clone(), kind: st.kind.clone(), status: st.status.clone(), video_url: st.video_url.clone(),
+        filename: st.filename.clone(), duration_ms: st.duration_ms, upload_seq: st.upload_seq,
+        updated_ns: st.updated_ns, urls: urls, primary_url: primary,
+    }
+}
+
+pub fn dispatch_phone_cam_ext(rid: i64, mut req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ApiError } {
+    if rid == 615 {
+        let b = req_json<PhoneCamSessionReq>(req)?
+        if !b.token.trim().is_empty() {
+            let tok = b.token.trim().clone()
+            let st_opt = pc_load_state(tok)
+            let st = match st_opt {
+                .Some(s) => s,
+                .None => fail api_err(404u16, "phone_session_not_found", "Phone camera link expired — generate a fresh QR code on your computer"),
+            }
+            return ok_json(pc_session_out(st, b.origin.clone()))
+        }
+        let kind = if b.kind == "gnm_acting" { "gnm_acting" } else { "performance" }
+        let now = now_ns()
+        let st = PhoneCamState { token: new_id("pc"), kind: kind.clone(), status: "waiting", created_ns: now, updated_ns: now }
+        pc_save_state(st.clone())?
+        return ok_json(pc_session_out(st, b.origin.clone()))
+    }
+    if rid == 616 {
+        let tok = param_or(req, 0)
+        let st_opt = pc_load_state(tok)
+        let st = match st_opt {
+            .Some(s) => s,
+            .None => fail api_err(404u16, "phone_session_not_found", "Phone camera session not found or expired"),
+        }
+        return ok_json(pc_session_out(st, ""))
+    }
+    if rid == 617 {
+        let b = req_json<PhoneCamUploadReq>(req)?
+        let st_opt = pc_load_state(b.token.clone())
+        let st = match st_opt {
+            .Some(s) => s,
+            .None => fail api_err(404u16, "phone_session_not_found", "Phone camera link expired — rescan the QR code on your computer"),
+        }
+        let clean = strip_b64_prefix(b.data_b64.trim()).trim()
+        if clean.is_empty() { fail api_err(400u16, "upload_data_required", "No video data uploaded") }
+        if clean.len() > 260_000_000 { fail api_err(400u16, "upload_too_large", "Phone video is too large (max ~180 MB)") }
+        let bytes = b64_decode(clean)?
+        if bytes.len() < 24 { fail api_err(400u16, "upload_too_small", "Uploaded file is too small to be a video") }
+        if bytes.len().to_i64() > 185 * 1024 * 1024 { fail api_err(400u16, "upload_too_large", "Phone video exceeds 180 MB — record a shorter clip") }
+
+        ensure_dir("data/media/phone_cam")?
+        let id = new_id("pcm")
+        let raw_rel = "data/media/phone_cam/raw_${id}.bin"
+        let mp4_rel = "data/media/phone_cam/${id}.mp4"
+        write_file_bytes(raw_rel, bytes)?
+        let fargs: Vec<str> = Vec.new()
+        for a in ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_rel.clone(), "-t", "30", "-vf", "scale='min(1280,iw)':-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", mp4_rel.clone()] {
+            fargs.push(a.clone())
+        }
+        let ok_ff = try { run_cmd_args(fargs)?; true } catch { _ => false }
+        let _ = remove_quiet(raw_rel.clone())
+        if !ok_ff {
+            let _ = remove_quiet(mp4_rel.clone())
+            fail api_err(400u16, "upload_bad_video", "Could not decode phone video — use MP4, MOV, M4V or WebM recording")
+        }
+        let probe = probe_media_info(mp4_rel.clone())
+        let dur_ms: i64 = if probe.2 > 0 { probe.2 } else if b.duration_ms > 0 && b.duration_ms <= 30_000 { b.duration_ms } else { 0 }
+        let clean_name = b.filename.trim().clone()
+        let now = now_ns()
+        st.status = "uploaded"
+        st.video_url = "/media/phone_cam/${id}.mp4"
+        st.filename = if clean_name.is_empty() { "phone-recording.mp4" } else { clean_name }
+        st.duration_ms = dur_ms
+        st.upload_seq += 1
+        st.updated_ns = now
+        pc_save_state(st.clone())?
+        return ok_json(PhoneCamUploadOut { ok: true, video_url: st.video_url.clone(), upload_seq: st.upload_seq })
+    }
+    fail api_err(404u16, "no_route", "Unknown phone-cam route")
+}

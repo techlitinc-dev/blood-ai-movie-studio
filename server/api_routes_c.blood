@@ -18,7 +18,28 @@ fn route_c_inner(mut req: http.Request) -> http.Response needs { sql.Db, std.sys
     let rid = req.route_id()
     if rid == 180 {
         let b = req_json<StageRouteBody>(req)?
-        return ok_json(stage_items_full(b.project_id, b.items, b.chat_id)?)
+        let cat_c = models_catalog()?
+        let items_g: Vec<StageItemIn> = Vec.new()
+        for it in b.items {
+            let g_item = it.clone()
+            let g_anchor = if !g_item.place_anchor_id.is_empty() { g_item.place_anchor_id.clone() } else { g_item.source_node_id.clone() }
+            if !g_anchor.is_empty() {
+                let mi_model = if !g_item.model.is_empty() { g_item.model.clone() } else { "" }
+                let mi_kind = if g_item.kind == "video" { "video" } else { "frame" }
+                let gc = guide_chain_for_anchor(g_anchor, mi_model.clone(), mi_kind.clone(), 9, model_supports_negative(cat_c.view_of(), mi_model), g_item.refs.view_of())?
+                if gc.active {
+                    g_item.prompt = guide_merge_text(g_item.prompt.clone(), gc.prompt.clone())
+                    if !gc.neg.is_empty() { g_item.negative_prompt = guide_merge_text(g_item.negative_prompt.clone(), gc.neg) }
+                    if !gc.refs.is_empty() {
+                        let imax: i64 = if mi_kind == "frame" { 16 } else { 9 }
+                        let vcap: i64 = if mi_model == "h3-pod-ref-video" { 3 } else { 0 }
+                        g_item.refs = guide_merge_refs_into(g_item.refs.view_of(), gc.refs.view_of(), imax, vcap)
+                    }
+                }
+            }
+            items_g.push(g_item)
+        }
+        return ok_json(stage_items_full(b.project_id, items_g.view_of(), b.chat_id)?)
     }
     if rid == 181 {
         let gid = param_or(req, 0)
